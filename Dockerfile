@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1.91-slim-bookworm AS builder
+FROM rust:1-slim-bookworm AS builder
 WORKDIR /src
 
 # aws-lc-sys builds C/assembly crypto primitives via cmake + gcc.
@@ -11,10 +11,11 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY shared ./shared
 COPY server ./server
-# Workspace manifest lists `client`; include its Cargo.toml + minimal stub so
-# Cargo resolves the workspace without downloading or compiling GUI crates.
+# Workspace manifest lists `client`; include its Cargo.toml + minimal stubs
+# (including build.rs so Cargo's lockfile matches `[build-dependencies]`)
+# without downloading or compiling GUI crates for `--bin addon-server`.
 COPY client/Cargo.toml ./client/Cargo.toml
-RUN mkdir -p client/src && printf 'fn main() {}\n' > client/src/main.rs
+RUN mkdir -p client/src && printf 'fn main() {}\n' > client/src/main.rs && printf 'fn main() {}\n' > client/build.rs
 
 RUN cargo build --release --locked --bin addon-server
 

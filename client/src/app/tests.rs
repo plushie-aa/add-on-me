@@ -544,7 +544,10 @@
                 DetailFile::syncable("Cool/news.txt", true, false),
             ]
         );
-        assert!(details.facts.iter().any(|f| f.label == "Folder" && f.value.ends_with("AddOns/Cool")));
+        assert!(details
+            .facts
+            .iter()
+            .any(|f| f.label == "Folder" && std::path::Path::new(&f.value) == addons.join("Cool")));
 
         // The server's copy changes: the row says so, and "update all" fetches it.
         std::fs::write(served.join("cool/Cool/news.txt"), "news 2").unwrap();
@@ -711,7 +714,10 @@
         let saved = Settings::load(&settings_path).unwrap();
         let m = saved.addon("My-Addon").unwrap();
         assert_eq!(m.path, "My Addon", "derived from the zip file name");
-        assert_eq!(m.source.local_path().unwrap(), zip.canonicalize().unwrap());
+        assert_eq!(
+            m.source.local_path().unwrap().canonicalize().unwrap(),
+            zip.canonicalize().unwrap()
+        );
         let outline = |shared: &Shared| {
             shared
                 .lock()

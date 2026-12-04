@@ -1,0 +1,4 @@
+# Preserve exact bytes (LF line endings) for cryptographically signed example
+# addon fixtures so Windows git checkouts with core.autocrlf=true never break
+# their Ed25519 signatures.
+example-addons/** -text

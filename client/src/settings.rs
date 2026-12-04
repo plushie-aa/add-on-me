@@ -1899,10 +1899,20 @@ fn path_to_string(p: &Path) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    const SAMPLE_ADDONS_DIR: &str = r"C:\games\My Game\AddOns";
+    #[cfg(not(windows))]
+    const SAMPLE_ADDONS_DIR: &str = "/games/My Game/AddOns";
+
+    #[cfg(windows)]
+    const TMP_ADDONS_DIR: &str = r"C:\tmp\addons";
+    #[cfg(not(windows))]
+    const TMP_ADDONS_DIR: &str = "/tmp/addons";
+
     fn sample() -> Settings {
         let su_key = addon_shared::format_public_key(&ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]).verifying_key());
         Settings {
-            default_install_dir: Some("/games/My Game/AddOns".into()),
+            default_install_dir: Some(SAMPLE_ADDONS_DIR.into()),
             auto_detect_install_dir: false,
             autostart_prompted: true,
             auto_update: false,
@@ -1982,7 +1992,7 @@ mod tests {
                     key: None,
                     kind: SourceKind::Signed,
                 },
-                install_dir: "/games/My Game/AddOns".into(),
+                install_dir: SAMPLE_ADDONS_DIR.into(),
                 files: vec!["CoolAddon/init.lua".into(), "CoolAddon/sub dir/ünïcode.txt".into()],
                 synced: vec![SyncedFile { target: "CoolAddon/news.txt".into(), sha256: "cd".repeat(32) }],
                 sync_disabled: vec!["CoolAddon/data/prices.json".into()],
@@ -2021,18 +2031,21 @@ mod tests {
 
     #[test]
     fn reads_hand_written_file() {
-        let text = r#"
-            default-install-dir "/tmp/addons"
+        let dir_kdl = kdl_string(TMP_ADDONS_DIR);
+        let text = format!(
+            r#"
+            default-install-dir {dir_kdl}
             source "A" url="http://a:1"
-            addon "x" {
+            addon "x" {{
                 sha256 "00"
                 source "A" url="http://a:1"
-                install-dir "/tmp/addons"
-                files { file "x/a.txt"; }
-            }
-        "#;
-        let s = Settings::parse(text).unwrap();
-        assert_eq!(s.default_install_dir, Some(PathBuf::from("/tmp/addons")));
+                install-dir {dir_kdl}
+                files {{ file "x/a.txt"; }}
+            }}
+        "#
+        );
+        let s = Settings::parse(&text).unwrap();
+        assert_eq!(s.default_install_dir, Some(PathBuf::from(TMP_ADDONS_DIR)));
         assert_eq!(s.addons[0].name, "x");
         assert_eq!(s.addons[0].files, vec!["x/a.txt"]);
         assert!(s.addons[0].synced.is_empty());

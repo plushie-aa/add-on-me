@@ -244,13 +244,27 @@ async fn https_custom_ca_addon_install_and_client_self_update() {
     // Generate a real CA + leaf TLS certificate for 127.0.0.1.
     let mut ca_params = rcgen::CertificateParams::default();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    ca_params.distinguished_name = rcgen::DistinguishedName::new();
+    ca_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Addon Manager Test CA");
+    ca_params.key_usages = vec![
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let ca_pem_path = certs.join("ca.pem");
     std::fs::write(&ca_pem_path, ca_cert.pem()).unwrap();
 
     let server_key = rcgen::KeyPair::generate().unwrap();
-    let server_params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    let mut server_params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+    server_params.distinguished_name = rcgen::DistinguishedName::new();
+    server_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "127.0.0.1");
+    server_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    server_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
     let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
     let server_cert = server_params.signed_by(&server_key, &issuer).unwrap();
     let cert_path = certs.join("server.pem");

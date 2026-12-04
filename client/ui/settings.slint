@@ -655,7 +655,7 @@ export component SettingsPage inherits Rectangle {
                     alignment: start;
                     Card {
                         title: "add on me";
-                        hint: "Addon manager for ArcheAge Classic with signed repositories, live data sync, and Discord role gating.";
+                        hint: "Addon manager for ArcheAge Classic.";
                         HorizontalLayout {
                             spacing: 10px;
                             alignment: start;
@@ -674,13 +674,33 @@ export component SettingsPage inherits Rectangle {
                             Text { text: "License"; color: Colors.muted; font-size: 13px; width: 90px; vertical-alignment: center; }
                             Text { text: "MIT"; color: Colors.text-soft; font-size: 13px; vertical-alignment: center; }
                         }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Text { text: "GitHub"; color: Colors.muted; font-size: 13px; width: 90px; vertical-alignment: center; }
+                            Rectangle {
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Text {
+                                        text: "github.com/plushie-aa/add-on-me ↗";
+                                        color: repo-link.has-hover ? Theme.accent.brighter(0.2) : Theme.accent;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                repo-link := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-url("https://github.com/plushie-aa/add-on-me"); }
+                                }
+                            }
+                        }
                     }
 
                     Card {
-                        title: "Inspiration & Acknowledgements";
-                        hint: "Projects that shaped add on me.";
+                        title: "Acknowledgements";
+                        hint: "Projects that lead to add on me.";
                         Text {
-                            text: "Inspired by the ArcheAge Classic Addon Manager (AAC Addon Manager), whose catalog protocol, folder detection, .data/ preservation, and addons.txt load-order model served as the foundation for compatibility.";
+                            text: "Inspired by the ArcheAge Classic Addon Manager.";
                             color: Colors.text-soft;
                             font-size: 13px;
                             wrap: word-wrap;
@@ -689,8 +709,8 @@ export component SettingsPage inherits Rectangle {
                             spacing: 8px;
                             alignment: start;
                             SoftButton {
-                                text: "AAC Addon Catalog (aac.gaijin.dev)";
-                                clicked => { root.open-url("https://aac.gaijin.dev"); }
+                                text: "AAC Addon Manager";
+                                clicked => { root.open-url("https://github.com/classic-addon-manager/classic-addon-manager"); }
                             }
                         }
                     }
