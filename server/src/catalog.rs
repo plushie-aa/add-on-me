@@ -11,8 +11,8 @@ use std::{
 
 use addon_shared::config::{parse_client_release_config, parse_config, parse_data_signature_file, Config};
 use addon_shared::{
-    clean_rel_path, has_live_sync, is_valid_id, parse_public_key, verify, verify_client_release, verify_data,
-    AddonInfo, ClientRelease, ClientTarget, SyncFile,
+    clean_rel_path, has_live_sync, icon_path, is_valid_id, parse_public_key, verify, verify_client_release,
+    verify_data, AddonInfo, ClientRelease, ClientTarget, SyncFile,
 };
 use anyhow::Context;
 use sha2::{Digest, Sha256};
@@ -28,6 +28,10 @@ use crate::{
 pub(crate) const LIST_CACHE_TTL: Duration = Duration::from_secs(2);
 /// Upper bound on cached file SHA-256 entries so memory stays bounded.
 const MAX_HASH_CACHE_ENTRIES: usize = 4_096;
+/// Maximum size accepted for a server-hosted addon icon (2 MiB).
+pub(crate) const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+/// Standard icon file extensions auto-discovered for an addon (in priority order).
+pub(crate) const ICON_EXTENSIONS: &[&str] = &["png", "webp", "jpg", "jpeg"];
 #[derive(Clone)]
 pub(crate) struct CachedListing {
     pub(crate) built_at: Instant,
@@ -157,9 +161,15 @@ pub(crate) async fn collect_listing_stamps(state: &AppState, addons: &[AddonInfo
         watched.push(state.dir.join(format!("{}.sig", info.id)));
         watched.push(state.dir.join(format!("{}.data.sig", info.id)));
         watched.push(state.dir.join(format!("{}.md", info.id)));
+        for ext in ICON_EXTENSIONS {
+            watched.push(state.dir.join(format!("{}.{ext}", info.id)));
+        }
         let sub = files_dir(state, &info.id);
         watched.push(sub.clone());
         watched.push(sub.join("README.md"));
+        for ext in ICON_EXTENSIONS {
+            watched.push(sub.join(format!("icon.{ext}")));
+        }
         for s in &info.sync {
             watched.push(sub.join(&s.path));
         }
@@ -615,6 +625,11 @@ pub(crate) async fn load_info_with_policy(
         Some(text) => text,
         None => read_addon_readme(state, id).await?.unwrap_or_default(),
     };
+    let icon = if resolve_addon_icon(state, id, config.icon.as_deref()).await.is_some() {
+        Some(icon_path(id))
+    } else {
+        config.icon
+    };
     Ok((
         AddonInfo {
             id: id.to_string(),
@@ -630,7 +645,7 @@ pub(crate) async fn load_info_with_policy(
             author: config.author.unwrap_or_default(),
             repo: config.repo.unwrap_or_default(),
             branch: config.branch.unwrap_or_default(),
-            icon: config.icon,
+            icon,
             dependencies: config.dependencies,
             keywords: config.keywords,
             warning: config.warning,
@@ -673,6 +688,68 @@ async fn read_addon_readme(state: &AppState, id: &str) -> anyhow::Result<Option<
         }
     }
     Ok(None)
+}
+
+/// MIME type for a supported server-hosted icon extension.
+fn icon_content_type(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+async fn validate_icon_file(path: &Path) -> Option<&'static str> {
+    let mime = icon_content_type(path)?;
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    Some(mime)
+}
+
+/// Resolves a server-hosted icon file for `id` (rejecting symlinks and files
+/// larger than [`MAX_ICON_BYTES`]).
+///
+/// Lookup order:
+/// 1. Explicit relative path in `<id>.kdl` (e.g. `icon "assets/logo.png"`),
+///    resolved inside `<dir>/<id>/`. External `https://` URLs are left for the
+///    client to fetch directly.
+/// 2. Standard drop-in icon inside `<dir>/<id>/icon.{png,webp,jpg,jpeg}`.
+/// 3. Flat drop-in icon next to the zip: `<dir>/<id>.{png,webp,jpg,jpeg}`.
+pub(crate) async fn resolve_addon_icon(
+    state: &AppState,
+    id: &str,
+    configured: Option<&str>,
+) -> Option<(PathBuf, &'static str)> {
+    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            return None;
+        }
+        let rel = clean_rel_path(raw)?;
+        let path = check_no_symlinks_under(&files_dir(state, id), &rel).await.ok()?;
+        let mime = validate_icon_file(&path).await?;
+        return Some((path, mime));
+    }
+    let sub = files_dir(state, id);
+    for ext in ICON_EXTENSIONS {
+        let rel = format!("icon.{ext}");
+        if let Ok(path) = check_no_symlinks_under(&sub, &rel).await {
+            if let Some(mime) = validate_icon_file(&path).await {
+                return Some((path, mime));
+            }
+        }
+    }
+    for ext in ICON_EXTENSIONS {
+        let flat = state.dir.join(format!("{id}.{ext}"));
+        if let Some(mime) = validate_icon_file(&flat).await {
+            return Some((flat, mime));
+        }
+    }
+    None
 }
 
 async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow::Result<String> {

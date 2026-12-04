@@ -1071,17 +1071,31 @@ impl Api {
     /// plain HTTP only when `allow_http` is set), following up to 5 redirects
     /// while validating every hop against [`crate::markdown::is_safe_image_url`]
     /// and capping size at [`crate::markdown::MAX_IMAGE_BYTES`].
-    pub async fn fetch_image(&self, url: &str, allowed_hosts: &[String], allow_http: bool) -> Result<Vec<u8>> {
-        let mut current = reqwest::Url::parse(url).context("invalid image URL")?;
-        if !crate::markdown::is_safe_image_url(&current, allowed_hosts, allow_http) {
-            bail!("refusing to fetch image from untrusted host or scheme: {current}");
+    ///
+    /// When `auth_token` is provided (for a server-hosted icon on a Discord-gated
+    /// `addon-server`), it is attached ONLY on requests matching the initial
+    /// origin and never forwarded across cross-origin redirects.
+    pub async fn fetch_image(
+        &self,
+        url: &str,
+        allowed_hosts: &[String],
+        allow_http: bool,
+        auth_token: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let initial = reqwest::Url::parse(url).context("invalid image URL")?;
+        if !crate::markdown::is_safe_image_url(&initial, allowed_hosts, allow_http) {
+            bail!("refusing to fetch image from untrusted host or scheme: {initial}");
         }
+        let mut current = initial.clone();
         let base_scheme = current.scheme().to_string();
         for _ in 0..=5 {
-            let response = self
-                .http
-                .get(current.clone())
-                .timeout(Duration::from_secs(15))
+            let mut req = self.http.get(current.clone()).timeout(Duration::from_secs(15));
+            if let Some(tok) = auth_token {
+                if same_origin(&current, &initial) && ensure_auth_transport_safe(&current, allow_http).is_ok() {
+                    req = req.bearer_auth(tok);
+                }
+            }
+            let response = req
                 .send()
                 .await
                 .with_context(|| format!("could not fetch image {current}"))?;
@@ -1767,7 +1781,7 @@ mod tests {
         // Untrusted image host is refused before making any request.
         let api = Api::new().unwrap();
         let err = api
-            .fetch_image("https://evil.example/tracker.png", &[], false)
+            .fetch_image("https://evil.example/tracker.png", &[], false, None)
             .await
             .unwrap_err()
             .to_string();
@@ -1794,7 +1808,7 @@ mod tests {
         )
         .await;
         let err = api
-            .fetch_image(&format!("{redir_srv}/img.png"), &["127.0.0.1".into()], true)
+            .fetch_image(&format!("{redir_srv}/img.png"), &["127.0.0.1".into()], true, None)
             .await
             .unwrap_err()
             .to_string();

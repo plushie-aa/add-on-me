@@ -1430,3 +1430,99 @@
         assert_eq!(info2.status.as_deref(), Some("unavailable"));
         assert_eq!(hits.load(Ordering::SeqCst), 2, "429 Retry-After backoff should prevent hammering Discord");
     }
+
+    #[tokio::test]
+    async fn serves_standardized_addon_icons_and_packs_root_icon() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-body";
+        let webp_bytes = b"RIFF\x00\x00\x00\x00WEBPfake-webp";
+
+        // 1. Flat drop-in <id>.png
+        std::fs::write(dir.path().join("flat.zip"), b"zip1").unwrap();
+        std::fs::write(dir.path().join("flat.png"), png_bytes).unwrap();
+
+        // 2. Folder drop-in <id>/icon.webp (takes precedence over flat <id>.png)
+        std::fs::write(dir.path().join("nested.zip"), b"zip2").unwrap();
+        std::fs::create_dir_all(dir.path().join("nested")).unwrap();
+        std::fs::write(dir.path().join("nested/icon.webp"), webp_bytes).unwrap();
+        std::fs::write(dir.path().join("nested.png"), png_bytes).unwrap();
+
+        // 3. Explicit relative path in <id>.kdl resolved under <id>/
+        std::fs::write(dir.path().join("custom.zip"), b"zip3").unwrap();
+        std::fs::write(dir.path().join("custom.kdl"), "icon \"assets/logo.png\"\nrelease 1\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("custom/assets")).unwrap();
+        std::fs::write(dir.path().join("custom/assets/logo.png"), png_bytes).unwrap();
+
+        // 4. Addon with no icon -> icon: None and 404 on /icon
+        std::fs::write(dir.path().join("plain.zip"), b"zip4").unwrap();
+
+        // 5. pack_addon automatically extracts root icon.png into <out_dir>/<id>.png and signs it
+        let src_dir = tempfile::tempdir().unwrap();
+        let packed_src = src_dir.path().join("PackedHud");
+        std::fs::create_dir_all(&packed_src).unwrap();
+        std::fs::write(
+            packed_src.join("main.lua"),
+            "return { name = \"Packed HUD\", version = \"1.0.0\" }\n",
+        )
+        .unwrap();
+        std::fs::write(packed_src.join("icon.png"), png_bytes).unwrap();
+
+        let key = SigningKey::from_bytes(&[17u8; 32]);
+        let report = pack_addon(
+            &PackOptions {
+                addon_dir: packed_src,
+                out_dir: dir.path().to_path_buf(),
+                id: Some("packed".into()),
+                path: None,
+                version: None,
+                bump: true,
+                replace_key: false,
+            },
+            Some(&key),
+        )
+        .await
+        .unwrap();
+        assert!(dir.path().join("packed.png").is_file());
+        let signed = report.signed.expect("packed addon should be signed");
+        assert_eq!(signed.icon.as_deref(), Some("/api/addons/packed/icon"));
+        assert!(verify(&signed, &key.verifying_key()).is_ok());
+
+        let app = router(dir.path().to_path_buf());
+        let (st, body) = get(&app, "/api/addons").await;
+        assert_eq!(st, StatusCode::OK);
+        let list: Vec<AddonInfo> = serde_json::from_slice(&body).unwrap();
+        let by_id = |id: &str| list.iter().find(|a| a.id == id).unwrap().clone();
+
+        assert_eq!(by_id("flat").icon.as_deref(), Some("/api/addons/flat/icon"));
+        assert_eq!(by_id("nested").icon.as_deref(), Some("/api/addons/nested/icon"));
+        assert_eq!(by_id("custom").icon.as_deref(), Some("/api/addons/custom/icon"));
+        assert_eq!(by_id("plain").icon, None);
+        assert_eq!(by_id("packed").icon.as_deref(), Some("/api/addons/packed/icon"));
+        assert!(verify(&by_id("packed"), &key.verifying_key()).is_ok());
+
+        // Check actual /api/addons/{id}/icon responses + Content-Type headers.
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/addons/flat/icon").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+        assert_eq!(res.into_body().collect().await.unwrap().to_bytes().as_ref(), png_bytes);
+
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/addons/nested/icon").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "image/webp");
+        assert_eq!(res.into_body().collect().await.unwrap().to_bytes().as_ref(), webp_bytes);
+
+        let (st, icon_body) = get(&app, "/api/addons/custom/icon").await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(icon_body, png_bytes);
+
+        let (st, _) = get(&app, "/api/addons/plain/icon").await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }

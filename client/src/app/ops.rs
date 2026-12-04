@@ -1675,11 +1675,27 @@ pub async fn finish_image_fetch(shared: &Shared, api: &Api, source: ImageSource)
                 .flatten()
         }
         ImageSource::Remote(url) => {
-            let (allowed_hosts, allow_http) = {
+            let (allowed_hosts, allow_http, auth_token) = {
                 let app = shared.lock().unwrap();
-                (app.allowed_image_hosts(), app.allow_http_images())
+                let tok = reqwest::Url::parse(url).ok().and_then(|img_u| {
+                    app.settings.sources.iter().find_map(|s| {
+                        let src_u = reqwest::Url::parse(&s.url).ok()?;
+                        if src_u.scheme() == img_u.scheme()
+                            && src_u.host_str().zip(img_u.host_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                            && src_u.port_or_known_default() == img_u.port_or_known_default()
+                        {
+                            app.credentials.get(&s.url)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                (app.allowed_image_hosts(), app.allow_http_images(), tok)
             };
-            match api.fetch_image(url, &allowed_hosts, allow_http).await {
+            match api
+                .fetch_image(url, &allowed_hosts, allow_http, auth_token.as_deref())
+                .await
+            {
                 Ok(bytes) => tokio::task::spawn_blocking(move || markdown::decode_image(&bytes))
                     .await
                     .ok()

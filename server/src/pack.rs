@@ -9,6 +9,7 @@ use addon_shared::config::parse_config;
 use addon_shared::{clean_rel_path, is_valid_id, kdl_quote, AddonInfo};
 use anyhow::Context;
 
+use crate::catalog::{ICON_EXTENSIONS, MAX_ICON_BYTES};
 use crate::signing::{
     brace_delta, set_top_level_kdl_node, sign_addons_with_options, write_replacing, SignOptions,
 };
@@ -195,6 +196,30 @@ pub async fn pack_addon(
     parse_config(&updated, &id).with_context(|| format!("validating {}", kdl_path.display()))?;
     write_replacing(&kdl_path, updated.as_bytes())?;
 
+    // If the addon folder ships a root icon.{png,webp,jpg,jpeg} and <id>.kdl
+    // does not specify a custom icon, publish it next to <id>.zip so addon-server
+    // serves it automatically at GET /api/addons/{id}/icon.
+    if existing_cfg.icon.is_none() {
+        if let Some((ext, src_icon)) = find_root_icon(&files) {
+            if let Ok(meta) = std::fs::symlink_metadata(&src_icon) {
+                if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0 && meta.len() <= MAX_ICON_BYTES {
+                    let bytes = std::fs::read(&src_icon)
+                        .with_context(|| format!("reading addon icon {}", src_icon.display()))?;
+                    let dest = opts.out_dir.join(format!("{id}.{ext}"));
+                    write_replacing(&dest, &bytes)?;
+                    for other_ext in ICON_EXTENSIONS {
+                        if *other_ext != ext {
+                            let stale = opts.out_dir.join(format!("{id}.{other_ext}"));
+                            if stale.is_file() {
+                                let _ = std::fs::remove_file(stale);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let signed = if let Some(key) = sign_key {
         let should_bump = opts.bump || existing_cfg.release.is_none();
         let report = sign_addons_with_options(
@@ -296,4 +321,16 @@ fn collect_pack_files(
         }
     }
     Ok(())
+}
+
+/// Finds a root-level `icon.{png,webp,jpg,jpeg}` (case-insensitive) among
+/// collected pack files, returning `(lowercase_ext, full_path)`.
+fn find_root_icon(files: &[(String, PathBuf)]) -> Option<(&'static str, PathBuf)> {
+    for ext in ICON_EXTENSIONS {
+        let wanted = format!("icon.{ext}");
+        if let Some((_, full)) = files.iter().find(|(rel, _)| rel.eq_ignore_ascii_case(&wanted)) {
+            return Some((ext, full.clone()));
+        }
+    }
+    None
 }

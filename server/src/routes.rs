@@ -25,7 +25,8 @@ use crate::{
     catalog::{
         addon_requires_auth, check_client_signature, check_no_symlinks_under, check_signatures,
         collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy, policy_of,
-        read_bounded_text, read_config, scan_with_policies, try_cached_listing, AppState, CachedListing, FileStamp,
+        read_bounded_text, read_config, resolve_addon_icon, scan_with_policies, try_cached_listing, AppState,
+        CachedListing, FileStamp, MAX_ICON_BYTES,
     },
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
     PUBLISHER_KEY_FILE,
@@ -46,6 +47,7 @@ pub fn router_with_auth(dir: PathBuf, auth: Option<Arc<DiscordAuth>>) -> Router 
         .route("/api/addons", get(list_addons))
         .route("/api/addons/{id}", get(get_addon))
         .route("/api/addons/{id}/download", get(download_addon))
+        .route("/api/addons/{id}/icon", get(download_addon_icon))
         .route("/api/addons/{id}/files/{*path}", get(download_synced_file))
         .route(PUBLISHER_KEY_PATH, get(publisher_key))
         .route(DATA_KEY_PATH, get(data_key))
@@ -67,6 +69,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
     // Prevent proxies/CDNs from caching mutable manifests, keys, or health checks
     // (stale manifests could cause mismatched signature/hash pairs during rollout).
     let is_download = path.ends_with("/download")
+        || path.ends_with("/icon")
         || path.contains("/files/")
         || path.starts_with("/api/client/download/");
     if !is_download {
@@ -451,6 +454,47 @@ async fn download_addon(
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{id}.zip\""),
             ),
+        ],
+        Body::from_stream(ReaderStream::new(file)),
+    )
+        .into_response())
+}
+
+async fn download_addon_icon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Response, ApiError> {
+    let (zip_path, _) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
+    let config = read_config(&zip_path, &id).await?;
+    let policy = policy_of(&config);
+    let restricted = addon_requires_auth(&state, &policy);
+    if restricted {
+        let member = authenticate_request(&state, &headers).await?;
+        check_addon_policy(&state, member.as_ref(), &policy)?;
+    }
+    let Some((icon_file, content_type)) = resolve_addon_icon(&state, &id, config.icon.as_deref()).await else {
+        return Err(ApiError::NotFound("icon not found"));
+    };
+    let file = match tokio::fs::File::open(&icon_file).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ApiError::NotFound("icon not found")),
+        Err(e) => return Err(anyhow::Error::from(e).context(format!("opening {}", icon_file.display())).into()),
+    };
+    let len = file.metadata().await.context("reading icon size")?.len();
+    if len == 0 || len > MAX_ICON_BYTES {
+        return Err(ApiError::NotFound("icon not found"));
+    }
+    let cache_control = if restricted {
+        "private, max-age=300"
+    } else {
+        "public, max-age=300"
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CACHE_CONTROL, cache_control.to_string()),
         ],
         Body::from_stream(ReaderStream::new(file)),
     )

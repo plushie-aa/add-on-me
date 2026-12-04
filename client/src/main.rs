@@ -386,6 +386,7 @@ fn open_window(ctx: &Ctx) {
         move |key| {
             ctx.shared.lock().unwrap().toggle_section(&key);
             refresh_view(&ctx);
+            spawn_icon_fetches(&ctx);
         }
     });
 
@@ -408,6 +409,7 @@ fn open_window(ctx: &Ctx) {
         move |key| {
             let result = ctx.shared.lock().unwrap().set_selected_source(&key);
             refresh_view(&ctx);
+            spawn_icon_fetches(&ctx);
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
             }
@@ -1130,6 +1132,7 @@ fn open_window(ctx: &Ctx) {
         move |idx| {
             ctx.shared.lock().unwrap().filter = app::FilterBy::from_index(idx);
             refresh_view(&ctx);
+            spawn_icon_fetches(&ctx);
         }
     });
 
@@ -1147,6 +1150,7 @@ fn open_window(ctx: &Ctx) {
                 *pending_query.borrow_mut() = String::new();
                 ctx.shared.lock().unwrap().query.clear();
                 refresh_view(&ctx);
+                spawn_icon_fetches(&ctx);
                 return;
             }
             *pending_query.borrow_mut() = q;
@@ -1158,6 +1162,7 @@ fn open_window(ctx: &Ctx) {
                 move || {
                     ctx.shared.lock().unwrap().query = pending_query.borrow().clone();
                     refresh_view(&ctx);
+                    spawn_icon_fetches(&ctx);
                 },
             );
         }
@@ -1748,7 +1753,7 @@ where
 }
 
 /// Fetches any uncached addon icons referenced by the current list in the
-/// background (up to 4 concurrent downloads), refreshing the window in small batches.
+/// background (up to 8 concurrent downloads), refreshing the window in small batches.
 fn spawn_icon_fetches(ctx: &Ctx) {
     let targets = app::icon_targets(&ctx.shared);
     let jobs = app::begin_image_fetches(&ctx.shared, targets);
@@ -1757,7 +1762,7 @@ fn spawn_icon_fetches(ctx: &Ctx) {
     }
     let ctx = ctx.clone();
     ctx.runtime.clone().spawn(async move {
-        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
         let mut tasks = tokio::task::JoinSet::new();
         for src in jobs {
             let permit = sem.clone().acquire_owned().await.ok();
@@ -1771,7 +1776,7 @@ fn spawn_icon_fetches(ctx: &Ctx) {
         let mut done = 0usize;
         while tasks.join_next().await.is_some() {
             done += 1;
-            if done.is_multiple_of(4) {
+            if done.is_multiple_of(8) {
                 refresh_view(&ctx);
             }
         }
@@ -2098,6 +2103,26 @@ fn compact_count(n: u64) -> String {
     }
 }
 
+/// Builds a 1–2 character fallback icon monogram from an addon's name:
+/// - First two alphabetic letters (uppercased), e.g. `"Local Marks"` → `"LO"`.
+/// - If fewer than two letters exist, falls back to the first 1–2 alphanumeric
+///   characters (e.g. `"X"` → `"X"`, `"A1"` → `"A1"`, `"42"` → `"42"`).
+/// - If no alphanumeric characters exist (e.g. `""` or `"---"`), returns `"?"`.
+fn addon_monogram(name: &str) -> String {
+    let letters: Vec<char> = name.chars().filter(|c| c.is_alphabetic()).take(2).collect();
+    let chosen: Vec<char> = if letters.len() >= 2 {
+        letters
+    } else {
+        let alnum: Vec<char> = name.chars().filter(|c| c.is_alphanumeric()).take(2).collect();
+        if !alnum.is_empty() {
+            alnum
+        } else {
+            return "?".into();
+        }
+    };
+    chosen.into_iter().flat_map(char::to_uppercase).take(2).collect()
+}
+
 fn format_compact_metrics(like_percentage: Option<u8>, downloads: u64) -> String {
     match (like_percentage, downloads > 0) {
         (Some(pct), true) => format!("★ {pct}% · {}", compact_count(downloads)),
@@ -2119,6 +2144,7 @@ fn addon_row(r: app::Row) -> AddonRow {
         format!("Required by {}. Delete anyway?", r.dependents.join(", "))
     };
     let metrics = format_compact_metrics(r.like_percentage, r.downloads);
+    let initial = addon_monogram(&r.name);
     AddonRow {
         source_url: r.source_url.into(),
         id: r.id.into(),
@@ -2187,6 +2213,7 @@ fn addon_row(r: app::Row) -> AddonRow {
         ))),
         warning: r.warning.into(),
         library: r.library,
+        initial: initial.into(),
         icon,
         has_icon,
         version: r.version.into(),
@@ -2320,5 +2347,23 @@ mod drop_tests {
         assert_eq!(grid_columns_for_width(900.0, false), 3);
         assert_eq!(grid_columns_for_width(1420.0, true), 4);
         assert_eq!(grid_columns_for_width(1220.0, false), 4);
+    }
+
+    #[test]
+    fn builds_two_letter_monogram_with_short_name_fallbacks() {
+        assert_eq!(addon_monogram("Accountant"), "AC");
+        assert_eq!(addon_monogram("Local Marks"), "LO");
+        assert_eq!(addon_monogram("<TnT> Raid Tools"), "TN");
+        assert_eq!(addon_monogram("X-Up"), "XU");
+        assert_eq!(addon_monogram("3D Map"), "DM");
+        // Special cases when fewer than 2 letters exist:
+        assert_eq!(addon_monogram("X"), "X");
+        assert_eq!(addon_monogram("a!"), "A");
+        assert_eq!(addon_monogram("A1"), "A1");
+        assert_eq!(addon_monogram("42"), "42");
+        assert_eq!(addon_monogram("7"), "7");
+        assert_eq!(addon_monogram(""), "?");
+        assert_eq!(addon_monogram("---"), "?");
+        assert_eq!(addon_monogram("ß"), "SS");
     }
 }

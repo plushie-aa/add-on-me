@@ -30,6 +30,7 @@ pub struct CamAddon {
     pub author: String,
     pub repo: String,
     pub branch: String,
+    pub icon: Option<String>,
     pub published_at: Option<String>,
     pub dependencies: Vec<String>,
 }
@@ -108,6 +109,8 @@ struct RawCamAddon {
     repo: String,
     #[serde(deserialize_with = "null_default")]
     branch: String,
+    #[serde(default)]
+    icon: Option<String>,
     #[serde(rename = "isManaged")]
     is_managed: bool,
     #[serde(rename = "updatedAt")]
@@ -158,6 +161,12 @@ pub fn load_cam_managed(path: &Path) -> HashMap<String, CamAddon> {
             let trimmed = a.commit.trim();
             if trimmed.is_empty() { None } else { Some(trimmed.to_ascii_lowercase()) }
         };
+        let icon = a
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let cam = CamAddon {
             name: a.name.clone(),
             alias: a.alias,
@@ -167,12 +176,35 @@ pub fn load_cam_managed(path: &Path) -> HashMap<String, CamAddon> {
             author: a.author,
             repo: a.repo,
             branch: a.branch,
+            icon,
             published_at: normalize_go_time(a.updated_at.as_deref()),
             dependencies: a.dependencies,
         };
         out.insert(a.name, cam);
     }
     out
+}
+
+/// Finds a root-level icon file (`icon.png`, `icon.webp`, `icon.jpg`, `icon.jpeg`,
+/// case-insensitive) inside `folder` using the already-indexed `files` list
+/// (no extra filesystem I/O). Returns the relative filename inside `folder`.
+pub fn local_icon_rel<'a>(files: &'a [String], folder: &str) -> Option<&'a str> {
+    if folder.is_empty() {
+        return None;
+    }
+    let prefix = format!("{folder}/");
+    const CANDIDATES: &[&str] = &["icon.png", "icon.webp", "icon.jpg", "icon.jpeg"];
+    for wanted in CANDIDATES {
+        for f in files {
+            if f.len() == prefix.len() + wanted.len()
+                && f[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                && f[prefix.len()..].eq_ignore_ascii_case(wanted)
+            {
+                return Some(&f[prefix.len()..]);
+            }
+        }
+    }
+    None
 }
 
 /// Scans `install_dir` for installed addon folders, cross-referencing `addons.txt`
@@ -450,6 +482,18 @@ return addon
         assert_eq!(meta.version.as_deref(), Some("1.4.2"));
         assert_eq!(meta.description.as_deref(), Some("Hand-installed addon."));
         assert!(good.main_lua_problem().is_none());
+
+        assert_eq!(
+            local_icon_rel(
+                &["MyAddon/main.lua".into(), "MyAddon/sub/icon.png".into(), "MyAddon/Icon.PNG".into()],
+                "MyAddon",
+            ),
+            Some("Icon.PNG")
+        );
+        assert_eq!(
+            local_icon_rel(&["MyAddon/main.lua".into(), "MyAddon/sub/icon.png".into()], "MyAddon"),
+            None
+        );
 
         let missing = found.iter().find(|d| d.folder == "MissingMain").unwrap();
         assert_eq!(missing.main_lua, MainLuaStatus::Missing);

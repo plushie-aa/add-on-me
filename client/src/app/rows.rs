@@ -463,6 +463,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
     fn resolve_icon(
         &self,
         icon: Option<&str>,
+        source_base: Option<&str>,
         repo: &str,
         branch: &str,
         local_dir: Option<&Path>,
@@ -471,8 +472,27 @@ impl App {    /// The list as the window shows it: a section for addons installe
             return (None, None);
         };
         let extra_hosts = self.allowed_image_hosts();
+        // Server-relative icon path (e.g. `/api/addons/{id}/icon` from addon-server).
+        let effective: std::borrow::Cow<'_, str> = if raw.starts_with('/') {
+            if let Some(base) = source_base.map(str::trim).filter(|b| {
+                let low = b.to_ascii_lowercase();
+                low.starts_with("https://") || low.starts_with("http://")
+            }) {
+                let with_slash = format!("{}/", base.trim_end_matches('/'));
+                match reqwest::Url::parse(&with_slash)
+                    .and_then(|u| u.join(raw.trim_start_matches('/')))
+                {
+                    Ok(joined) => std::borrow::Cow::Owned(joined.into()),
+                    Err(_) => return (None, None),
+                }
+            } else {
+                std::borrow::Cow::Borrowed(raw)
+            }
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
         let src = markdown::resolve_image_source(
-            raw,
+            &effective,
             &self.github_raw_url,
             repo,
             branch,
@@ -788,6 +808,16 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     _ => lua.and_then(|l| l.author.clone()).unwrap_or_default(),
                 };
                 let dependents = self.installed_dependents(&d.folder, &d.folder);
+                let local_dir = d.install_dir.join(&d.folder);
+                let (cam_icon, cam_repo, cam_branch) = match &d.origin {
+                    DetectedOrigin::ClassicManager(cam) => {
+                        (cam.icon.as_deref(), cam.repo.as_str(), cam.branch.as_str())
+                    }
+                    DetectedOrigin::Manual => (None, "", ""),
+                };
+                let icon_ref = cam_icon.or_else(|| crate::detected::local_icon_rel(&d.files, &d.folder));
+                let (icon, icon_source) =
+                    self.resolve_icon(icon_ref, None, cam_repo, cam_branch, Some(&local_dir));
                 Row {
                     source_url: String::new(),
                     id: d.folder.clone(),
@@ -799,8 +829,8 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     keywords: Vec::new(),
                     warning: main_lua_problem.unwrap_or_default(),
                     library: false,
-                    icon: None,
-                    icon_source: None,
+                    icon,
+                    icon_source,
                     version,
                     status,
                     tone,
@@ -811,7 +841,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     note,
                     action: String::new(),
                     installed: true,
-                    folder_path: d.install_dir.join(&d.folder).display().to_string(),
+                    folder_path: local_dir.display().to_string(),
                     size: 0,
                     downloads: 0,
                     like_percentage: None,
@@ -938,8 +968,19 @@ impl App {    /// The list as the window shows it: a section for addons installe
 
     fn record_row(&self, m: &ManagedAddon) -> Row {
         let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
-        let (icon, icon_source) = self.resolve_icon(m.icon.as_deref(), &m.repo, &m.branch, local_dir.as_deref());
         let detected = self.detected_for_managed(m);
+        let icon_ref = m
+            .icon
+            .as_deref()
+            .or_else(|| crate::detected::local_icon_rel(&m.files, &m.path))
+            .or_else(|| detected.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
+        let (icon, icon_source) = self.resolve_icon(
+            icon_ref,
+            Some(m.source.url.as_str()),
+            &m.repo,
+            &m.branch,
+            local_dir.as_deref(),
+        );
         let lua = detected.and_then(|d| d.lua_meta());
         let disabled = m.disabled || detected.is_some_and(|d| !d.in_addons_txt);
         let dependents = self.installed_dependents(&m.id, &m.path);
@@ -1023,11 +1064,22 @@ impl App {    /// The list as the window shows it: a section for addons installe
             } else {
                 None
             };
+            let on_disk = installed.and_then(|m| self.detected_for_managed(m)).or(detected);
             let local_dir = installed
                 .and_then(|m| (!m.path.is_empty()).then(|| m.install_dir.join(&m.path)))
                 .or_else(|| detected.map(|d| d.install_dir.join(&d.folder)));
-            let (icon, icon_source) =
-                self.resolve_icon(info.icon.as_deref(), &info.repo, &info.branch, local_dir.as_deref());
+            let icon_ref = info
+                .icon
+                .as_deref()
+                .or_else(|| installed.and_then(|m| crate::detected::local_icon_rel(&m.files, &m.path)))
+                .or_else(|| on_disk.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
+            let (icon, icon_source) = self.resolve_icon(
+                icon_ref,
+                Some(source.url.as_str()),
+                &info.repo,
+                &info.branch,
+                local_dir.as_deref(),
+            );
             let disabled = match (installed, detected) {
                 (Some(m), _) => m.disabled || self.detected_for_managed(m).is_some_and(|d| !d.in_addons_txt),
                 (None, Some(d)) => !d.in_addons_txt,
@@ -1043,7 +1095,6 @@ impl App {    /// The list as the window shows it: a section for addons installe
             } else {
                 Vec::new()
             };
-            let on_disk = installed.and_then(|m| self.detected_for_managed(m)).or(detected);
             let on_disk_lua = on_disk.and_then(|d| d.lua_meta());
             let mut row = Row {
                 installed: installed.is_some() || detected.is_some(),

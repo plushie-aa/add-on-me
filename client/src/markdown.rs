@@ -26,6 +26,7 @@ const SAFE_IMAGE_HOSTS: &[&str] = &[
     "objects.githubusercontent.com",
     "media.githubusercontent.com",
     "aac.gaijin.dev",
+    "assets.gaijin.dev",
     "img.shields.io",
     "i.imgur.com",
 ];
@@ -1102,6 +1103,21 @@ print(x)
         assert_eq!(
             resolve_image_source("https://tracker.evil.example/pixel.png", raw_base, "", "", None, &[], false),
             None
+        );
+        // Allows Classic Addon Manager CDN icons on assets.gaijin.dev.
+        assert_eq!(
+            resolve_image_source(
+                "https://assets.gaijin.dev/icons/23f289ab-6aaf-495a-8bf4-0ed953bcb6c7.png",
+                raw_base,
+                "",
+                "",
+                None,
+                &[],
+                false,
+            ),
+            Some(ImageSource::Remote(
+                "https://assets.gaijin.dev/icons/23f289ab-6aaf-495a-8bf4-0ed953bcb6c7.png".into()
+            ))
         );
         // Allows extra configured source hosts.
         assert_eq!(

@@ -822,6 +822,11 @@ pub fn download_path(id: &str) -> String {
     format!("{LIST_PATH}/{id}/download")
 }
 
+/// Path of one addon's server-hosted icon, relative to a server's base URL.
+pub fn icon_path(id: &str) -> String {
+    format!("{LIST_PATH}/{id}/icon")
+}
+
 /// Path of one synced file, relative to a server's base URL, before
 /// percent-encoding (callers encode each segment).
 pub fn file_path_segments<'a>(id: &'a str, path: &'a str) -> Vec<&'a str> {
