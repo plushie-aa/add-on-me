@@ -819,3 +819,183 @@ async fn profile_export_and_import_across_clean_client_with_real_server() {
     assert!(c2.settings.addon("core-lib").unwrap().disabled);
     assert_eq!(c2.settings.addon("my-hud").unwrap().sync_disabled, vec!["MyHud/opt.json"]);
 }
+
+/// End-to-end signed self-update hosted on GitHub Releases:
+/// - `addon-server` signs `client-release.json` with a dedicated Ed25519 key
+/// - `configure_self_update` normalizes a GitHub Releases URL and auto-pins `client.pub`
+/// - `check_app_update` & `apply_app_update` follow GitHub's 302 redirects, verify
+///   Ed25519 signature, exact size/SHA-256, and platform executable header, atomically
+///   replace the binary, and reject off-origin redirects and tampered manifests.
+#[tokio::test]
+async fn github_releases_signed_self_update_round_trip() {
+    use axum::{http::StatusCode, response::Redirect, routing::get, Router};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let staging = tmp.path().join("staging");
+    let client_dir = staging.join(CLIENT_DIR);
+    std::fs::create_dir_all(&client_dir).unwrap();
+
+    let target = addon_shared::current_target();
+    let asset_name = addon_shared::github_client_asset_name(&target);
+    let new_binary = crate::self_update::minimal_valid_binary(&target, b"NEW-GITHUB-RELEASE-BINARY");
+    std::fs::write(client_dir.join(&asset_name), &new_binary).unwrap();
+    write_file(
+        client_dir.join(CLIENT_RELEASE_FILE),
+        &format!(
+            "version \"9.9.9\"\nrelease 42\nnotes \"Signed GitHub release\"\ntarget \"{target}\" \"{asset_name}\"\n"
+        ),
+    );
+    let key = SigningKey::from_bytes(&[77u8; 32]);
+    let signed = sign_client_release_with_options(
+        &staging,
+        &key,
+        &SignOptions {
+            dedicated_client_key: true,
+            ..SignOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let manifest_json = serde_json::to_vec_pretty(&signed).unwrap();
+    let pub_key_text = format!("{}\n", addon_shared::format_public_key(&key.verifying_key()));
+
+    let mut tampered = signed.clone();
+    tampered.notes = "tampered".into();
+    let tampered_json = serde_json::to_vec(&tampered).unwrap();
+
+    let manifest_for_srv = manifest_json.clone();
+    let pub_for_srv = pub_key_text.clone();
+    let bin_for_srv = new_binary.clone();
+    let asset_route = format!("/plushie-aa/add-on-me/releases/download/v9.9.9/{asset_name}");
+    let asset_target = format!("/assets/{asset_name}");
+    let asset_target_redir = asset_target.clone();
+    let app_router = Router::new()
+        .route(
+            "/plushie-aa/add-on-me/releases/latest/download/client.pub",
+            get(|| async { Redirect::temporary("/assets/client.pub") }),
+        )
+        .route(
+            "/assets/client.pub",
+            get(move || {
+                let p = pub_for_srv.clone();
+                async move { p }
+            }),
+        )
+        .route(
+            "/plushie-aa/add-on-me/releases/latest/download/client-release.json",
+            get(|| async {
+                Redirect::temporary("/plushie-aa/add-on-me/releases/download/v9.9.9/client-release.json")
+            }),
+        )
+        .route(
+            "/plushie-aa/add-on-me/releases/download/v9.9.9/client-release.json",
+            get(|| async { Redirect::temporary("/assets/client-release.json") }),
+        )
+        .route(
+            "/assets/client-release.json",
+            get(move || {
+                let m = manifest_for_srv.clone();
+                async move { m }
+            }),
+        )
+        .route(
+            &asset_route,
+            get(move || {
+                let dest = asset_target_redir.clone();
+                async move { Redirect::temporary(&dest) }
+            }),
+        )
+        .route(
+            &asset_target,
+            get(move || {
+                let b = bin_for_srv.clone();
+                async move { b }
+            }),
+        )
+        // Tampered manifest repo
+        .route(
+            "/plushie-aa/tampered/releases/latest/download/client-release.json",
+            get(move || {
+                let t = tampered_json.clone();
+                async move { t }
+            }),
+        )
+        // Off-origin redirect repo
+        .route(
+            "/plushie-aa/evil-redir/releases/latest/download/client-release.json",
+            get(|| async { Redirect::temporary("https://evil.example.invalid/client-release.json") }),
+        )
+        // 404 repo (no release manifest published yet)
+        .route(
+            "/plushie-aa/empty/releases/latest/download/client-release.json",
+            get(|| async { StatusCode::NOT_FOUND }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app_router).await.unwrap();
+    });
+    let mock_gh = format!("http://{addr}");
+
+    let addons = tmp.path().join("AddOns");
+    let shared = new_signed_client(tmp.path().join("settings.kdl"), &addons, false);
+    shared.lock().unwrap().github_web_url = mock_gh;
+    let api = Api::new().unwrap();
+
+    // 1. Configure with /releases/latest suffix and empty key -> normalizes & auto-pins client.pub.
+    let saved_msg = app::configure_self_update(
+        &shared,
+        &api,
+        "https://github.com/plushie-aa/add-on-me/releases/latest",
+        "",
+    )
+    .await
+    .unwrap();
+    assert!(saved_msg.contains("https://github.com/plushie-aa/add-on-me"), "{saved_msg}");
+    assert_eq!(
+        shared.lock().unwrap().settings.self_update.url.as_deref(),
+        Some("https://github.com/plushie-aa/add-on-me")
+    );
+    assert_eq!(
+        shared.lock().unwrap().settings.self_update.key.as_deref(),
+        Some(pub_key_text.trim())
+    );
+
+    // 2. Check finds v9.9.9 via redirect chain and verifies Ed25519 signature.
+    let check_msg = app::check_app_update(&shared, &api).await.unwrap();
+    assert!(check_msg.contains("v9.9.9"), "{check_msg}");
+    assert_eq!(
+        shared.lock().unwrap().available_app_update.as_ref().unwrap().notes,
+        "Signed GitHub release"
+    );
+
+    // 3. Apply downloads binary via redirect, verifies SHA-256 + header, replaces exe, bumps min_release.
+    let exe_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    let exe_path = exe_dir.join(&asset_name);
+    std::fs::write(&exe_path, b"OLD-CLIENT-BINARY").unwrap();
+    let (replaced, expected_sha, apply_msg) = app::apply_app_update(&shared, &api, exe_path.clone())
+        .await
+        .unwrap();
+    assert!(apply_msg.contains("v9.9.9"), "{apply_msg}");
+    assert_eq!(std::fs::read(&replaced).unwrap(), new_binary);
+    crate::self_update::verify_on_disk_sha256(&replaced, &expected_sha).unwrap();
+    assert_eq!(shared.lock().unwrap().settings.self_update.min_release, 42);
+
+    // 4. Tampered manifest is rejected by Ed25519 verification.
+    shared.lock().unwrap().settings.self_update.url = Some("https://github.com/plushie-aa/tampered".into());
+    let err = app::check_app_update(&shared, &api).await.unwrap_err().to_string();
+    assert!(err.contains("signature") || err.contains("refused"), "{err}");
+
+    // 5. Off-origin redirect is blocked.
+    shared.lock().unwrap().settings.self_update.url = Some("https://github.com/plushie-aa/evil-redir".into());
+    let err = app::check_app_update(&shared, &api).await.unwrap_err().to_string();
+    assert!(err.contains("off-origin"), "{err}");
+
+    // 6. Missing manifest (404) reports up-to-date gracefully.
+    shared.lock().unwrap().settings.self_update.url = Some("https://github.com/plushie-aa/empty".into());
+    let msg = app::check_app_update(&shared, &api).await.unwrap();
+    assert!(msg.contains("up to date"), "{msg}");
+}

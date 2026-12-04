@@ -7,11 +7,12 @@ use std::{
 };
 
 use addon_shared::{
-    clean_rel_path, client_download_path, download_path, file_path_segments, is_loopback_host, is_valid_git_branch,
-    is_valid_github_repo, is_valid_id, is_valid_target, parse_public_key, AddonInfo, AuthInfo, ClientRelease,
-    ClientTarget, DiscordPollRequest, DiscordPollResponse, DiscordStartRequest, DiscordStartResponse, SyncFile,
-    AUTH_DISCORD_POLL_PATH, AUTH_DISCORD_START_PATH, AUTH_INFO_PATH, CLIENT_PUBLISHER_KEY_PATH, CLIENT_RELEASE_PATH,
-    LIST_PATH, PUBLISHER_KEY_PATH,
+    clean_rel_path, client_download_path, download_path, file_path_segments, github_client_asset_name,
+    is_loopback_host, is_valid_git_branch, is_valid_github_repo, is_valid_id, is_valid_target, parse_public_key,
+    AddonInfo, AuthInfo, ClientRelease, ClientTarget, DiscordPollRequest, DiscordPollResponse, DiscordStartRequest,
+    DiscordStartResponse, SyncFile, AUTH_DISCORD_POLL_PATH, AUTH_DISCORD_START_PATH, AUTH_INFO_PATH,
+    CLIENT_PUBLISHER_KEY_PATH, CLIENT_RELEASE_PATH, GITHUB_CLIENT_KEY_ASSET, GITHUB_CLIENT_RELEASE_ASSET, LIST_PATH,
+    PUBLISHER_KEY_PATH,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer};
@@ -180,6 +181,36 @@ fn is_allowed_github_download_host(host: &str) -> bool {
             | "objects.githubusercontent.com"
             | "release-assets.githubusercontent.com"
     )
+}
+
+/// If `raw` is an `https://github.com/<owner>/<repo>` URL (optionally ending in
+/// `.git`, `/releases`, or `/releases/latest`), returns the canonical
+/// `"<owner>/<repo>"` string so app self-updates can fetch signed GitHub
+/// Release assets instead of `addon-server` API endpoints.
+pub fn parse_github_release_repo(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "github.com" && host != "www.github.com" {
+        return None;
+    }
+    let segs: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let ok_tail = matches!(
+        segs.as_slice(),
+        [_, _] | [_, _, "releases"] | [_, _, "releases", "latest"]
+    );
+    if !ok_tail {
+        return None;
+    }
+    let owner = segs[0];
+    let repo_name = segs[1].strip_suffix(".git").unwrap_or(segs[1]);
+    let repo = format!("{owner}/{repo_name}");
+    is_valid_github_repo(&repo).then_some(repo)
 }
 
 /// Largest addon list accepted from a server.
@@ -672,6 +703,224 @@ impl Api {
                 Some(&target.sha256),
             )
             .await?;
+        if bytes.len() as u64 != target.size {
+            bail!(
+                "{what} had {} bytes instead of the {} listed in the signed release",
+                bytes.len(),
+                target.size
+            );
+        }
+        Ok(bytes)
+    }
+
+    /// Fetches one asset from a GitHub Releases download path (normally under
+    /// [`GITHUB_WEB_URL`]), following redirects strictly over HTTPS within
+    /// GitHub's own release download hosts (or staying same-origin on loopback
+    /// test servers). Returns `Ok(None)` on HTTP 404.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_github_release_asset(
+        &self,
+        github_base: &str,
+        repo: &str,
+        tail_segments: &[&str],
+        what: &str,
+        limit: u64,
+        deadline: Duration,
+        report_progress: bool,
+        expected_sha256: Option<&str>,
+    ) -> Result<Option<Vec<u8>>> {
+        if !is_valid_github_repo(repo) {
+            bail!("{repo:?} is not a valid GitHub owner/repository");
+        }
+        let base = parse_base(github_base)?;
+        let is_test_loopback = base.host_str().is_some_and(is_loopback_host);
+        if base.scheme() != "https" && !(base.scheme() == "http" && is_test_loopback) {
+            bail!("GitHub release downloads require https://");
+        }
+        let mut url = base.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("{github_base:?} cannot be used as a GitHub base URL"))?;
+            segs.pop_if_empty();
+            for part in repo.split('/') {
+                segs.push(part);
+            }
+            for part in tail_segments {
+                segs.push(part);
+            }
+        }
+
+        let end = Instant::now() + deadline;
+        for _ in 0..=MAX_CLASSIC_REDIRECTS {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("downloading {what} from GitHub timed out");
+            }
+            let response = self
+                .http
+                .get(url.clone())
+                .header("Accept", "application/octet-stream, application/json, */*")
+                .timeout(remaining)
+                .send()
+                .await
+                .with_context(|| format!("could not reach {github_base}/{repo}"))?;
+            if response.status().is_redirection() {
+                let Some(loc) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    bail!("GitHub returned a redirect without a Location header for {what}");
+                };
+                let next = url
+                    .join(loc)
+                    .with_context(|| format!("invalid redirect {loc:?} while downloading {what}"))?;
+                let next_host = next.host_str().unwrap_or_default();
+                if is_test_loopback {
+                    if !same_origin(&next, &base) {
+                        bail!("test GitHub release download redirected off-origin to {next}");
+                    }
+                } else {
+                    if next.scheme() != "https" {
+                        bail!("GitHub release download for {what} redirected to non-https URL ({next})");
+                    }
+                    if !is_allowed_github_download_host(next_host) {
+                        bail!("GitHub release download for {what} redirected to disallowed host {next_host:?}");
+                    }
+                }
+                url = next;
+                continue;
+            }
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let bytes = read_bounded_with_progress(
+                response,
+                github_base,
+                what,
+                limit,
+                if report_progress { self.progress.as_deref() } else { None },
+                expected_sha256,
+            )
+            .await?;
+            return Ok(Some(bytes));
+        }
+        bail!("too many redirects while downloading {what} from GitHub")
+    }
+
+    /// Fetches the Ed25519 app-update public key (`client.pub`) attached to the
+    /// latest GitHub Release of `repo`.
+    pub async fn github_client_publisher_key(&self, github_base: &str, repo: &str) -> Result<String> {
+        let Some(body) = self
+            .fetch_github_release_asset(
+                github_base,
+                repo,
+                &["releases", "latest", "download", GITHUB_CLIENT_KEY_ASSET],
+                "the app update publisher key",
+                1024,
+                Duration::from_secs(30),
+                false,
+                None,
+            )
+            .await?
+        else {
+            bail!(
+                "no {GITHUB_CLIENT_KEY_ASSET} asset was found on the latest GitHub release of {repo}; \
+                 paste the ed25519:… publisher key instead"
+            );
+        };
+        let text = String::from_utf8(body).context("the GitHub release publisher key is not valid text")?;
+        let trimmed = text.trim().to_string();
+        if parse_public_key(&trimmed).is_none() {
+            bail!("GitHub release {repo} did not send a valid publisher key");
+        }
+        Ok(trimmed)
+    }
+
+    /// Fetches the signed `client-release.json` manifest attached to the latest
+    /// GitHub Release of `repo`. Returns `Ok(None)` if no manifest is published.
+    pub async fn github_client_release(&self, github_base: &str, repo: &str) -> Result<Option<ClientRelease>> {
+        let Some(body) = self
+            .fetch_github_release_asset(
+                github_base,
+                repo,
+                &["releases", "latest", "download", GITHUB_CLIENT_RELEASE_ASSET],
+                "the app release manifest",
+                crate::self_update::MAX_CLIENT_RELEASE_BYTES,
+                Duration::from_secs(30),
+                false,
+                None,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let release: ClientRelease = serde_json::from_slice(&body)
+            .with_context(|| format!("GitHub release {repo} did not send a valid app release manifest"))?;
+        Ok(Some(release))
+    }
+
+    /// Downloads one signed platform binary from a GitHub Release tag (`v{version}`,
+    /// falling back to `{version}` on 404) and checks its exact size and SHA-256.
+    pub async fn github_download_client_binary(
+        &self,
+        github_base: &str,
+        repo: &str,
+        version: &str,
+        target: &ClientTarget,
+    ) -> Result<Vec<u8>> {
+        if !is_valid_target(&target.target) {
+            bail!("invalid client update target {:?}", target.target);
+        }
+        let ver = version.trim();
+        if ver.is_empty() || ver.contains('/') || ver.contains('\\') || ver.contains("..") {
+            bail!("invalid client update version {version:?}");
+        }
+        if target.size == 0 || target.size > crate::self_update::MAX_CLIENT_BINARY_BYTES {
+            bail!(
+                "the app update binary is larger than the {} allowed",
+                human_limit(crate::self_update::MAX_CLIENT_BINARY_BYTES)
+            );
+        }
+        let asset = github_client_asset_name(&target.target);
+        let what = format!("add on me ({})", target.target);
+        let primary_tag = if ver.starts_with('v') {
+            ver.to_string()
+        } else {
+            format!("v{ver}")
+        };
+        let fallback_tag = ver.strip_prefix('v').unwrap_or(ver).to_string();
+
+        let bytes = match self
+            .fetch_github_release_asset(
+                github_base,
+                repo,
+                &["releases", "download", &primary_tag, &asset],
+                &what,
+                target.size,
+                Duration::from_secs(30 * 60),
+                true,
+                Some(&target.sha256),
+            )
+            .await?
+        {
+            Some(bytes) => bytes,
+            None if fallback_tag != primary_tag => self
+                .fetch_github_release_asset(
+                    github_base,
+                    repo,
+                    &["releases", "download", &fallback_tag, &asset],
+                    &what,
+                    target.size,
+                    Duration::from_secs(30 * 60),
+                    true,
+                    Some(&target.sha256),
+                )
+                .await?
+                .with_context(|| format!("GitHub release {repo} {primary_tag} is missing asset {asset}"))?,
+            None => bail!("GitHub release {repo} {primary_tag} is missing asset {asset}"),
+        };
         if bytes.len() as u64 != target.size {
             bail!(
                 "{what} had {} bytes instead of the {} listed in the signed release",
@@ -1927,5 +2176,32 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("off-origin"), "{err}");
+
+        // 4. GitHub Releases self-update URL detection & asset naming.
+        assert_eq!(
+            parse_github_release_repo("https://github.com/plushie-aa/add-on-me").as_deref(),
+            Some("plushie-aa/add-on-me")
+        );
+        assert_eq!(
+            parse_github_release_repo("https://www.github.com/plushie-aa/add-on-me.git/").as_deref(),
+            Some("plushie-aa/add-on-me")
+        );
+        assert_eq!(
+            parse_github_release_repo("https://github.com/plushie-aa/add-on-me/releases").as_deref(),
+            Some("plushie-aa/add-on-me")
+        );
+        assert_eq!(
+            parse_github_release_repo("https://github.com/plushie-aa/add-on-me/releases/latest").as_deref(),
+            Some("plushie-aa/add-on-me")
+        );
+        assert!(parse_github_release_repo("http://github.com/plushie-aa/add-on-me").is_none());
+        assert!(parse_github_release_repo("https://user:pass@github.com/plushie-aa/add-on-me").is_none());
+        assert!(parse_github_release_repo("https://github.com/plushie-aa/add-on-me/issues").is_none());
+        assert!(parse_github_release_repo("https://addons.example.org/owner/repo").is_none());
+        assert_eq!(
+            github_client_asset_name("windows-x86_64"),
+            "add-on-me-windows-x86_64.exe"
+        );
+        assert_eq!(github_client_asset_name("linux-x86_64"), "add-on-me-linux-x86_64");
     }
 }

@@ -238,6 +238,22 @@ pub fn client_download_path(target: &str) -> String {
     format!("/api/client/download/{target}")
 }
 
+/// Asset filename of the signed [`ClientRelease`] JSON attached to a GitHub Release.
+pub const GITHUB_CLIENT_RELEASE_ASSET: &str = "client-release.json";
+
+/// Asset filename of the Ed25519 public key attached to a GitHub Release.
+pub const GITHUB_CLIENT_KEY_ASSET: &str = "client.pub";
+
+/// Asset filename of one platform binary attached to a GitHub Release
+/// (matches `.github/workflows/release.yml`).
+pub fn github_client_asset_name(target: &str) -> String {
+    if target.starts_with("windows-") {
+        format!("add-on-me-{target}.exe")
+    } else {
+        format!("add-on-me-{target}")
+    }
+}
+
 /// Platform identifier for this build, e.g. `linux-x86_64` or `windows-x86_64`.
 pub fn current_target() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)

@@ -34,7 +34,7 @@ Usage:
   addon-server healthcheck [--addr ADDRESS] [--tcp]
   addon-server keygen --out FILE
   addon-server pack <ADDON_DIR> [--dir FOLDER] [--id ID] [--path NAME] [--version VER] [--key FILE] [--bump] [--replace-key]
-  addon-server sign [--key FILE] [--dir FOLDER] [--bump] [--changed] [--version VER] [--expires-in-days N | --expires-at UTC] [--dedicated-key] [--replace-key] [--client] [ID ...]
+  addon-server sign [--key FILE] [--dir FOLDER] [--bump] [--changed] [--version VER] [--expires-in-days N | --expires-at UTC] [--dedicated-key] [--replace-key] [--client] [--json-out FILE] [ID ...]
   addon-server sign-data [--key FILE] [--dir FOLDER] [--replace-key] [--force] [ID ...]
   addon-server watch-data [--key FILE] [--dir FOLDER] [--interval SECS] [--debounce-ms MS] [--replace-key]
   addon-server verify [--dir FOLDER]
@@ -101,6 +101,8 @@ sign: sign addons so clients can check they come from you
   --replace-key       allow replacing a different key in FOLDER/publisher.pub
                       (clients that trust the old key will reject the addons)
   --client            sign FOLDER/client/release.kdl only (writes client/release.sig)
+  --json-out FILE     with --client: also write the signed ClientRelease JSON to FILE
+                      (e.g. client-release.json for GitHub Releases self-updates)
   --dedicated-key     with --client: write/check client/client.pub separately from
                       publisher.pub so app updates use their own signing key
   --expires-in-days N with --client: set expires-at to N days from now (UTC)
@@ -136,6 +138,7 @@ enum Command {
         ids: Vec<String>,
         options: SignOptions,
         client: bool,
+        json_out: Option<PathBuf>,
     },
     SignData {
         key: Option<PathBuf>,
@@ -207,7 +210,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
     let mut watch_interval_secs: u64 = 5;
     let mut watch_debounce_ms: u64 = 300;
     let (mut bump, mut only_changed, mut version) = (false, false, None);
-    let (mut expires_at, mut dedicated_client_key) = (None, false);
+    let (mut expires_at, mut dedicated_client_key, mut json_out) = (None, false, None);
     let (mut pack_dir, mut pack_id, mut pack_path) = (None, None, None);
     while let Some(arg) = args.next() {
         match (sub.as_str(), arg.as_str()) {
@@ -287,6 +290,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                     .context("--debounce-ms must be between 0 and 5000")?;
             }
             ("sign", "--client") => client = true,
+            ("sign", "--json-out") => {
+                json_out = Some(PathBuf::from(value(&mut args, "--json-out", "a JSON output file")?))
+            }
             ("sign", "--dedicated-key") => dedicated_client_key = true,
             ("sign", "--expires-at") => {
                 let raw = value(&mut args, "--expires-at", "a UTC timestamp like 2027-01-01T00:00:00Z")?;
@@ -356,20 +362,26 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
         "keygen" => Ok(Command::Keygen {
             out: out.with_context(|| format!("keygen needs --out FILE\n\n{USAGE}"))?,
         }),
-        "sign" => Ok(Command::Sign {
-            key,
-            dir,
-            ids,
-            options: SignOptions {
-                replace_key,
-                bump,
-                only_changed,
-                version,
-                expires_at,
-                dedicated_client_key,
-            },
-            client,
-        }),
+        "sign" => {
+            if json_out.is_some() && !client {
+                bail!("--json-out requires --client\n\n{USAGE}");
+            }
+            Ok(Command::Sign {
+                key,
+                dir,
+                ids,
+                options: SignOptions {
+                    replace_key,
+                    bump,
+                    only_changed,
+                    version,
+                    expires_at,
+                    dedicated_client_key,
+                },
+                client,
+                json_out,
+            })
+        }
         "sign-data" => Ok(Command::SignData {
             key,
             dir,
@@ -663,7 +675,14 @@ async fn run() -> anyhow::Result<()> {
                 }
             }
         }
-        Command::Sign { key, dir, ids, options, client } => {
+        Command::Sign {
+            key,
+            dir,
+            ids,
+            options,
+            client,
+            json_out,
+        } => {
             let key = resolve_signing_key_path(key)?;
             let text = std::fs::read_to_string(&key).with_context(|| format!("reading {}", key.display()))?;
             let secret = parse_secret_key(&text).with_context(|| {
@@ -705,6 +724,18 @@ async fn run() -> anyhow::Result<()> {
                             rel.release,
                             targets.join(", ")
                         );
+                        if let Some(out_path) = &json_out {
+                            if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                                std::fs::create_dir_all(parent)
+                                    .with_context(|| format!("creating {}", parent.display()))?;
+                            }
+                            let mut json = serde_json::to_string_pretty(&rel)
+                                .context("serializing signed client release JSON")?;
+                            json.push('\n');
+                            std::fs::write(out_path, json)
+                                .with_context(|| format!("writing {}", out_path.display()))?;
+                            println!("wrote signed manifest to {}", out_path.display());
+                        }
                     }
                     None => println!("unchanged client release (skipped)"),
                 }
@@ -1053,6 +1084,7 @@ mod tests {
                     dedicated_client_key: false,
                 },
                 client: false,
+                json_out: None,
             }
         );
         assert_eq!(
@@ -1066,7 +1098,9 @@ mod tests {
                 "2028-01-01T00:00:00Z",
                 "--bump",
                 "--version",
-                "0.3.0"
+                "0.3.0",
+                "--json-out",
+                "dist/client-release.json"
             ])
             .unwrap(),
             Command::Sign {
@@ -1082,8 +1116,10 @@ mod tests {
                     dedicated_client_key: true,
                 },
                 client: true,
+                json_out: Some("dist/client-release.json".into()),
             }
         );
+        assert!(parse(&["sign", "--key", "k", "--json-out", "out.json"]).is_err());
         // --key can be omitted when ADDON_SIGNING_KEY is provided at runtime.
         assert_eq!(
             parse(&["sign", "--bump", "a"]).unwrap(),
@@ -1100,6 +1136,7 @@ mod tests {
                     dedicated_client_key: false,
                 },
                 client: false,
+                json_out: None,
             }
         );
         assert_eq!(

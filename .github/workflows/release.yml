@@ -26,9 +26,9 @@ jobs:
 
       - name: Build add-on-me.exe
         env:
-          ADDON_MANAGER_UPDATE_URL: ${{ vars.ADDON_MANAGER_UPDATE_URL }}
+          ADDON_MANAGER_UPDATE_URL: ${{ vars.ADDON_MANAGER_UPDATE_URL != '' && vars.ADDON_MANAGER_UPDATE_URL || (vars.ADDON_MANAGER_UPDATE_KEYS != '' && format('https://github.com/{0}', github.repository) || '') }}
           ADDON_MANAGER_UPDATE_KEYS: ${{ vars.ADDON_MANAGER_UPDATE_KEYS }}
-          ADDON_MANAGER_RELEASE: ${{ vars.ADDON_MANAGER_RELEASE }}
+          ADDON_MANAGER_RELEASE: ${{ vars.ADDON_MANAGER_RELEASE != '' && vars.ADDON_MANAGER_RELEASE || github.run_number }}
         run: cargo build --release --locked --bin add-on-me
 
       - name: Package artifacts & checksum
@@ -65,9 +65,9 @@ jobs:
 
       - name: Build add-on-me & addon-server
         env:
-          ADDON_MANAGER_UPDATE_URL: ${{ vars.ADDON_MANAGER_UPDATE_URL }}
+          ADDON_MANAGER_UPDATE_URL: ${{ vars.ADDON_MANAGER_UPDATE_URL != '' && vars.ADDON_MANAGER_UPDATE_URL || (vars.ADDON_MANAGER_UPDATE_KEYS != '' && format('https://github.com/{0}', github.repository) || '') }}
           ADDON_MANAGER_UPDATE_KEYS: ${{ vars.ADDON_MANAGER_UPDATE_KEYS }}
-          ADDON_MANAGER_RELEASE: ${{ vars.ADDON_MANAGER_RELEASE }}
+          ADDON_MANAGER_RELEASE: ${{ vars.ADDON_MANAGER_RELEASE != '' && vars.ADDON_MANAGER_RELEASE || github.run_number }}
         run: cargo build --release --locked --bin add-on-me --bin addon-server
 
       - name: Package artifacts & checksums
@@ -93,6 +93,51 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Sign client release manifest (when CLIENT_SIGNING_KEY is configured)
+        env:
+          CLIENT_SIGNING_KEY: ${{ secrets.CLIENT_SIGNING_KEY }}
+          ADDON_MANAGER_UPDATE_KEYS: ${{ vars.ADDON_MANAGER_UPDATE_KEYS }}
+          ADDON_MANAGER_RELEASE: ${{ vars.ADDON_MANAGER_RELEASE != '' && vars.ADDON_MANAGER_RELEASE || github.run_number }}
+        run: |
+          if [ -z "$CLIENT_SIGNING_KEY" ]; then
+            echo "CLIENT_SIGNING_KEY secret is not set; skipping signed client-release.json generation."
+            exit 0
+          fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$CLIENT_SIGNING_KEY" > "$KEY_FILE"
+
+          mkdir -p staging/client
+          cp artifacts/add-on-me-windows-x86_64.exe staging/client/
+          cp artifacts/add-on-me-linux-x86_64 staging/client/
+          cat > staging/client/release.kdl <<EOF
+          version "${VERSION}"
+          release ${ADDON_MANAGER_RELEASE}
+          target "windows-x86_64" "add-on-me-windows-x86_64.exe"
+          target "linux-x86_64" "add-on-me-linux-x86_64"
+          EOF
+
+          chmod +x artifacts/addon-server-linux-x86_64
+          ./artifacts/addon-server-linux-x86_64 sign --client --dedicated-key \
+            --dir staging --key "$KEY_FILE" \
+            --expires-in-days 365 \
+            --json-out artifacts/client-release.json
+          ./artifacts/addon-server-linux-x86_64 verify --dir staging
+          cp staging/client/client.pub artifacts/client.pub
+
+          if [ -n "$ADDON_MANAGER_UPDATE_KEYS" ]; then
+            PUB="$(tr -d '\r\n' < artifacts/client.pub)"
+            case ",$ADDON_MANAGER_UPDATE_KEYS," in
+              *"$PUB"*) ;;
+              *)
+                echo "::error::CLIENT_SIGNING_KEY public key ($PUB) is not listed in ADDON_MANAGER_UPDATE_KEYS"
+                exit 1
+                ;;
+            esac
+          fi
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:

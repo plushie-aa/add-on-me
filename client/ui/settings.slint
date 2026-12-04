@@ -425,7 +425,7 @@ export component SettingsPage inherits Rectangle {
 
                     Card {
                         title: "App updates";
-                        hint: "Checks a self-hosted addon-server for newer signed add on me releases (Ed25519 signature + SHA-256 + monotonic release number). Updates are only installed when you click Update & restart.";
+                        hint: "Checks GitHub Releases (https://github.com/owner/repo) or a self-hosted addon-server for newer signed add on me releases (Ed25519 signature + SHA-256 + monotonic release number). Updates are only installed when you click Update & restart.";
                         HorizontalLayout {
                             spacing: 10px;
                             alignment: start;
@@ -451,7 +451,7 @@ export component SettingsPage inherits Rectangle {
                             toggled => { root.set-self-update-enabled(self.checked); }
                         }
                         LineEdit {
-                            placeholder-text: "Update server address, e.g. https://addons.example.org (empty to disable)";
+                            placeholder-text: "GitHub repo or server URL, e.g. https://github.com/plushie-aa/add-on-me";
                             text <=> root.self-update-url;
                             accepted => { if !root.busy { root.save-self-update(); } }
                         }
