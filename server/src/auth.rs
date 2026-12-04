@@ -15,13 +15,14 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use addon_shared::{
-    is_valid_discord_snowflake, AuthInfo, AuthUser, DiscordPollRequest, DiscordPollResponse, DiscordStartRequest,
-    DiscordStartResponse, AUTH_DISCORD_CALLBACK_PATH,
+    is_loopback_host, is_valid_discord_snowflake, AuthInfo, AuthUser, DiscordPollRequest, DiscordPollResponse,
+    DiscordStartRequest, DiscordStartResponse, AUTH_DISCORD_CALLBACK_PATH,
 };
 use anyhow::{bail, Context};
 use axum::http::{HeaderMap, StatusCode};
@@ -32,11 +33,14 @@ use sha2::{Digest, Sha256};
 use crate::zeroize_bytes;
 
 const MAX_PENDING_LOGINS: usize = 512;
+const MAX_PENDING_LOGINS_PER_IP: usize = 8;
 const PENDING_LOGIN_TTL: Duration = Duration::from_secs(300);
 const MAX_MEMBER_CACHE: usize = 10_000;
 const MAX_RATE_LIMIT_KEYS: usize = 10_000;
 const AUTH_RATE_WINDOW: Duration = Duration::from_secs(60);
 const AUTH_RATE_MAX_HITS: usize = 60;
+const AUTH_PER_IP_RATE_MAX_HITS: usize = 15;
+const AUTH_GLOBAL_BACKSTOP_MAX_HITS: usize = 300;
 const POLL_RATE_MAX_HITS_PER_LOGIN: usize = 45;
 const SESSION_TOKEN_PREFIX: &str = "aom1.";
 
@@ -132,12 +136,16 @@ impl DiscordAuthConfig {
             bail!("AUTH_SESSION_SECRET must be at least 32 bytes long");
         }
         let pub_url = self.public_url.trim().trim_end_matches('/');
-        if !pub_url.starts_with("https://")
-            && !pub_url.starts_with("http://127.0.0.1")
-            && !pub_url.starts_with("http://localhost")
-        {
+        let parsed = reqwest::Url::parse(pub_url)
+            .with_context(|| format!("ADDON_PUBLIC_URL ({pub_url:?}) is not a valid URL"))?;
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("ADDON_PUBLIC_URL must not contain embedded credentials");
+        }
+        let is_https = parsed.scheme() == "https" && parsed.host_str().is_some();
+        let is_loopback_http = parsed.scheme() == "http" && parsed.host_str().is_some_and(is_loopback_host);
+        if !is_https && !is_loopback_http {
             bail!(
-                "ADDON_PUBLIC_URL ({pub_url:?}) must use https:// (plain http:// is only allowed on 127.0.0.1/localhost for local testing)"
+                "ADDON_PUBLIC_URL ({pub_url:?}) must use https:// (plain http:// is only allowed on loopback hosts for local testing)"
             );
         }
         Ok(())
@@ -218,6 +226,7 @@ struct PendingLogin {
     state: String,
     state_consumed: bool,
     code_challenge: String,
+    client_ip: Option<IpAddr>,
     created_at: Instant,
     outcome: LoginOutcome,
 }
@@ -265,6 +274,18 @@ impl DiscordAuth {
         self.check_rate_limit_with(bucket, AUTH_RATE_MAX_HITS)
     }
 
+    /// Per-IP rate limit for unauthenticated OAuth endpoints so one abusive IP
+    /// cannot exhaust the rate limit for legitimate users, backed by a higher
+    /// global ceiling.
+    pub fn check_ip_rate_limit(&self, scope: &str, ip: Option<IpAddr>) -> Result<(), StatusCode> {
+        if let Some(ip) = ip {
+            self.check_rate_limit_with(&format!("{scope}:{ip}"), AUTH_PER_IP_RATE_MAX_HITS)?;
+            self.check_rate_limit_with(&format!("{scope}:global"), AUTH_GLOBAL_BACKSTOP_MAX_HITS)
+        } else {
+            self.check_rate_limit(scope)
+        }
+    }
+
     pub fn check_poll_rate_limit(&self, login_id: &str) -> Result<(), StatusCode> {
         // Only allocate a per-login bucket for syntactically valid login IDs.
         let key = if login_id.len() == 64 && login_id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -298,6 +319,16 @@ impl DiscordAuth {
 
     /// Starts a PKCE Discord login flow and returns `(login_id, auth_url)`.
     pub fn start_login(&self, req: DiscordStartRequest) -> Result<DiscordStartResponse, (StatusCode, &'static str)> {
+        self.start_login_for_ip(req, None)
+    }
+
+    /// Starts a PKCE Discord login flow, enforcing a per-IP cap on pending logins
+    /// so one IP cannot exhaust the global pending login table.
+    pub fn start_login_for_ip(
+        &self,
+        req: DiscordStartRequest,
+        client_ip: Option<IpAddr>,
+    ) -> Result<DiscordStartResponse, (StatusCode, &'static str)> {
         if !is_valid_pkce_token(&req.code_challenge) {
             return Err((StatusCode::BAD_REQUEST, "invalid PKCE code_challenge"));
         }
@@ -307,6 +338,12 @@ impl DiscordAuth {
         let mut pending = self.pending.lock().unwrap();
         let now = Instant::now();
         pending.retain(|_, p| now.duration_since(p.created_at) < PENDING_LOGIN_TTL);
+        if let Some(ip) = client_ip {
+            let ip_count = pending.values().filter(|p| p.client_ip == Some(ip)).count();
+            if ip_count >= MAX_PENDING_LOGINS_PER_IP {
+                return Err((StatusCode::TOO_MANY_REQUESTS, "too many pending logins from your address; try again shortly"));
+            }
+        }
         if pending.len() >= MAX_PENDING_LOGINS {
             return Err((StatusCode::TOO_MANY_REQUESTS, "too many pending logins; try again shortly"));
         }
@@ -324,6 +361,7 @@ impl DiscordAuth {
                 state,
                 state_consumed: false,
                 code_challenge: req.code_challenge,
+                client_ip,
                 created_at: now,
                 outcome: LoginOutcome::Pending,
             },

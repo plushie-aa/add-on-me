@@ -15,7 +15,7 @@ import { SourceHeading, DiscordSignInCard, TagHeading, AddonCard, SectionPanelRo
 import { SettingsPage } from "settings.slint";
 import {
     InstallLocalDialog, ReadmeDialog, UpdatePreviewDialog,
-    BundledConfigDialog, AutostartDialog
+    BundledConfigDialog, ProfileImportDialog, AutostartDialog
 } from "dialogs.slint";
 
 // Re-export globals and structs so Rust (`slint::include_modules!()`) keeps
@@ -93,6 +93,11 @@ export component AppWindow inherits Window {
     in-out property <bool> show-bundled-prompt: false;
     in property <string> bundled-prompt-path;
     in property <[string]> bundled-prompt-items;
+    // Security confirmation gate for importing a shared .kdl addon profile.
+    in-out property <bool> show-profile-import: false;
+    in property <string> profile-import-path;
+    in property <[string]> profile-import-items;
+    in property <bool> profile-import-unpinned: false;
     // The "add source" boxes; cleared from Rust once a source is added.
     in-out property <string> new-source-name;
     in-out property <string> new-source-url;
@@ -174,6 +179,8 @@ export component AppWindow inherits Window {
     callback respond-autostart-prompt(bool);
     callback export-profile();
     callback import-profile();
+    callback confirm-import-profile();
+    callback cancel-import-profile();
     callback set-self-update-enabled(bool);
     callback save-self-update();
     callback check-app-update();
@@ -284,6 +291,11 @@ export component AppWindow inherits Window {
                 }
                 if root.show-update-preview && !root.busy {
                     root.show-update-preview = false;
+                    return accept;
+                }
+                if root.show-profile-import && !root.busy {
+                    root.show-profile-import = false;
+                    root.cancel-import-profile();
                     return accept;
                 }
                 if root.show-local && !root.busy {
@@ -889,6 +901,22 @@ export component AppWindow inherits Window {
         items: root.bundled-prompt-items;
         apply => { root.apply-bundled-config(); }
         ignore => { root.ignore-bundled-config(); }
+    }
+
+    ProfileImportDialog {
+        open: root.show-profile-import;
+        profile-path: root.profile-import-path;
+        items: root.profile-import-items;
+        has-unpinned-sources: root.profile-import-unpinned;
+        busy: root.busy;
+        confirm => {
+            root.show-profile-import = false;
+            root.confirm-import-profile();
+        }
+        close-requested => {
+            root.show-profile-import = false;
+            root.cancel-import-profile();
+        }
     }
 
     AutostartDialog {

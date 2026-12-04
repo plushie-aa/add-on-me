@@ -537,6 +537,98 @@ export component BundledConfigDialog inherits ModalDialog {
     }
 }
 
+// Security review & confirmation modal before importing a shared .kdl addon profile.
+export component ProfileImportDialog inherits ModalDialog {
+    in property <string> profile-path;
+    in property <[string]> items;
+    in property <bool> has-unpinned-sources;
+    in property <bool> busy;
+    callback confirm();
+
+    title: root.has-unpinned-sources ? "⚠ Review addon profile before importing" : "Review addon profile";
+    subtitle: root.profile-path;
+    max-dialog-width: 560px;
+    max-dialog-height: 480px;
+    closable: !root.busy;
+    accent-color: root.has-unpinned-sources ? Colors.attention : Theme.accent;
+    card-border-color: root.has-unpinned-sources ? Colors.attention.with-alpha(0.55) : Colors.border;
+
+    VerticalLayout {
+        vertical-stretch: 1;
+        spacing: 12px;
+        Rectangle {
+            background: (root.has-unpinned-sources ? Colors.attention : Theme.accent).with-alpha(0.12);
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: (root.has-unpinned-sources ? Colors.attention : Theme.accent).with-alpha(0.42);
+            VerticalLayout {
+                padding: 10px;
+                spacing: 4px;
+                Text {
+                    text: root.has-unpinned-sources
+                        ? "Only import profiles from someone you trust."
+                        : "Review the sources and addons this profile will add.";
+                    color: root.has-unpinned-sources ? Colors.attention : Colors.text;
+                    font-size: 12px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "Importing a profile can add remote addon servers and install Lua addons into your game folder. Check every source URL and addon below before continuing.";
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        Text {
+            text: "Planned changes:";
+            color: Colors.muted;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 6px;
+                padding-right: 8px;
+                alignment: start;
+                for item in root.items: Rectangle {
+                    background: Colors.inset;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    HorizontalLayout {
+                        padding: 8px;
+                        Text {
+                            text: item;
+                            color: Colors.text-soft;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 4px;
+            SoftButton {
+                text: "Cancel";
+                enabled: !root.busy;
+                clicked => { root.close-requested(); }
+            }
+            AccentButton {
+                text: "Import profile";
+                enabled: !root.busy;
+                clicked => { root.confirm(); }
+            }
+        }
+    }
+}
+
 // First-run "Start at login?" prompt — shown strictly after any bundled config warning.
 export component AutostartDialog inherits ModalDialog {
     callback respond(bool);

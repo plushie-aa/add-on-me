@@ -27,6 +27,8 @@ pub struct Guard {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     #[cfg(windows)]
     pipe_name: String,
+    #[cfg(windows)]
+    listener: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -40,7 +42,12 @@ impl Drop for Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let _ = windows_pipe::send(&self.pipe_name, b"quit\n");
+        let Some(handle) = self.listener.take() else {
+            return;
+        };
+        if windows_pipe::send(&self.pipe_name, b"quit\n") {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -66,6 +73,14 @@ fn pipe_name_for(lock_path: &Path) -> String {
         .canonicalize()
         .unwrap_or_else(|_| lock_path.to_path_buf());
     let mut hasher = Sha256::new();
+    if let Ok(domain) = std::env::var("USERDOMAIN") {
+        hasher.update(domain.to_ascii_lowercase().as_bytes());
+        hasher.update(b"\\");
+    }
+    if let Ok(user) = std::env::var("USERNAME") {
+        hasher.update(user.to_ascii_lowercase().as_bytes());
+        hasher.update(b"\0");
+    }
     hasher.update(canonical.to_string_lossy().to_ascii_lowercase().as_bytes());
     let hex = hex::encode(hasher.finalize());
     format!("\\\\.\\pipe\\add-on-me-{}", &hex[..24])
@@ -136,11 +151,12 @@ pub fn claim(settings_path: &Path, show: bool, on_show: impl Fn() + Send + 'stat
         let _ = &socket_path;
         let pipe_name = pipe_name_for(&lock_path);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        windows_pipe::spawn_listener(pipe_name.clone(), stop.clone(), on_show)?;
+        let listener = windows_pipe::spawn_listener(pipe_name.clone(), stop.clone(), on_show)?;
         Ok(Claim::First(Guard {
             _lock: lock,
             stop,
             pipe_name,
+            listener,
         }))
     }
     #[cfg(not(any(unix, windows)))]
@@ -166,20 +182,45 @@ mod windows_pipe {
             atomic::{AtomicBool, Ordering},
             Arc,
         },
+        thread::JoinHandle,
     };
 
     use anyhow::{Context, Result};
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE},
+        Foundation::{
+            CloseHandle, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+            INVALID_HANDLE_VALUE,
+        },
         Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile,
-            WriteFile,
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_WRITE, OPEN_EXISTING,
+            PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
         },
         System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_TYPE_BYTE, PIPE_WAIT,
+            PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
         },
     };
+
+    /// Owns an open named pipe handle and closes it when the listener exits.
+    struct PipeHandle(HANDLE);
+
+    // SAFETY: Windows kernel HANDLEs are process-wide and safe to move to the
+    // dedicated listener thread that exclusively uses this pipe.
+    unsafe impl Send for PipeHandle {}
+
+    impl PipeHandle {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    impl Drop for PipeHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -189,82 +230,100 @@ mod windows_pipe {
         pipe_name: String,
         stop: Arc<AtomicBool>,
         on_show: impl Fn() + Send + 'static,
-    ) -> Result<()> {
+    ) -> Result<Option<JoinHandle<()>>> {
         let wide_name = wide(&pipe_name);
-        std::thread::Builder::new()
+        // Create the pipe synchronously before returning so an immediate second
+        // launch can connect right away, and reuse the single handle across
+        // connections so FILE_FLAG_FIRST_PIPE_INSTANCE holds for our full run.
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide_name.as_ptr(),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                0,
+                128,
+                0,
+                null(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            eprintln!("could not listen on {pipe_name}: {}", std::io::Error::last_os_error());
+            return Ok(None);
+        }
+        let pipe = PipeHandle(handle);
+        let thread = std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || loop {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                let handle = unsafe {
-                    CreateNamedPipeW(
-                        wide_name.as_ptr(),
-                        PIPE_ACCESS_INBOUND,
-                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                        4,
-                        0,
-                        128,
-                        0,
-                        null(),
-                    )
+                let connected = unsafe {
+                    if ConnectNamedPipe(pipe.raw(), null_mut()) != 0 {
+                        true
+                    } else {
+                        // A fast client may connect (ERROR_PIPE_CONNECTED) or
+                        // write and close (ERROR_NO_DATA) before ConnectNamedPipe
+                        // runs; any buffered message is still readable.
+                        matches!(GetLastError(), ERROR_PIPE_CONNECTED | ERROR_NO_DATA)
+                    }
                 };
-                if handle == INVALID_HANDLE_VALUE {
+                if !connected {
                     break;
                 }
-                let connected = unsafe { ConnectNamedPipe(handle, null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED };
-                if connected {
-                    let mut buf = [0u8; 64];
-                    let mut read: u32 = 0;
-                    let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut read, null_mut()) != 0 };
-                    unsafe {
-                        DisconnectNamedPipe(handle);
-                        CloseHandle(handle);
-                    }
-                    if stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if ok && read > 0 {
-                        let msg = String::from_utf8_lossy(&buf[..read as usize]);
-                        if msg.trim() == "show" {
-                            on_show();
-                        }
-                    }
-                } else {
-                    unsafe {
-                        CloseHandle(handle);
-                    }
-                    if stop.load(Ordering::SeqCst) {
-                        break;
+                let mut buf = [0u8; 64];
+                let mut read: u32 = 0;
+                let ok = unsafe {
+                    ReadFile(pipe.raw(), buf.as_mut_ptr(), buf.len() as u32, &mut read, null_mut()) != 0
+                };
+                unsafe {
+                    DisconnectNamedPipe(pipe.raw());
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if ok && read > 0 {
+                    let msg = String::from_utf8_lossy(&buf[..read as usize]);
+                    if msg.trim() == "show" {
+                        on_show();
                     }
                 }
             })
             .context("starting the Windows single-instance listener")?;
-        Ok(())
+        Ok(Some(thread))
     }
 
     pub fn send(pipe_name: &str, msg: &[u8]) -> bool {
         let wide_name = wide(pipe_name);
-        let handle = unsafe {
-            CreateFileW(
-                wide_name.as_ptr(),
-                FILE_GENERIC_WRITE,
-                0,
-                null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return false;
+        for _ in 0..20 {
+            let handle = unsafe {
+                CreateFileW(
+                    wide_name.as_ptr(),
+                    FILE_GENERIC_WRITE,
+                    0,
+                    null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    null_mut(),
+                )
+            };
+            if handle != INVALID_HANDLE_VALUE {
+                let mut written: u32 = 0;
+                let ok = unsafe { WriteFile(handle, msg.as_ptr(), msg.len() as u32, &mut written, null_mut()) != 0 };
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return ok;
+            }
+            if unsafe { GetLastError() } == ERROR_PIPE_BUSY {
+                unsafe {
+                    WaitNamedPipeW(wide_name.as_ptr(), 100);
+                }
+            } else {
+                return false;
+            }
         }
-        let mut written: u32 = 0;
-        let ok = unsafe { WriteFile(handle, msg.as_ptr(), msg.len() as u32, &mut written, null_mut()) != 0 };
-        unsafe {
-            CloseHandle(handle);
-        }
-        ok
+        false
     }
 }
 

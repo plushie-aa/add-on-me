@@ -23,7 +23,7 @@ pub use ops::{
 pub use ops::update_all;
 #[cfg(test)]
 use ops::Outcome;
-pub use profile::import_profile;
+pub use profile::{import_profile, preview_import_profile};
 pub use rows::human_size;
 #[cfg(test)]
 use rows::safe_kofi_url;

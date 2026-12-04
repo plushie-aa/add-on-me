@@ -111,7 +111,7 @@ pub async fn serve_with_auth(
         .keep_alive_interval(limits.http2_keep_alive.0)
         .keep_alive_timeout(limits.http2_keep_alive.1)
         .max_concurrent_streams(64);
-    let app = router_with_auth(dir, auth).into_make_service();
+    let app = router_with_auth(dir, auth).into_make_service_with_connect_info::<SocketAddr>();
     let limit = ConnectionLimit {
         permits: Arc::new(Semaphore::new(limits.max_connections)),
         per_ip: Arc::default(),

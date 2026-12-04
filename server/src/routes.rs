@@ -1,6 +1,6 @@
 //! HTTP routes and Axum handlers for ddon-server.
 
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
 use addon_shared::config::parse_client_release_config;
 use addon_shared::{
@@ -11,7 +11,7 @@ use addon_shared::{
 use anyhow::Context;
 use axum::{
     body::Body,
-    extract::{Path as UrlPath, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Extension, Path as UrlPath, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -38,12 +38,19 @@ pub fn router(dir: PathBuf) -> Router {
 
 /// Builds the router serving the addons in `dir` with optional Discord auth.
 pub fn router_with_auth(dir: PathBuf, auth: Option<Arc<DiscordAuth>>) -> Router {
+    const MAX_AUTH_POST_BYTES: usize = 4 * 1024;
     Router::new()
         .route("/healthz", get(healthz))
         .route(AUTH_INFO_PATH, get(auth_info))
-        .route(AUTH_DISCORD_START_PATH, post(auth_discord_start))
+        .route(
+            AUTH_DISCORD_START_PATH,
+            post(auth_discord_start).layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES)),
+        )
         .route(AUTH_DISCORD_CALLBACK_PATH, get(auth_discord_callback))
-        .route(AUTH_DISCORD_POLL_PATH, post(auth_discord_poll))
+        .route(
+            AUTH_DISCORD_POLL_PATH,
+            post(auth_discord_poll).layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES)),
+        )
         .route("/api/addons", get(list_addons))
         .route("/api/addons/{id}", get(get_addon))
         .route("/api/addons/{id}/download", get(download_addon))
@@ -65,6 +72,10 @@ async fn security_headers(req: Request, next: Next) -> Response {
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
     );
     // Prevent proxies/CDNs from caching mutable manifests, keys, or health checks
     // (stale manifests could cause mismatched signature/hash pairs during rollout).
@@ -170,15 +181,17 @@ async fn auth_info(State(state): State<AppState>, headers: HeaderMap) -> Json<Au
 
 async fn auth_discord_start(
     State(state): State<AppState>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<DiscordStartRequest>,
 ) -> Response {
     let Some(ref auth) = state.auth else {
         return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
     };
-    if let Err(st) = auth.check_rate_limit("start") {
+    let ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
+    if let Err(st) = auth.check_ip_rate_limit("start", ip) {
         return (st, "too many auth requests").into_response();
     }
-    match auth.start_login(req) {
+    match auth.start_login_for_ip(req, ip) {
         Ok(resp) => Json(resp).into_response(),
         Err((st, msg)) => (st, msg).into_response(),
     }
@@ -193,12 +206,14 @@ struct CallbackQuery {
 
 async fn auth_discord_callback(
     State(state): State<AppState>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
     let Some(ref auth) = state.auth else {
         return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
     };
-    if let Err(st) = auth.check_rate_limit("callback") {
+    let ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
+    if let Err(st) = auth.check_ip_rate_limit("callback", ip) {
         return (st, "too many auth requests").into_response();
     }
     let (status, html) = auth

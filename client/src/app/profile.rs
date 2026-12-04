@@ -8,6 +8,109 @@ use crate::{api::Api, settings::SourceKind};
 
 use super::ops::{add_classic_source, add_source, install, refresh, set_enabled};
 use super::Shared;
+
+/// Summary of what importing a `.kdl` profile will do, shown for explicit user
+/// confirmation before adding any remote sources or installing addons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileImportPreview {
+    pub path: PathBuf,
+    pub items: Vec<String>,
+    pub has_unpinned_sources: bool,
+}
+
+/// Loads and validates a `.kdl` addon profile without modifying settings or
+/// contacting any servers, returning a human-readable preview for user review.
+pub async fn preview_import_profile(shared: &Shared, path: PathBuf) -> Result<ProfileImportPreview> {
+    let read_path = path.clone();
+    let profile = tokio::task::spawn_blocking(move || crate::settings::AddonProfile::load(&read_path))
+        .await
+        .context("reading the addon profile failed")??;
+
+    let app = shared.lock().unwrap();
+    let mut items = Vec::new();
+    let mut has_unpinned_sources = false;
+
+    for src in &profile.sources {
+        let already = app
+            .settings
+            .sources
+            .iter()
+            .any(|s| s.url.eq_ignore_ascii_case(&src.url));
+        if already {
+            continue;
+        }
+        if let Err(e) = app.check_url_allowed(&src.url) {
+            items.push(format!("Skip source {} ({}): {e:#}", src.name, src.url));
+            continue;
+        }
+        match src.kind {
+            SourceKind::Classic => {
+                has_unpinned_sources = true;
+                items.push(format!("Add Classic catalog source: {} ({})", src.name, src.url));
+            }
+            SourceKind::Signed => {
+                if let Some(key) = src.key.as_deref().filter(|k| !k.trim().is_empty()) {
+                    let short: String = key.chars().take(24).collect();
+                    items.push(format!("Add signed source: {} ({}, key {short}…)", src.name, src.url));
+                } else {
+                    has_unpinned_sources = true;
+                    items.push(format!(
+                        "⚠ Add unpinned source: {} ({}) — no publisher key pinned; will trust the key advertised by the server",
+                        src.name, src.url
+                    ));
+                }
+            }
+        }
+    }
+
+    for entry in &profile.addons {
+        let existing = app.settings.addon(&entry.id);
+        match existing {
+            None => {
+                let mut extras = Vec::new();
+                if entry.disabled {
+                    extras.push("disabled".to_string());
+                }
+                if !entry.sync_disabled.is_empty() {
+                    extras.push(format!("{} sync opt-out(s)", entry.sync_disabled.len()));
+                }
+                let suffix = if extras.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", extras.join(", "))
+                };
+                items.push(format!(
+                    "Install addon: {} (from {}){suffix}",
+                    entry.id, entry.source_url
+                ));
+            }
+            Some(cur) => {
+                let mut changes = Vec::new();
+                if cur.disabled != entry.disabled {
+                    changes.push(if entry.disabled { "disable" } else { "enable" });
+                }
+                if cur.sync_disabled != entry.sync_disabled {
+                    changes.push("update per-file sync opt-outs");
+                }
+                if !changes.is_empty() {
+                    items.push(format!("Update addon {}: {}", entry.id, changes.join(", ")));
+                }
+            }
+        }
+    }
+
+    if items.is_empty() {
+        items.push("All sources, addons, and settings in this profile already match your setup.".into());
+    }
+
+    Ok(ProfileImportPreview {
+        path,
+        items,
+        has_unpinned_sources,
+    })
+}
+
+/// Imports a confirmed `.kdl` profile: adds missing sources, refreshes their
 /// lists, installs missing addons, and restores disabled states and per-file
 /// sync opt-outs.
 pub async fn import_profile(shared: &Shared, api: &Api, path: PathBuf) -> Result<String> {

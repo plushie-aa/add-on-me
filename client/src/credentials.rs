@@ -101,32 +101,46 @@ fn read_file_map(path: &Path) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
-fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+fn zeroize_slice(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
     }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             bail!("refusing to overwrite symlink {}", path.display());
         }
     }
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let data = serde_json::to_vec(map)?;
+    let mut data = serde_json::to_vec(map)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".credentials-")
+        .tempfile_in(parent)
+        .with_context(|| format!("creating temporary credentials file in {}", parent.display()))?;
+    #[cfg(unix)]
     {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut f = opts
-            .open(&tmp)
-            .with_context(|| format!("creating {}", tmp.display()))?;
-        f.write_all(&data)?;
-        f.sync_all()?;
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restricting permissions on {}", path.display()))?;
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("saving {}", path.display()))?;
+    let write_res = {
+        use std::io::Write;
+        tmp.as_file_mut()
+            .write_all(&data)
+            .and_then(|()| tmp.as_file().sync_all())
+    };
+    zeroize_slice(&mut data);
+    write_res.with_context(|| format!("writing {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("saving {}", path.display()))?;
     Ok(())
 }
 
@@ -187,6 +201,7 @@ fn win_cred_write(key: &str, token: &str) -> Result<()> {
         UserName: user.as_mut_ptr(),
     };
     let ok = unsafe { CredWriteW(&cred, 0) };
+    zeroize_slice(&mut blob);
     if ok == 0 {
         bail!("failed to save credential in Windows Credential Manager");
     }

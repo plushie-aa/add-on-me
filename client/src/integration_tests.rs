@@ -37,6 +37,7 @@ fn new_signed_client(settings_path: PathBuf, addons_dir: &Path, allow_http: bool
     app.settings.allow_http = allow_http;
     app.settings.allow_unsigned = false;
     app.cam_managed_path = None;
+    app.rescan_detected();
     Arc::new(Mutex::new(app))
 }
 
@@ -51,10 +52,15 @@ fn write_file(path: PathBuf, content: &str) {
 /// removes them cleanly.
 #[tokio::test]
 async fn example_addons_server_round_trip() {
-    let repo_examples = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let from_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .join("example-addons");
+    let repo_examples = if from_manifest.is_dir() {
+        from_manifest
+    } else {
+        std::env::current_dir().unwrap().join("example-addons")
+    };
     assert!(repo_examples.is_dir(), "expected {}", repo_examples.display());
 
     // Repository example-addons must always pass `addon-server verify`.
@@ -791,8 +797,13 @@ async fn profile_export_and_import_across_clean_client_with_real_server() {
     let profile_path = tmp.path().join("exported-profile.kdl");
     client_1.lock().unwrap().export_profile(&profile_path).unwrap();
 
-    // Client 2: clean install imports the profile.
+    // Client 2: preview does not mutate settings, lists the pinned source + addons, then import applies them.
     let client_2 = new_signed_client(tmp.path().join("client2.kdl"), &addons_2, true);
+    let preview = app::preview_import_profile(&client_2, profile_path.clone()).await.unwrap();
+    assert!(!preview.has_unpinned_sources, "exported signed source has a pinned key");
+    assert!(preview.items.iter().any(|s| s.contains("Add signed source") && s.contains(&url)));
+    assert!(preview.items.iter().any(|s| s.contains("Install addon: my-hud")));
+    assert!(client_2.lock().unwrap().settings.sources.is_empty(), "preview must not modify settings");
     let summary = app::import_profile(&client_2, &api, profile_path).await.unwrap();
     assert!(summary.contains("2 addons") || summary.contains("Installed 2"), "{summary}");
 

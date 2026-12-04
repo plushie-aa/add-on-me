@@ -36,6 +36,12 @@ pub fn set_enabled(enable: bool) -> Result<()> {
 }
 
 pub fn set_enabled_for_exe(exe: &Path, enable: bool) -> Result<()> {
+    if enable {
+        let raw = exe.to_string_lossy();
+        if raw.chars().any(char::is_control) {
+            anyhow::bail!("refusing to register autostart for executable path containing control characters");
+        }
+    }
     #[cfg(windows)]
     {
         windows_impl::set_enabled(exe, enable)
@@ -53,12 +59,28 @@ pub fn set_enabled_for_exe(exe: &Path, enable: bool) -> Result<()> {
 
 /// Formats the command line stored in the Windows Run key or `.desktop` file.
 pub fn autostart_command(exe: &Path) -> String {
-    let raw = exe.to_string_lossy();
-    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    let raw: String = exe
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
     if cfg!(windows) {
         // Windows Run values do not backslash-escape backslashes.
         format!("\"{}\" --tray", raw.replace('"', ""))
     } else {
+        // XDG Desktop Entry `Exec=` escaping: escape `\`, `"`, `$`, `` ` ``, and
+        // double `%` so field codes like `%f`/`%u` are never expanded.
+        let mut escaped = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            match ch {
+                '\\' => escaped.push_str("\\\\"),
+                '"' => escaped.push_str("\\\""),
+                '$' => escaped.push_str("\\$"),
+                '`' => escaped.push_str("\\`"),
+                '%' => escaped.push_str("%%"),
+                other => escaped.push(other),
+            }
+        }
         format!("\"{escaped}\" --tray")
     }
 }
@@ -211,5 +233,13 @@ mod tests {
         let cmd = autostart_command(Path::new("/opt/my apps/add-on-me"));
         assert!(cmd.ends_with(" --tray"));
         assert!(cmd.contains("add-on-me"));
+        #[cfg(not(windows))]
+        {
+            let tricky = autostart_command(Path::new("/opt/100% $HOME `id`/add-on-me"));
+            assert!(tricky.contains("100%%"));
+            assert!(tricky.contains("\\$HOME"));
+            assert!(tricky.contains("\\`id\\`"));
+        }
+        assert!(set_enabled_for_exe(Path::new("/opt/bad\nExec=evil"), true).is_err());
     }
 }

@@ -1531,3 +1531,80 @@
         let (st, _) = get(&app, "/api/addons/plain/icon").await;
         assert_eq!(st, StatusCode::NOT_FOUND);
     }
+
+    #[tokio::test]
+    async fn auth_hardening_public_url_per_ip_limits_and_headers() {
+        let base_cfg = |public_url: &str| DiscordAuthConfig {
+            guild_id: "111111111111111111".into(),
+            required_roles: vec![],
+            require_auth_all: false,
+            auth_client_updates: false,
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            bot_token: "bot".into(),
+            session_secret: b"0123456789abcdef0123456789abcdef".to_vec(),
+            public_url: public_url.into(),
+            role_cache_ttl: Duration::from_secs(60),
+            outage_grace_ttl: Duration::from_secs(60),
+            session_ttl: Duration::from_secs(3600),
+            discord_api_base: "https://discord.com/api/v10".into(),
+            discord_authorize_base: "https://discord.com/oauth2/authorize".into(),
+        };
+
+        // Reject spoofed loopback prefixes and embedded credentials in ADDON_PUBLIC_URL.
+        assert!(DiscordAuth::new(base_cfg("http://localhost.evil.com")).is_err());
+        assert!(DiscordAuth::new(base_cfg("http://127.0.0.1.evil.com")).is_err());
+        assert!(DiscordAuth::new(base_cfg("https://user:pass@addons.example.com")).is_err());
+        assert!(DiscordAuth::new(base_cfg("http://127.0.0.1:3000")).is_ok());
+        let auth = Arc::new(DiscordAuth::new(base_cfg("https://addons.example.com")).unwrap());
+
+        // Per-IP pending login cap blocks one abusive IP without locking out another IP.
+        let ip_a: std::net::IpAddr = "198.51.100.10".parse().unwrap();
+        let ip_b: std::net::IpAddr = "198.51.100.20".parse().unwrap();
+        let challenge = "a".repeat(43);
+        for _ in 0..8 {
+            auth.start_login_for_ip(
+                DiscordStartRequest { code_challenge: challenge.clone() },
+                Some(ip_a),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            auth.start_login_for_ip(
+                DiscordStartRequest { code_challenge: challenge.clone() },
+                Some(ip_a),
+            )
+            .unwrap_err()
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Legitimate user on ip_b can still start a login!
+        assert!(auth
+            .start_login_for_ip(
+                DiscordStartRequest { code_challenge: challenge.clone() },
+                Some(ip_b),
+            )
+            .is_ok());
+
+        // Referrer-Policy: no-referrer is sent and oversized auth POST bodies (>4 KiB) are rejected.
+        let dir = tempfile::tempdir().unwrap();
+        let app = router_with_auth(dir.path().to_path_buf(), Some(auth));
+        let res = app
+            .clone()
+            .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.headers().get(header::REFERRER_POLICY).unwrap(), "no-referrer");
+
+        let huge_json = format!("{{\"code_challenge\":\"{}\"}}", "a".repeat(5 * 1024));
+        let res = app
+            .oneshot(
+                Request::post(AUTH_DISCORD_START_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(huge_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }

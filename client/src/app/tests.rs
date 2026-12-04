@@ -28,6 +28,8 @@
         app.settings.default_install_dir = Some(install_dir.to_path_buf());
         app.settings.allow_http = true;
         app.settings.allow_unsigned = true;
+        app.cam_managed_path = None;
+        app.rescan_detected();
         Arc::new(Mutex::new(app))
     }
 

@@ -14,18 +14,25 @@ use crate::{
 use super::ops::{apply_from, rescan_detected_async};
 use super::rows::human_size;
 use super::{local_change, Shared};
-/// it (the same format a server uses; `sync` is ignored), into what a server
-/// would list for it. Without a config, the addon's folder is the zip's file
-/// name without its extension (like `classic-addon-manager`).
+/// Maximum size accepted for a sibling `<zip>.kdl` config file (256 KiB).
+const MAX_LOCAL_KDL_BYTES: u64 = 256 * 1024;
+
+/// Reads a local zip (and optional sibling `<zip>.kdl` config; `sync` is ignored)
+/// into what a server would list for it. Without a config, the addon's folder is
+/// the zip's file name without its extension (like `classic-addon-manager`).
 pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
     use sha2::{Digest, Sha256};
-    let size = std::fs::metadata(zip_path)
-        .with_context(|| format!("could not read {}", zip_path.display()))?
-        .len();
+    use std::io::Read;
+    let file = std::fs::File::open(zip_path)
+        .with_context(|| format!("could not read {}", zip_path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(crate::api::MAX_ZIP_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("could not read {}", zip_path.display()))?;
+    let size = bytes.len() as u64;
     if size > crate::api::MAX_ZIP_BYTES {
         bail!("{} is larger than the {} allowed for an addon", zip_path.display(), human_size(crate::api::MAX_ZIP_BYTES));
     }
-    let bytes = std::fs::read(zip_path).with_context(|| format!("could not read {}", zip_path.display()))?;
     let file_name = zip_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -34,8 +41,29 @@ pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
     let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
 
     let config_path = zip_path.with_extension("kdl");
-    let config_text = match std::fs::read_to_string(&config_path) {
-        Ok(text) => text,
+    let config_text = match std::fs::symlink_metadata(&config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink for {}", config_path.display());
+            }
+            if !meta.is_file() {
+                bail!("{} is not a regular file", config_path.display());
+            }
+            let f = std::fs::File::open(&config_path)
+                .with_context(|| format!("could not read {}", config_path.display()))?;
+            let mut raw = Vec::new();
+            f.take(MAX_LOCAL_KDL_BYTES + 1)
+                .read_to_end(&mut raw)
+                .with_context(|| format!("could not read {}", config_path.display()))?;
+            if raw.len() as u64 > MAX_LOCAL_KDL_BYTES {
+                bail!(
+                    "{} is larger than the {} allowed for an addon config",
+                    config_path.display(),
+                    human_size(MAX_LOCAL_KDL_BYTES)
+                );
+            }
+            String::from_utf8(raw).with_context(|| format!("{} is not valid UTF-8", config_path.display()))?
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("could not read {}", config_path.display())),
     };

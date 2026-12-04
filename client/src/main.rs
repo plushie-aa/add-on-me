@@ -71,6 +71,8 @@ struct Ctx {
     signing_in: Arc<Mutex<HashSet<String>>>,
     /// Pending updates shown in the Update Preview dialog alongside each item's checkbox state.
     pending_updates: Arc<Mutex<Vec<(app::PendingUpdate, bool)>>>,
+    /// Profile `.kdl` path awaiting user confirmation in the Profile Import dialog.
+    pending_profile_import: Arc<Mutex<Option<PathBuf>>>,
     /// Current responsive grid column count (1..=4), updated from window width.
     grid_columns: Arc<AtomicUsize>,
 }
@@ -234,6 +236,7 @@ fn main() -> Result<()> {
         discord_logins: Arc::default(),
         signing_in: Arc::default(),
         pending_updates: Arc::default(),
+        pending_profile_import: Arc::default(),
         grid_columns: Arc::new(AtomicUsize::new(2)),
     };
     *ctx_slot.lock().unwrap() = Some(ctx.clone());
@@ -848,12 +851,47 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, OPEN_PROFILE_DIALOG, |ctx, path| {
-                let _ = slint::invoke_from_event_loop(move || {
-                    run(&ctx, "Importing addon profile…".into(), move |c| async move {
-                        app::import_profile(&c.shared, &c.api, PathBuf::from(path)).await
-                    });
+                let c = ctx.clone();
+                let profile_path = PathBuf::from(path);
+                ctx.runtime.spawn(async move {
+                    match app::preview_import_profile(&c.shared, profile_path).await {
+                        Ok(preview) => {
+                            *c.pending_profile_import.lock().unwrap() = Some(preview.path.clone());
+                            let display_path = preview.path.display().to_string();
+                            let items = preview.items;
+                            let unpinned = preview.has_unpinned_sources;
+                            c.with_ui(move |ui| {
+                                ui.set_profile_import_path(display_path.into());
+                                ui.set_profile_import_items(ModelRc::from(Rc::new(VecModel::from(
+                                    items.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+                                ))));
+                                ui.set_profile_import_unpinned(unpinned);
+                                ui.set_show_profile_import(true);
+                            });
+                        }
+                        Err(e) => show_result(&c, Err(e)),
+                    }
                 });
             });
+        }
+    });
+
+    ui.on_confirm_import_profile({
+        let ctx = ctx.clone();
+        move || {
+            let Some(path) = ctx.pending_profile_import.lock().unwrap().take() else {
+                return;
+            };
+            run(&ctx, "Importing addon profile…".into(), move |c| async move {
+                app::import_profile(&c.shared, &c.api, path).await
+            });
+        }
+    });
+
+    ui.on_cancel_import_profile({
+        let ctx = ctx.clone();
+        move || {
+            *ctx.pending_profile_import.lock().unwrap() = None;
         }
     });
 
