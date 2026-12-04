@@ -1,0 +1,158 @@
+// Shared theme colours and data structures for add on me.
+
+// The accent colour, chosen in Settings → Appearance.
+export global Theme {
+    in-out property <color> accent: #60cdff;
+    // Text colour that reads well on the accent (set from Rust).
+    in-out property <color> on-accent: #000000;
+}
+
+// Fixed colours of the dark theme.
+export global Colors {
+    out property <color> window: #17171a;
+    out property <color> bar: #1f1f23;
+    out property <color> card: #232328;
+    out property <color> card-hover: #28282e;
+    out property <color> section: #1e1e23;
+    out property <color> inset: #1a1a1e;
+    out property <color> border: #ffffff17;
+    out property <color> text: #f2f2f3;
+    out property <color> text-soft: #c9c9ce;
+    out property <color> muted: #94949c;
+    out property <color> ok: #5cc878;
+    out property <color> attention: #f0a030;
+    out property <color> error: #ff7070;
+    out property <color> members: #9b87f5;
+    out property <color> live: #3ec9b6;
+}
+
+export struct FileEntry {
+    path: string,
+    syncable: bool,
+    sync-enabled: bool,
+    live: bool,
+}
+
+export struct Fact {
+    label: string,
+    value: string,
+    link: string,
+}
+
+export struct UpdatePreviewItem {
+    id: string,
+    name: string,
+    source-name: string,
+    old-version: string,
+    new-version: string,
+    size: string,
+    summary: string,
+    selected: bool,
+}
+
+export struct MarkdownBlock {
+    // "h1", "h2", "h3", "p", "bullet", "quote", "code", "rule", or "image"
+    kind: string,
+    text: string,
+    prefix: string,
+    indent: int,
+    image: image,
+    has-image: bool,
+    image-loading: bool,
+    image-width: int,
+    image-height: int,
+}
+
+export struct AddonRow {
+    // The server whose section the row is in ("file://…" for a local zip).
+    source-url: string,
+    id: string,
+    name: string,
+    alias: string,
+    author: string,
+    description: string,
+    long-description: string,
+    readme-blocks: [MarkdownBlock],
+    readme-loading: bool,
+    readme-source: string,
+    readme-repo: string,
+    readme-branch: string,
+    tags: [string],
+    warning: string,
+    library: bool,
+    icon: image,
+    has-icon: bool,
+    version: string,
+    status: string,
+    // "ok", "attention", "error" or "muted": the colour of the status.
+    tone: string,
+    unsigned: bool,
+    restricted: bool,
+    disabled: bool,
+    dependents-warning: string,
+    // Optional compact catalog metrics (e.g. "★ 96% · 1.2k").
+    metrics: string,
+    note: string,
+    // Main button label; empty when there is nothing to install.
+    action: string,
+    installed: bool,
+    folder-path: string,
+    facts: [Fact],
+    files: [FileEntry],
+}
+
+// One line of the list: a server heading, a Discord sign-in card, a tag heading,
+// an addon card, or a grid row.
+export struct ListItem {
+    kind: string,       // "source", "discord-signin", "tag", "addon", or "addon-grid-row"
+    title: string,      // section name or tag
+    detail: string,     // section: a note (or the error); tag: count
+    error: bool,
+    collapsed: bool,
+    key: string,        // section key (a server's address)
+    // Section headings only:
+    section: string,    // "server", "local" or "other"
+    address: string,
+    insecure: bool,
+    auth-enabled: bool,
+    auth-required: bool,
+    auth-user: string,
+    auth-status: string,
+    signing-in: bool,
+    count: int,
+    installed: int,
+    initial: string,    // the letter on a server's icon
+    // Grouped panel continuity flags (populated by build_list_items):
+    section-has-body: bool,
+    section-first: bool,
+    section-last: bool,
+    addon: AddonRow,
+    grid-cards: [AddonRow],
+}
+
+export struct SourceItem {
+    name: string,
+    url: string,
+    key: string,
+    // "signed" or "classic".
+    kind: string,
+    // Plain http:// (only allowed in development mode).
+    insecure: bool,
+    auth-enabled: bool,
+    auth-user: string,
+    auth-status: string,
+    signing-in: bool,
+}
+
+export struct SidebarSourceItem {
+    key: string,
+    name: string,
+    // "all", "server", "github", "local", or "other".
+    kind: string,
+    initial: string,
+    count: int,
+    updates: int,
+    // "", "ok", "auth", "attention", or "error".
+    status-tone: string,
+    selected: bool,
+}

@@ -1,0 +1,57 @@
+[package]
+name = "add-on-me"
+description = "add on me: desktop addon manager that downloads and updates game addons"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+addon-shared.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+dirs = "6"
+ed25519-dalek.workspace = true
+getrandom = "0.4"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+kdl.workspace = true
+reqwest = { version = "0.13", features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+sha2.workspace = true
+slint = { version = "1.16", features = ["unstable-winit-030"] }
+tokio.workspace = true
+zip.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+x11rb = "0.13"
+zbus = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+slint-build = "1.16"
+
+[dev-dependencies]
+tempfile.workspace = true
+addon-server = { path = "../server" }
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }

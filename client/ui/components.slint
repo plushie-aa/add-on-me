@@ -1,0 +1,822 @@
+// Reusable UI building blocks for add on me.
+
+import { ScrollView, Spinner } from "std-widgets.slint";
+import { Theme, Colors, MarkdownBlock, SidebarSourceItem } from "theme.slint";
+
+// A button filled with the accent colour, for the main action.
+export component AccentButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <length> text-size: 13px;
+    in property <length> pad-x: 14px;
+    callback clicked();
+    height: 32px;
+    border-radius: 6px;
+    background: !root.enabled ? Theme.accent.with-alpha(0.3)
+        : touch.pressed ? Theme.accent.darker(0.25)
+        : touch.has-hover ? Theme.accent.brighter(0.12)
+        : Theme.accent;
+    animate background { duration: 90ms; }
+    HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        Text {
+            text: root.text;
+            color: Theme.on-accent;
+            font-size: root.text-size;
+            font-weight: 600;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Crisp vector chevron drawn with Path (no font-glyph dependency on Windows/Linux).
+export component Chevron inherits Rectangle {
+    in property <string> direction: "down"; // "down", "up", "right"
+    in property <color> stroke-color: Colors.muted;
+    width: 12px;
+    height: 12px;
+    if root.direction == "down": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.stroke-color;
+        stroke-width: 1.8px;
+        MoveTo { x: 2.5; y: 4.25; }
+        LineTo { x: 6; y: 7.75; }
+        LineTo { x: 9.5; y: 4.25; }
+    }
+    if root.direction == "up": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.stroke-color;
+        stroke-width: 1.8px;
+        MoveTo { x: 2.5; y: 7.75; }
+        LineTo { x: 6; y: 4.25; }
+        LineTo { x: 9.5; y: 7.75; }
+    }
+    if root.direction == "right": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.stroke-color;
+        stroke-width: 1.8px;
+        MoveTo { x: 4.25; y: 2.5; }
+        LineTo { x: 7.75; y: 6; }
+        LineTo { x: 4.25; y: 9.5; }
+    }
+}
+
+// View mode toggle button with crisp drawn list/grid icon (no emoji/font-glyph dependency).
+export component ViewToggleButton inherits Rectangle {
+    in property <bool> grid-view;
+    callback clicked();
+    height: 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Colors.border;
+    background: touch.pressed ? #ffffff26
+        : touch.has-hover ? #ffffff1c
+        : #ffffff10;
+    animate background { duration: 90ms; }
+    HorizontalLayout {
+        padding-left: 11px;
+        padding-right: 12px;
+        spacing: 7px;
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            if root.grid-view: VerticalLayout {
+                spacing: 2.5px;
+                alignment: center;
+                Rectangle { width: 12px; height: 2px; border-radius: 1px; background: Colors.text; }
+                Rectangle { width: 12px; height: 2px; border-radius: 1px; background: Colors.text; }
+                Rectangle { width: 12px; height: 2px; border-radius: 1px; background: Colors.text; }
+            }
+            if !root.grid-view: VerticalLayout {
+                spacing: 2px;
+                alignment: center;
+                HorizontalLayout {
+                    spacing: 2px;
+                    Rectangle { width: 5px; height: 5px; border-radius: 1px; background: Colors.text; }
+                    Rectangle { width: 5px; height: 5px; border-radius: 1px; background: Colors.text; }
+                }
+                HorizontalLayout {
+                    spacing: 2px;
+                    Rectangle { width: 5px; height: 5px; border-radius: 1px; background: Colors.text; }
+                    Rectangle { width: 5px; height: 5px; border-radius: 1px; background: Colors.text; }
+                }
+            }
+        }
+        Text {
+            text: root.grid-view ? "List" : "Grid";
+            color: Colors.text;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A quiet button for everything else.
+export component SoftButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> danger: false;
+    in property <length> text-size: 13px;
+    in property <length> pad-x: 12px;
+    callback clicked();
+    height: 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Colors.border;
+    background: !root.enabled ? #ffffff08
+        : touch.pressed ? #ffffff26
+        : touch.has-hover ? #ffffff1c
+        : #ffffff10;
+    animate background { duration: 90ms; }
+    HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        Text {
+            text: root.text;
+            color: !root.enabled ? Colors.muted.with-alpha(0.6) : root.danger ? Colors.error : Colors.text;
+            font-size: root.text-size;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Minimal crisp checkbox for Update Preview selection.
+export component CheckBox inherits Rectangle {
+    in property <bool> checked: true;
+    in property <bool> enabled: true;
+    callback toggled();
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    border-width: 1.5px;
+    border-color: root.checked ? Theme.accent : Colors.muted;
+    background: root.checked ? Theme.accent : (touch.has-hover ? #ffffff14 : transparent);
+    opacity: root.enabled ? 1.0 : 0.45;
+    animate background { duration: 90ms; }
+    if root.checked: Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: Theme.on-accent;
+        stroke-width: 2.2px;
+        MoveTo { x: 3.5; y: 8.2; }
+        LineTo { x: 6.7; y: 11.4; }
+        LineTo { x: 12.6; y: 4.8; }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+// An on/off switch in the accent colour.
+export component Switch inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback toggled();
+    height: 24px;
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 38px;
+                height: 20px;
+                border-radius: 10px;
+                background: root.checked ? Theme.accent : #ffffff24;
+                opacity: root.enabled ? 1.0 : 0.45;
+                animate background { duration: 120ms; }
+                Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    y: 3px;
+                    x: root.checked ? 21px : 3px;
+                    background: root.checked ? Theme.on-accent : Colors.text;
+                    animate x { duration: 120ms; easing: ease-out; }
+                }
+            }
+        }
+        Text { text: root.text; color: root.enabled ? Colors.text : Colors.muted; vertical-alignment: center; }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <color> tint;
+    border-radius: 5px;
+    background: tint.with-alpha(0.14);
+    height: 17px;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        Text {
+            text: root.text;
+            color: root.tint;
+            font-size: 10.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component Tag inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    border-radius: 4px;
+    background: touch.has-hover ? Theme.accent.with-alpha(0.3) : Theme.accent.with-alpha(0.14);
+    height: 17px;
+    HorizontalLayout {
+        padding-left: 5px;
+        padding-right: 5px;
+        Text { text: root.text; color: Theme.accent; font-size: 10.5px; vertical-alignment: center; }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component FilterPill inherits Rectangle {
+    in property <string> label;
+    in property <int> count;
+    in property <bool> active;
+    in property <bool> attention: false;
+    callback clicked();
+    height: 22px;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent.with-alpha(0.75)
+        : root.attention && root.count > 0 ? Colors.attention.with-alpha(0.45)
+        : Colors.border;
+    background: root.active ? Theme.accent.with-alpha(0.2)
+        : touch.has-hover ? #ffffff18
+        : #ffffff0a;
+    animate background { duration: 90ms; }
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 4px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.accent : Colors.text-soft;
+            font-size: 11px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.count;
+            color: root.active ? Theme.accent
+                : root.attention && root.count > 0 ? Colors.attention
+                : Colors.muted;
+            font-size: 10px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// One tab of the settings page's side bar.
+export component SettingsTab inherits Rectangle {
+    in property <string> text;
+    in property <string> hint;
+    in property <bool> active;
+    callback clicked();
+    border-radius: 8px;
+    background: root.active ? Theme.accent.with-alpha(0.14)
+        : touch.has-hover ? #ffffff0d
+        : transparent;
+    animate background { duration: 90ms; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 12px;
+        spacing: 10px;
+        Rectangle {
+            width: 3px;
+            border-radius: 1.5px;
+            background: root.active ? Theme.accent : transparent;
+        }
+        VerticalLayout {
+            spacing: 2px;
+            Text {
+                text: root.text;
+                font-size: 14px;
+                font-weight: root.active ? 700 : 500;
+                color: root.active ? Colors.text : Colors.text-soft;
+            }
+            Text {
+                text: root.hint;
+                font-size: 11px;
+                color: Colors.muted;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+// A card on the Settings page, with an accent bar beside its title.
+export component Card inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    background: Colors.section;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Colors.border;
+    VerticalLayout {
+        padding: 18px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle { width: 4px; border-radius: 2px; background: Theme.accent; }
+            VerticalLayout {
+                spacing: 3px;
+                Text { text: root.title; font-size: 15px; font-weight: 700; color: Colors.text; }
+                if root.hint != "": Text { text: root.hint; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
+            }
+        }
+        @children
+    }
+}
+
+// Reusable modal dialog shell shared across all overlay dialogs.
+export component ModalDialog inherits Rectangle {
+    in property <bool> open;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <length> max-dialog-width: 560px;
+    in property <length> max-dialog-height: 0px; // 0 = fit content
+    in property <bool> closable: true;
+    in property <color> accent-color: Theme.accent;
+    in property <color> card-border-color: Colors.border;
+    in property <length> card-border-width: 1px;
+    callback close-requested();
+
+    visible: root.open;
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: #000000a8;
+
+    TouchArea {
+        clicked => { if root.closable { root.close-requested(); } }
+        scroll-event(e) => { accept }
+    }
+
+    Rectangle {
+        width: min(root.max-dialog-width, root.width - 40px);
+        height: root.max-dialog-height > 0px
+            ? min(root.max-dialog-height, root.height - 40px)
+            : body.preferred-height;
+        x: (parent.width - self.width) / 2;
+        y: max(20px, (parent.height - self.height) / 2);
+        background: Colors.card;
+        border-radius: 12px;
+        border-width: root.card-border-width;
+        border-color: root.card-border-color;
+        drop-shadow-blur: 30px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #00000099;
+        TouchArea { }
+        body := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            HorizontalLayout {
+                vertical-stretch: 0;
+                spacing: 10px;
+                Rectangle { width: 4px; border-radius: 2px; background: root.accent-color; }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: root.title;
+                        font-size: 17px;
+                        font-weight: 700;
+                        color: root.accent-color == Colors.attention ? Colors.attention : Colors.text;
+                        overflow: elide;
+                    }
+                    if root.subtitle != "": Text {
+                        text: root.subtitle;
+                        font-size: 12px;
+                        color: Colors.muted;
+                        overflow: elide;
+                    }
+                }
+                if root.closable: Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 14px;
+                    background: close-touch.has-hover ? Colors.card-hover : transparent;
+                    Text {
+                        text: "×";
+                        color: Colors.muted;
+                        font-size: 18px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    close-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.close-requested(); }
+                    }
+                }
+            }
+            @children
+        }
+    }
+}
+
+// Renders parsed Markdown blocks (headings, paragraphs, lists, quotes, code, rules, images).
+export component MarkdownView inherits VerticalLayout {
+    in property <[MarkdownBlock]> blocks;
+    // 0 = show all blocks; > 0 = cap to the first N blocks (preview mode).
+    in property <int> max-blocks: 0;
+    in property <length> max-image-height: 360px;
+    spacing: 6px;
+
+    for b[i] in root.blocks: VerticalLayout {
+        if root.max-blocks == 0 || i < root.max-blocks: VerticalLayout {
+            if b.kind == "h1": VerticalLayout {
+                padding-top: i == 0 ? 0px : 6px;
+                spacing: 4px;
+                Text { text: b.text; color: Colors.text; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+                Rectangle { height: 1px; background: Colors.border; }
+            }
+            if b.kind == "h2": VerticalLayout {
+                padding-top: i == 0 ? 0px : 4px;
+                spacing: 3px;
+                Text { text: b.text; color: Colors.text; font-size: 14px; font-weight: 700; wrap: word-wrap; }
+                Rectangle { height: 1px; background: Colors.border; }
+            }
+            if b.kind == "h3": Text {
+                text: b.text;
+                color: Theme.accent;
+                font-size: 13px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            if b.kind == "p": Text {
+                text: b.text;
+                color: Colors.text-soft;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+            if b.kind == "bullet": HorizontalLayout {
+                padding-left: b.indent * 14px;
+                spacing: 6px;
+                Text { text: b.prefix; color: Theme.accent; font-size: 13px; }
+                Text { text: b.text; color: Colors.text-soft; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; }
+            }
+            if b.kind == "quote": Rectangle {
+                background: #ffffff08;
+                border-radius: 4px;
+                HorizontalLayout {
+                    padding: 6px;
+                    padding-left: 10px;
+                    spacing: 8px;
+                    Rectangle { width: 3px; border-radius: 1.5px; background: Theme.accent.with-alpha(0.6); }
+                    Text { text: b.text; color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
+                }
+            }
+            if b.kind == "code": Rectangle {
+                background: Colors.window;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                HorizontalLayout {
+                    padding: 8px;
+                    Text {
+                        text: b.text;
+                        color: Colors.text;
+                        font-family: "monospace";
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+            if b.kind == "rule": Rectangle {
+                height: 1px;
+                background: Colors.border;
+            }
+            if b.kind == "image" && b.has-image: Rectangle {
+                horizontal-stretch: 1;
+                height: min(b.image-height * 1px, root.max-image-height) + 8px;
+                background: Colors.window;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                clip: true;
+                Image {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    source: b.image;
+                    image-fit: contain;
+                }
+            }
+            if b.kind == "image" && !b.has-image && b.image-loading: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Spinner { indeterminate: true; width: 12px; height: 12px; }
+                Text { text: "Loading image…"; color: Colors.muted; font-size: 11px; vertical-alignment: center; }
+            }
+            if b.kind == "image" && !b.has-image && !b.image-loading && b.text != "": Text {
+                text: b.text;
+                color: Colors.muted;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+// Compact sidebar toggle icon button (vector drawn, no font-glyph dependency).
+export component SidebarToggleButton inherits Rectangle {
+    in property <bool> open;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.open ? Theme.accent.with-alpha(0.55) : Colors.border;
+    background: touch.pressed ? #ffffff26
+        : touch.has-hover ? #ffffff1c
+        : root.open ? Theme.accent.with-alpha(0.14)
+        : #ffffff10;
+    animate background { duration: 90ms; }
+    Rectangle {
+        x: 7px;
+        y: 9px;
+        width: 18px;
+        height: 14px;
+        border-radius: 2.5px;
+        border-width: 1.5px;
+        border-color: root.open ? Theme.accent : Colors.text-soft;
+        Rectangle {
+            x: 1.5px;
+            y: 1.5px;
+            width: 5px;
+            height: 11px;
+            border-radius: 1px;
+            background: root.open ? Theme.accent : Colors.muted;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component SidebarRow inherits Rectangle {
+    in property <SidebarSourceItem> item;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 6px;
+    background: item.selected ? Theme.accent.with-alpha(0.16)
+        : touch.has-hover ? #ffffff0e
+        : transparent;
+    animate background { duration: 90ms; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+
+    HorizontalLayout {
+        padding-left: 5px;
+        padding-right: 7px;
+        spacing: 7px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 3px;
+                height: 15px;
+                border-radius: 1.5px;
+                background: item.selected ? Theme.accent : transparent;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 5px;
+                background: item.selected ? Theme.accent.with-alpha(0.24)
+                    : item.kind == "server" || item.kind == "github" ? Theme.accent.with-alpha(0.12)
+                    : Colors.inset;
+                border-width: 1px;
+                border-color: item.selected ? Theme.accent.with-alpha(0.55) : Colors.border;
+                if item.kind == "all": VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Rectangle { width: 3.5px; height: 3.5px; border-radius: 1px; background: item.selected ? Theme.accent : Colors.text-soft; }
+                        Rectangle { width: 3.5px; height: 3.5px; border-radius: 1px; background: item.selected ? Theme.accent : Colors.text-soft; }
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Rectangle { width: 3.5px; height: 3.5px; border-radius: 1px; background: item.selected ? Theme.accent : Colors.text-soft; }
+                        Rectangle { width: 3.5px; height: 3.5px; border-radius: 1px; background: item.selected ? Theme.accent : Colors.text-soft; }
+                    }
+                }
+                if item.kind == "local": Rectangle {
+                    width: 10px;
+                    height: 8px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    Rectangle { x: 0; y: 0; width: 4.5px; height: 2.5px; border-radius: 1px; background: item.selected ? Theme.accent : Colors.text-soft; }
+                    Rectangle { x: 0; y: 1.8px; width: 10px; height: 6.2px; border-radius: 1.5px; background: item.selected ? Theme.accent : Colors.text-soft; }
+                }
+                if item.kind != "all" && item.kind != "local": Text {
+                    text: item.kind == "other" ? "?" : item.initial;
+                    color: item.selected || item.kind == "server" || item.kind == "github" ? Theme.accent : Colors.text-soft;
+                    font-size: 10.5px;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if item.status-tone != "": Rectangle {
+                    x: parent.width - 5.5px;
+                    y: parent.height - 5.5px;
+                    width: 6.5px;
+                    height: 6.5px;
+                    border-radius: 3.25px;
+                    border-width: 1px;
+                    border-color: Colors.bar;
+                    background: item.status-tone == "ok" ? Colors.ok
+                        : item.status-tone == "auth" ? Colors.members
+                        : item.status-tone == "attention" ? Colors.attention
+                        : Colors.error;
+                }
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: item.name;
+            font-size: 12.5px;
+            font-weight: item.selected ? 600 : 500;
+            color: item.selected ? Colors.text : Colors.text-soft;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if item.updates > 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 16px;
+                border-radius: 5px;
+                background: Colors.attention.with-alpha(0.2);
+                HorizontalLayout {
+                    padding-left: 5px;
+                    padding-right: 5px;
+                    Text {
+                        text: item.updates + " ↑";
+                        color: Colors.attention;
+                        font-size: 10px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        if item.updates == 0: Text {
+            text: item.count;
+            color: item.selected ? Theme.accent : Colors.muted;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Collapsible left Sources sidebar for the Addons page.
+export component SourcesSidebar inherits Rectangle {
+    in property <[SidebarSourceItem]> items;
+    in property <bool> has-servers;
+    in property <bool> has-local-group;
+    callback select-source(string);
+    callback open-add-source();
+
+    width: 204px;
+    background: Colors.bar;
+
+    VerticalLayout {
+        padding: 8px;
+        padding-top: 10px;
+        spacing: 6px;
+
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 3px;
+                padding-right: 4px;
+                alignment: start;
+
+                // Overview ("All sources")
+                for item in root.items: VerticalLayout {
+                    if item.kind == "all": SidebarRow {
+                        item: item;
+                        clicked => { root.select-source(item.key); }
+                    }
+                }
+
+                // Configured servers & catalogs
+                if root.has-servers: VerticalLayout {
+                    padding-top: 8px;
+                    padding-left: 8px;
+                    padding-bottom: 2px;
+                    Text {
+                        text: "SERVERS";
+                        color: Colors.muted;
+                        font-size: 10px;
+                        font-weight: 700;
+                    }
+                }
+                for item in root.items: VerticalLayout {
+                    if item.kind == "server": SidebarRow {
+                        item: item;
+                        clicked => { root.select-source(item.key); }
+                    }
+                }
+
+                // Local, GitHub & Other installed
+                if root.has-local-group: VerticalLayout {
+                    padding-top: 8px;
+                    padding-left: 8px;
+                    padding-bottom: 2px;
+                    Text {
+                        text: "LOCAL & DIRECT";
+                        color: Colors.muted;
+                        font-size: 10px;
+                        font-weight: 700;
+                    }
+                }
+                for item in root.items: VerticalLayout {
+                    if item.kind == "github" || item.kind == "local" || item.kind == "other": SidebarRow {
+                        item: item;
+                        clicked => { root.select-source(item.key); }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Colors.border; }
+        SoftButton {
+            text: "+ Add server";
+            height: 30px;
+            clicked => { root.open-add-source(); }
+        }
+    }
+
+    Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Colors.border; }
+}

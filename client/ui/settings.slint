@@ -1,0 +1,701 @@
+// Settings page with Sources, Installing, Appearance, Advanced, and Credits tabs.
+
+import { LineEdit, ScrollView, SpinBox, Spinner } from "std-widgets.slint";
+import { Theme, Colors, SourceItem } from "theme.slint";
+import { AccentButton, SoftButton, Switch, Badge, Tag, SettingsTab, Card } from "components.slint";
+
+export component SettingsPage inherits Rectangle {
+    in-out property <int> settings-tab: 0;
+    in property <bool> busy;
+    in property <[SourceItem]> sources;
+    in property <string> settings-path;
+    in-out property <string> install-dir;
+    in-out property <bool> auto-detect-install-dir;
+    in-out property <bool> auto-update;
+    in-out property <int> update-interval;
+    in-out property <bool> allow-http;
+    in-out property <bool> allow-unsigned;
+    in-out property <string> accent-text;
+    in property <bool> autostart-supported;
+    in-out property <bool> autostart-enabled;
+    in-out property <string> new-source-name;
+    in-out property <string> new-source-url;
+    in-out property <string> new-source-key;
+    in property <bool> can-browse;
+    in-out property <bool> use-gpu;
+    in property <bool> running-gpu;
+    in property <bool> renderer-forced;
+    in property <bool> has-classic-catalog;
+    in property <string> app-version;
+    in-out property <bool> self-update-enabled;
+    in-out property <string> self-update-url;
+    in-out property <string> self-update-key;
+    in property <string> app-update-pinned-key;
+    in property <bool> app-update-key-locked;
+    in property <string> app-update-status;
+    in property <string> app-update-version;
+    in property <string> app-update-notes;
+
+    callback add-source();
+    callback add-classic-catalog();
+    callback remove-source(int);
+    callback move-source(int, int);
+    callback rename-source(int, string);
+    callback discord-sign-in(string);
+    callback cancel-discord-sign-in(string);
+    callback discord-sign-out(string);
+    callback set-install-dir(string);
+    callback set-auto-detect-install-dir(bool);
+    callback open-folder(string);
+    callback open-url(string);
+    callback set-auto-update(bool, int);
+    callback set-autostart(bool);
+    callback export-profile();
+    callback import-profile();
+    callback set-self-update-enabled(bool);
+    callback save-self-update();
+    callback check-app-update();
+    callback apply-app-update();
+    callback set-accent(string);
+    callback set-development(bool, bool);
+    callback set-renderer(bool);
+    callback copy-text(string);
+
+    property <int> renaming-index: -1;
+    property <string> rename-draft;
+    property <[{label: string, hint: string}]> settings-tabs: [
+        { label: "Sources", hint: "Servers and their keys" },
+        { label: "Installing", hint: "Folder and updates" },
+        { label: "Appearance", hint: "Accent colour" },
+        { label: "Advanced", hint: "Drawing, development" },
+        { label: "Credits", hint: "Version and authors" },
+    ];
+    property <[{hex: string, color: color}]> swatches: [
+        { hex: "#60cdff", color: #60cdff },
+        { hex: "#7c9cff", color: #7c9cff },
+        { hex: "#b28cff", color: #b28cff },
+        { hex: "#ff7eb6", color: #ff7eb6 },
+        { hex: "#ff8a5c", color: #ff8a5c },
+        { hex: "#f5c451", color: #f5c451 },
+        { hex: "#5cc878", color: #5cc878 },
+        { hex: "#3ec9b6", color: #3ec9b6 },
+    ];
+
+    HorizontalLayout {
+        Rectangle {
+            horizontal-stretch: 0;
+            width: 188px;
+            background: Colors.bar;
+            VerticalLayout {
+                padding: 10px;
+                padding-top: 14px;
+                spacing: 4px;
+                alignment: start;
+                for tab[i] in root.settings-tabs: SettingsTab {
+                    text: tab.label;
+                    hint: tab.hint;
+                    active: root.settings-tab == i;
+                    clicked => { root.settings-tab = i; }
+                }
+            }
+            Rectangle { x: parent.width - 1px; width: 1px; background: Colors.border; }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            // Tab 0: Sources
+            ScrollView {
+                visible: root.settings-tab == 0;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 14px;
+                    alignment: start;
+                    Card {
+                        title: "Your servers";
+                        hint: "Servers to get addons from. Each one's publisher key is pinned when you add it: only addons signed with that key are installed.";
+                        for s[i] in root.sources: Rectangle {
+                            background: Colors.inset;
+                            border-radius: 8px;
+                            HorizontalLayout {
+                                padding: 10px;
+                                padding-left: 12px;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+                                    if root.renaming-index != i: HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: s.name; font-weight: 600; color: Colors.text; }
+                                        Text { text: s.url; color: Colors.muted; horizontal-stretch: 1; overflow: elide; }
+                                    }
+                                    if root.renaming-index == i: HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "Server name";
+                                            text <=> root.rename-draft;
+                                            accepted => {
+                                                if !root.busy && root.rename-draft != "" {
+                                                    root.rename-source(i, root.rename-draft);
+                                                    root.renaming-index = -1;
+                                                }
+                                            }
+                                        }
+                                        AccentButton {
+                                            text: "Save";
+                                            height: 28px;
+                                            enabled: !root.busy && root.rename-draft != "";
+                                            clicked => {
+                                                root.rename-source(i, root.rename-draft);
+                                                root.renaming-index = -1;
+                                            }
+                                        }
+                                        SoftButton {
+                                            text: "Cancel";
+                                            height: 28px;
+                                            clicked => { root.renaming-index = -1; }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: s.kind == "classic"
+                                                ? "Classic Addon Manager catalog (HTTPS + SHA-256)"
+                                                : s.key != ""
+                                                    ? "Publisher key  " + s.key
+                                                    : "No publisher key (development only)";
+                                            color: (s.kind == "classic" || s.key != "") ? Colors.muted : Colors.attention;
+                                            font-size: 11px;
+                                            wrap: char-wrap;
+                                            vertical-alignment: center;
+                                        }
+                                        if s.kind != "classic" && s.key != "": VerticalLayout {
+                                            alignment: center;
+                                            SoftButton {
+                                                text: "Copy";
+                                                height: 22px;
+                                                text-size: 11px;
+                                                pad-x: 8px;
+                                                clicked => { root.copy-text(s.key); }
+                                            }
+                                        }
+                                    }
+                                }
+                                if s.kind == "classic": VerticalLayout {
+                                    alignment: center;
+                                    Badge { text: "Catalog"; tint: Theme.accent; }
+                                }
+                                if s.insecure: VerticalLayout {
+                                    alignment: center;
+                                    Badge { text: "Plain http"; tint: Colors.attention; }
+                                }
+                                if s.auth-enabled && s.auth-user == "" && !s.signing-in: VerticalLayout {
+                                    alignment: center;
+                                    AccentButton {
+                                        text: "Sign in with Discord";
+                                        enabled: !root.busy;
+                                        clicked => { root.discord-sign-in(s.url); }
+                                    }
+                                }
+                                if s.auth-enabled && s.auth-user == "" && s.signing-in: VerticalLayout {
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Spinner { indeterminate: true; width: 14px; height: 14px; }
+                                        }
+                                        SoftButton {
+                                            text: "Cancel sign-in";
+                                            clicked => { root.cancel-discord-sign-in(s.url); }
+                                        }
+                                    }
+                                }
+                                if s.auth-enabled && s.auth-user != "": VerticalLayout {
+                                    alignment: center;
+                                    Badge {
+                                        max-width: 190px;
+                                        text: s.auth-status == "unavailable"
+                                            ? "Discord · @" + s.auth-user + " (retrying)"
+                                            : s.auth-status == "forbidden"
+                                                ? "Discord · @" + s.auth-user + " (no role)"
+                                                : "Discord · @" + s.auth-user;
+                                        tint: s.auth-status == "unavailable" ? Colors.attention
+                                            : s.auth-status == "forbidden" ? Colors.error
+                                            : Colors.ok;
+                                    }
+                                }
+                                if s.auth-enabled && s.auth-user != "": VerticalLayout {
+                                    alignment: center;
+                                    SoftButton {
+                                        text: "Sign out";
+                                        enabled: !root.busy;
+                                        clicked => { root.discord-sign-out(s.url); }
+                                    }
+                                }
+                                if root.sources.length > 1: VerticalLayout {
+                                    alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        SoftButton {
+                                            text: "↑";
+                                            height: 28px;
+                                            enabled: !root.busy && i > 0;
+                                            clicked => {
+                                                root.renaming-index = -1;
+                                                root.move-source(i, -1);
+                                            }
+                                        }
+                                        SoftButton {
+                                            text: "↓";
+                                            height: 28px;
+                                            enabled: !root.busy && i + 1 < root.sources.length;
+                                            clicked => {
+                                                root.renaming-index = -1;
+                                                root.move-source(i, 1);
+                                            }
+                                        }
+                                    }
+                                }
+                                if root.renaming-index != i: VerticalLayout {
+                                    alignment: center;
+                                    SoftButton {
+                                        text: "Rename";
+                                        height: 28px;
+                                        enabled: !root.busy;
+                                        clicked => {
+                                            root.rename-draft = s.name;
+                                            root.renaming-index = i;
+                                        }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    SoftButton {
+                                        text: "Remove";
+                                        height: 28px;
+                                        enabled: !root.busy;
+                                        clicked => {
+                                            root.renaming-index = -1;
+                                            root.remove-source(i);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if root.sources.length == 0: Text {
+                            text: "No servers yet.";
+                            color: Colors.muted;
+                        }
+                    }
+
+                    Card {
+                        title: "Add a server";
+                        hint: "Paste the key the publisher gave you, or leave it empty to take the one the server offers (then compare it with theirs).";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit { placeholder-text: "Name (optional)"; width: 160px; text <=> root.new-source-name; }
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                placeholder-text: "Address, e.g. https://addons.example.org";
+                                text <=> root.new-source-url;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                placeholder-text: "Publisher key (ed25519:…). Leave empty to take the server's.";
+                                text <=> root.new-source-key;
+                                accepted => { if !root.busy && root.new-source-url != "" { root.add-source(); } }
+                            }
+                            AccentButton {
+                                text: "Add source";
+                                enabled: !root.busy && root.new-source-url != "";
+                                clicked => { root.add-source(); }
+                            }
+                        }
+                    }
+
+                    Card {
+                        title: "ArcheAge Classic catalog";
+                        hint: "Browse, install and auto-update addons from the Classic Addon Manager catalog (https://aac.gaijin.dev), including automatic dependency installation and addons.txt load-order sorting.";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            SoftButton {
+                                text: root.has-classic-catalog ? "Already added" : "Add ArcheAge Classic catalog";
+                                enabled: !root.busy && !root.has-classic-catalog;
+                                clicked => { root.add-classic-catalog(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tab 1: Installing
+            ScrollView {
+                visible: root.settings-tab == 1;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 14px;
+                    alignment: start;
+                    Card {
+                        title: "Addon folder";
+                        hint: "Auto-detects the ArcheAge Classic Addon folder on startup (OneDrive\\Documents\\AAClassic\\Addon, Documents\\AAClassic\\Addon, or C:\\AAClassic*\\Documents\\Addon on Windows; Steam/Proton on Linux), or save a custom path below.";
+                        Switch {
+                            text: "Auto-detect ArcheAge Classic addon folder";
+                            checked <=> root.auto-detect-install-dir;
+                            enabled: !root.busy;
+                            toggled => { root.set-auto-detect-install-dir(self.checked); }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            dir := LineEdit {
+                                horizontal-stretch: 1;
+                                text <=> root.install-dir;
+                                placeholder-text: "Full path, e.g. /home/you/Games/MyGame/AddOns";
+                                accepted => { if !root.busy { root.set-install-dir(self.text); } }
+                            }
+                            SoftButton { text: "Save"; enabled: !root.busy; clicked => { root.set-install-dir(dir.text); } }
+                            SoftButton {
+                                text: "Open folder";
+                                enabled: root.install-dir != "";
+                                clicked => { root.open-folder(root.install-dir); }
+                            }
+                        }
+                    }
+
+                    if root.autostart-supported: Card {
+                        title: "Startup";
+                        hint: "Starts add on me in the background (system tray) when you log in so addons stay up to date automatically.";
+                        Switch {
+                            text: "Start at login (minimized to tray)";
+                            checked <=> root.autostart-enabled;
+                            enabled: !root.busy;
+                            toggled => { root.set-autostart(self.checked); }
+                        }
+                    }
+
+                    Card {
+                        title: "Addon profile";
+                        hint: "Export your configured servers, installed addons, disabled states, and per-file sync choices to a .kdl file, or import one on another PC.";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            SoftButton {
+                                text: "Export profile…";
+                                enabled: !root.busy && root.can-browse;
+                                clicked => { root.export-profile(); }
+                            }
+                            SoftButton {
+                                text: "Import profile…";
+                                enabled: !root.busy && root.can-browse;
+                                clicked => { root.import-profile(); }
+                            }
+                        }
+                    }
+
+                    Card {
+                        title: "Automatic updates";
+                        hint: "Checks when the app starts and then on this schedule, also while it sits in the tray. Installs newer signed releases and changed synced files.";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            VerticalLayout {
+                                alignment: center;
+                                Switch {
+                                    text: "Update addons automatically, every";
+                                    checked <=> root.auto-update;
+                                    toggled => { root.set-auto-update(self.checked, root.update-interval); }
+                                }
+                            }
+                            SpinBox {
+                                width: 120px;
+                                minimum: 1;
+                                maximum: 10080;
+                                value <=> root.update-interval;
+                                enabled: root.auto-update;
+                                edited(minutes) => { root.set-auto-update(root.auto-update, minutes); }
+                            }
+                            Text { text: "minutes"; color: Colors.text; vertical-alignment: center; }
+                        }
+                    }
+
+                    Card {
+                        title: "App updates";
+                        hint: "Checks a self-hosted addon-server for newer signed add on me releases (Ed25519 signature + SHA-256 + monotonic release number). Updates are only installed when you click Update & restart.";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Text {
+                                text: "Current version: " + root.app-version;
+                                color: Colors.text;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            if root.app-update-status != "": Text {
+                                text: root.app-update-status;
+                                color: root.app-update-version != "" ? Theme.accent : Colors.muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        Switch {
+                            text: "Check for add on me updates automatically";
+                            checked <=> root.self-update-enabled;
+                            enabled: !root.busy;
+                            toggled => { root.set-self-update-enabled(self.checked); }
+                        }
+                        LineEdit {
+                            placeholder-text: "Update server address, e.g. https://addons.example.org (empty to disable)";
+                            text <=> root.self-update-url;
+                            accepted => { if !root.busy { root.save-self-update(); } }
+                        }
+                        LineEdit {
+                            placeholder-text: "Publisher key (ed25519:…). Leave empty to pin the server's key.";
+                            text <=> root.self-update-key;
+                            enabled: !root.app-update-key-locked;
+                            accepted => { if !root.busy { root.save-self-update(); } }
+                        }
+                        if root.app-update-key-locked: Text {
+                            text: "Update signing key is built into this binary and locked against settings overrides.";
+                            color: Theme.accent;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        if root.app-update-pinned-key != "": HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "Pinned key  " + root.app-update-pinned-key;
+                                color: Colors.muted;
+                                font-size: 11px;
+                                wrap: char-wrap;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    text: "Copy";
+                                    height: 22px;
+                                    text-size: 11px;
+                                    pad-x: 8px;
+                                    clicked => { root.copy-text(root.app-update-pinned-key); }
+                                }
+                            }
+                        }
+                        if root.app-update-notes != "": Text {
+                            text: "Release notes (v" + root.app-update-version + "): " + root.app-update-notes;
+                            color: Colors.text-soft;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            SoftButton {
+                                text: "Save";
+                                enabled: !root.busy;
+                                clicked => { root.save-self-update(); }
+                            }
+                            SoftButton {
+                                text: "Check now";
+                                enabled: !root.busy && root.app-update-pinned-key != "";
+                                clicked => { root.check-app-update(); }
+                            }
+                            if root.app-update-version != "": AccentButton {
+                                text: "Update & restart";
+                                enabled: !root.busy;
+                                clicked => { root.apply-app-update(); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tab 2: Appearance
+            ScrollView {
+                visible: root.settings-tab == 2;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 14px;
+                    alignment: start;
+                    Card {
+                        title: "Accent colour";
+                        hint: "Used for buttons, switches, tags and highlights.";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            for sw in root.swatches: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 30px;
+                                    height: 30px;
+                                    border-radius: 15px;
+                                    border-width: 2px;
+                                    border-color: Theme.accent == sw.color ? Colors.text : transparent;
+                                    Rectangle {
+                                        x: 4px;
+                                        y: 4px;
+                                        width: 22px;
+                                        height: 22px;
+                                        border-radius: 11px;
+                                        background: sw.color;
+                                    }
+                                    TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.accent-text = sw.hex; root.set-accent(sw.hex); }
+                                    }
+                                }
+                            }
+                            Rectangle { width: 6px; }
+                            LineEdit {
+                                width: 110px;
+                                text <=> root.accent-text;
+                                placeholder-text: "#60cdff";
+                                accepted => { root.set-accent(self.text); }
+                            }
+                            SoftButton { text: "Apply"; clicked => { root.set-accent(root.accent-text); } }
+                        }
+                        Rectangle { height: 1px; background: Colors.border; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            alignment: start;
+                            Text { text: "Preview"; color: Colors.muted; font-size: 12px; vertical-alignment: center; }
+                            AccentButton { text: "Install"; }
+                            VerticalLayout { alignment: center; Switch { text: "Switch"; checked: true; } }
+                            VerticalLayout { alignment: center; Tag { text: "tag"; } }
+                            VerticalLayout { alignment: center; Badge { text: "2 installed"; tint: Theme.accent; } }
+                        }
+                    }
+                }
+            }
+
+            // Tab 3: Advanced
+            ScrollView {
+                visible: root.settings-tab == 3;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 14px;
+                    alignment: start;
+                    Card {
+                        title: "Drawing";
+                        hint: "How the window is drawn. The CPU way is light on memory and the quicker one on a computer without a graphics card. With a graphics card, OpenGL can be smoother, but uses more memory.";
+                        Switch {
+                            text: "Draw with the graphics card (OpenGL)";
+                            checked <=> root.use-gpu;
+                            enabled: !root.renderer-forced;
+                            toggled => { root.set-renderer(self.checked); }
+                        }
+                        Text {
+                            text: root.renderer-forced ? "The SLINT_BACKEND variable is set, so it decides and this switch is not used."
+                                : root.use-gpu != root.running-gpu ? "Takes effect the next time the app starts: quit it (tray icon → Quit, or close the window if there is no tray icon), then start it again."
+                                : root.running-gpu ? "In use now: the graphics card. If OpenGL can't be started, the app draws with the CPU instead."
+                                : "In use now: the CPU.";
+                            color: root.use-gpu != root.running-gpu && !root.renderer-forced ? Colors.attention : Colors.muted;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Card {
+                        title: "Development";
+                        hint: "For testing your own server only. These switch off protections: plain http can be read and changed by anyone on the network, and unsigned addons can't be checked.";
+                        Switch {
+                            text: "Allow plain http:// sources";
+                            checked <=> root.allow-http;
+                            toggled => { root.set-development(root.allow-http, root.allow-unsigned); }
+                        }
+                        Switch {
+                            text: "Allow unsigned addons (from sources without a key)";
+                            checked <=> root.allow-unsigned;
+                            toggled => { root.set-development(root.allow-http, root.allow-unsigned); }
+                        }
+                    }
+
+                    Card {
+                        title: "Settings file";
+                        hint: "Every setting, and the record of installed addons, is saved here. An extra certificate authority for https can be set there (trusted-certificate).";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.settings-path;
+                                color: Colors.text-soft;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                            if root.settings-path != "": VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    text: "Copy";
+                                    height: 22px;
+                                    text-size: 11px;
+                                    pad-x: 8px;
+                                    clicked => { root.copy-text(root.settings-path); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Tab 4: Credits
+            ScrollView {
+                visible: root.settings-tab == 4;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 14px;
+                    alignment: start;
+                    Card {
+                        title: "add on me";
+                        hint: "Addon manager for ArcheAge Classic with signed repositories, live data sync, and Discord role gating.";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Text { text: "Version"; color: Colors.muted; font-size: 13px; width: 90px; vertical-alignment: center; }
+                            Badge { text: "v" + root.app-version; tint: Theme.accent; }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Text { text: "Author"; color: Colors.muted; font-size: 13px; width: 90px; vertical-alignment: center; }
+                            Text { text: "Plushie"; color: Colors.text; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            Text { text: "License"; color: Colors.muted; font-size: 13px; width: 90px; vertical-alignment: center; }
+                            Text { text: "MIT"; color: Colors.text-soft; font-size: 13px; vertical-alignment: center; }
+                        }
+                    }
+
+                    Card {
+                        title: "Inspiration & Acknowledgements";
+                        hint: "Projects that shaped add on me.";
+                        Text {
+                            text: "Inspired by the ArcheAge Classic Addon Manager (AAC Addon Manager), whose catalog protocol, folder detection, .data/ preservation, and addons.txt load-order model served as the foundation for compatibility.";
+                            color: Colors.text-soft;
+                            font-size: 13px;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            SoftButton {
+                                text: "AAC Addon Catalog (aac.gaijin.dev)";
+                                clicked => { root.open-url("https://aac.gaijin.dev"); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

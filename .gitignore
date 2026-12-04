@@ -1,0 +1,11 @@
+/target
+/addons/
+
+# Keep local signing keys, TLS certificates, and env files out of git.
+*.key
+*.pem
+*.pfx
+*.p12
+.env
+.env.*
+!example-keys/publisher.key

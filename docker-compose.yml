@@ -1,0 +1,132 @@
+# Hardened addon-server deployment with automatic Let's Encrypt HTTPS via Caddy.
+#
+# Quick start (public server):
+#   1. Put signed addons (and optional client/ release) into ./addons
+#   2. ADDON_DOMAIN=addons.example.com docker compose up -d --build
+#
+# Optional Discord Bot-synced auth (mixed public / member / officer addons):
+#   Create a .env file (gitignored) with:
+#     ADDON_DOMAIN=addons.example.com
+#     ADDON_PUBLIC_URL=https://addons.example.com
+#     DISCORD_GUILD_ID=123456789012345678
+#     DISCORD_CLIENT_ID=...
+#     DISCORD_CLIENT_SECRET=...
+#     DISCORD_BOT_TOKEN=...
+#     AUTH_SESSION_SECRET=<32+ random chars>
+#     # Optional:
+#     # DISCORD_REQUIRED_ROLES=111111111111111111
+#     # ADDON_REQUIRE_AUTH=true
+#     # ADDON_AUTH_CLIENT_UPDATES=false
+#   (In production, prefer Docker secrets via *_FILE env vars.)
+#
+# Optional automatic live-data signing sidecar:
+#   Run with `--profile data-signer` after placing your data-only secret key at
+#   ./keys/data.key (separate from your offline publisher.key). Only the sidecar
+#   has write access to ./addons and read access to ./keys/data.key; addon-server
+#   itself stays strictly read-only with zero private keys.
+#   Note on Linux host permissions: distroless runs as UID/GID 65532 by default.
+#   Either `chown 65532:65532 ./addons ./keys/data.key` or set
+#   DATA_SIGNER_UID=$(id -u) DATA_SIGNER_GID=$(id -g) in your .env so the sidecar
+#   matches your host user's ownership on ./addons and ./keys/data.key.
+#
+# Direct-TLS alternative (without Caddy):
+#   Remove the `caddy` service below, mount your PEM certs read-only into
+#   `addon-server` (e.g. `./certs:/certs:ro`), publish `3443:3443`, change
+#   `command` to:
+#     ["serve", "--dir", "/addons", "--bind", "0.0.0.0:3443",
+#      "--tls-cert", "/certs/fullchain.pem", "--tls-key", "/certs/privkey.pem"]
+#   and override healthcheck to:
+#     ["CMD", "/usr/local/bin/addon-server", "healthcheck", "--addr", "127.0.0.1:3443", "--tcp"]
+
+services:
+  addon-server:
+    build: .
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    environment:
+      ADDON_PUBLIC_URL: ${ADDON_PUBLIC_URL:-}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
+      DISCORD_REQUIRED_ROLES: ${DISCORD_REQUIRED_ROLES:-}
+      ADDON_REQUIRE_AUTH: ${ADDON_REQUIRE_AUTH:-}
+      ADDON_AUTH_CLIENT_UPDATES: ${ADDON_AUTH_CLIENT_UPDATES:-}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      AUTH_SESSION_SECRET: ${AUTH_SESSION_SECRET:-}
+    volumes:
+      - ./addons:/addons:ro
+    command:
+      - serve
+      - --dir
+      - /addons
+      - --bind
+      - 0.0.0.0:3000
+      - --max-connections-per-ip
+      - "0"
+      - --dev-http
+    networks:
+      - internal
+
+  data-signer:
+    build: .
+    profiles: ["data-signer"]
+    user: "${DATA_SIGNER_UID:-65532}:${DATA_SIGNER_GID:-65532}"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 128m
+    volumes:
+      - ./addons:/addons
+      - ./keys/data.key:/run/secrets/data.key:ro
+    command:
+      - watch-data
+      - --dir
+      - /addons
+      - --key
+      - /run/secrets/data.key
+      - --interval
+      - "5"
+    healthcheck:
+      disable: true
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      addon-server:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      ADDON_DOMAIN: ${ADDON_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - internal
+
+networks:
+  internal:
+
+volumes:
+  caddy_data:
+  caddy_config:

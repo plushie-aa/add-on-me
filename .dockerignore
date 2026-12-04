@@ -1,0 +1,11 @@
+/target
+/.git
+/addons
+/example-keys
+*.key
+*.pem
+*.pfx
+*.p12
+*.exe
+.env
+.env.*

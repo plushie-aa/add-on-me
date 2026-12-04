@@ -1,0 +1,504 @@
+//! HTTP routes and Axum handlers for ddon-server.
+
+use std::{path::PathBuf, sync::Arc, time::Instant};
+
+use addon_shared::config::parse_client_release_config;
+use addon_shared::{
+    clean_rel_path, is_valid_target, AddonInfo, AuthInfo, ClientRelease, DiscordPollRequest, DiscordStartRequest,
+    AUTH_DISCORD_CALLBACK_PATH, AUTH_DISCORD_POLL_PATH, AUTH_DISCORD_START_PATH, AUTH_INFO_PATH,
+    CLIENT_PUBLISHER_KEY_PATH, CLIENT_RELEASE_PATH, DATA_KEY_PATH, PUBLISHER_KEY_PATH,
+};
+use anyhow::Context;
+use axum::{
+    body::Body,
+    extract::{Path as UrlPath, Query, Request, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use tokio_util::io::ReaderStream;
+
+use crate::{
+    auth::{AccessPolicy, AuthFailure, DiscordAuth, VerifiedMember},
+    catalog::{
+        addon_requires_auth, check_client_signature, check_no_symlinks_under, check_signatures,
+        collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy, policy_of,
+        read_bounded_text, read_config, scan_with_policies, try_cached_listing, AppState, CachedListing, FileStamp,
+    },
+    CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
+    PUBLISHER_KEY_FILE,
+};
+/// Builds the router serving the addons in `dir`.
+pub fn router(dir: PathBuf) -> Router {
+    router_with_auth(dir, None)
+}
+
+/// Builds the router serving the addons in `dir` with optional Discord auth.
+pub fn router_with_auth(dir: PathBuf, auth: Option<Arc<DiscordAuth>>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route(AUTH_INFO_PATH, get(auth_info))
+        .route(AUTH_DISCORD_START_PATH, post(auth_discord_start))
+        .route(AUTH_DISCORD_CALLBACK_PATH, get(auth_discord_callback))
+        .route(AUTH_DISCORD_POLL_PATH, post(auth_discord_poll))
+        .route("/api/addons", get(list_addons))
+        .route("/api/addons/{id}", get(get_addon))
+        .route("/api/addons/{id}/download", get(download_addon))
+        .route("/api/addons/{id}/files/{*path}", get(download_synced_file))
+        .route(PUBLISHER_KEY_PATH, get(publisher_key))
+        .route(DATA_KEY_PATH, get(data_key))
+        .route(CLIENT_PUBLISHER_KEY_PATH, get(client_publisher_key))
+        .route(CLIENT_RELEASE_PATH, get(get_client_release))
+        .route("/api/client/download/{target}", get(download_client_binary))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(AppState::with_auth(dir, auth))
+}
+
+async fn security_headers(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    // Prevent proxies/CDNs from caching mutable manifests, keys, or health checks
+    // (stale manifests could cause mismatched signature/hash pairs during rollout).
+    let is_download = path.ends_with("/download")
+        || path.contains("/files/")
+        || path.starts_with("/api/client/download/");
+    if !is_download {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
+    res
+}
+
+async fn healthz() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "ok\n",
+    )
+}
+
+
+pub(crate) enum ApiError {
+    NotFound(&'static str),
+    Auth(AuthFailure),
+    Internal(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        ApiError::Internal(e)
+    }
+}
+
+impl From<AuthFailure> for ApiError {
+    fn from(e: AuthFailure) -> Self {
+        ApiError::Auth(e)
+    }
+}
+
+const ADDON_NOT_FOUND: ApiError = ApiError::NotFound("addon not found");
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            ApiError::NotFound(what) => (StatusCode::NOT_FOUND, what).into_response(),
+            ApiError::Auth(failure) => {
+                let status = failure.status();
+                let msg = failure.message();
+                if status == StatusCode::UNAUTHORIZED {
+                    (
+                        status,
+                        [(header::WWW_AUTHENTICATE, "Bearer realm=\"addon-server\"")],
+                        msg,
+                    )
+                        .into_response()
+                } else {
+                    (status, msg).into_response()
+                }
+            }
+            ApiError::Internal(e) => {
+                eprintln!("error: {e:#}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+            }
+        }
+    }
+}
+
+async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<Option<VerifiedMember>, ApiError> {
+    let Some(ref auth) = state.auth else {
+        return Ok(None);
+    };
+    Ok(auth.authenticate_optional(headers).await?)
+}
+
+fn check_addon_policy(
+    state: &AppState,
+    member: Option<&VerifiedMember>,
+    policy: &AccessPolicy,
+) -> Result<(), ApiError> {
+    let Some(ref auth) = state.auth else {
+        return Ok(());
+    };
+    Ok(auth.check_addon_access(member, policy)?)
+}
+
+async fn auth_info(State(state): State<AppState>, headers: HeaderMap) -> Json<AuthInfo> {
+    match &state.auth {
+        Some(auth) => Json(auth.auth_info(&headers).await),
+        None => Json(AuthInfo {
+            enabled: false,
+            provider: None,
+            required: false,
+            user: None,
+            status: None,
+            message: None,
+        }),
+    }
+}
+
+async fn auth_discord_start(
+    State(state): State<AppState>,
+    Json(req): Json<DiscordStartRequest>,
+) -> Response {
+    let Some(ref auth) = state.auth else {
+        return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
+    };
+    if let Err(st) = auth.check_rate_limit("start") {
+        return (st, "too many auth requests").into_response();
+    }
+    match auth.start_login(req) {
+        Ok(resp) => Json(resp).into_response(),
+        Err((st, msg)) => (st, msg).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+async fn auth_discord_callback(
+    State(state): State<AppState>,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    let Some(ref auth) = state.auth else {
+        return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
+    };
+    if let Err(st) = auth.check_rate_limit("callback") {
+        return (st, "too many auth requests").into_response();
+    }
+    let (status, html) = auth
+        .handle_callback(q.code.as_deref(), q.state.as_deref(), q.error.as_deref())
+        .await;
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'",
+            ),
+        ],
+        html,
+    )
+        .into_response()
+}
+
+async fn auth_discord_poll(
+    State(state): State<AppState>,
+    Json(req): Json<DiscordPollRequest>,
+) -> Response {
+    let Some(ref auth) = state.auth else {
+        return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
+    };
+    if let Err(st) = auth.check_poll_rate_limit(&req.login_id) {
+        return (st, "too many auth requests").into_response();
+    }
+    match auth.poll_login(req) {
+        Ok(resp) => Json(resp).into_response(),
+        Err((st, msg)) => (st, msg).into_response(),
+    }
+}
+
+
+async fn list_addons(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<AddonInfo>>, ApiError> {
+    let require_all = state.auth.as_ref().is_some_and(|a| a.config().require_auth_all);
+    let member = match authenticate_request(&state, &headers).await {
+        Ok(m) => m,
+        Err(ApiError::Auth(
+            AuthFailure::Unauthorized(_) | AuthFailure::Forbidden(_) | AuthFailure::Unavailable(_),
+        )) if !require_all => {
+            // On mixed public+private servers, an expired, revoked, or temporarily
+            // unverifiable token falls back to anonymous visibility so public addons
+            // stay reachable.
+            None
+        }
+        Err(e) => return Err(e),
+    };
+    if require_all && member.is_none() {
+        return Err(AuthFailure::Unauthorized("Discord sign-in required").into());
+    }
+
+    let full = if let Some(cached) = try_cached_listing(&state).await {
+        cached
+    } else {
+        // Coalesce concurrent cache misses into a single directory scan.
+        let _build_guard = state.listing_build.lock().await;
+        if let Some(cached) = try_cached_listing(&state).await {
+            cached
+        } else {
+            let dir_stamp = tokio::fs::metadata(&*state.dir).await.ok().map(|m| FileStamp::of(&m));
+            let mut entries = Vec::new();
+            let mut skipped_any = false;
+            for (path, result) in scan_with_policies(&state).await? {
+                match result {
+                    Ok(pair) => entries.push(pair),
+                    Err(e) => {
+                        skipped_any = true;
+                        eprintln!("skipping {}: {e:#}", path.display());
+                    }
+                }
+            }
+            let infos: Vec<AddonInfo> = entries.iter().map(|(i, _)| i.clone()).collect();
+            check_signatures(&state, &infos).await;
+            if !skipped_any {
+                if let Some(dir_stamp) = dir_stamp {
+                    let file_stamps = collect_listing_stamps(&state, &infos).await;
+                    *state.listing_cache.lock().unwrap() = Some(CachedListing {
+                        built_at: Instant::now(),
+                        dir_stamp,
+                        file_stamps,
+                        addons: entries.clone(),
+                    });
+                }
+            } else {
+                *state.listing_cache.lock().unwrap() = None;
+            }
+            entries
+        }
+    };
+
+    // Filter the cached catalog per caller's verified Discord roles so
+    // restricted addons are never leaked to unauthorized users.
+    let visible: Vec<AddonInfo> = full
+        .into_iter()
+        .filter(|(_, policy)| check_addon_policy(&state, member.as_ref(), policy).is_ok())
+        .map(|(mut info, policy)| {
+            info.restricted = addon_requires_auth(&state, &policy);
+            info
+        })
+        .collect();
+    Ok(Json(visible))
+}
+
+async fn get_client_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ClientRelease>, ApiError> {
+    if state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates) {
+        let member = authenticate_request(&state, &headers).await?;
+        if member.is_none() {
+            return Err(AuthFailure::Unauthorized("Discord sign-in required").into());
+        }
+    }
+    let Some((release, _)) = load_client_release(&state).await? else {
+        return Err(ApiError::NotFound("no client release"));
+    };
+    check_client_signature(&state, &release).await;
+    Ok(Json(release))
+}
+
+async fn download_client_binary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(target): UrlPath<String>,
+) -> Result<Response, ApiError> {
+    if state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates) {
+        let member = authenticate_request(&state, &headers).await?;
+        if member.is_none() {
+            return Err(AuthFailure::Unauthorized("Discord sign-in required").into());
+        }
+    }
+    if !is_valid_target(&target) {
+        return Err(ApiError::NotFound("client target not found"));
+    }
+    let client_dir = state.dir.join(CLIENT_DIR);
+    let config_path = client_dir.join(CLIENT_RELEASE_FILE);
+    let Some(text) = read_bounded_text(&config_path, MAX_KDL_BYTES, "client release config").await? else {
+        return Err(ApiError::NotFound("no client release"));
+    };
+    let config = parse_client_release_config(&text)
+        .with_context(|| format!("in {}", config_path.display()))?;
+    let Some((_, rel_file)) = config.targets.into_iter().find(|(t, _)| t == &target) else {
+        return Err(ApiError::NotFound("client target not found"));
+    };
+    let file_path = match check_no_symlinks_under(&client_dir, &rel_file).await {
+        Ok(p) => p,
+        Err(_) => return Err(ApiError::NotFound("client target not found")),
+    };
+    let file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ApiError::NotFound("client target not found"));
+        }
+        Err(e) => return Err(anyhow::Error::from(e).context(format!("opening {}", file_path.display())).into()),
+    };
+    let len = file.metadata().await.context("reading file size")?.len();
+    let raw_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("add-on-me");
+    let safe_name: String = raw_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    let filename = if safe_name.is_empty() { "add-on-me" } else { safe_name.as_str() };
+    println!("download client {target} ({len} bytes)");
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        Body::from_stream(ReaderStream::new(file)),
+    )
+        .into_response())
+}
+
+async fn get_addon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Json<AddonInfo>, ApiError> {
+    let (path, meta) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
+    let (mut info, policy) = load_info_with_policy(&state, &id, &path, &meta).await?;
+    let restricted = addon_requires_auth(&state, &policy);
+    if restricted {
+        let member = authenticate_request(&state, &headers).await?;
+        check_addon_policy(&state, member.as_ref(), &policy)?;
+    }
+    info.restricted = restricted;
+    check_signatures(&state, std::slice::from_ref(&info)).await;
+    Ok(Json(info))
+}
+
+async fn publisher_key(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let key_path = state.dir.join(PUBLISHER_KEY_FILE);
+    match read_bounded_text(&key_path, MAX_SIG_BYTES, "publisher key").await? {
+        Some(text) => Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()),
+        None => Err(ApiError::NotFound("no publisher key")),
+    }
+}
+
+async fn data_key(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let key_path = state.dir.join(DATA_KEY_FILE);
+    match read_bounded_text(&key_path, MAX_SIG_BYTES, "data key").await? {
+        Some(text) => Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()),
+        None => Err(ApiError::NotFound("no data key")),
+    }
+}
+
+async fn client_publisher_key(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let dedicated = state.dir.join(CLIENT_DIR).join(CLIENT_PUBLISHER_KEY_FILE);
+    if let Some(text) = read_bounded_text(&dedicated, MAX_SIG_BYTES, "client publisher key").await? {
+        return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response());
+    }
+    publisher_key(State(state)).await
+}
+
+async fn download_addon(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Result<Response, ApiError> {
+    let (path, _) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
+    if state.auth.is_some() {
+        let config = read_config(&path, &id).await?;
+        let policy = policy_of(&config);
+        if addon_requires_auth(&state, &policy) {
+            let member = authenticate_request(&state, &headers).await?;
+            check_addon_policy(&state, member.as_ref(), &policy)?;
+        }
+    }
+    let file = tokio::fs::File::open(&path)
+        .await
+        .with_context(|| format!("opening {}", path.display()))?;
+    // Take the length from the open file so it matches what is streamed.
+    let len = file.metadata().await.context("reading file size")?.len();
+    println!("download {id} ({len} bytes)");
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{id}.zip\""),
+            ),
+        ],
+        Body::from_stream(ReaderStream::new(file)),
+    )
+        .into_response())
+}
+
+async fn download_synced_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    UrlPath((id, path)): UrlPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (zip_path, _) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
+    // Only files the addon's config lists are served.
+    let wanted = clean_rel_path(&path).ok_or(ADDON_NOT_FOUND)?;
+    let config = read_config(&zip_path, &id).await?;
+    let policy = policy_of(&config);
+    if addon_requires_auth(&state, &policy) {
+        let member = authenticate_request(&state, &headers).await?;
+        check_addon_policy(&state, member.as_ref(), &policy)?;
+    }
+    if !config.sync.iter().any(|e| e.path == wanted) {
+        return Err(ApiError::NotFound("file not found"));
+    }
+    let base = files_dir(&state, &id);
+    let file_path = match check_no_symlinks_under(&base, &wanted).await {
+        Ok(p) => p,
+        Err(e) => {
+            if e.chain()
+                .any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound))
+            {
+                return Err(ApiError::NotFound("file not found"));
+            }
+            return Err(ApiError::NotFound("file not found"));
+        }
+    };
+    let file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ApiError::NotFound("file not found")),
+        Err(e) => return Err(anyhow::Error::from(e).context(format!("opening {}", file_path.display())).into()),
+    };
+    let len = file.metadata().await.context("reading file size")?.len();
+    println!("sync {id}/{wanted} ({len} bytes)");
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+        ],
+        Body::from_stream(ReaderStream::new(file)),
+    )
+        .into_response())
+}

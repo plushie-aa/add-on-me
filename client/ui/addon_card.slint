@@ -1,0 +1,827 @@
+// Addon list section headings, Discord sign-in card, and addon card components.
+
+import { ListView, Spinner } from "std-widgets.slint";
+import { Theme, Colors, AddonRow, ListItem } from "theme.slint";
+import { AccentButton, SoftButton, Badge, Tag, Chevron, MarkdownView } from "components.slint";
+
+// Reusable container for any row inside a grouped source panel (flat addon row,
+// grid row, tag sub-header, or Discord sign-in prompt). Draws seamless 1px side
+// borders, a subtle inner divider between rows, and rounded bottom corners on
+// the final row of each section without double borders.
+export component SectionPanelRow inherits Rectangle {
+    in property <bool> section-last: false;
+    in property <bool> show-divider: true;
+    in property <color> fill: Colors.card;
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-bottom: root.section-last ? 6px : 0px;
+        Rectangle {
+            clip: true;
+            background: root.fill;
+            border-bottom-left-radius: root.section-last ? 8px : 0px;
+            border-bottom-right-radius: root.section-last ? 8px : 0px;
+            VerticalLayout {
+                @children
+            }
+            if !root.section-last: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 1px;
+                height: 100%;
+                background: Colors.border;
+            }
+            if !root.section-last: Rectangle {
+                x: parent.width - 1px;
+                y: 0px;
+                width: 1px;
+                height: 100%;
+                background: Colors.border;
+            }
+            if !root.section-last && root.show-divider: Rectangle {
+                x: 1px;
+                y: parent.height - 1px;
+                width: max(0px, parent.width - 2px);
+                height: 1px;
+                background: #ffffff0e;
+            }
+            if root.section-last: Rectangle {
+                x: 0px;
+                y: -2px;
+                width: 100%;
+                height: parent.height + 2px;
+                background: transparent;
+                border-bottom-left-radius: 8px;
+                border-bottom-right-radius: 8px;
+                border-width: 1px;
+                border-color: Colors.border;
+            }
+        }
+    }
+}
+
+// Section header for one source: renders as the tinted top bar of a unified
+// grouped panel when expanded with rows underneath, or as a compact rounded
+// header bar when collapsed or empty.
+export component SourceHeading inherits Rectangle {
+    in property <ListItem> item;
+    in property <bool> busy;
+    in property <bool> show-chevron: true;
+    callback clicked();
+    callback refresh-source();
+    callback sign-in();
+    callback cancel-sign-in();
+    callback sign-out();
+    VerticalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-top: 10px;
+        padding-bottom: item.section-has-body ? 0px : 6px;
+        Rectangle {
+            border-top-left-radius: 8px;
+            border-top-right-radius: 8px;
+            border-bottom-left-radius: item.section-has-body ? 0px : 8px;
+            border-bottom-right-radius: item.section-has-body ? 0px : 8px;
+            border-width: 1px;
+            border-color: (!item.section-has-body && item.error)
+                ? Colors.error.with-alpha(0.45)
+                : Colors.border;
+            background: (root.show-chevron && touch.has-hover) ? #25252c : Colors.section;
+            animate background { duration: 90ms; }
+            touch := TouchArea {
+                enabled: root.show-chevron;
+                mouse-cursor: root.show-chevron ? pointer : default;
+                clicked => { root.clicked(); }
+            }
+            HorizontalLayout {
+                padding-top: 7px;
+                padding-bottom: 7px;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                if root.show-chevron: VerticalLayout {
+                    alignment: center;
+                    Chevron {
+                        width: 11px;
+                        height: 11px;
+                        direction: item.collapsed ? "right" : "down";
+                        stroke-color: Colors.muted;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 3px;
+                        height: 16px;
+                        border-radius: 1.5px;
+                        background: item.error ? Colors.error : Theme.accent;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 5px;
+                        background: item.section == "server" ? Theme.accent.with-alpha(0.16) : Colors.inset;
+                        border-width: 1px;
+                        border-color: item.section == "server" ? Theme.accent.with-alpha(0.32) : Colors.border;
+                        if item.section != "local": Text {
+                            text: item.section == "other" ? "?" : item.initial;
+                            color: item.section == "server" ? Theme.accent : Colors.text-soft;
+                            font-size: 10.5px;
+                            font-weight: 800;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        if item.section == "local": Rectangle {
+                            width: 10px;
+                            height: 8px;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            Rectangle { x: 0; y: 0; width: 4.5px; height: 2.5px; border-radius: 1px; background: Colors.text-soft; }
+                            Rectangle { x: 0; y: 1.8px; width: 10px; height: 6.2px; border-radius: 1.5px; background: Colors.text-soft; }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 120px;
+                    alignment: center;
+                    spacing: 1px;
+                    HorizontalLayout {
+                        spacing: 7px;
+                        alignment: start;
+                        Text {
+                            text: item.title;
+                            font-size: 13px;
+                            font-weight: 700;
+                            color: Colors.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: item.installed > 0
+                                ? item.installed + " installed · " + (item.count == 1 ? "1 addon" : item.count + " addons")
+                                : (item.count == 1 ? "1 addon" : item.count + " addons");
+                            color: Colors.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        if item.address != "": Text {
+                            horizontal-stretch: 1;
+                            text: item.address;
+                            color: Colors.muted.with-alpha(0.75);
+                            font-size: 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if item.insecure: VerticalLayout {
+                            alignment: center;
+                            Badge { text: "http"; tint: Colors.attention; }
+                        }
+                    }
+                    if item.detail != "": Text {
+                        text: item.detail;
+                        color: item.error ? Colors.error
+                            : item.auth-status == "forbidden" ? Colors.error
+                            : item.auth-status == "unavailable" ? Colors.attention
+                            : Colors.muted;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+                if item.auth-enabled && item.auth-user == "" && !item.signing-in: VerticalLayout {
+                    alignment: center;
+                    AccentButton {
+                        text: "Sign in";
+                        height: 22px;
+                        text-size: 11px;
+                        pad-x: 9px;
+                        enabled: !root.busy;
+                        clicked => { root.sign-in(); }
+                    }
+                }
+                if item.auth-enabled && item.auth-user == "" && item.signing-in: VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        VerticalLayout {
+                            alignment: center;
+                            Spinner { indeterminate: true; width: 12px; height: 12px; }
+                        }
+                        SoftButton {
+                            text: "Cancel";
+                            height: 22px;
+                            text-size: 11px;
+                            pad-x: 8px;
+                            clicked => { root.cancel-sign-in(); }
+                        }
+                    }
+                }
+                if item.auth-enabled && item.auth-user != "": VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        max-width: 160px;
+                        text: item.auth-status == "unavailable"
+                            ? "@" + item.auth-user + " · retrying"
+                            : item.auth-status == "forbidden"
+                                ? "@" + item.auth-user + " · no role"
+                                : "@" + item.auth-user;
+                        tint: item.auth-status == "unavailable" ? Colors.attention
+                            : item.auth-status == "forbidden" ? Colors.error
+                            : Colors.ok;
+                    }
+                }
+                if item.auth-enabled && item.auth-user != "": VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        text: "Sign out";
+                        height: 22px;
+                        text-size: 11px;
+                        pad-x: 8px;
+                        enabled: !root.busy;
+                        clicked => { root.sign-out(); }
+                    }
+                }
+                if item.section == "server" || item.section == "local": VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        text: "Refresh";
+                        height: 22px;
+                        text-size: 11px;
+                        pad-x: 8px;
+                        enabled: !root.busy;
+                        clicked => { root.refresh-source(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Friendly empty-state row shown inside a private Discord-gated server panel before sign-in.
+export component DiscordSignInCard inherits Rectangle {
+    in property <ListItem> item;
+    in property <bool> busy;
+    callback sign-in();
+    callback cancel-sign-in();
+    SectionPanelRow {
+        section-last: item.section-last;
+        show-divider: false;
+        fill: Colors.card;
+        Rectangle {
+            Rectangle {
+                x: 1px;
+                y: 6px;
+                width: 3px;
+                height: max(0px, parent.height - 12px);
+                border-radius: 1.5px;
+                background: Colors.members;
+            }
+            HorizontalLayout {
+                padding-top: 10px;
+                padding-bottom: 10px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    alignment: center;
+                    Text {
+                        text: item.title + " requires Discord sign-in";
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: Colors.text;
+                    }
+                    Text {
+                        text: item.signing-in
+                            ? "Finish signing in with Discord in your browser. This list will update automatically."
+                            : "Connect your Discord account to verify server membership and unlock addons hosted here.";
+                        font-size: 11.5px;
+                        color: Colors.muted;
+                        wrap: word-wrap;
+                    }
+                }
+                if !item.signing-in: VerticalLayout {
+                    alignment: center;
+                    AccentButton {
+                        text: "Sign in with Discord";
+                        height: 25px;
+                        text-size: 11.5px;
+                        pad-x: 10px;
+                        enabled: !root.busy;
+                        clicked => { root.sign-in(); }
+                    }
+                }
+                if item.signing-in: VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        text: "Cancel sign-in";
+                        height: 25px;
+                        text-size: 11.5px;
+                        pad-x: 10px;
+                        clicked => { root.cancel-sign-in(); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component TagHeading inherits Rectangle {
+    in property <ListItem> item;
+    SectionPanelRow {
+        section-last: item.section-last;
+        show-divider: true;
+        fill: #1b1b20;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 5px;
+            padding-bottom: 5px;
+            spacing: 5px;
+            alignment: start;
+            Text { text: item.title == "untagged" ? "Untagged" : "#" + item.title; color: Theme.accent; font-size: 11.5px; font-weight: 600; }
+            Text { text: "· " + item.detail; color: Colors.muted; font-size: 11px; vertical-alignment: center; }
+        }
+    }
+}
+
+// Deduplicated action button strip shared between List mode and Compact Grid mode.
+component AddonActions inherits HorizontalLayout {
+    in property <AddonRow> addon;
+    in property <bool> busy;
+    in property <bool> confirming;
+    in property <bool> compact;
+    callback install();
+    callback set-enabled(bool);
+    callback ask-remove();
+    callback cancel-remove();
+    callback remove();
+
+    spacing: 5px;
+    alignment: root.compact ? end : start;
+
+    if root.confirming: Text {
+        horizontal-stretch: root.compact ? 1 : 0;
+        text: addon.dependents-warning != "" ? addon.dependents-warning : "Delete its files?";
+        color: Colors.attention;
+        font-size: 11px;
+        wrap: root.compact ? word-wrap : no-wrap;
+        vertical-alignment: center;
+    }
+    if root.confirming: SoftButton {
+        text: "Remove";
+        height: root.compact ? 24px : 25px;
+        text-size: 11.5px;
+        pad-x: 9px;
+        danger: true;
+        enabled: !busy;
+        clicked => { root.remove(); }
+    }
+    if root.confirming: SoftButton {
+        text: "Cancel";
+        height: root.compact ? 24px : 25px;
+        text-size: 11.5px;
+        pad-x: 9px;
+        clicked => { root.cancel-remove(); }
+    }
+    if !root.confirming && addon.action != "" && addon.action != "Reinstall": AccentButton {
+        text: addon.action;
+        height: root.compact ? 24px : 25px;
+        text-size: 11.5px;
+        pad-x: 10px;
+        enabled: !busy;
+        clicked => { root.install(); }
+    }
+    if !root.confirming && addon.action == "Reinstall": SoftButton {
+        text: addon.action;
+        height: root.compact ? 24px : 25px;
+        text-size: 11.5px;
+        pad-x: 9px;
+        enabled: !busy;
+        clicked => { root.install(); }
+    }
+    if !root.confirming && addon.installed: SoftButton {
+        text: addon.disabled ? "Enable" : "Disable";
+        height: root.compact ? 24px : 25px;
+        text-size: 11.5px;
+        pad-x: 9px;
+        enabled: !busy;
+        clicked => { root.set-enabled(addon.disabled); }
+    }
+    if !root.confirming && addon.installed: SoftButton {
+        text: "Remove";
+        height: root.compact ? 24px : 25px;
+        text-size: 11.5px;
+        pad-x: 9px;
+        enabled: !busy;
+        clicked => { root.ask-remove(); }
+    }
+}
+
+export component AddonCard inherits Rectangle {
+    in property <AddonRow> addon;
+    in property <bool> busy;
+    in property <bool> confirming;
+    in property <bool> expanded;
+    in property <bool> compact: false;
+    in property <bool> flat: false;
+    callback install();
+    callback set-enabled(bool);
+    callback ask-remove();
+    callback cancel-remove();
+    callback remove();
+    callback tag-clicked(string);
+    callback toggle-details();
+    callback open-url(string);
+    callback open-folder(string);
+    callback open-readme();
+    callback toggle-file-sync(string, bool);
+
+    border-radius: root.flat ? 0px : 7px;
+    border-width: root.flat ? 0px : 1px;
+    border-color: root.expanded ? Theme.accent.with-alpha(0.5)
+        : addon.tone == "error" ? Colors.error.with-alpha(0.38)
+        : addon.tone == "attention" ? Colors.attention.with-alpha(0.32)
+        : Colors.border;
+    background: card-touch.has-hover ? Colors.card-hover
+        : (root.flat && root.expanded) ? #26262d
+        : Colors.card;
+    animate background { duration: 90ms; }
+    card-touch := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-details(); } }
+
+    // Subtle left status bar in flat grouped-panel mode for expanded / attention / error rows.
+    if root.flat && (root.expanded || addon.tone == "error" || addon.tone == "attention"): Rectangle {
+        x: 1px;
+        y: 6px;
+        width: 3px;
+        height: max(0px, parent.height - 12px);
+        border-radius: 1.5px;
+        background: root.expanded ? Theme.accent
+            : addon.tone == "error" ? Colors.error
+            : Colors.attention;
+    }
+
+    VerticalLayout {
+        padding-top: root.compact ? 8px : 8px;
+        padding-bottom: root.compact ? 8px : 9px;
+        padding-left: root.compact ? 10px : 12px;
+        padding-right: root.compact ? 10px : 12px;
+        spacing: root.compact ? 6px : 7px;
+        HorizontalLayout {
+            spacing: 9px;
+            if addon.has-icon: VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: root.compact ? 26px : 28px;
+                    height: root.compact ? 26px : 28px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    background: Colors.inset;
+                    clip: true;
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: addon.icon;
+                        image-fit: cover;
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2.5px;
+                // Primary title + version + status row (proportioned cleanly below SourceHeading).
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text {
+                        text: addon.name;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: addon.disabled ? Colors.muted : Colors.text;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if !root.compact && addon.alias != "": Text {
+                        text: addon.alias;
+                        color: Colors.muted;
+                        font-size: 11.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if !root.compact && addon.author != "": Text {
+                        text: "by " + addon.author;
+                        color: Colors.muted;
+                        font-size: 11.5px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if addon.version != "": Text {
+                        text: addon.version;
+                        color: Colors.muted;
+                        font-size: 11.5px;
+                        vertical-alignment: center;
+                    }
+                    if addon.status != "": VerticalLayout {
+                        alignment: center;
+                        Badge {
+                            text: addon.status;
+                            tint: addon.tone == "ok" ? Colors.ok
+                                : addon.tone == "attention" ? Colors.attention
+                                : addon.tone == "error" ? Colors.error
+                                : Colors.muted;
+                        }
+                    }
+                }
+                // Secondary metadata & flags row (compact author, metrics, Disabled/Members/Library/Unsigned/Warning).
+                if (root.compact && addon.author != "") || addon.metrics != "" || addon.disabled || addon.unsigned || addon.library || addon.restricted || addon.warning != "": HorizontalLayout {
+                    spacing: 5px;
+                    alignment: start;
+                    if root.compact && addon.author != "": Text {
+                        text: "by " + addon.author;
+                        color: Colors.muted;
+                        font-size: 11px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if addon.metrics != "": Text {
+                        text: addon.metrics;
+                        color: Colors.muted;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                    }
+                    if addon.disabled: VerticalLayout {
+                        alignment: center;
+                        Badge { text: "Disabled"; tint: Colors.muted; }
+                    }
+                    if addon.unsigned: VerticalLayout {
+                        alignment: center;
+                        Badge { text: "Unsigned"; tint: Colors.attention; }
+                    }
+                    if addon.library: VerticalLayout {
+                        alignment: center;
+                        Badge { text: "Library"; tint: Theme.accent; }
+                    }
+                    if addon.restricted: VerticalLayout {
+                        alignment: center;
+                        Badge { text: "Members"; tint: Colors.members; }
+                    }
+                    if addon.warning != "": VerticalLayout {
+                        alignment: center;
+                        Badge { text: "⚠ Warning"; tint: Colors.attention; }
+                    }
+                }
+                if addon.description != "": Text {
+                    text: addon.description;
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    for tag in addon.tags: VerticalLayout {
+                        alignment: center;
+                        Tag { text: tag; clicked => { root.tag-clicked(tag); } }
+                    }
+                    if addon.note != "": Text {
+                        text: addon.note;
+                        color: addon.tone == "error" ? Colors.error : Colors.muted;
+                        font-size: 11px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    HorizontalLayout {
+                        spacing: 3px;
+                        alignment: start;
+                        Text {
+                            text: root.expanded ? "Hide details" : "Details";
+                            color: Colors.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Chevron {
+                                width: 9px;
+                                height: 9px;
+                                direction: root.expanded ? "up" : "down";
+                                stroke-color: Colors.muted;
+                            }
+                        }
+                    }
+                }
+            }
+            if !root.compact: VerticalLayout {
+                alignment: center;
+                AddonActions {
+                    addon: root.addon;
+                    busy: root.busy;
+                    confirming: root.confirming;
+                    compact: false;
+                    install => { root.install(); }
+                    set-enabled(on) => { root.set-enabled(on); }
+                    ask-remove => { root.ask-remove(); }
+                    cancel-remove => { root.cancel-remove(); }
+                    remove => { root.remove(); }
+                }
+            }
+        }
+        if root.compact: AddonActions {
+            addon: root.addon;
+            busy: root.busy;
+            confirming: root.confirming;
+            compact: true;
+            install => { root.install(); }
+            set-enabled(on) => { root.set-enabled(on); }
+            ask-remove => { root.ask-remove(); }
+            cancel-remove => { root.cancel-remove(); }
+            remove => { root.remove(); }
+        }
+
+        // ---- Details: README / longer description, facts, and files.
+        if root.expanded: Rectangle {
+            background: Colors.inset;
+            border-radius: 8px;
+            TouchArea { }
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+                if addon.warning != "": Rectangle {
+                    background: Colors.attention.with-alpha(0.12);
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Colors.attention.with-alpha(0.45);
+                    HorizontalLayout {
+                        padding: 8px;
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        Text { text: "⚠"; color: Colors.attention; font-size: 13px; vertical-alignment: top; }
+                        Text {
+                            text: addon.warning;
+                            color: Colors.text;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+                if addon.readme-loading: HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Spinner { indeterminate: true; width: 14px; height: 14px; }
+                    Text { text: "Loading README.md…"; color: Colors.muted; font-size: 12px; vertical-alignment: center; }
+                }
+                if !addon.readme-loading && addon.readme-blocks.length > 0: VerticalLayout {
+                    spacing: 8px;
+                    if addon.readme-source != "" || addon.readme-blocks.length > 8: HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: addon.readme-source != "" ? addon.readme-source : "Description";
+                            color: Colors.muted;
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                        SoftButton {
+                            text: addon.readme-blocks.length > 8 ? "Read full README…" : "Open README";
+                            height: 26px;
+                            clicked => { root.open-readme(); }
+                        }
+                    }
+                    MarkdownView {
+                        blocks: addon.readme-blocks;
+                        max-blocks: 8;
+                        max-image-height: 200px;
+                    }
+                    if addon.readme-blocks.length > 8: HorizontalLayout {
+                        alignment: start;
+                        SoftButton {
+                            text: "Show all " + addon.readme-blocks.length + " sections…";
+                            height: 26px;
+                            clicked => { root.open-readme(); }
+                        }
+                    }
+                }
+                if !addon.readme-loading && addon.readme-blocks.length == 0 && addon.long-description != "": Text {
+                    text: addon.long-description;
+                    color: Colors.text-soft;
+                    wrap: word-wrap;
+                }
+                VerticalLayout {
+                    spacing: 3px;
+                    for fact in addon.facts: HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: fact.label; color: Colors.muted; font-size: 12px; width: 92px; }
+                        if fact.link == "": Text { text: fact.value; color: Colors.text-soft; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
+                        if fact.link != "": Rectangle {
+                            horizontal-stretch: 1;
+                            HorizontalLayout {
+                                alignment: start;
+                                Text {
+                                    text: fact.value + " ↗";
+                                    color: link-touch.has-hover ? Theme.accent.brighter(0.2) : Theme.accent;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            link-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-url(fact.link); }
+                            }
+                        }
+                    }
+                }
+                if addon.installed && addon.folder-path != "": HorizontalLayout {
+                    alignment: start;
+                    SoftButton {
+                        text: "Open folder";
+                        height: 26px;
+                        clicked => { root.open-folder(addon.folder-path); }
+                    }
+                }
+                if addon.files.length > 0: VerticalLayout {
+                    spacing: 4px;
+                    Text {
+                        text: addon.installed
+                            ? (addon.files.length == 1 ? "1 file installed" : addon.files.length + " files installed")
+                            : (addon.files.length == 1 ? "Keeps 1 file in sync with the server" : "Keeps " + addon.files.length + " files in sync with the server");
+                        color: Colors.muted;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                    Rectangle {
+                        height: min(170px, addon.files.length * 24px + 8px);
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Colors.border;
+                        clip: true;
+                        ListView {
+                            for f in addon.files: HorizontalLayout {
+                                height: 24px;
+                                padding-left: 8px;
+                                padding-right: 8px;
+                                spacing: 6px;
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: f.path;
+                                    color: f.syncable && !f.sync-enabled ? Colors.muted : Colors.text-soft;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if f.syncable && f.live: VerticalLayout {
+                                    alignment: center;
+                                    Badge { text: "Live"; tint: Colors.live; }
+                                }
+                                if f.syncable: VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        height: 18px;
+                                        border-radius: 9px;
+                                        border-width: 1px;
+                                        border-color: f.sync-enabled ? Theme.accent.with-alpha(0.45) : Colors.border;
+                                        background: sync-touch.has-hover
+                                            ? (f.sync-enabled ? Theme.accent.with-alpha(0.32) : #ffffff18)
+                                            : (f.sync-enabled ? Theme.accent.with-alpha(0.20) : #ffffff08);
+                                        opacity: root.busy ? 0.5 : 1.0;
+                                        animate background { duration: 90ms; }
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            alignment: center;
+                                            Text {
+                                                text: f.sync-enabled ? "Sync: On" : "Sync: Off";
+                                                color: f.sync-enabled ? Theme.accent : Colors.muted;
+                                                font-size: 10.5px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        sync-touch := TouchArea {
+                                            enabled: !root.busy;
+                                            mouse-cursor: pointer;
+                                            clicked => { root.toggle-file-sync(f.path, !f.sync-enabled); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if addon.installed && addon.files.length == 0: Text {
+                    text: "No files recorded.";
+                    color: Colors.muted;
+                    font-size: 12px;
+                }
+            }
+        }
+    }
+}

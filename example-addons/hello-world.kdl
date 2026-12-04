@@ -1,0 +1,22 @@
+// Config for the hello-world addon.
+id "hello-world"
+name "Hello World"
+alias "HW"
+author "add on me"
+version "1.0.1"
+// Raise with every release, then sign again:
+//   addon-server sign --key <secret key> --dir example-addons
+release 2
+description "A tiny example addon that prints a greeting in chat."
+// Optional longer text, shown when the addon's card is opened.
+long-description "Hello World is a minimal ArcheAge Classic addon that logs a greeting when it loads.\n\nIt also shows a synced file: motd.txt is kept identical to the server's copy, so the message of the day can change without a new zip."
+// The folder it lives in, inside the user's addon folder (the zip holds HelloWorld/...).
+path "HelloWorld"
+tags "example" "chat"
+
+// Files the manager keeps identical to the server's copy, on top of what the
+// zip unpacks. They are read from the hello-world/ folder next to this file,
+// and must go inside the addon's folder (path).
+sync {
+    file "HelloWorld/motd.txt"
+}

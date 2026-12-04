@@ -1,0 +1,904 @@
+// Main window for add on me.
+// Shared theme, widgets, addon cards, settings page, and modal dialogs live in
+// separate modules so each concern stays small and easy to maintain.
+
+import { ComboBox, LineEdit, ListView, Spinner } from "std-widgets.slint";
+import {
+    Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
+    AddonRow, ListItem, SourceItem, SidebarSourceItem
+} from "theme.slint";
+import {
+    AccentButton, SoftButton, ViewToggleButton, Switch, FilterPill,
+    SidebarToggleButton, SourcesSidebar
+} from "components.slint";
+import { SourceHeading, DiscordSignInCard, TagHeading, AddonCard, SectionPanelRow } from "addon_card.slint";
+import { SettingsPage } from "settings.slint";
+import {
+    InstallLocalDialog, ReadmeDialog, UpdatePreviewDialog,
+    BundledConfigDialog, AutostartDialog
+} from "dialogs.slint";
+
+// Re-export globals and structs so Rust (`slint::include_modules!()`) keeps
+// the exact same top-level API.
+export {
+    Theme, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
+    AddonRow, ListItem, SourceItem, SidebarSourceItem
+}
+
+export component AppWindow inherits Window {
+    title: "add on me";
+    icon: @image-url("../assets/icon.png");
+    background: Colors.window;
+    preferred-width: 860px;
+    preferred-height: 600px;
+    min-width: 640px;
+    min-height: 420px;
+    forward-focus: main-focus;
+
+    in property <[SourceItem]> sources;
+    in property <bool> has-sources;
+    in property <string> settings-path;
+    in-out property <string> install-dir;
+    in property <[ListItem]> items;
+    in property <int> addon-count;
+    in property <bool> busy;
+    in property <string> status;
+    in property <bool> status-is-error;
+    // -1.0 = hidden, 0.0..=1.0 = determinate download progress bar above status bar.
+    in property <float> download-progress: -1.0;
+    in property <string> last-refreshed-label;
+    in-out property <bool> auto-detect-install-dir;
+    in-out property <bool> auto-update;
+    in-out property <int> update-interval;
+    in-out property <bool> allow-http;
+    in-out property <bool> allow-unsigned;
+    in-out property <string> accent-text;
+    in-out property <string> search;
+    // Sorting: index into sort-names, and direction.
+    in property <[string]> sort-names;
+    in-out property <int> sort-index;
+    in-out property <bool> sort-descending;
+    in-out property <bool> installed-first;
+    in-out property <bool> grid-view;
+    in-out property <bool> sidebar-open: true;
+    in property <string> selected-source: "__all__";
+    in property <[SidebarSourceItem]> sidebar-sources;
+    in property <bool> sidebar-has-servers;
+    in property <bool> sidebar-has-local;
+    in-out property <int> grid-columns: 2;
+    property <length> content-width: root.width - ((!root.show-settings && root.sidebar-open) ? 204px : 0px);
+    property <int> computed-grid-columns: root.content-width >= 1460px ? 4
+        : root.content-width >= 1100px ? 3
+        : root.content-width >= 720px ? 2
+        : 1;
+    changed computed-grid-columns => {
+        root.grid-columns = root.computed-grid-columns;
+        root.set-grid-columns(root.computed-grid-columns);
+    }
+    // Quick filter pills & update badge counts.
+    in-out property <int> filter-index: 0;
+    in property <int> count-all;
+    in property <int> count-installed;
+    in property <int> count-updates;
+    in property <int> count-disabled;
+    in property <int> count-warnings;
+    in property <int> pending-update-count;
+    // Start at login (--tray) state + first-run prompt (shown strictly AFTER bundled config prompt).
+    in property <bool> autostart-supported;
+    in-out property <bool> autostart-enabled;
+    in-out property <bool> show-autostart-prompt: false;
+    // Update Preview dialog overlay (shown before applying updates).
+    in-out property <bool> show-update-preview: false;
+    changed show-update-preview => {
+        if root.show-update-preview {
+            update-preview-dialog.focus-dialog();
+        }
+    }
+    in property <[UpdatePreviewItem]> update-preview-items;
+    in property <string> update-preview-note;
+    in property <int> update-preview-selected-count;
+    in property <string> update-preview-total-size;
+    // Consent gate for an unreviewed bundled `add-on-me.kdl` next to the executable.
+    in-out property <bool> show-bundled-prompt: false;
+    in property <string> bundled-prompt-path;
+    in property <[string]> bundled-prompt-items;
+    // The "add source" boxes; cleared from Rust once a source is added.
+    in-out property <string> new-source-name;
+    in-out property <string> new-source-url;
+    in-out property <string> new-source-key;
+    // "Install from a file / GitHub URL": mode, path/URL fields, drag-and-drop highlight.
+    in-out property <int> local-install-mode: 0;
+    in-out property <string> local-zip;
+    in-out property <string> github-url;
+    in-out property <string> github-branch;
+    in-out property <string> github-folder;
+    in property <bool> can-browse;
+    in-out property <bool> show-local: false;
+    changed show-local => {
+        if !root.show-local {
+            root.dragging-file = false;
+            main-focus.focus();
+        }
+    }
+    in-out property <bool> dragging-file: false;
+    // Why the last install from a file failed (shown in the dialog).
+    in-out property <string> local-error;
+    // Full README.md dialog overlay.
+    in-out property <bool> show-readme: false;
+    in-out property <string> readme-dialog-key;
+    in-out property <string> readme-dialog-title;
+    in-out property <string> readme-dialog-subtitle;
+    in-out property <[MarkdownBlock]> readme-dialog-blocks;
+    // Settings page: which tab is open (0 Sources, 1 Installing, 2 Appearance, 3 Advanced, 4 Credits).
+    in-out property <int> settings-tab: 0;
+    // How the window is drawn: the saved choice, what this run uses, and
+    // whether the SLINT_BACKEND variable overrides both.
+    in-out property <bool> use-gpu;
+    in property <bool> running-gpu;
+    in property <bool> renderer-forced;
+    // Which page is showing.
+    in-out property <bool> show-settings: false;
+    // Id of the addon whose Remove button was clicked once.
+    property <string> confirm-remove-id;
+    // The card whose details are open (section + id).
+    in-out property <string> expanded-key;
+    // True once the default ArcheAge Classic catalog is already in Sources.
+    in property <bool> has-classic-catalog;
+    // Self-update state for the Addon Manager binary itself.
+    in property <string> app-version;
+    in-out property <bool> self-update-enabled;
+    in-out property <string> self-update-url;
+    in-out property <string> self-update-key;
+    in property <string> app-update-pinned-key;
+    in property <bool> app-update-key-locked;
+    in property <string> app-update-status;
+    in property <string> app-update-version;
+    in property <string> app-update-notes;
+    in property <bool> app-update-banner;
+
+    callback refresh();
+    callback refresh-source(string);
+    callback toggle-section(string);
+    callback set-sidebar-open(bool);
+    callback select-source(string);
+    callback select-source-index(int);
+    callback add-source();
+    callback add-classic-catalog();
+    callback remove-source(int);
+    callback move-source(int, int);
+    callback rename-source(int, string);
+    callback discord-sign-in(string);
+    callback cancel-discord-sign-in(string);
+    callback discord-sign-out(string);
+    callback set-install-dir(string);
+    callback set-auto-detect-install-dir(bool);
+    callback install(string, string);   // source address, addon id
+    callback set-enabled(string, bool); // addon id, enabled
+    callback toggle-file-sync(string, string, string, bool); // source address, addon id, file path, enabled
+    callback remove(string);
+    callback open-url(string);
+    callback open-folder(string);
+    callback set-auto-update(bool, int);
+    callback set-autostart(bool);
+    callback respond-autostart-prompt(bool);
+    callback export-profile();
+    callback import-profile();
+    callback set-self-update-enabled(bool);
+    callback save-self-update();
+    callback check-app-update();
+    callback apply-app-update();
+    callback dismiss-app-update();
+    callback update-all();
+    callback toggle-update-preview-item(int);
+    callback select-all-update-preview(bool);
+    callback confirm-update-all();
+    callback apply-bundled-config();
+    callback ignore-bundled-config();
+    callback set-accent(string);
+    callback set-development(bool, bool);
+    callback set-renderer(bool);
+    callback search-changed(string);
+    callback set-filter(int);
+    callback set-sort(int, bool);
+    callback set-installed-first(bool);
+    callback set-view-mode(bool); // true = grid, false = list
+    callback set-grid-columns(int);
+    callback install-local(string);
+    callback install-github(string, string, string);
+    callback browse();
+    callback open-details(string, string); // source-url, addon id
+    callback expanded-changed(string);
+    callback copied-to-clipboard();
+    callback dismiss-status();
+
+    // Hidden TextInput used to copy publisher keys / paths to the OS clipboard cleanly.
+    copy-helper := TextInput {
+        x: -2000px;
+        y: -2000px;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+    }
+
+    function copy-to-clipboard(value: string) {
+        copy-helper.text = value;
+        copy-helper.select-all();
+        copy-helper.copy();
+        root.copied-to-clipboard();
+    }
+
+    function toggle-card-details(source-url: string, addon-id: string, currently-expanded: bool) {
+        if !currently-expanded {
+            root.expanded-key = source-url + "|" + addon-id;
+            root.expanded-changed(root.expanded-key);
+            root.open-details(source-url, addon-id);
+        } else {
+            root.expanded-key = "";
+            root.expanded-changed("");
+        }
+    }
+
+    function open-card-readme(addon: AddonRow) {
+        root.readme-dialog-key = addon.source-url + "|" + addon.id;
+        root.readme-dialog-title = addon.name;
+        root.readme-dialog-subtitle = addon.readme-source != "" ? addon.readme-source : "README.md";
+        root.readme-dialog-blocks = addon.readme-blocks;
+        root.show-readme = true;
+        readme-dialog.focus-dialog();
+    }
+
+    // Top-level keyboard shortcuts (Ctrl+F search, F5/Ctrl+R refresh, Esc close/clear).
+    main-focus := FocusScope {
+        key-pressed(event) => {
+            if event.modifiers.control && (event.text == "f" || event.text == "F") {
+                if !root.show-bundled-prompt && !root.show-autostart-prompt {
+                    root.show-settings = false;
+                    root.show-local = false;
+                    root.show-readme = false;
+                    root.show-update-preview = false;
+                    search-box.focus();
+                    return accept;
+                }
+            }
+            if event.modifiers.control && (event.text == "b" || event.text == "B") {
+                if !root.show-settings && !root.show-bundled-prompt && !root.show-autostart-prompt {
+                    root.sidebar-open = !root.sidebar-open;
+                    root.set-sidebar-open(root.sidebar-open);
+                    return accept;
+                }
+            }
+            if event.modifiers.control && !root.show-settings && !root.show-bundled-prompt && !root.show-autostart-prompt {
+                if event.text == "1" { root.select-source-index(0); return accept; }
+                if event.text == "2" { root.select-source-index(1); return accept; }
+                if event.text == "3" { root.select-source-index(2); return accept; }
+                if event.text == "4" { root.select-source-index(3); return accept; }
+                if event.text == "5" { root.select-source-index(4); return accept; }
+                if event.text == "6" { root.select-source-index(5); return accept; }
+                if event.text == "7" { root.select-source-index(6); return accept; }
+                if event.text == "8" { root.select-source-index(7); return accept; }
+                if event.text == "9" { root.select-source-index(8); return accept; }
+            }
+            if event.text == Key.F5 || (event.modifiers.control && (event.text == "r" || event.text == "R")) {
+                if !root.busy && !root.show-bundled-prompt && !root.show-autostart-prompt {
+                    root.refresh();
+                    return accept;
+                }
+            }
+            if event.text == Key.Escape {
+                if root.show-bundled-prompt {
+                    return reject;
+                }
+                if root.show-readme {
+                    root.show-readme = false;
+                    return accept;
+                }
+                if root.show-update-preview && !root.busy {
+                    root.show-update-preview = false;
+                    return accept;
+                }
+                if root.show-local && !root.busy {
+                    root.show-local = false;
+                    return accept;
+                }
+                if root.show-settings {
+                    root.show-settings = false;
+                    return accept;
+                }
+                if root.search != "" {
+                    root.search = "";
+                    root.search-changed("");
+                    return accept;
+                }
+                if root.filter-index != 0 {
+                    root.filter-index = 0;
+                    root.set-filter(0);
+                    return accept;
+                }
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // ---- Header
+            Rectangle {
+                vertical-stretch: 0;
+                background: Colors.bar;
+                HorizontalLayout {
+                    padding: 10px;
+                    padding-left: 16px;
+                    padding-right: 14px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image {
+                            source: @image-url("../assets/icon.png");
+                            width: 28px;
+                            height: 28px;
+                            image-fit: contain;
+                        }
+                    }
+                    Text {
+                        text: root.show-settings ? "Settings" : "Addons";
+                        font-size: 18px;
+                        font-weight: 700;
+                        color: Colors.text;
+                        vertical-alignment: center;
+                    }
+                    if !root.show-settings: VerticalLayout {
+                        alignment: center;
+                        SidebarToggleButton {
+                            open: root.sidebar-open;
+                            clicked => {
+                                root.sidebar-open = !root.sidebar-open;
+                                root.set-sidebar-open(root.sidebar-open);
+                            }
+                        }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 140px;
+                        search-box := LineEdit {
+                            visible: !root.show-settings;
+                            width: 100%;
+                            height: 100%;
+                            placeholder-text: "Search name, alias, tag… (Ctrl+F)";
+                            text <=> root.search;
+                            edited(text) => { root.search-changed(text); }
+                        }
+                        if !root.show-settings && root.search != "": Rectangle {
+                            x: parent.width - self.width - 6px;
+                            y: (parent.height - self.height) / 2;
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 11px;
+                            background: clear-search.has-hover ? #ffffff24 : #ffffff10;
+                            Text {
+                                text: "×";
+                                color: Colors.text-soft;
+                                font-size: 14px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            clear-search := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.search = "";
+                                    root.search-changed("");
+                                    search-box.focus();
+                                }
+                            }
+                        }
+                    }
+                    if !root.show-settings: SoftButton {
+                        text: "Refresh";
+                        enabled: !root.busy;
+                        clicked => { root.refresh(); }
+                    }
+                    if !root.show-settings && root.pending-update-count > 0: AccentButton {
+                        text: "Update all (" + root.pending-update-count + ")";
+                        enabled: !root.busy;
+                        clicked => { root.update-all(); }
+                    }
+                    if !root.show-settings && root.pending-update-count == 0: SoftButton {
+                        text: "Update all";
+                        enabled: !root.busy;
+                        clicked => { root.update-all(); }
+                    }
+                    if !root.show-settings: SoftButton {
+                        text: "Install zip / URL";
+                        clicked => {
+                            root.local-error = "";
+                            root.show-local = true;
+                            install-local-dialog.focus-path();
+                        }
+                    }
+                    SoftButton {
+                        text: root.show-settings ? "← Back to addons" : "Settings";
+                        clicked => {
+                            root.confirm-remove-id = "";
+                            root.show-settings = !root.show-settings;
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.accent.with-alpha(0.55); }
+            }
+
+            if root.allow-http || root.allow-unsigned: Rectangle {
+                vertical-stretch: 0;
+                background: Colors.attention.with-alpha(0.13);
+                HorizontalLayout {
+                    padding: 6px;
+                    padding-left: 16px;
+                    Text {
+                        text: "Development mode: " + (root.allow-http ? "plain http allowed" : "")
+                            + (root.allow-http && root.allow-unsigned ? ", " : "")
+                            + (root.allow-unsigned ? "unsigned addons allowed" : "")
+                            + ". Turn it off in Settings before real use.";
+                        color: Colors.attention;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+
+            if root.app-update-banner: Rectangle {
+                vertical-stretch: 0;
+                background: Theme.accent.with-alpha(0.14);
+                HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 16px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: "Update available: add on me v" + root.app-update-version;
+                            color: Colors.text;
+                            font-weight: 600;
+                            font-size: 13px;
+                        }
+                        if root.app-update-notes != "": Text {
+                            text: root.app-update-notes;
+                            color: Colors.text-soft;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        AccentButton {
+                            text: "Update & restart";
+                            enabled: !root.busy;
+                            clicked => { root.apply-app-update(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        SoftButton {
+                            text: "Dismiss";
+                            enabled: !root.busy;
+                            clicked => { root.dismiss-app-update(); }
+                        }
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.accent.with-alpha(0.35); }
+            }
+
+            // ---- Pages (Addons page with collapsible Sources sidebar & Settings page)
+            Rectangle {
+                vertical-stretch: 1;
+
+                // Addons page: optional left SourcesSidebar + main content column.
+                HorizontalLayout {
+                    visible: !root.show-settings;
+                    if root.sidebar-open: SourcesSidebar {
+                        horizontal-stretch: 0;
+                        items: root.sidebar-sources;
+                        has-servers: root.sidebar-has-servers;
+                        has-local-group: root.sidebar-has-local;
+                        select-source(key) => { root.select-source(key); }
+                        open-add-source => {
+                            root.confirm-remove-id = "";
+                            root.settings-tab = 0;
+                            root.show-settings = true;
+                        }
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+
+                        // ---- Sort bar
+                        HorizontalLayout {
+                            vertical-stretch: 0;
+                            padding-top: 6px;
+                            padding-bottom: 4px;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 8px;
+                            Text { text: "Sort by"; color: Colors.muted; font-size: 12px; vertical-alignment: center; }
+                            ComboBox {
+                                width: 130px;
+                                model: root.sort-names;
+                                current-index <=> root.sort-index;
+                                selected => { root.set-sort(self.current-index, root.sort-descending); }
+                            }
+                            SoftButton {
+                                text: root.sort-descending ? "↓ Descending" : "↑ Ascending";
+                                height: 28px;
+                                text-size: 12px;
+                                pad-x: 10px;
+                                clicked => { root.set-sort(root.sort-index, !root.sort-descending); }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Switch {
+                                    text: "Installed first";
+                                    checked <=> root.installed-first;
+                                    toggled => { root.set-installed-first(self.checked); }
+                                }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            ViewToggleButton {
+                                height: 28px;
+                                grid-view: root.grid-view;
+                                clicked => {
+                                    root.grid-view = !root.grid-view;
+                                    root.set-view-mode(root.grid-view);
+                                }
+                            }
+                            Text {
+                                text: root.addon-count == 1 ? "1 addon" : root.addon-count + " addons";
+                                color: Colors.muted;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // ---- Quick filter pills (scoped to selected source)
+                        HorizontalLayout {
+                            vertical-stretch: 0;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-bottom: 5px;
+                            spacing: 5px;
+                            alignment: start;
+                            FilterPill {
+                                label: "All";
+                                count: root.count-all;
+                                active: root.filter-index == 0;
+                                clicked => { root.filter-index = 0; root.set-filter(0); }
+                            }
+                            FilterPill {
+                                label: "Installed";
+                                count: root.count-installed;
+                                active: root.filter-index == 1;
+                                clicked => { root.filter-index = 1; root.set-filter(1); }
+                            }
+                            FilterPill {
+                                label: "Updates";
+                                count: root.count-updates;
+                                active: root.filter-index == 2;
+                                attention: true;
+                                clicked => { root.filter-index = 2; root.set-filter(2); }
+                            }
+                            FilterPill {
+                                label: "Disabled";
+                                count: root.count-disabled;
+                                active: root.filter-index == 3;
+                                clicked => { root.filter-index = 3; root.set-filter(3); }
+                            }
+                            FilterPill {
+                                label: "Warnings";
+                                count: root.count-warnings;
+                                active: root.filter-index == 4;
+                                attention: true;
+                                clicked => { root.filter-index = 4; root.set-filter(4); }
+                            }
+                        }
+
+                        // ---- List area / Empty state
+                        Rectangle {
+                            vertical-stretch: 1;
+
+                            if root.items.length == 0: VerticalLayout {
+                                alignment: center;
+                                spacing: 12px;
+                                Text {
+                                    text: root.search != "" ? "No addons match your search."
+                                        : root.filter-index != 0 ? "No addons match the selected filter."
+                                        : !root.has-sources ? "No sources yet. Add a server under Settings, or install an addon from a file."
+                                        : "No addons to show. Press Refresh to ask the servers again.";
+                                    color: Colors.muted;
+                                    horizontal-alignment: center;
+                                }
+                                if root.search != "" || root.filter-index != 0 || root.selected-source != "__all__": HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 8px;
+                                    if root.search != "" || root.filter-index != 0: SoftButton {
+                                        text: "Reset filters";
+                                        clicked => {
+                                            root.search = "";
+                                            root.search-changed("");
+                                            root.filter-index = 0;
+                                            root.set-filter(0);
+                                        }
+                                    }
+                                    if root.selected-source != "__all__": SoftButton {
+                                        text: "Show all sources";
+                                        clicked => { root.select-source("__all__"); }
+                                    }
+                                }
+                            }
+
+                            addon-list := ListView {
+                                visible: root.items.length > 0;
+                                for item in root.items: VerticalLayout {
+                                    if item.kind == "source": SourceHeading {
+                                        item: item;
+                                        busy: root.busy;
+                                        show-chevron: root.selected-source == "__all__";
+                                        clicked => { root.toggle-section(item.key); }
+                                        refresh-source => { root.refresh-source(item.key); }
+                                        sign-in => { root.discord-sign-in(item.key); }
+                                        cancel-sign-in => { root.cancel-discord-sign-in(item.key); }
+                                        sign-out => { root.discord-sign-out(item.key); }
+                                    }
+                                    if item.kind == "discord-signin": DiscordSignInCard {
+                                        item: item;
+                                        busy: root.busy;
+                                        sign-in => { root.discord-sign-in(item.key); }
+                                        cancel-sign-in => { root.cancel-discord-sign-in(item.key); }
+                                    }
+                                    if item.kind == "tag": TagHeading { item: item; }
+                                    if item.kind == "addon": SectionPanelRow {
+                                        section-last: item.section-last;
+                                        show-divider: true;
+                                        fill: Colors.card;
+                                        AddonCard {
+                                            flat: true;
+                                            addon: item.addon;
+                                            busy: root.busy;
+                                            confirming: root.confirm-remove-id == item.addon.id;
+                                            expanded: root.expanded-key == item.addon.source-url + "|" + item.addon.id;
+                                            install => { root.confirm-remove-id = ""; root.install(item.addon.source-url, item.addon.id); }
+                                            set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(item.addon.id, on); }
+                                            ask-remove => { root.confirm-remove-id = item.addon.id; }
+                                            cancel-remove => { root.confirm-remove-id = ""; }
+                                            remove => { root.confirm-remove-id = ""; root.remove(item.addon.id); }
+                                            open-url(u) => { root.open-url(u); }
+                                            open-folder(p) => { root.open-folder(p); }
+                                            toggle-file-sync(path, on) => { root.toggle-file-sync(item.addon.source-url, item.addon.id, path, on); }
+                                            tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
+                                            toggle-details => { root.toggle-card-details(item.addon.source-url, item.addon.id, self.expanded); }
+                                            open-readme => { root.open-card-readme(item.addon); }
+                                        }
+                                    }
+                                    if item.kind == "addon-grid-row": SectionPanelRow {
+                                        section-last: item.section-last;
+                                        show-divider: false;
+                                        fill: #1b1b20;
+                                        HorizontalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: item.section-first ? 10px : 0px;
+                                            padding-bottom: item.section-last ? 10px : 8px;
+                                            spacing: 8px;
+                                            alignment: start;
+                                            for card in item.grid-cards: AddonCard {
+                                                width: max(220px, (addon-list.visible-width - 50px - (max(1, root.grid-columns) - 1) * 8px) / max(1, root.grid-columns));
+                                                compact: true;
+                                                flat: false;
+                                                addon: card;
+                                                busy: root.busy;
+                                                confirming: root.confirm-remove-id == card.id;
+                                                expanded: root.expanded-key == card.source-url + "|" + card.id;
+                                                install => { root.confirm-remove-id = ""; root.install(card.source-url, card.id); }
+                                                set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(card.id, on); }
+                                                ask-remove => { root.confirm-remove-id = card.id; }
+                                                cancel-remove => { root.confirm-remove-id = ""; }
+                                                remove => { root.confirm-remove-id = ""; root.remove(card.id); }
+                                                open-url(u) => { root.open-url(u); }
+                                                open-folder(p) => { root.open-folder(p); }
+                                                toggle-file-sync(path, on) => { root.toggle-file-sync(card.source-url, card.id, path, on); }
+                                                tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
+                                                toggle-details => { root.toggle-card-details(card.source-url, card.id, self.expanded); }
+                                                open-readme => { root.open-card-readme(card); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SettingsPage {
+                    visible: root.show-settings;
+                    settings-tab <=> root.settings-tab;
+                    busy: root.busy;
+                    sources: root.sources;
+                    settings-path: root.settings-path;
+                    install-dir <=> root.install-dir;
+                    auto-detect-install-dir <=> root.auto-detect-install-dir;
+                    auto-update <=> root.auto-update;
+                    update-interval <=> root.update-interval;
+                    allow-http <=> root.allow-http;
+                    allow-unsigned <=> root.allow-unsigned;
+                    accent-text <=> root.accent-text;
+                    autostart-supported: root.autostart-supported;
+                    autostart-enabled <=> root.autostart-enabled;
+                    new-source-name <=> root.new-source-name;
+                    new-source-url <=> root.new-source-url;
+                    new-source-key <=> root.new-source-key;
+                    can-browse: root.can-browse;
+                    use-gpu <=> root.use-gpu;
+                    running-gpu: root.running-gpu;
+                    renderer-forced: root.renderer-forced;
+                    has-classic-catalog: root.has-classic-catalog;
+                    app-version: root.app-version;
+                    self-update-enabled <=> root.self-update-enabled;
+                    self-update-url <=> root.self-update-url;
+                    self-update-key <=> root.self-update-key;
+                    app-update-pinned-key: root.app-update-pinned-key;
+                    app-update-key-locked: root.app-update-key-locked;
+                    app-update-status: root.app-update-status;
+                    app-update-version: root.app-update-version;
+                    app-update-notes: root.app-update-notes;
+                    add-source => { root.add-source(); }
+                    add-classic-catalog => { root.add-classic-catalog(); }
+                    remove-source(i) => { root.remove-source(i); }
+                    move-source(i, delta) => { root.move-source(i, delta); }
+                    rename-source(i, name) => { root.rename-source(i, name); }
+                    discord-sign-in(url) => { root.discord-sign-in(url); }
+                    cancel-discord-sign-in(url) => { root.cancel-discord-sign-in(url); }
+                    discord-sign-out(url) => { root.discord-sign-out(url); }
+                    set-install-dir(dir) => { root.set-install-dir(dir); }
+                    set-auto-detect-install-dir(on) => { root.set-auto-detect-install-dir(on); }
+                    open-folder(p) => { root.open-folder(p); }
+                    open-url(u) => { root.open-url(u); }
+                    set-auto-update(on, mins) => { root.set-auto-update(on, mins); }
+                    set-autostart(on) => { root.set-autostart(on); }
+                    export-profile => { root.export-profile(); }
+                    import-profile => { root.import-profile(); }
+                    set-self-update-enabled(on) => { root.set-self-update-enabled(on); }
+                    save-self-update => { root.save-self-update(); }
+                    check-app-update => { root.check-app-update(); }
+                    apply-app-update => { root.apply-app-update(); }
+                    set-accent(hex) => { root.set-accent(hex); }
+                    set-development(http, unsigned) => { root.set-development(http, unsigned); }
+                    set-renderer(gpu) => { root.set-renderer(gpu); }
+                    copy-text(val) => { root.copy-to-clipboard(val); }
+                }
+            }
+
+            // ---- Status bar with determinate download progress track & dismissible errors
+            Rectangle {
+                vertical-stretch: 0;
+                background: Colors.bar;
+                VerticalLayout {
+                    // Thin 3 px progress track along the top edge of the footer.
+                    Rectangle {
+                        height: 3px;
+                        background: (root.busy || root.download-progress >= 0.0) ? #ffffff0e : Colors.border;
+                        if root.download-progress >= 0.0: Rectangle {
+                            x: 0;
+                            y: 0;
+                            height: 3px;
+                            width: parent.width * clamp(root.download-progress, 0.0, 1.0);
+                            background: Theme.accent;
+                            animate width { duration: 100ms; }
+                        }
+                        if root.busy && root.download-progress < 0.0: Rectangle {
+                            x: 0;
+                            y: 0;
+                            height: 3px;
+                            width: parent.width;
+                            background: Theme.accent.with-alpha(0.35);
+                        }
+                    }
+                    HorizontalLayout {
+                        padding: 8px;
+                        padding-left: 16px;
+                        padding-right: 14px;
+                        spacing: 8px;
+                        min-height: 34px;
+                        if root.busy: VerticalLayout {
+                            alignment: center;
+                            Spinner { indeterminate: true; width: 16px; height: 16px; }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: root.status;
+                            wrap: word-wrap;
+                            vertical-alignment: center;
+                            color: root.status-is-error ? Colors.error : Colors.muted;
+                        }
+                        if root.status-is-error && root.status != "": VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 22px;
+                                height: 22px;
+                                border-radius: 11px;
+                                background: dismiss-err.has-hover ? Colors.error.with-alpha(0.22) : transparent;
+                                Text {
+                                    text: "×";
+                                    color: Colors.error;
+                                    font-size: 14px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                dismiss-err := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.dismiss-status(); }
+                                }
+                            }
+                        }
+                        if root.last-refreshed-label != "": Text {
+                            text: root.last-refreshed-label;
+                            color: Colors.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Modal overlay dialogs
+    install-local-dialog := InstallLocalDialog {
+        open: root.show-local;
+        busy: root.busy;
+        can-browse: root.can-browse;
+        dragging-file: root.dragging-file;
+        install-mode <=> root.local-install-mode;
+        local-zip <=> root.local-zip;
+        github-url <=> root.github-url;
+        github-branch <=> root.github-branch;
+        github-folder <=> root.github-folder;
+        local-error: root.local-error;
+        browse => { root.browse(); }
+        install-local(path) => { root.install-local(path); }
+        install-github(url, branch, folder) => { root.install-github(url, branch, folder); }
+        close-requested => { root.show-local = false; }
+    }
+
+    readme-dialog := ReadmeDialog {
+        open: root.show-readme;
+        title: root.readme-dialog-title;
+        subtitle: root.readme-dialog-subtitle;
+        blocks: root.readme-dialog-blocks;
+        close-requested => { root.show-readme = false; }
+    }
+
+    update-preview-dialog := UpdatePreviewDialog {
+        open: root.show-update-preview;
+        busy: root.busy;
+        items: root.update-preview-items;
+        note: root.update-preview-note;
+        selected-count: root.update-preview-selected-count;
+        total-size: root.update-preview-total-size;
+        toggle-item(i) => { root.toggle-update-preview-item(i); }
+        select-all(on) => { root.select-all-update-preview(on); }
+        confirm => {
+            root.show-update-preview = false;
+            root.confirm-update-all();
+        }
+        close-requested => { root.show-update-preview = false; }
+    }
+
+    BundledConfigDialog {
+        open: root.show-bundled-prompt;
+        config-path: root.bundled-prompt-path;
+        items: root.bundled-prompt-items;
+        apply => { root.apply-bundled-config(); }
+        ignore => { root.ignore-bundled-config(); }
+    }
+
+    AutostartDialog {
+        open: !root.show-bundled-prompt && root.show-autostart-prompt;
+        respond(enable) => { root.respond-autostart-prompt(enable); }
+    }
+}

@@ -1,0 +1,1837 @@
+//! Building the window's addon list, filter counts, sorting, search, and details.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
+
+use addon_shared::{is_valid_github_repo, parse_public_key, AddonInfo};
+
+use crate::{
+    api::RemoteAddon,
+    detected::{CamAddon, DetectedAddon, DetectedOrigin},
+    markdown::{self, ImageSource},
+    self_update::CURRENT_VERSION,
+    settings::{ManagedAddon, SortBy, Source, SourceKind},
+};
+
+use super::ops::readme_cache_key;
+use super::*;
+
+impl App {    /// The list as the window shows it: a section for addons installed from
+    /// zip files on this computer, a section per source (in the order of
+    /// Settings → Sources), then one for installed addons whose source was
+    /// removed. Within a section, rows are filtered by the search box and
+    /// ordered by the sort settings; when sorting by tag, each tag gets a
+    /// heading with the addons that have it (an addon with two tags appears
+    /// under both), then "untagged".
+    pub fn items(&self) -> Vec<Item> {
+        self.items_with_counts().0
+    }
+
+    fn items_with_counts(&self) -> (Vec<Item>, FilterCounts, usize, String, Vec<SidebarSource>) {
+        let mut items = Vec::new();
+        let mut counts = FilterCounts::default();
+        let mut seen_for_counts: HashSet<(String, String)> = HashSet::new();
+        let mut seen_total_addons: HashSet<(String, String)> = HashSet::new();
+        let mut seen_total_updates: HashSet<(String, String)> = HashSet::new();
+        let mut total_updates = 0usize;
+        let query_tokens: Vec<String> = self
+            .query
+            .split_whitespace()
+            .map(|w| w.trim_start_matches('#').to_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect();
+        let filtering = !query_tokens.is_empty() || self.filter != FilterBy::All;
+
+        // Collect all sections first so we can build complete sidebar summaries
+        // and resolve the active source selection cleanly before emitting items.
+        struct SectionEntry {
+            heading: SourceHeading,
+            rows: Vec<Row>,
+            sidebar_kind: &'static str,
+            status_tone: &'static str,
+        }
+        let mut sections: Vec<SectionEntry> = Vec::new();
+
+        // Addons installed from zip files come first in the unified view.
+        let locals = self.local_rows();
+        if !locals.is_empty() {
+            sections.push(SectionEntry {
+                heading: SourceHeading {
+                    note: "Installed from zip files. When a zip changes, it shows up as an update.".into(),
+                    ..SourceHeading::new(LOCAL_SECTION, "This computer")
+                },
+                rows: locals,
+                sidebar_kind: "local",
+                status_tone: "",
+            });
+        }
+        // Detected manual / Classic Addon Manager installs that aren't matched by any loaded source.
+        let detected_rows = self.unmatched_detected_rows();
+        if !detected_rows.is_empty() {
+            sections.push(SectionEntry {
+                heading: SourceHeading {
+                    note: "Detected in your addon folder (manual installs or Classic Addon Manager).".into(),
+                    ..SourceHeading::new(DETECTED_SECTION, "Installed in addon folder")
+                },
+                rows: detected_rows,
+                sidebar_kind: "local",
+                status_tone: "",
+            });
+        }
+        for source in &self.settings.sources {
+            let auth = self.source_auth.get(&source.url);
+            let auth_status = auth
+                .and_then(|a| a.status.as_deref())
+                .unwrap_or_else(|| {
+                    if auth.is_some_and(|a| a.user.is_some()) {
+                        "ok"
+                    } else {
+                        ""
+                    }
+                })
+                .to_string();
+            let auth_message = auth
+                .and_then(|a| a.message.clone())
+                .unwrap_or_default();
+            let auth_enabled = auth.is_some_and(|a| a.enabled);
+            let auth_required = auth.is_some_and(|a| a.required);
+            let auth_user = auth
+                .and_then(|a| a.user.as_ref())
+                .map(|u| u.username.clone())
+                .unwrap_or_default();
+            let mut heading = SourceHeading {
+                address: source.url.clone(),
+                insecure: !source.url.to_ascii_lowercase().starts_with("https://"),
+                auth_enabled,
+                auth_required,
+                auth_user: auth_user.clone(),
+                auth_status: auth_status.clone(),
+                auth_message: auth_message.clone(),
+                ..SourceHeading::new(&source.url, &source.name)
+            };
+            let rows = match self.remote.get(&source.url) {
+                Some(Ok(list)) => {
+                    if heading.note.is_empty() && matches!(auth_status.as_str(), "forbidden" | "unavailable") {
+                        heading.note = if !auth_message.is_empty() {
+                            format!("Discord: {auth_message}")
+                        } else if auth_status == "unavailable" {
+                            "Discord is temporarily unreachable; retrying on next refresh.".into()
+                        } else {
+                            "Your Discord account is missing a required role on this server.".into()
+                        };
+                    }
+                    self.source_rows(source, list)
+                }
+                Some(Err(why)) => {
+                    if auth_enabled && auth_required && auth_user.is_empty() && why.contains("Sign in with Discord") {
+                        heading.note = "Sign in with Discord to browse addons on this server.".into();
+                        heading.error = false;
+                    } else {
+                        heading.note = why.clone();
+                        heading.error = true;
+                    }
+                    self.record_rows(|m| m.source.url == source.url, "Installed")
+                }
+                None => {
+                    heading.note = "Not checked yet".into();
+                    self.record_rows(|m| m.source.url == source.url, "Installed")
+                }
+            };
+            let status_tone = if heading.error || heading.auth_status == "forbidden" {
+                "error"
+            } else if heading.auth_enabled && heading.auth_required && heading.auth_user.is_empty() {
+                "auth"
+            } else if heading.auth_status == "unavailable" || heading.insecure {
+                "attention"
+            } else if self.remote.get(&source.url).is_some_and(Result::is_ok) {
+                "ok"
+            } else {
+                ""
+            };
+            sections.push(SectionEntry {
+                heading,
+                rows,
+                sidebar_kind: "server",
+                status_tone,
+            });
+        }
+        let github_direct: Vec<Row> = self
+            .record_rows(|m| m.source.is_github_direct() && self.source_by_url(&m.source.url).is_none(), "Installed")
+            .into_iter()
+            .map(|mut r| {
+                r.tone = Tone::Ok;
+                r.action = "Reinstall".into();
+                r
+            })
+            .collect();
+        if !github_direct.is_empty() {
+            sections.push(SectionEntry {
+                heading: SourceHeading {
+                    note: "Installed directly from GitHub URLs. Press Reinstall to pull the latest archive.".into(),
+                    ..SourceHeading::new(GITHUB_SECTION, "GitHub")
+                },
+                rows: github_direct,
+                sidebar_kind: "github",
+                status_tone: "",
+            });
+        }
+        let others = self.record_rows(
+            |m| {
+                m.source.local_path().is_none()
+                    && !m.source.is_github_direct()
+                    && self.source_by_url(&m.source.url).is_none()
+            },
+            "",
+        );
+        if !others.is_empty() {
+            sections.push(SectionEntry {
+                heading: SourceHeading {
+                    note: "Their source was removed from Settings.".into(),
+                    ..SourceHeading::new(OTHER_SECTION, "Other installed addons")
+                },
+                rows: others,
+                sidebar_kind: "other",
+                status_tone: "",
+            });
+        }
+
+        // Compute global totals and sidebar entries (ordered: All -> Servers -> GitHub -> Local -> Other).
+        for s in &sections {
+            for r in &s.rows {
+                seen_total_addons.insert((r.source_url.clone(), r.id.clone()));
+                if FilterBy::Updates.matches(r) && seen_total_updates.insert((r.source_url.clone(), r.id.clone())) {
+                    total_updates += 1;
+                }
+            }
+        }
+        let mut sidebar_sources: Vec<SidebarSource> = Vec::with_capacity(sections.len() + 1);
+        sidebar_sources.push(SidebarSource {
+            key: ALL_SOURCES_KEY.into(),
+            name: "All sources".into(),
+            kind: "all",
+            initial: "*".into(),
+            count: seen_total_addons.len(),
+            updates: total_updates,
+            status_tone: "",
+            selected: false,
+        });
+        let make_sidebar_entry = |s: &SectionEntry| {
+            let updates = s.rows.iter().filter(|r| FilterBy::Updates.matches(r)).count();
+            let initial = s
+                .heading
+                .name
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .unwrap_or('?')
+                .to_uppercase()
+                .collect::<String>();
+            let display_name = if s.heading.key == DETECTED_SECTION {
+                "Addon folder".to_string()
+            } else if s.heading.key == OTHER_SECTION {
+                "Other installed".to_string()
+            } else {
+                s.heading.name.clone()
+            };
+            SidebarSource {
+                key: s.heading.key.clone(),
+                name: display_name,
+                kind: s.sidebar_kind,
+                initial,
+                count: s.rows.len(),
+                updates,
+                status_tone: s.status_tone,
+                selected: false,
+            }
+        };
+        for group_kind in ["server", "github", "local", "other"] {
+            for s in sections.iter().filter(|s| s.sidebar_kind == group_kind) {
+                sidebar_sources.push(make_sidebar_entry(s));
+            }
+        }
+
+        let effective_selected = match self.settings.selected_source.as_deref() {
+            Some(k) if sidebar_sources.iter().any(|s| s.key == k) => k.to_string(),
+            _ => ALL_SOURCES_KEY.to_string(),
+        };
+        for s in &mut sidebar_sources {
+            s.selected = s.key == effective_selected;
+        }
+        let single_source = effective_selected != ALL_SOURCES_KEY;
+
+        for s in sections {
+            if single_source && s.heading.key != effective_selected {
+                continue;
+            }
+            self.push_section(
+                &mut items,
+                s.heading,
+                s.rows,
+                &query_tokens,
+                filtering,
+                single_source,
+                &mut counts,
+                &mut seen_for_counts,
+            );
+        }
+
+        (items, counts, total_updates, effective_selected, sidebar_sources)
+    }
+
+    /// Just the addon rows of [`App::items`], in order.
+    #[cfg(test)]
+    pub fn rows(&self) -> Vec<Row> {
+        self.items()
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Addon(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_section(
+        &self,
+        items: &mut Vec<Item>,
+        mut heading: SourceHeading,
+        rows: Vec<Row>,
+        query_tokens: &[String],
+        filtering: bool,
+        force_expanded: bool,
+        counts: &mut FilterCounts,
+        seen_for_counts: &mut HashSet<(String, String)>,
+    ) {
+        let query_matched: Vec<Row> = rows
+            .into_iter()
+            .filter(|r| matches_query_tokens(r, query_tokens))
+            .collect();
+        for r in &query_matched {
+            if seen_for_counts.insert((r.source_url.clone(), r.id.clone())) {
+                counts.all += 1;
+                if FilterBy::Installed.matches(r) {
+                    counts.installed += 1;
+                }
+                if FilterBy::Updates.matches(r) {
+                    counts.updates += 1;
+                }
+                if FilterBy::Disabled.matches(r) {
+                    counts.disabled += 1;
+                }
+                if FilterBy::Warnings.matches(r) {
+                    counts.warnings += 1;
+                }
+            }
+        }
+        let mut rows: Vec<Row> = query_matched
+            .into_iter()
+            .filter(|r| self.filter.matches(r))
+            .collect();
+        if filtering && rows.is_empty() {
+            return; // hide sections with no matches while searching or filtering
+        }
+        heading.collapsed = !force_expanded && self.collapsed.contains(&heading.key);
+        heading.count = rows.len();
+        heading.installed = rows.iter().filter(|r| r.installed).count();
+        let collapsed = heading.collapsed;
+        items.push(Item::Source(heading));
+        if collapsed {
+            return;
+        }
+        let (sort, descending, installed_first) =
+            (self.settings.sort, self.settings.descending, self.settings.installed_first);
+        if sort != SortBy::Tag {
+            sort_rows(&mut rows, sort, descending, installed_first);
+            items.extend(rows.into_iter().map(Item::Addon));
+            return;
+        }
+        // Group by tag.
+        let mut tags: Vec<String> = rows.iter().flat_map(|r| r.tags.iter().map(|t| t.to_lowercase())).collect();
+        tags.sort();
+        tags.dedup();
+        if descending {
+            tags.reverse();
+        }
+        for tag in tags {
+            let mut group: Vec<Row> =
+                rows.iter().filter(|r| r.tags.iter().any(|t| t.to_lowercase() == tag)).cloned().collect();
+            sort_rows(&mut group, SortBy::Name, false, installed_first);
+            items.push(Item::Tag { name: tag, count: group.len() });
+            items.extend(group.into_iter().map(Item::Addon));
+        }
+        let mut untagged: Vec<Row> = rows.into_iter().filter(|r| r.tags.is_empty()).collect();
+        if !untagged.is_empty() {
+            sort_rows(&mut untagged, SortBy::Name, false, installed_first);
+            items.push(Item::Tag { name: String::new(), count: untagged.len() });
+            items.extend(untagged.into_iter().map(Item::Addon));
+        }
+    }
+
+    /// Rows for installed addons chosen by `which`, from the settings only
+    /// (their source's list isn't available). `status` is shown on each.
+    fn record_rows(&self, which: impl Fn(&ManagedAddon) -> bool, status: &str) -> Vec<Row> {
+        self.settings
+            .addons
+            .iter()
+            .filter(|m| which(m))
+            .map(|m| Row {
+                status: if status.is_empty() { format!("From {}", m.source.name) } else { status.to_string() },
+                ..self.record_row(m)
+            })
+            .collect()
+    }
+
+    /// Rows for addons installed from local zips, compared with what each
+    /// zip holds now (as of the last refresh).
+    fn local_rows(&self) -> Vec<Row> {
+        self.settings
+            .addons
+            .iter()
+            .filter(|m| m.source.local_path().is_some())
+            .map(|m| {
+                let mut row = self.record_row(m);
+                match self.local.get(&m.id) {
+                    None => row.status = "Installed".into(),
+                    Some(Err(why)) => {
+                        row.status = "Zip not readable".into();
+                        row.tone = Tone::Attention;
+                        row.note = why.clone();
+                    }
+                    Some(Ok(info)) => match local_change(m, info) {
+                        None => {
+                            row.status = "Up to date".into();
+                            row.tone = Tone::Ok;
+                            row.action = "Reinstall".into();
+                        }
+                        Some(why) => {
+                            row.status = "Update available".into();
+                            row.tone = Tone::Attention;
+                            row.note = why.into();
+                            row.action = "Update".into();
+                            row.size = info.size;
+                        }
+                    },
+                }
+                row
+            })
+            .collect()
+    }
+
+    /// On-disk scan matching a managed addon, if present in `self.detected`.
+    fn detected_for_managed(&self, m: &ManagedAddon) -> Option<&DetectedAddon> {
+        self.detected.iter().find(|d| {
+            self.same_dir_cached(&m.install_dir, &d.install_dir)
+                && (!m.path.is_empty() && m.path.eq_ignore_ascii_case(&d.folder)
+                    || m.id.eq_ignore_ascii_case(&d.folder))
+        })
+    }
+
+    /// Addons detected on disk that aren't tracked in `settings.kdl`.
+    pub(crate) fn detected_unmanaged(&self) -> Vec<&DetectedAddon> {
+        self.detected
+            .iter()
+            .filter(|d| {
+                !self.settings.addons.iter().any(|m| {
+                    self.same_dir_cached(&m.install_dir, &d.install_dir)
+                        && (!m.path.is_empty() && m.path.eq_ignore_ascii_case(&d.folder)
+                            || m.id.eq_ignore_ascii_case(&d.folder))
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn find_detected_unmanaged(&self, id_or_path: &str) -> Option<&DetectedAddon> {
+        if id_or_path.is_empty() {
+            return None;
+        }
+        self.detected_unmanaged()
+            .into_iter()
+            .find(|d| d.folder.eq_ignore_ascii_case(id_or_path))
+    }
+
+    fn offered_by_any_source(&self, folder: &str) -> bool {
+        self.settings.sources.iter().any(|s| match self.remote.get(&s.url) {
+            Some(Ok(list)) => list
+                .iter()
+                .any(|r| r.info.path.eq_ignore_ascii_case(folder) || r.info.id.eq_ignore_ascii_case(folder)),
+            _ => false,
+        })
+    }
+
+    fn resolve_icon(
+        &self,
+        icon: Option<&str>,
+        repo: &str,
+        branch: &str,
+        local_dir: Option<&Path>,
+    ) -> (Option<Arc<DecodedImage>>, Option<ImageSource>) {
+        let Some(raw) = icon.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (None, None);
+        };
+        let extra_hosts = self.allowed_image_hosts();
+        let src = markdown::resolve_image_source(
+            raw,
+            &self.github_raw_url,
+            repo,
+            branch,
+            local_dir,
+            &extra_hosts,
+            self.allow_http_images(),
+        );
+        let Some(src) = src else {
+            return (None, None);
+        };
+        let img = match self.images.get(&src) {
+            Some(ImageState::Loaded(img)) => img.clone(),
+            _ => None,
+        };
+        (img, Some(src))
+    }
+
+    fn detected_details(&self, d: &DetectedAddon, remote: Option<&RemoteAddon>) -> Details {
+        let folder = d.install_dir.join(&d.folder);
+        let source = match &d.origin {
+            DetectedOrigin::ClassicManager(_) => "Classic Addon Manager (managed_addons.json)".to_string(),
+            DetectedOrigin::Manual => "Manual install in addon folder".to_string(),
+        };
+        let mut facts = vec![
+            FactItem::plain("Folder", folder.display().to_string()),
+            FactItem::plain("Source", source),
+            FactItem::plain("addons.txt", if d.in_addons_txt { "Listed" } else { "Not listed" }),
+        ];
+        if let Some(problem) = d.main_lua_problem() {
+            facts.push(FactItem::plain("main.lua", problem));
+        }
+        let lua = d.lua_meta();
+        if let Some(r) = remote {
+            push_metadata_facts(&mut facts, MetadataView::from_info(&r.info));
+            if r.info.author.trim().is_empty() {
+                if let Some(author) = lua.and_then(|l| l.author.as_deref()) {
+                    facts.push(FactItem::plain("Author", author));
+                }
+            }
+            if matches!(d.origin, DetectedOrigin::Manual) {
+                if let Some(ver) = lua.and_then(|l| l.version.as_deref()) {
+                    facts.push(FactItem::plain("Installed version", format!("{ver} (from main.lua)")));
+                }
+            }
+        } else if let DetectedOrigin::ClassicManager(cam) = &d.origin {
+            let author = if !cam.author.trim().is_empty() {
+                cam.author.as_str()
+            } else {
+                lua.and_then(|l| l.author.as_deref()).unwrap_or("")
+            };
+            push_metadata_facts(
+                &mut facts,
+                MetadataView {
+                    author,
+                    repo: &cam.repo,
+                    branch: &cam.branch,
+                    dependencies: &cam.dependencies,
+                    keywords: &[],
+                    library: false,
+                    kofi: None,
+                    added_at: None,
+                    published_at: cam.published_at.as_deref(),
+                    commit: cam.commit.as_deref(),
+                    downloads: None,
+                    like_percentage: None,
+                    votes: None,
+                },
+            );
+            if cam.version.trim().is_empty() {
+                if let Some(ver) = lua.and_then(|l| l.version.as_deref()) {
+                    facts.push(FactItem::plain("Version", format!("{ver} (from main.lua)")));
+                }
+            }
+        } else {
+            if let Some(author) = lua.and_then(|l| l.author.as_deref()) {
+                facts.push(FactItem::plain("Author", author));
+            }
+            if let Some(ver) = lua.and_then(|l| l.version.as_deref()) {
+                facts.push(FactItem::plain("Version", format!("{ver} (from main.lua)")));
+            }
+        }
+        facts.push(FactItem::plain("Id", d.folder.clone()));
+
+        let long_description = remote
+            .map(|r| r.info.long_description.clone())
+            .unwrap_or_default();
+
+        let mut files: Vec<DetailFile> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let remote_sync: HashMap<&str, bool> = remote
+            .map(|r| r.info.sync.iter().map(|s| (s.target.as_str(), s.live)).collect())
+            .unwrap_or_default();
+        let remote_id = remote.map(|r| r.info.id.as_str()).unwrap_or("");
+        for f in &d.files {
+            if seen.insert(f.clone()) {
+                if let Some(&live) = remote_sync.get(f.as_str()) {
+                    files.push(DetailFile::syncable(f.clone(), !self.is_pre_sync_disabled(remote_id, f), live));
+                } else {
+                    files.push(DetailFile::plain(f.clone()));
+                }
+            }
+        }
+        if let Some(r) = remote {
+            for s in &r.info.sync {
+                if seen.insert(s.target.clone()) {
+                    files.push(DetailFile::syncable(
+                        s.target.clone(),
+                        !self.is_pre_sync_disabled(&r.info.id, &s.target),
+                        s.live,
+                    ));
+                }
+            }
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+
+        let mut details = Details {
+            long_description,
+            facts,
+            files,
+            ..Details::default()
+        };
+        let (repo, branch) = match (remote, &d.origin) {
+            (Some(r), _) if !r.info.repo.is_empty() => (r.info.repo.as_str(), r.info.branch.as_str()),
+            (_, DetectedOrigin::ClassicManager(cam)) if !cam.repo.is_empty() => {
+                (cam.repo.as_str(), cam.branch.as_str())
+            }
+            _ => ("", ""),
+        };
+        let local_dir = d.install_dir.join(&d.folder);
+        let card_key = remote.map(|r| format!("|{}" , r.info.id));
+        let _ = card_key;
+        self.populate_readme(&mut details, repo, branch, d.readme.as_deref(), Some(&local_dir), None);
+        details
+    }
+
+    /// Populates parsed Markdown blocks, resolved images, and GitHub README metadata on `details`.
+    /// When `card_key` is `Some` and `self.expanded_key` is `Some` (GUI mode), skips parsing
+    /// Markdown blocks and resolving images for collapsed cards so typing/filtering stays instant.
+    fn populate_readme(
+        &self,
+        details: &mut Details,
+        repo: &str,
+        branch: &str,
+        local_readme: Option<&str>,
+        local_dir: Option<&Path>,
+        card_key: Option<&str>,
+    ) {
+        let repo = repo.trim().trim_matches('/');
+        let branch = branch.trim();
+        let has_repo = !repo.is_empty() && is_valid_github_repo(repo);
+        let mut chosen_md: Option<(&str, bool)> = None;
+        if has_repo {
+            details.readme_repo = repo.to_string();
+            details.readme_branch = branch.to_string();
+            let key = readme_cache_key(repo, branch);
+            match self.readmes.get(&key) {
+                Some(ReadmeState::Loading) => {
+                    details.readme_loading = true;
+                }
+                Some(ReadmeState::Loaded(Some(md))) => {
+                    details.readme_source = format!("README.md · {repo}");
+                    chosen_md = Some((md.as_str(), true));
+                }
+                None | Some(ReadmeState::Loaded(None)) => {}
+            }
+        }
+        if chosen_md.is_none() {
+            if let Some(md) = local_readme.filter(|s| !s.trim().is_empty()) {
+                if has_repo || details.long_description.is_empty() {
+                    details.readme_source = "Local README.md".into();
+                    chosen_md = Some((md, false));
+                }
+            }
+        }
+        if chosen_md.is_none() && !details.long_description.trim().is_empty() {
+            chosen_md = Some((details.long_description.as_str(), has_repo));
+        }
+
+        if let (Some(active), Some(ck)) = (self.expanded_key.as_deref(), card_key) {
+            if active != ck {
+                return;
+            }
+        }
+
+        let Some((md, use_repo)) = chosen_md else {
+            return;
+        };
+        let img_repo = if use_repo { repo } else { "" };
+        let img_branch = if use_repo { branch } else { "" };
+        let img_dir = if use_repo { None } else { local_dir };
+
+        let extra_hosts = self.allowed_image_hosts();
+        let allow_http = self.allow_http_images();
+        let parsed = self.cached_markdown_blocks(md);
+        details.readme_blocks.clear();
+        details.readme_images.clear();
+        for b in parsed.iter() {
+            if b.kind == "image" {
+                let resolved = markdown::resolve_image_source(
+                    &b.image_url,
+                    &self.github_raw_url,
+                    img_repo,
+                    img_branch,
+                    img_dir,
+                    &extra_hosts,
+                    allow_http,
+                );
+                let (image, image_loading) = match resolved {
+                    Some(src) => {
+                        if !details.readme_images.contains(&src) {
+                            details.readme_images.push(src.clone());
+                        }
+                        match self.images.get(&src) {
+                            Some(ImageState::Loading) => (None, true),
+                            Some(ImageState::Loaded(img)) => (img.clone(), false),
+                            None => (None, false),
+                        }
+                    }
+                    None => (None, false),
+                };
+                details.readme_blocks.push(ReadmeBlock {
+                    kind: b.kind,
+                    text: b.text.clone(),
+                    prefix: b.prefix.clone(),
+                    indent: b.indent,
+                    image,
+                    image_loading,
+                });
+            } else {
+                details.readme_blocks.push(ReadmeBlock {
+                    kind: b.kind,
+                    text: b.text.clone(),
+                    prefix: b.prefix.clone(),
+                    indent: b.indent,
+                    image: None,
+                    image_loading: false,
+                });
+            }
+        }
+    }
+
+    fn unmatched_detected_rows(&self) -> Vec<Row> {
+        self.detected_unmanaged()
+            .into_iter()
+            .filter(|d| !self.offered_by_any_source(&d.folder))
+            .map(|d| {
+                let lua = d.lua_meta();
+                let main_lua_problem = d.main_lua_problem();
+                let (name, alias, description, version, status, mut tone, note) = match &d.origin {
+                    DetectedOrigin::ClassicManager(cam) => {
+                        let name = if !cam.alias.trim().is_empty() {
+                            cam.alias.trim().to_string()
+                        } else if let Some(lua_name) = lua.and_then(|l| l.name.as_deref()) {
+                            lua_name.to_string()
+                        } else {
+                            d.folder.replace('_', " ")
+                        };
+                        let alias = if name != d.folder { d.folder.clone() } else { String::new() };
+                        let description = if !cam.description.trim().is_empty() {
+                            cam.description.clone()
+                        } else {
+                            lua.and_then(|l| l.description.clone()).unwrap_or_default()
+                        };
+                        let version = if !cam.version.trim().is_empty() {
+                            cam.version.clone()
+                        } else {
+                            lua.and_then(|l| l.version.clone()).unwrap_or_default()
+                        };
+                        let note = join_note([
+                            Some(format!("{} files", d.files.len())),
+                            (!d.in_addons_txt).then(|| "not in addons.txt".into()),
+                        ]);
+                        (
+                            name,
+                            alias,
+                            description,
+                            version,
+                            "Classic Addon Manager".to_string(),
+                            if d.in_addons_txt { Tone::Ok } else { Tone::Attention },
+                            note,
+                        )
+                    }
+                    DetectedOrigin::Manual => {
+                        let name = lua
+                            .and_then(|l| l.name.clone())
+                            .unwrap_or_else(|| d.folder.replace('_', " "));
+                        let alias = if name != d.folder { d.folder.clone() } else { String::new() };
+                        let description = lua.and_then(|l| l.description.clone()).unwrap_or_default();
+                        let version = lua.and_then(|l| l.version.clone()).unwrap_or_default();
+                        let (status, tone) = if d.in_addons_txt {
+                            ("Installed manually".to_string(), Tone::Ok)
+                        } else {
+                            ("Not in addons.txt".to_string(), Tone::Attention)
+                        };
+                        (
+                            name,
+                            alias,
+                            description,
+                            version,
+                            status,
+                            tone,
+                            format!("{} file{}", d.files.len(), if d.files.len() == 1 { "" } else { "s" }),
+                        )
+                    }
+                };
+                if main_lua_problem.is_some() {
+                    tone = if d.in_addons_txt { Tone::Error } else { Tone::Attention };
+                }
+                let author = match &d.origin {
+                    DetectedOrigin::ClassicManager(cam) if !cam.author.trim().is_empty() => {
+                        cam.author.trim().to_string()
+                    }
+                    _ => lua.and_then(|l| l.author.clone()).unwrap_or_default(),
+                };
+                let dependents = self.installed_dependents(&d.folder, &d.folder);
+                Row {
+                    source_url: String::new(),
+                    id: d.folder.clone(),
+                    name,
+                    alias,
+                    author,
+                    description,
+                    tags: Vec::new(),
+                    keywords: Vec::new(),
+                    warning: main_lua_problem.unwrap_or_default(),
+                    library: false,
+                    icon: None,
+                    icon_source: None,
+                    version,
+                    status,
+                    tone,
+                    unsigned: false,
+                    restricted: false,
+                    disabled: !d.in_addons_txt,
+                    dependents,
+                    note,
+                    action: String::new(),
+                    installed: true,
+                    folder_path: d.install_dir.join(&d.folder).display().to_string(),
+                    size: 0,
+                    downloads: 0,
+                    like_percentage: None,
+                    votes: 0,
+                    added_at: None,
+                    details: self.detected_details(d, None),
+                }
+            })
+            .collect()
+    }
+
+    /// What an installed addon's card shows when opened.
+    fn installed_details(&self, m: &ManagedAddon, remote_meta: Option<&AddonInfo>) -> Details {
+        let mut syncable_map: HashMap<&str, bool> = m.synced.iter().map(|s| (s.target.as_str(), false)).collect();
+        for t in &m.sync_disabled {
+            syncable_map.entry(t.as_str()).or_insert(false);
+        }
+        if let Some(info) = remote_meta {
+            for s in &info.sync {
+                syncable_map.insert(s.target.as_str(), s.live);
+            }
+        }
+        let make_file = |path: String| {
+            if let Some(&live) = syncable_map.get(path.as_str()) {
+                let enabled = !m.is_sync_disabled(&path);
+                DetailFile::syncable(path, enabled, live)
+            } else {
+                DetailFile::plain(path)
+            }
+        };
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut files: Vec<DetailFile> = Vec::new();
+        for f in &m.files {
+            if seen.insert(f.clone()) {
+                files.push(make_file(f.clone()));
+            }
+        }
+        for s in &m.synced {
+            if seen.insert(s.target.clone()) {
+                files.push(make_file(s.target.clone()));
+            }
+        }
+        for t in &m.sync_disabled {
+            if seen.insert(t.clone()) {
+                files.push(make_file(t.clone()));
+            }
+        }
+        if let Some(info) = remote_meta {
+            for s in &info.sync {
+                if seen.insert(s.target.clone()) {
+                    files.push(make_file(s.target.clone()));
+                }
+            }
+        }
+        // Also surface any additional files currently present on disk (e.g. `.data/`).
+        let detected = self.detected_for_managed(m);
+        if let Some(d) = detected {
+            for f in &d.files {
+                if seen.insert(f.clone()) {
+                    files.push(make_file(f.clone()));
+                }
+            }
+        }
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let folder = if m.path.is_empty() { m.install_dir.clone() } else { m.install_dir.join(&m.path) };
+        let source_fact = match m.source.local_path() {
+            Some(zip) => FactItem::plain("Source", format!("zip file {}", zip.display())),
+            None => {
+                let text = format!("{} ({})", m.source.name, m.source.url);
+                if m.source.url.starts_with("https://") || m.source.url.starts_with("http://") {
+                    FactItem::linked("Source", text, m.source.url.clone())
+                } else {
+                    FactItem::plain("Source", text)
+                }
+            }
+        };
+        let mut facts = vec![FactItem::plain("Folder", folder.display().to_string()), source_fact];
+        if let Some(problem) = detected.and_then(|d| d.main_lua_problem()) {
+            facts.push(FactItem::plain("main.lua", problem));
+        }
+        if let Some(release) = m.release {
+            facts.push(FactItem::plain("Release", release.to_string()));
+        }
+        let has_author = remote_meta
+            .map(|i| !i.author.trim().is_empty())
+            .unwrap_or_else(|| !m.author.trim().is_empty());
+        if let Some(info) = remote_meta {
+            push_metadata_facts(&mut facts, MetadataView::from_info(info));
+        } else {
+            push_metadata_facts(&mut facts, MetadataView::from_managed(m));
+        }
+        if !has_author {
+            if let Some(author) = detected.and_then(|d| d.lua_meta()).and_then(|l| l.author.as_deref()) {
+                facts.push(FactItem::plain("Author", author));
+            }
+        }
+        facts.push(FactItem::plain("Id", m.id.clone()));
+        let long_description = remote_meta
+            .filter(|i| !i.long_description.is_empty())
+            .map(|i| i.long_description.clone())
+            .unwrap_or_else(|| m.long_description.clone());
+        let mut details = Details {
+            long_description,
+            facts,
+            files,
+            ..Details::default()
+        };
+        let (repo, branch) = match remote_meta {
+            Some(info) if !info.repo.is_empty() => (info.repo.as_str(), info.branch.as_str()),
+            _ => (m.repo.as_str(), m.branch.as_str()),
+        };
+        let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
+        let card_key = format!("{}|{}", m.source.url, m.id);
+        self.populate_readme(
+            &mut details,
+            repo,
+            branch,
+            detected.and_then(|d| d.readme.as_deref()),
+            local_dir.as_deref(),
+            Some(&card_key),
+        );
+        details
+    }
+
+    fn record_row(&self, m: &ManagedAddon) -> Row {
+        let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
+        let (icon, icon_source) = self.resolve_icon(m.icon.as_deref(), &m.repo, &m.branch, local_dir.as_deref());
+        let detected = self.detected_for_managed(m);
+        let lua = detected.and_then(|d| d.lua_meta());
+        let disabled = m.disabled || detected.is_some_and(|d| !d.in_addons_txt);
+        let dependents = self.installed_dependents(&m.id, &m.path);
+        let author = if !m.author.trim().is_empty() {
+            m.author.clone()
+        } else {
+            lua.and_then(|l| l.author.clone()).unwrap_or_default()
+        };
+        let description = if !m.description.trim().is_empty() {
+            m.description.clone()
+        } else {
+            lua.and_then(|l| l.description.clone()).unwrap_or_default()
+        };
+        let version = if !m.version.trim().is_empty() {
+            m.version.clone()
+        } else {
+            lua.and_then(|l| l.version.clone()).unwrap_or_default()
+        };
+        let warning = combine_warnings(m.warning.as_deref(), detected.and_then(|d| d.main_lua_problem()).as_deref());
+        Row {
+            source_url: m.source.url.clone(),
+            id: m.id.clone(),
+            name: m.name.clone(),
+            alias: m.alias.clone(),
+            author,
+            description,
+            details: self.installed_details(m, None),
+            tags: m.tags.clone(),
+            keywords: m.keywords.clone(),
+            warning,
+            library: m.library,
+            icon,
+            icon_source,
+            version,
+            status: String::new(),
+            tone: Tone::Muted,
+            unsigned: false,
+            restricted: false,
+            disabled,
+            dependents,
+            note: join_note([self.place(m)]),
+            action: String::new(),
+            installed: true,
+            folder_path: if m.path.is_empty() {
+                m.install_dir.display().to_string()
+            } else {
+                m.install_dir.join(&m.path).display().to_string()
+            },
+            size: 0,
+            downloads: m.downloads.unwrap_or(0),
+            like_percentage: m.like_percentage,
+            votes: m.votes.unwrap_or(0),
+            added_at: m.added_at.clone(),
+        }
+    }
+
+    /// Where an addon lives, mentioned only when it isn't the usual folder.
+    fn place(&self, m: &ManagedAddon) -> Option<String> {
+        match self.settings.default_install_dir.as_deref() {
+            Some(d) if self.same_dir_cached(d, &m.install_dir) => None,
+            _ => Some(format!("in {}", m.install_dir.display())),
+        }
+    }
+
+    /// Rows for what `source` lists, plus its installed addons it no longer lists.
+    fn source_rows(&self, source: &Source, list: &[RemoteAddon]) -> Vec<Row> {
+        let place = |m: &ManagedAddon| self.place(m);
+        let mut rows = Vec::new();
+        for remote in list {
+            let info = &remote.info;
+            let installed = self.settings.addon(&info.id);
+            let sync = sync_note(info, |t| match installed {
+                Some(m) => !m.is_sync_disabled(t),
+                None => !self.is_pre_sync_disabled(&info.id, t),
+            });
+            let trust = self.trust(source, info);
+            let unsigned = trust == Trust::Unsigned;
+            let detected = if installed.is_none() {
+                self.find_detected_unmanaged(&info.path)
+                    .or_else(|| self.find_detected_unmanaged(&info.id))
+            } else {
+                None
+            };
+            let local_dir = installed
+                .and_then(|m| (!m.path.is_empty()).then(|| m.install_dir.join(&m.path)))
+                .or_else(|| detected.map(|d| d.install_dir.join(&d.folder)));
+            let (icon, icon_source) =
+                self.resolve_icon(info.icon.as_deref(), &info.repo, &info.branch, local_dir.as_deref());
+            let disabled = match (installed, detected) {
+                (Some(m), _) => m.disabled || self.detected_for_managed(m).is_some_and(|d| !d.in_addons_txt),
+                (None, Some(d)) => !d.in_addons_txt,
+                (None, None) => false,
+            };
+            let dependents = if installed.is_some() || detected.is_some() {
+                let folder = installed
+                    .map(|m| m.path.as_str())
+                    .filter(|p| !p.is_empty())
+                    .or_else(|| detected.map(|d| d.folder.as_str()))
+                    .unwrap_or(info.path.as_str());
+                self.installed_dependents(&info.id, folder)
+            } else {
+                Vec::new()
+            };
+            let on_disk = installed.and_then(|m| self.detected_for_managed(m)).or(detected);
+            let on_disk_lua = on_disk.and_then(|d| d.lua_meta());
+            let mut row = Row {
+                installed: installed.is_some() || detected.is_some(),
+                folder_path: local_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .or_else(|| installed.map(|m| m.install_dir.display().to_string()))
+                    .unwrap_or_default(),
+                unsigned,
+                disabled,
+                dependents,
+                size: info.size,
+                source_url: source.url.clone(),
+                icon,
+                icon_source,
+                ..base_row(info)
+            };
+            if row.author.trim().is_empty() {
+                if let Some(a) = installed
+                    .map(|m| m.author.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| on_disk_lua.and_then(|l| l.author.as_deref()))
+                {
+                    row.author = a.to_string();
+                }
+            }
+            if row.description.trim().is_empty() {
+                if let Some(desc) = on_disk_lua.and_then(|l| l.description.as_deref()) {
+                    row.description = desc.to_string();
+                }
+            }
+            if let Some(problem) = on_disk.and_then(|d| d.main_lua_problem()) {
+                row.warning = combine_warnings(
+                    (!row.warning.is_empty()).then_some(row.warning.as_str()),
+                    Some(&problem),
+                );
+            }
+            row.details = match (installed, detected) {
+                // Installed from here: what is on disk, enriched with live source metadata.
+                (Some(m), _) if m.source.url == source.url => self.installed_details(m, Some(info)),
+                // Installed from somewhere else: what is on disk (its "Source" line says where from),
+                // falling back to the listed source's repo for README if needed.
+                (Some(m), _) => {
+                    let mut details = self.installed_details(m, None);
+                    if m.repo.is_empty() && !info.repo.is_empty() {
+                        details.readme_blocks.clear();
+                        details.readme_images.clear();
+                        details.readme_source.clear();
+                        let local_md = self.detected_for_managed(m).and_then(|d| d.readme.as_deref());
+                        let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
+                        let card_key = format!("{}|{}", source.url, info.id);
+                        self.populate_readme(
+                            &mut details,
+                            &info.repo,
+                            &info.branch,
+                            local_md,
+                            local_dir.as_deref(),
+                            Some(&card_key),
+                        );
+                    }
+                    details
+                }
+                // Already present on disk (manual install or Classic Addon Manager).
+                (None, Some(d)) => self.detected_details(d, Some(remote)),
+                // Not installed: what this source offers.
+                (None, None) => {
+                    let source_text = format!("{} ({})", source.name, source.url);
+                    let source_fact = if source.url.starts_with("https://") || source.url.starts_with("http://") {
+                        FactItem::linked("Source", source_text, source.url.clone())
+                    } else {
+                        FactItem::plain("Source", source_text)
+                    };
+                    let mut facts = vec![
+                        FactItem::plain("Folder", format!("{} (inside your addon folder)", info.path)),
+                        source_fact,
+                    ];
+                    if let Some(release) = info.release {
+                        facts.push(FactItem::plain("Release", release.to_string()));
+                    }
+                    push_metadata_facts(&mut facts, MetadataView::from_info(info));
+                    facts.push(FactItem::plain("Id", info.id.clone()));
+                    let mut details = Details {
+                        long_description: info.long_description.clone(),
+                        facts,
+                        files: info
+                            .sync
+                            .iter()
+                            .map(|f| {
+                                DetailFile::syncable(
+                                    f.target.clone(),
+                                    !self.is_pre_sync_disabled(&info.id, &f.target),
+                                    f.live,
+                                )
+                            })
+                            .collect(),
+                        ..Details::default()
+                    };
+                    let card_key = format!("{}|{}", source.url, info.id);
+                    self.populate_readme(&mut details, &info.repo, &info.branch, None, None, Some(&card_key));
+                    details
+                }
+            };
+            if let Trust::Rejected(why) = &trust {
+                row.version = installed
+                    .map(|m| m.version.clone())
+                    .or_else(|| match detected.map(|d| &d.origin) {
+                        Some(DetectedOrigin::ClassicManager(c)) if !c.version.is_empty() => Some(c.version.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| info.version.clone());
+                row.status = "Not trusted".into();
+                row.tone = Tone::Error;
+                row.note = why.clone();
+                rows.push(row);
+                continue;
+            }
+            let deps_note = match info.dependencies.len() {
+                0 => None,
+                1 => Some(format!("requires {}", info.dependencies[0])),
+                n => Some(format!("requires {n} addons")),
+            };
+            if !remote.has_release {
+                match (installed, detected) {
+                    (None, None) => {
+                        row.status = "No release".into();
+                        row.note = join_note([Some("no downloadable release yet".into()), deps_note]);
+                    }
+                    (None, Some(d)) => match &d.origin {
+                        DetectedOrigin::ClassicManager(cam) => {
+                            row.version = cam.version.clone();
+                            row.status = "Classic Addon Manager".into();
+                            row.tone = Tone::Ok;
+                            row.note = join_note([
+                                Some("installed via Classic Addon Manager".into()),
+                                Some("no downloadable release listed".into()),
+                            ]);
+                        }
+                        DetectedOrigin::Manual => {
+                            if let Some(ver) = d.lua_meta().and_then(|l| l.version.as_deref()) {
+                                row.version = ver.to_string();
+                            }
+                            row.status = "Installed manually".into();
+                            row.tone = if d.main_lua_problem().is_some() && d.in_addons_txt {
+                                Tone::Error
+                            } else {
+                                Tone::Ok
+                            };
+                            row.note = join_note([
+                                Some("found in addon folder".into()),
+                                (!d.in_addons_txt).then(|| "not in addons.txt".into()),
+                            ]);
+                        }
+                    },
+                    (Some(m), _) => {
+                        row.version = m.version.clone();
+                        row.status = if m.source.url == source.url {
+                            "Up to date".into()
+                        } else {
+                            format!("From {}", m.source.name)
+                        };
+                        row.tone = if m.source.url == source.url { Tone::Ok } else { Tone::Muted };
+                        row.note = join_note([Some("no downloadable release listed".into()), place(m)]);
+                    }
+                }
+                rows.push(row);
+                continue;
+            }
+            if let (None, Some(d)) = (installed, detected) {
+                match &d.origin {
+                    DetectedOrigin::ClassicManager(cam) if source.kind == SourceKind::Classic => {
+                        if cam_has_update(cam, remote) {
+                            row.version = if cam.version.is_empty() || cam.version == info.version {
+                                info.version.clone()
+                            } else {
+                                format!("{} → {}", cam.version, info.version)
+                            };
+                            row.status = "Update available".into();
+                            row.tone = Tone::Attention;
+                            row.note = join_note([
+                                Some("installed via Classic Addon Manager".into()),
+                                Some(human_size(info.size)),
+                                deps_note,
+                            ]);
+                            row.action = "Update".into();
+                        } else {
+                            row.version = cam.version.clone();
+                            row.status = "Up to date".into();
+                            row.tone = Tone::Ok;
+                            row.note = join_note([Some("installed via Classic Addon Manager".into()), deps_note]);
+                            row.action = "Reinstall".into();
+                        }
+                    }
+                    DetectedOrigin::ClassicManager(cam) => {
+                        row.version = if cam.version.is_empty() { info.version.clone() } else { cam.version.clone() };
+                        row.status = "Classic Addon Manager".into();
+                        row.tone = Tone::Ok;
+                        row.note = join_note([Some(format!("this source has {}", info.version)), deps_note]);
+                        row.action = "Replace".into();
+                    }
+                    DetectedOrigin::Manual => {
+                        let lua_ver = d.lua_meta().and_then(|l| l.version.as_deref()).unwrap_or("");
+                        row.version = if lua_ver.is_empty() {
+                            info.version.clone()
+                        } else if info.version.is_empty() || same_version_label(lua_ver, &info.version) {
+                            if info.version.is_empty() { lua_ver.to_string() } else { info.version.clone() }
+                        } else {
+                            format!("{lua_ver} → {}", info.version)
+                        };
+                        row.status = if d.in_addons_txt {
+                            "Installed manually".into()
+                        } else {
+                            "Not in addons.txt".into()
+                        };
+                        row.tone = if d.main_lua_problem().is_some() {
+                            if d.in_addons_txt { Tone::Error } else { Tone::Attention }
+                        } else if d.in_addons_txt {
+                            Tone::Ok
+                        } else {
+                            Tone::Attention
+                        };
+                        row.note = join_note([
+                            Some("found in addon folder".into()),
+                            Some(human_size(info.size)),
+                            deps_note,
+                        ]);
+                        row.action = "Replace".into();
+                    }
+                }
+                rows.push(row);
+                continue;
+            }
+            match installed {
+                None => {
+                    row.version = info.version.clone();
+                    row.note = join_note([Some(human_size(info.size)), deps_note, sync]);
+                    row.action = "Install".into();
+                }
+                Some(m)
+                    if m.source.url != source.url
+                        && same_publisher(&m.source, source)
+                        && compare_remote(source, m, remote) == Change::ChangedWithoutNewRelease =>
+                {
+                    row.version = m.version.clone();
+                    row.status = "Changed without a new release".into();
+                    row.tone = Tone::Error;
+                    row.note = format!(
+                        "differs from release {} installed from {}; not installed",
+                        m.release.unwrap_or_default(),
+                        m.source.name
+                    );
+                }
+                Some(m)
+                    if m.source.url != source.url
+                        && same_publisher(&m.source, source)
+                        && compare_remote(source, m, remote) == Change::Older =>
+                {
+                    row.version = m.version.clone();
+                    row.status = "Server has an older release".into();
+                    row.tone = Tone::Attention;
+                    row.note = format!(
+                        "installed release {} from {}; this source offers {}; downgrades are not installed",
+                        m.release.unwrap_or_default(),
+                        m.source.name,
+                        info.release.unwrap_or_default()
+                    );
+                }
+                Some(m) if m.source.url != source.url => {
+                    row.version = m.version.clone();
+                    row.status = format!("From {}", m.source.name);
+                    row.note = join_note([Some(format!("this source has {}", info.version)), place(m)]);
+                    row.action = "Replace".into();
+                }
+                Some(m) => match compare_remote(source, m, remote) {
+                    Change::Same => {
+                        row.version = m.version.clone();
+                        row.status = "Up to date".into();
+                        row.tone = Tone::Ok;
+                        row.note = join_note([deps_note, sync, place(m)]);
+                        row.action = "Reinstall".into();
+                    }
+                    Change::Newer => {
+                        row.version = if m.version == info.version {
+                            m.version.clone()
+                        } else {
+                            format!("{} → {}", m.version, info.version)
+                        };
+                        row.status = "Update available".into();
+                        row.tone = Tone::Attention;
+                        row.note = join_note([Some(human_size(info.size)), deps_note, sync, place(m)]);
+                        row.action = "Update".into();
+                    }
+                    Change::Older => {
+                        row.version = m.version.clone();
+                        row.status = "Server has an older release".into();
+                        row.tone = Tone::Attention;
+                        row.note = format!(
+                            "installed release {}, server offers {}; downgrades are not installed",
+                            m.release.unwrap_or_default(),
+                            info.release.unwrap_or_default()
+                        );
+                    }
+                    Change::ChangedWithoutNewRelease => {
+                        row.version = m.version.clone();
+                        row.status = "Changed without a new release".into();
+                        row.tone = Tone::Error;
+                        row.note = "the files changed but the release number didn't; not installed".into();
+                    }
+                },
+            }
+            rows.push(row);
+        }
+        // Installed from this source but no longer listed by it.
+        for m in &self.settings.addons {
+            if m.source.url == source.url && !list.iter().any(|i| i.info.id == m.id) {
+                rows.push(Row { status: "No longer offered".into(), ..self.record_row(m) });
+            }
+        }
+        rows
+    }
+
+    pub fn last_refreshed_label(&self) -> String {
+        match self.last_refreshed {
+            None => String::new(),
+            Some(t) => {
+                let secs = t.elapsed().as_secs();
+                if secs < 60 {
+                    "Checked just now".into()
+                } else if secs < 3600 {
+                    format!("Checked {}m ago", secs / 60)
+                } else {
+                    format!("Checked {}h ago", secs / 3600)
+                }
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let (items, filter_counts, pending_update_count, selected_source, sidebar_sources) = self.items_with_counts();
+        let autostart_supported = crate::autostart::is_supported();
+        let autostart_enabled = autostart_supported && self.autostart_enabled_cached;
+        // The startup autostart prompt MUST appear strictly AFTER any bundled
+        // config consent warning modal has been reviewed.
+        let show_autostart_prompt =
+            autostart_supported && !self.settings.autostart_prompted && self.pending_bundled.is_none();
+        let last_refreshed_label = self.last_refreshed_label();
+        Snapshot {
+            sources: self.settings.sources.clone(),
+            source_auth: self.source_auth.clone(),
+            settings_path: self.settings_path.display().to_string(),
+            install_dir: self.install_dir_display(),
+            auto_detect_install_dir: self.settings.auto_detect_install_dir,
+            items,
+            busy: self.busy,
+            auto_update: self.settings.auto_update,
+            update_interval_minutes: self.settings.update_interval_minutes,
+            accent: self.settings.accent.clone(),
+            renderer: self.settings.renderer,
+            allow_http: self.settings.allow_http,
+            allow_unsigned: self.settings.allow_unsigned,
+            sort: self.settings.sort,
+            descending: self.settings.descending,
+            installed_first: self.settings.installed_first,
+            view_mode: self.settings.view_mode,
+            sidebar_open: self.settings.sidebar_open,
+            selected_source,
+            sidebar_sources,
+            filter: self.filter,
+            filter_counts,
+            pending_update_count,
+            autostart_supported,
+            autostart_enabled,
+            show_autostart_prompt,
+            app_version: CURRENT_VERSION.into(),
+            self_update_enabled: self.settings.self_update.enabled,
+            self_update_url: self.settings.self_update.url.clone().unwrap_or_default(),
+            self_update_key: self.effective_self_update_keys().join(", "),
+            app_update_key_locked: self.self_update_key_locked(),
+            app_update_status: self.app_update_status.clone(),
+            app_update_version: self
+                .available_app_update
+                .as_ref()
+                .map(|u| u.version.clone())
+                .unwrap_or_default(),
+            app_update_notes: self
+                .available_app_update
+                .as_ref()
+                .map(|u| u.notes.clone())
+                .unwrap_or_default(),
+            app_update_banner: self.available_app_update.is_some() && !self.app_update_dismissed,
+            bundled_prompt: self.pending_bundled.as_ref().map(|p| BundledPrompt {
+                path: p.path.display().to_string(),
+                items: p.items.clone(),
+            }),
+            last_refreshed_label,
+        }
+    }
+}
+
+fn combine_warnings(existing: Option<&str>, extra: Option<&str>) -> String {
+    match (
+        existing.map(str::trim).filter(|s| !s.is_empty()),
+        extra.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) => format!("{a} · {b}"),
+        (Some(a), None) => a.to_string(),
+        (None, Some(b)) => b.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
+fn same_version_label(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> &str {
+        let t = s.trim();
+        t.strip_prefix('v').or_else(|| t.strip_prefix('V')).unwrap_or(t)
+    }
+    norm(a).eq_ignore_ascii_case(norm(b))
+}
+
+/// Sorts rows by `sort` (ties by name), reversed when `descending`, and
+/// with installed addons kept at the top when `installed_first`.
+/// Precomputes lowercase names once (`O(N)`) instead of per comparison (`O(N log N)`).
+pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_first: bool) {
+    let mut keys: Vec<(usize, String)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (i, r.name.to_lowercase()))
+        .collect();
+    keys.sort_by(|(ia, na), (ib, nb)| {
+        let (a, b) = (&rows[*ia], &rows[*ib]);
+        let primary = match sort {
+            // (Tag is shown as groups, see App::items; within a group, by name.)
+            SortBy::Name | SortBy::Tag => na.cmp(nb),
+            SortBy::Status => status_rank(a).cmp(&status_rank(b)),
+            SortBy::Size => a.size.cmp(&b.size),
+            // Metric sorts put the highest/newest first by default (reversed when descending).
+            SortBy::Downloads => b.downloads.cmp(&a.downloads),
+            SortBy::Rating => (b.like_percentage.is_some(), b.like_percentage.unwrap_or(0), b.votes).cmp(&(
+                a.like_percentage.is_some(),
+                a.like_percentage.unwrap_or(0),
+                a.votes,
+            )),
+            SortBy::Added => b.added_at.as_deref().unwrap_or("").cmp(a.added_at.as_deref().unwrap_or("")),
+        };
+        let primary = if descending { primary.reverse() } else { primary };
+        let ord = primary.then_with(|| na.cmp(nb)).then_with(|| a.id.cmp(&b.id));
+        if installed_first {
+            (!a.installed).cmp(&(!b.installed)).then(ord)
+        } else {
+            ord
+        }
+    });
+    // Apply the computed permutation in place.
+    let mut pos: Vec<usize> = vec![0; rows.len()];
+    for (new_idx, (old_idx, _)) in keys.into_iter().enumerate() {
+        pos[new_idx] = old_idx;
+    }
+    let mut visited = vec![false; rows.len()];
+    for i in 0..rows.len() {
+        if visited[i] || pos[i] == i {
+            continue;
+        }
+        let mut cur = i;
+        while !visited[pos[cur]] {
+            visited[cur] = true;
+            let next = pos[cur];
+            if next == i {
+                break;
+            }
+            rows.swap(cur, next);
+            cur = next;
+        }
+        visited[cur] = true;
+    }
+}
+
+/// Matches `classic-addon-manager`'s `has_update` rule for an addon recorded in
+/// `managed_addons.json`.
+fn cam_has_update(cam: &CamAddon, remote: &RemoteAddon) -> bool {
+    if !remote.has_release || remote.info.version.is_empty() {
+        return false;
+    }
+    if cam.version != remote.info.version {
+        return true;
+    }
+    match (&cam.published_at, &remote.info.published_at) {
+        (Some(installed_at), Some(offered_at)) => offered_at > installed_at,
+        _ => false,
+    }
+}
+
+/// Things needing attention first, then installed, then the rest.
+fn status_rank(row: &Row) -> u8 {
+    match row.status.as_str() {
+        "Update available" => 0,
+        "Not trusted" | "Changed without a new release" | "Server has an older release" | "Not in addons.txt" => 1,
+        "Up to date" | "Installed manually" | "Classic Addon Manager" => 2,
+        "" | "No release" => 4,
+        _ => 3, // From another source, no longer offered
+    }
+}
+
+/// True when both sources have the same pinned publisher key.
+pub(crate) fn same_publisher(a: &Source, b: &Source) -> bool {
+    match (a.key.as_deref().and_then(parse_public_key), b.key.as_deref().and_then(parse_public_key)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Case-insensitive substring check that avoids allocating when both strings are ASCII.
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Zero-allocation search matcher against pre-lowercased query tokens.
+fn matches_query_tokens(row: &Row, tokens: &[String]) -> bool {
+    tokens.iter().all(|tok| {
+        contains_ci(&row.name, tok)
+            || contains_ci(&row.alias, tok)
+            || contains_ci(&row.id, tok)
+            || contains_ci(&row.author, tok)
+            || contains_ci(&row.description, tok)
+            || row.tags.iter().any(|t| contains_ci(t, tok))
+            || row.keywords.iter().any(|k| contains_ci(k, tok))
+    })
+}
+
+pub(super) struct MetadataView<'a> {
+    pub(super) author: &'a str,
+    pub(super) repo: &'a str,
+    pub(super) branch: &'a str,
+    pub(super) dependencies: &'a [String],
+    pub(super) keywords: &'a [String],
+    pub(super) library: bool,
+    pub(super) kofi: Option<&'a str>,
+    pub(super) added_at: Option<&'a str>,
+    pub(super) published_at: Option<&'a str>,
+    pub(super) commit: Option<&'a str>,
+    pub(super) downloads: Option<u64>,
+    pub(super) like_percentage: Option<u8>,
+    pub(super) votes: Option<u64>,
+}
+
+impl<'a> MetadataView<'a> {
+    fn from_info(info: &'a AddonInfo) -> Self {
+        MetadataView {
+            author: &info.author,
+            repo: &info.repo,
+            branch: &info.branch,
+            dependencies: &info.dependencies,
+            keywords: &info.keywords,
+            library: info.library,
+            kofi: info.kofi.as_deref(),
+            added_at: info.added_at.as_deref(),
+            published_at: info.published_at.as_deref(),
+            commit: info.commit.as_deref(),
+            downloads: info.downloads,
+            like_percentage: info.like_percentage,
+            votes: info.votes,
+        }
+    }
+
+    fn from_managed(m: &'a ManagedAddon) -> Self {
+        MetadataView {
+            author: &m.author,
+            repo: &m.repo,
+            branch: &m.branch,
+            dependencies: &m.dependencies,
+            keywords: &m.keywords,
+            library: m.library,
+            kofi: m.kofi.as_deref(),
+            added_at: m.added_at.as_deref(),
+            published_at: m.published_at.as_deref(),
+            commit: m.commit.as_deref(),
+            downloads: m.downloads,
+            like_percentage: m.like_percentage,
+            votes: m.votes,
+        }
+    }
+}
+
+/// Validates a Ko-fi handle or URL and normalizes it strictly to `https://ko-fi.com/<handle>`.
+pub fn safe_kofi_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let handle = if trimmed.to_ascii_lowercase().starts_with("https://")
+        || trimmed.to_ascii_lowercase().starts_with("http://")
+    {
+        let parsed = reqwest::Url::parse(trimmed).ok()?;
+        if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+            return None;
+        }
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        if host != "ko-fi.com" && host != "www.ko-fi.com" {
+            return None;
+        }
+        let mut segs = parsed.path_segments()?.filter(|s| !s.is_empty());
+        let first = segs.next()?;
+        if segs.next().is_some() {
+            return None;
+        }
+        first.to_string()
+    } else {
+        trimmed.trim_start_matches('/').to_string()
+    };
+    if handle.is_empty()
+        || handle.len() > 64
+        || handle == "."
+        || handle == ".."
+        || !handle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(format!("https://ko-fi.com/{handle}"))
+}
+
+pub(super) fn push_metadata_facts(facts: &mut Vec<FactItem>, m: MetadataView<'_>) {
+    if !m.author.trim().is_empty() {
+        facts.push(FactItem::plain("Author", m.author.trim().to_string()));
+    }
+    if !m.repo.trim().is_empty() {
+        let repo = m.repo.trim().trim_matches('/');
+        let branch = m.branch.trim();
+        if is_valid_github_repo(repo) {
+            let url = format!("https://github.com/{repo}");
+            let value = if branch.is_empty() || branch == "main" {
+                url.clone()
+            } else {
+                format!("{url} ({branch})")
+            };
+            facts.push(FactItem::linked("Repository", value, url));
+        } else {
+            facts.push(FactItem::plain("Repository", repo.to_string()));
+        }
+    }
+    if let Some(kofi) = m.kofi.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(url) = safe_kofi_url(kofi) {
+            facts.push(FactItem::linked("Ko-fi", url.clone(), url));
+        } else {
+            facts.push(FactItem::plain("Ko-fi", kofi.to_string()));
+        }
+    }
+    if let Some(downloads) = m.downloads {
+        facts.push(FactItem::plain("Downloads", format_count(downloads)));
+    }
+    match (m.like_percentage, m.votes) {
+        (Some(pct), Some(v)) => {
+            let label = if v == 1 { "vote" } else { "votes" };
+            facts.push(FactItem::plain("Rating", format!("{pct}% positive ({} {label})", format_count(v))));
+        }
+        (Some(pct), None) => {
+            facts.push(FactItem::plain("Rating", format!("{pct}% positive")));
+        }
+        (None, Some(v)) if v > 0 => {
+            let label = if v == 1 { "vote" } else { "votes" };
+            facts.push(FactItem::plain("Rating", format!("{} {label}", format_count(v))));
+        }
+        _ => {}
+    }
+    if !m.dependencies.is_empty() {
+        facts.push(FactItem::plain("Dependencies", m.dependencies.join(", ")));
+    }
+    if !m.keywords.is_empty() {
+        facts.push(FactItem::plain("Keywords", m.keywords.join(", ")));
+    }
+    if m.library {
+        facts.push(FactItem::plain("Library", "Yes"));
+    }
+    if let Some(sha) = m.commit.map(str::trim).filter(|s| !s.is_empty()) {
+        let short: String = sha.chars().take(8).collect();
+        facts.push(FactItem::plain("Commit", short));
+    }
+    if let Some(ts) = m.published_at.and_then(format_timestamp) {
+        facts.push(FactItem::plain("Updated", ts));
+    }
+    if let Some(ts) = m.added_at.and_then(format_timestamp) {
+        facts.push(FactItem::plain("Added", ts));
+    }
+}
+
+fn format_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn format_timestamp(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
+        Some(s[..10].to_string())
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn sync_note(info: &AddonInfo, is_enabled: impl Fn(&str) -> bool) -> Option<String> {
+    let total = info.sync.len();
+    if total == 0 {
+        return None;
+    }
+    let enabled = info.sync.iter().filter(|f| is_enabled(&f.target)).count();
+    match (enabled, total) {
+        (0, _) => Some("file sync off".into()),
+        (1, 1) => Some("syncs 1 file".into()),
+        (e, t) if e == t => Some(format!("syncs {t} files")),
+        (e, t) => Some(format!("syncs {e} of {t} files")),
+    }
+}
+
+fn join_note<const N: usize>(parts: [Option<String>; N]) -> String {
+    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+fn base_row(info: &AddonInfo) -> Row {
+    Row {
+        source_url: String::new(),
+        id: info.id.clone(),
+        name: info.name.clone(),
+        alias: info.alias.clone(),
+        author: info.author.clone(),
+        description: info.description.clone(),
+        tags: info.tags.clone(),
+        keywords: info.keywords.clone(),
+        warning: info.warning.clone().unwrap_or_default(),
+        library: info.library,
+        icon: None,
+        icon_source: None,
+        version: String::new(),
+        status: String::new(),
+        tone: Tone::Muted,
+        unsigned: false,
+        restricted: info.restricted,
+        disabled: false,
+        dependents: Vec::new(),
+        note: String::new(),
+        action: String::new(),
+        installed: false,
+        folder_path: String::new(),
+        size: 0,
+        downloads: info.downloads.unwrap_or(0),
+        like_percentage: info.like_percentage,
+        votes: info.votes.unwrap_or(0),
+        added_at: info.added_at.clone(),
+        details: Details::default(),
+    }
+}
+
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+// ---- Operations that talk to a server. Each returns a message for the status line.
+

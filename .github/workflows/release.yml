@@ -1,0 +1,133 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build add-on-me.exe
+        env:
+          ADDON_MANAGER_UPDATE_URL: ${{ vars.ADDON_MANAGER_UPDATE_URL }}
+          ADDON_MANAGER_UPDATE_KEYS: ${{ vars.ADDON_MANAGER_UPDATE_KEYS }}
+          ADDON_MANAGER_RELEASE: ${{ vars.ADDON_MANAGER_RELEASE }}
+        run: cargo build --release --locked --bin add-on-me
+
+      - name: Package artifacts & checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/add-on-me.exe dist/add-on-me-windows-x86_64.exe
+          $hash = (Get-FileHash -Algorithm SHA256 dist/add-on-me-windows-x86_64.exe).Hash.ToLower()
+          "$hash  add-on-me-windows-x86_64.exe" | Out-File -Encoding ascii dist/add-on-me-windows-x86_64.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libgtk-3-dev libayatana-appindicator3-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build add-on-me & addon-server
+        env:
+          ADDON_MANAGER_UPDATE_URL: ${{ vars.ADDON_MANAGER_UPDATE_URL }}
+          ADDON_MANAGER_UPDATE_KEYS: ${{ vars.ADDON_MANAGER_UPDATE_KEYS }}
+          ADDON_MANAGER_RELEASE: ${{ vars.ADDON_MANAGER_RELEASE }}
+        run: cargo build --release --locked --bin add-on-me --bin addon-server
+
+      - name: Package artifacts & checksums
+        run: |
+          mkdir -p dist
+          cp target/release/add-on-me dist/add-on-me-linux-x86_64
+          cp target/release/addon-server dist/addon-server-linux-x86_64
+          (cd dist && sha256sum add-on-me-linux-x86_64 > add-on-me-linux-x86_64.sha256)
+          (cd dist && sha256sum addon-server-linux-x86_64 > addon-server-linux-x86_64.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/*
+
+  github-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
+
+  docker-publish:
+    name: Publish addon-server Docker image
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/addon-server
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

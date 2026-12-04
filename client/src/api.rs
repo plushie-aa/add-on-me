@@ -1,0 +1,1917 @@
+//! Talking to an addon server (`addon-server` or a `classic-addon-manager` catalog).
+
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use addon_shared::{
+    clean_rel_path, client_download_path, download_path, file_path_segments, is_loopback_host, is_valid_git_branch,
+    is_valid_github_repo, is_valid_id, is_valid_target, parse_public_key, AddonInfo, AuthInfo, ClientRelease,
+    ClientTarget, DiscordPollRequest, DiscordPollResponse, DiscordStartRequest, DiscordStartResponse, SyncFile,
+    AUTH_DISCORD_POLL_PATH, AUTH_DISCORD_START_PATH, AUTH_INFO_PATH, CLIENT_PUBLISHER_KEY_PATH, CLIENT_RELEASE_PATH,
+    LIST_PATH, PUBLISHER_KEY_PATH,
+};
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Deserializer};
+use sha2::{Digest, Sha256};
+
+/// Default public catalog for ArcheAge Classic (`classic-addon-manager`).
+pub const CLASSIC_CATALOG_URL: &str = "https://aac.gaijin.dev";
+/// GitHub's raw file host, which serves addon `README.md` files for the Classic catalog.
+pub const GITHUB_RAW_URL: &str = "https://raw.githubusercontent.com";
+/// GitHub's web host, used for direct repository URL installs.
+pub const GITHUB_WEB_URL: &str = "https://github.com";
+
+/// Which git ref to download when installing directly from a GitHub repository URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitHubRef {
+    /// Repository default branch (`archive/HEAD.zip`).
+    Head,
+    /// Named branch (`archive/refs/heads/{branch}.zip`).
+    Branch(String),
+    /// Named tag (`archive/refs/tags/{tag}.zip`).
+    Tag(String),
+}
+
+/// Parsed and validated GitHub repository target for direct URL installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubTarget {
+    /// Canonical `owner/repo` string (`.git` stripped).
+    pub repo: String,
+    /// Repository name (`repo` segment), used as the default addon folder name.
+    pub repo_name: String,
+    /// Git ref to download.
+    pub git_ref: GitHubRef,
+}
+
+impl GitHubTarget {
+    /// Canonical human-facing GitHub URL stored as the addon's source URL.
+    pub fn canonical_url(&self) -> String {
+        match &self.git_ref {
+            GitHubRef::Head => format!("{GITHUB_WEB_URL}/{}", self.repo),
+            GitHubRef::Branch(b) => format!("{GITHUB_WEB_URL}/{}/tree/{b}", self.repo),
+            GitHubRef::Tag(t) => format!("{GITHUB_WEB_URL}/{}/releases/tag/{t}", self.repo),
+        }
+    }
+
+    /// Branch name if explicitly specified (for README lookup); empty for `Head` or `Tag`.
+    pub fn branch_hint(&self) -> &str {
+        match &self.git_ref {
+            GitHubRef::Branch(b) => b.as_str(),
+            GitHubRef::Head | GitHubRef::Tag(_) => "",
+        }
+    }
+
+    /// Version label hint when `main.lua` doesn't specify one.
+    pub fn version_hint(&self) -> Option<&str> {
+        match &self.git_ref {
+            GitHubRef::Tag(t) => Some(t.as_str()),
+            GitHubRef::Branch(b) => Some(b.as_str()),
+            GitHubRef::Head => None,
+        }
+    }
+}
+
+/// Parses a GitHub repository URL (or `owner/repo[@branch]` shorthand) into a
+/// strictly validated [`GitHubTarget`]. Rejects non-GitHub hosts, plain `http://`,
+/// credentials, and unsafe repo/branch names.
+pub fn parse_github_url(input: &str, branch_override: &str) -> Result<GitHubTarget> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        bail!("Enter a GitHub repository URL like https://github.com/owner/repo");
+    }
+
+    let (owner, repo_raw, mut git_ref) = if !raw.contains("://") {
+        // Support concise `owner/repo` or `owner/repo@branch` shorthand.
+        let cleaned = raw.trim_start_matches("github.com/").trim_start_matches("www.github.com/");
+        let (repo_part, ref_part) = match cleaned.split_once('@') {
+            Some((r, b)) => (r, Some(b.trim())),
+            None => (cleaned, None),
+        };
+        let mut parts = repo_part.trim_matches('/').split('/');
+        let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+            bail!("Enter a GitHub URL (https://github.com/owner/repo) or owner/repo shorthand");
+        };
+        let git_ref = match ref_part.filter(|b| !b.is_empty()) {
+            Some(b) => GitHubRef::Branch(b.to_string()),
+            None => GitHubRef::Head,
+        };
+        (owner.to_string(), repo.to_string(), git_ref)
+    } else {
+        let url = reqwest::Url::parse(raw)
+            .with_context(|| format!("{raw:?} is not a valid GitHub URL"))?;
+        if url.scheme() != "https" {
+            bail!("GitHub installs require an https:// URL (got {}://)", url.scheme());
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            bail!("GitHub URLs must not contain credentials");
+        }
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        if host != "github.com" && host != "www.github.com" {
+            bail!("Only github.com repository URLs are supported (got {host:?})");
+        }
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if segs.len() < 2 {
+            bail!("GitHub URL must include owner and repository (https://github.com/owner/repo)");
+        }
+        let owner = segs[0].to_string();
+        let repo = segs[1].to_string();
+        let git_ref = match segs.get(2).copied() {
+            None => GitHubRef::Head,
+            Some("tree") if segs.len() >= 4 => GitHubRef::Branch(segs[3..].join("/")),
+            Some("releases") if segs.get(3).copied() == Some("tag") && segs.len() >= 5 => {
+                GitHubRef::Tag(segs[4..].join("/"))
+            }
+            Some("archive") => {
+                let tail = segs[3..].join("/");
+                if tail.eq_ignore_ascii_case("HEAD.zip") {
+                    GitHubRef::Head
+                } else if let Some(b) = tail.strip_prefix("refs/heads/").and_then(|s| s.strip_suffix(".zip")) {
+                    GitHubRef::Branch(b.to_string())
+                } else if let Some(t) = tail.strip_prefix("refs/tags/").and_then(|s| s.strip_suffix(".zip")) {
+                    GitHubRef::Tag(t.to_string())
+                } else {
+                    bail!("Unsupported GitHub archive URL; use https://github.com/owner/repo or .../tree/<branch>");
+                }
+            }
+            Some(other) => {
+                bail!("Unsupported GitHub URL path /{other}/…; use https://github.com/owner/repo, .../tree/<branch>, or .../releases/tag/<tag>");
+            }
+        };
+        (owner, repo, git_ref)
+    };
+
+    let repo_name = repo_raw.strip_suffix(".git").unwrap_or(&repo_raw).to_string();
+    let repo = format!("{owner}/{repo_name}");
+    if !is_valid_github_repo(&repo) {
+        bail!("{repo:?} is not a valid GitHub owner/repository name");
+    }
+    let override_trimmed = branch_override.trim();
+    if !override_trimmed.is_empty() {
+        git_ref = GitHubRef::Branch(override_trimmed.to_string());
+    }
+    match &git_ref {
+        GitHubRef::Head => {}
+        GitHubRef::Branch(b) | GitHubRef::Tag(b) => {
+            if !is_valid_git_branch(b) {
+                bail!("{b:?} is not a valid git branch or tag name");
+            }
+        }
+    }
+    Ok(GitHubTarget {
+        repo,
+        repo_name,
+        git_ref,
+    })
+}
+
+fn is_allowed_github_download_host(host: &str) -> bool {
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "github.com"
+            | "www.github.com"
+            | "codeload.github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
+}
+
+/// Largest addon list accepted from a server.
+pub const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
+/// Largest addon zip accepted.
+pub const MAX_ZIP_BYTES: u64 = 512 * 1024 * 1024;
+/// Largest synced file accepted.
+pub const MAX_SYNC_BYTES: u64 = 256 * 1024 * 1024;
+/// Largest custom CA certificate PEM accepted.
+pub const MAX_CA_CERT_BYTES: u64 = 256 * 1024;
+/// Redirects allowed when downloading from a Classic catalog server (which
+/// redirects to its asset host).
+const MAX_CLASSIC_REDIRECTS: usize = 10;
+
+/// One addon offered by a remote source (`Signed` or `Classic`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteAddon {
+    pub info: AddonInfo,
+    /// False when a Classic catalog entry currently has no downloadable release.
+    pub has_release: bool,
+}
+
+impl RemoteAddon {
+    pub fn from_signed(info: AddonInfo) -> Self {
+        RemoteAddon {
+            info,
+            has_release: true,
+        }
+    }
+}
+
+/// One resolved release from a Classic catalog server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClassicReleaseInfo {
+    pub tag_name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub published_at: Option<String>,
+    pub commit: Option<String>,
+}
+
+/// Function signature notified during streaming binary downloads:
+/// `(label, bytes_downloaded, total_bytes)`.
+pub type ProgressFn = dyn Fn(&str, u64, Option<u64>) + Send + Sync;
+
+/// Shared callback notified during streaming binary downloads.
+pub type ProgressCallback = Arc<ProgressFn>;
+
+#[derive(Clone)]
+pub struct Api {
+    http: reqwest::Client,
+    progress: Option<ProgressCallback>,
+}
+
+impl Api {
+    pub fn new() -> Result<Self> {
+        Self::with_certificate(None)
+    }
+
+    /// Returns a shallow clone that reports streaming download progress to `cb`.
+    pub fn with_progress(&self, cb: ProgressCallback) -> Self {
+        Api {
+            http: self.http.clone(),
+            progress: Some(cb),
+        }
+    }
+
+    /// Like [`Api::new`], also trusting the certificate authority in the PEM
+    /// file `ca` (for servers with a self-made certificate).
+    pub fn with_certificate(ca: Option<&std::path::Path>) -> Result<Self> {
+        let mut builder = reqwest::Client::builder();
+        if let Some(ca) = ca {
+            let meta = std::fs::symlink_metadata(ca)
+                .with_context(|| format!("inspecting the trusted certificate {}", ca.display()))?;
+            if meta.file_type().is_symlink() {
+                bail!("refusing to follow symlink for trusted certificate {}", ca.display());
+            }
+            if !meta.is_file() {
+                bail!("trusted certificate {} is not a regular file", ca.display());
+            }
+            if meta.len() > MAX_CA_CERT_BYTES {
+                bail!(
+                    "trusted certificate {} is larger than the {} allowed",
+                    ca.display(),
+                    human_limit(MAX_CA_CERT_BYTES)
+                );
+            }
+            let pem = std::fs::read(ca).with_context(|| format!("reading the trusted certificate {}", ca.display()))?;
+            let cert = reqwest::Certificate::from_pem(&pem)
+                .with_context(|| format!("{} is not a PEM certificate", ca.display()))?;
+            builder = builder.add_root_certificate(cert);
+        }
+        let http = builder
+            .connect_timeout(Duration::from_secs(10))
+            // Give up if a server stops sending for this long (so a stalled
+            // download can't leave the window busy for good).
+            .read_timeout(Duration::from_secs(60))
+            // Signed addon servers never redirect; Classic catalog downloads
+            // handle redirects manually so each hop is checked.
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("add-on-me/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("setting up the HTTP client")?;
+        Ok(Api { http, progress: None })
+    }
+
+    /// GETs `url` and returns the body, refusing redirects, bodies larger than
+    /// `limit`, and requests that take longer than `deadline` in total.
+    /// When `token` is provided, sends `Authorization: Bearer <token>` ONLY over
+    /// HTTPS (or loopback HTTP when `allow_http` is set).
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_authed(
+        &self,
+        url: reqwest::Url,
+        base_url: &str,
+        what: &str,
+        limit: u64,
+        deadline: Duration,
+        token: Option<&str>,
+        allow_http: bool,
+        report_progress: bool,
+        expected_sha256: Option<&str>,
+    ) -> Result<Vec<u8>> {
+        let mut req = self.http.get(url.clone()).timeout(deadline);
+        if let Some(tok) = token {
+            req = apply_bearer(req, &url, tok, allow_http)?;
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            let to = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("another address");
+            bail!("{base_url} redirected to {to}; addon servers must not redirect (if the server moved, use its new address as the source)");
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            bail!("Sign in with Discord to access {base_url}.");
+        }
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            bail!("Your Discord account does not have permission to access {what} on {base_url}.");
+        }
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            bail!("{base_url} is temporarily unable to verify Discord membership; try again shortly.");
+        }
+        let cb = if report_progress { self.progress.as_deref() } else { None };
+        read_bounded_with_progress(response, base_url, what, limit, cb, expected_sha256).await
+    }
+
+    async fn fetch(&self, url: reqwest::Url, base_url: &str, what: &str, limit: u64, deadline: Duration) -> Result<Vec<u8>> {
+        self.fetch_authed(url, base_url, what, limit, deadline, None, false, false, None).await
+    }
+
+    /// Queries `GET /api/auth/info`. Returns `enabled: false` if an older server
+    /// answers 404.
+    pub async fn auth_info(&self, base_url: &str, token: Option<&str>, allow_http: bool) -> Result<AuthInfo> {
+        let url = parse_base(base_url)?
+            .join(AUTH_INFO_PATH.trim_start_matches('/'))
+            .context("building the auth info address")?;
+        let mut req = self.http.get(url.clone()).timeout(Duration::from_secs(15));
+        if let Some(tok) = token {
+            req = apply_bearer(req, &url, tok, allow_http)?;
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(AuthInfo {
+                enabled: false,
+                provider: None,
+                required: false,
+                user: None,
+                status: None,
+                message: None,
+            });
+        }
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on auth info; addon servers must not redirect");
+        }
+        let body = read_bounded(response, base_url, "auth info", 8192).await?;
+        let info: AuthInfo = serde_json::from_slice(&body)
+            .with_context(|| format!("{base_url} sent invalid auth info"))?;
+        Ok(info)
+    }
+
+    /// Starts a server-brokered PKCE Discord login (`POST /api/auth/discord/start`).
+    /// Strictly validates that the returned `auth_url` points to Discord OAuth2.
+    pub async fn start_discord_login(
+        &self,
+        base_url: &str,
+        code_challenge: &str,
+        allow_http: bool,
+    ) -> Result<DiscordStartResponse> {
+        let url = parse_base(base_url)?
+            .join(AUTH_DISCORD_START_PATH.trim_start_matches('/'))
+            .context("building the Discord login address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let response = self
+            .http
+            .post(url)
+            .json(&DiscordStartRequest {
+                code_challenge: code_challenge.to_string(),
+            })
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected during sign-in; refusing");
+        }
+        let body = read_bounded(response, base_url, "Discord login start", 16 * 1024).await?;
+        let start: DiscordStartResponse = serde_json::from_slice(&body)
+            .with_context(|| format!("{base_url} sent invalid Discord login data"))?;
+        validate_discord_auth_url(&start.auth_url)?;
+        Ok(start)
+    }
+
+    /// Polls a pending PKCE Discord login (`POST /api/auth/discord/poll`).
+    pub async fn poll_discord_login(
+        &self,
+        base_url: &str,
+        login_id: &str,
+        code_verifier: &str,
+        allow_http: bool,
+    ) -> Result<DiscordPollResponse> {
+        let url = parse_base(base_url)?
+            .join(AUTH_DISCORD_POLL_PATH.trim_start_matches('/'))
+            .context("building the Discord poll address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let response = self
+            .http
+            .post(url)
+            .json(&DiscordPollRequest {
+                login_id: login_id.to_string(),
+                code_verifier: code_verifier.to_string(),
+            })
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected during sign-in poll; refusing");
+        }
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(DiscordPollResponse {
+                status: "pending".into(),
+                token: None,
+                user: None,
+                message: None,
+            });
+        }
+        let body = read_bounded(response, base_url, "Discord login poll", 16 * 1024).await?;
+        let poll: DiscordPollResponse = serde_json::from_slice(&body)
+            .with_context(|| format!("{base_url} sent invalid Discord poll data"))?;
+        Ok(poll)
+    }
+
+    /// The publisher key a server offers (`ed25519:…`), checked for shape.
+    pub async fn publisher_key(&self, base_url: &str) -> Result<String> {
+        let url = parse_base(base_url)?
+            .join(PUBLISHER_KEY_PATH.trim_start_matches('/'))
+            .context("building the key address")?;
+        let body = self
+            .fetch(url, base_url, "the publisher key", 4096, Duration::from_secs(30))
+            .await?;
+        let text = String::from_utf8_lossy(&body).trim().to_string();
+        if parse_public_key(&text).is_none() {
+            bail!("{base_url} did not send a valid publisher key");
+        }
+        Ok(text)
+    }
+
+    /// The dedicated client-update publisher key (`/api/client/publisher-key`)
+    /// if the server offers one, falling back to `/api/publisher-key`.
+    pub async fn client_publisher_key(&self, base_url: &str) -> Result<String> {
+        let url = parse_base(base_url)?
+            .join(CLIENT_PUBLISHER_KEY_PATH.trim_start_matches('/'))
+            .context("building the client key address")?;
+        let response = self
+            .http
+            .get(url)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected when fetching the client update key; update servers must not redirect");
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return self.publisher_key(base_url).await;
+        }
+        let body = read_bounded(response, base_url, "the client publisher key", 4096).await?;
+        let text = String::from_utf8_lossy(&body).trim().to_string();
+        if parse_public_key(&text).is_none() {
+            bail!("{base_url} did not send a valid client publisher key");
+        }
+        Ok(text)
+    }
+
+    /// The addons a signed `addon-server` offers.
+    #[allow(dead_code)]
+    pub async fn list(&self, base_url: &str) -> Result<Vec<AddonInfo>> {
+        self.list_authed(base_url, None, false).await
+    }
+
+    pub async fn list_authed(&self, base_url: &str, token: Option<&str>, allow_http: bool) -> Result<Vec<AddonInfo>> {
+        let url = parse_base(base_url)?.join(LIST_PATH.trim_start_matches('/')).context("building the list address")?;
+        let body = self
+            .fetch_authed(
+                url,
+                base_url,
+                "the addon list",
+                MAX_LIST_BYTES,
+                Duration::from_secs(30),
+                token,
+                allow_http,
+                false,
+                None,
+            )
+            .await?;
+        let addons: Vec<AddonInfo> = serde_json::from_slice(&body)
+            .with_context(|| format!("{base_url} did not answer like an addon server"))?;
+        // Ids end up in addresses and file names; skip any that aren't plain.
+        Ok(addons.into_iter().filter(|a| is_valid_id(&a.id)).collect())
+    }
+
+    /// Downloads an addon's zip from a signed `addon-server` and checks its size and SHA-256.
+    #[allow(dead_code)]
+    pub async fn download(&self, base_url: &str, addon: &AddonInfo) -> Result<Vec<u8>> {
+        self.download_authed(base_url, addon, None, false).await
+    }
+
+    pub async fn download_authed(
+        &self,
+        base_url: &str,
+        addon: &AddonInfo,
+        token: Option<&str>,
+        allow_http: bool,
+    ) -> Result<Vec<u8>> {
+        if addon.size > MAX_ZIP_BYTES {
+            bail!("{} is larger than the {} allowed for an addon", addon.name, human_limit(MAX_ZIP_BYTES));
+        }
+        let url = parse_base(base_url)?
+            .join(download_path(&addon.id).trim_start_matches('/'))
+            .context("building the download address")?;
+        let bytes = self
+            .fetch_authed(
+                url,
+                base_url,
+                &addon.name,
+                addon.size,
+                Duration::from_secs(30 * 60),
+                token,
+                allow_http,
+                true,
+                Some(&addon.sha256),
+            )
+            .await?;
+        Ok(bytes)
+    }
+
+    /// Downloads one of an addon's synced files and checks its size and SHA-256.
+    #[allow(dead_code)]
+    pub async fn download_synced(&self, base_url: &str, id: &str, file: &SyncFile) -> Result<Vec<u8>> {
+        self.download_synced_authed(base_url, id, file, None, false).await
+    }
+
+    pub async fn download_synced_authed(
+        &self,
+        base_url: &str,
+        id: &str,
+        file: &SyncFile,
+        token: Option<&str>,
+        allow_http: bool,
+    ) -> Result<Vec<u8>> {
+        if file.size > MAX_SYNC_BYTES {
+            bail!("{} is larger than the {} allowed for a synced file", file.path, human_limit(MAX_SYNC_BYTES));
+        }
+        let mut url = parse_base(base_url)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("{base_url:?} cannot be used as a base address"))?
+            .pop_if_empty()
+            .extend(file_path_segments(id, &file.path));
+        let bytes = self
+            .fetch_authed(
+                url,
+                base_url,
+                &file.path,
+                file.size,
+                Duration::from_secs(10 * 60),
+                token,
+                allow_http,
+                true,
+                Some(&file.sha256),
+            )
+            .await?;
+        Ok(bytes)
+    }
+
+    /// Fetches the latest client self-update manifest (`GET /api/client/release`).
+    /// Returns `Ok(None)` when the server does not host client releases (HTTP 404).
+    #[allow(dead_code)]
+    pub async fn client_release(&self, base_url: &str) -> Result<Option<ClientRelease>> {
+        self.client_release_authed(base_url, None, false).await
+    }
+
+    pub async fn client_release_authed(
+        &self,
+        base_url: &str,
+        token: Option<&str>,
+        allow_http: bool,
+    ) -> Result<Option<ClientRelease>> {
+        let url = parse_base(base_url)?
+            .join(CLIENT_RELEASE_PATH.trim_start_matches('/'))
+            .context("building the app-update address")?;
+        let mut req = self.http.get(url.clone()).timeout(Duration::from_secs(30));
+        if let Some(tok) = token {
+            req = apply_bearer(req, &url, tok, allow_http)?;
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            let to = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("another address");
+            bail!("{base_url} redirected to {to}; update servers must not redirect");
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            bail!("Sign in with Discord to check app updates from {base_url}.");
+        }
+        let body = read_bounded(
+            response,
+            base_url,
+            "the app release manifest",
+            crate::self_update::MAX_CLIENT_RELEASE_BYTES,
+        )
+        .await?;
+        let release: ClientRelease = serde_json::from_slice(&body)
+            .with_context(|| format!("{base_url} did not send a valid app release manifest"))?;
+        Ok(Some(release))
+    }
+
+    /// Downloads a client self-update binary and checks its exact size and SHA-256.
+    #[allow(dead_code)]
+    pub async fn download_client_binary(&self, base_url: &str, target: &ClientTarget) -> Result<Vec<u8>> {
+        self.download_client_binary_authed(base_url, target, None, false).await
+    }
+
+    pub async fn download_client_binary_authed(
+        &self,
+        base_url: &str,
+        target: &ClientTarget,
+        token: Option<&str>,
+        allow_http: bool,
+    ) -> Result<Vec<u8>> {
+        if !is_valid_target(&target.target) {
+            bail!("invalid client update target {:?}", target.target);
+        }
+        if target.size == 0 || target.size > crate::self_update::MAX_CLIENT_BINARY_BYTES {
+            bail!(
+                "the app update binary is larger than the {} allowed",
+                human_limit(crate::self_update::MAX_CLIENT_BINARY_BYTES)
+            );
+        }
+        let url = parse_base(base_url)?
+            .join(client_download_path(&target.target).trim_start_matches('/'))
+            .context("building the app-update download address")?;
+        let what = format!("add on me ({})", target.target);
+        let bytes = self
+            .fetch_authed(
+                url,
+                base_url,
+                &what,
+                target.size,
+                Duration::from_secs(30 * 60),
+                token,
+                allow_http,
+                true,
+                Some(&target.sha256),
+            )
+            .await?;
+        if bytes.len() as u64 != target.size {
+            bail!(
+                "{what} had {} bytes instead of the {} listed in the signed release",
+                bytes.len(),
+                target.size
+            );
+        }
+        Ok(bytes)
+    }
+
+    // ---- Classic Addon Manager catalog protocol (`https://aac.gaijin.dev`)
+
+    /// True when `base_url` answers `GET /addons` like a `classic-addon-manager` catalog.
+    pub async fn probe_classic(&self, base_url: &str) -> Result<bool> {
+        let url = parse_base(base_url)?.join("addons").context("building the catalog address")?;
+        let response = self
+            .http
+            .get(url)
+            .header("Accept", "application/json")
+            .header("X-Client", classic_client_header())
+            .header("X-Client-OS", std::env::consts::OS)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if !response.status().is_success() {
+            return Ok(false);
+        }
+        let body = read_bounded(response, base_url, "the addon catalog", MAX_LIST_BYTES).await?;
+        let parsed: Option<Vec<ClassicManifest>> = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => return Ok(false),
+        };
+        Ok(parsed.is_some_and(|list| list.is_empty() || list.iter().any(|m| is_valid_classic_name(&m.name))))
+    }
+
+    /// Fetches the addon catalog (`GET /addons`) and latest releases (`POST /latest_releases`)
+    /// from a `classic-addon-manager` server.
+    pub async fn list_classic(&self, base_url: &str) -> Result<Vec<RemoteAddon>> {
+        let catalog_url = parse_base(base_url)?.join("addons").context("building the catalog address")?;
+        let response = self
+            .http
+            .get(catalog_url)
+            .header("Accept", "application/json")
+            .header("X-Client", classic_client_header())
+            .header("X-Client-OS", std::env::consts::OS)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on /addons; use the final address as the source");
+        }
+        let body = read_bounded(response, base_url, "the addon catalog", MAX_LIST_BYTES).await?;
+        let manifests: Vec<ClassicManifest> = serde_json::from_slice::<Option<Vec<ClassicManifest>>>(&body)
+            .with_context(|| format!("{base_url} did not answer like a Classic catalog server"))?
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| is_valid_classic_name(&m.name))
+            .collect();
+
+        let releases = if manifests.is_empty() {
+            HashMap::new()
+        } else {
+            let names: Vec<&str> = manifests.iter().map(|m| m.name.as_str()).collect();
+            self.classic_latest_releases(base_url, &names).await?
+        };
+
+        Ok(manifests
+            .into_iter()
+            .map(|m| {
+                let rel = releases.get(&m.name);
+                classic_to_remote(m, rel)
+            })
+            .collect())
+    }
+
+    async fn classic_latest_releases(&self, base_url: &str, names: &[&str]) -> Result<HashMap<String, ClassicRelease>> {
+        let url = parse_base(base_url)?
+            .join("latest_releases")
+            .context("building the latest_releases address")?;
+        let payload = serde_json::json!({ "addons": names });
+        let response = self
+            .http
+            .post(url)
+            .header("Accept", "application/json")
+            .header("X-Client", classic_client_header())
+            .header("X-Client-OS", std::env::consts::OS)
+            .json(&payload)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on /latest_releases; use the final address as the source");
+        }
+        let body = read_bounded(response, base_url, "the release list", MAX_LIST_BYTES).await?;
+        let map: HashMap<String, ClassicReleaseWithTag> = decode_classic_envelope(&body, base_url)?;
+        Ok(map.into_iter().map(|(k, v)| (k, v.release)).collect())
+    }
+
+    /// Looks up one release (`GET /addon/{name}/release/{version}`) on a Classic catalog server.
+    pub async fn classic_release(&self, base_url: &str, name: &str, version: &str) -> Result<ClassicReleaseInfo> {
+        let mut url = parse_base(base_url)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("{base_url:?} cannot be used as a base address"))?
+            .pop_if_empty()
+            .extend(["addon", name, "release", if version.is_empty() { "latest" } else { version }]);
+        let response = self
+            .http
+            .get(url)
+            .header("Accept", "application/json")
+            .header("X-Client", classic_client_header())
+            .header("X-Client-OS", std::env::consts::OS)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on release lookup for {name}");
+        }
+        let body = read_bounded(response, base_url, &format!("release info for {name}"), MAX_LIST_BYTES).await?;
+        let wrapped: ClassicReleaseWithTag = decode_classic_envelope(&body, base_url)?;
+        let r = wrapped.release;
+        if r.tag_name.is_empty() || r.sha256.trim().is_empty() || r.size_bytes == 0 {
+            bail!("{name} has no downloadable release with a published checksum on {base_url}");
+        }
+        Ok(ClassicReleaseInfo {
+            tag_name: r.tag_name,
+            sha256: r.sha256.trim().to_ascii_lowercase(),
+            size_bytes: r.size_bytes,
+            published_at: normalize_go_time(r.published_at.as_deref()),
+            commit: non_empty_trimmed(Some(&r.tag.sha)).map(|s| s.to_ascii_lowercase()),
+        })
+    }
+
+    /// Downloads one exact release tag (`GET /addon/{name}/download?version={tag}`)
+    /// from a Classic catalog server, following redirects safely (never downgrading
+    /// to plain `http://` unless `allow_http`, and stripping app headers on
+    /// cross-host redirects), and verifying exact size and SHA-256.
+    pub async fn download_classic(
+        &self,
+        base_url: &str,
+        name: &str,
+        release: &ClassicReleaseInfo,
+        allow_http: bool,
+    ) -> Result<Vec<u8>> {
+        if release.size_bytes == 0 || release.sha256.is_empty() {
+            bail!("{name} {} has no published checksum", release.tag_name);
+        }
+        if release.size_bytes > MAX_ZIP_BYTES {
+            bail!("{name} is larger than the {} allowed for an addon", human_limit(MAX_ZIP_BYTES));
+        }
+        let base = parse_base(base_url)?;
+        let mut url = base.clone();
+        url.path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("{base_url:?} cannot be used as a base address"))?
+            .pop_if_empty()
+            .extend(["addon", name, "download"]);
+        url.query_pairs_mut().append_pair("version", &release.tag_name);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30 * 60);
+        for _ in 0..=MAX_CLASSIC_REDIRECTS {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("downloading {name} timed out");
+            }
+            let mut req = self
+                .http
+                .get(url.clone())
+                .header("Accept", "application/octet-stream, */*")
+                .timeout(remaining);
+            if same_origin(&url, &base) {
+                req = req
+                    .header("X-Client", classic_client_header())
+                    .header("X-Client-OS", std::env::consts::OS);
+            }
+            let response = req
+                .send()
+                .await
+                .with_context(|| format!("downloading {name} from {base_url}"))?;
+            if response.status().is_redirection() {
+                let Some(loc) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                    bail!("{base_url} returned a redirect without a Location header for {name}");
+                };
+                let next = url
+                    .join(loc)
+                    .with_context(|| format!("invalid redirect {loc:?} while downloading {name}"))?;
+                match next.scheme() {
+                    "https" => {}
+                    "http" if allow_http => {}
+                    "http" => bail!("download for {name} redirected to plain http:// ({next}), which is not allowed"),
+                    other => bail!("download for {name} redirected to unsupported scheme {other:?}"),
+                }
+                url = next;
+                continue;
+            }
+            let bytes = read_bounded_with_progress(
+                response,
+                base_url,
+                name,
+                release.size_bytes,
+                self.progress.as_deref(),
+                Some(&release.sha256),
+            )
+            .await?;
+            if bytes.len() as u64 != release.size_bytes {
+                bail!(
+                    "the download of {name} was {} bytes, expected {}",
+                    bytes.len(),
+                    release.size_bytes
+                );
+            }
+            return Ok(bytes);
+        }
+        bail!("too many redirects while downloading {name}")
+    }
+
+    /// Downloads a repository `.zip` archive directly from GitHub (normally
+    /// [`GITHUB_WEB_URL`]), following redirects strictly within GitHub's own
+    /// download hosts over HTTPS (loopback HTTP allowed only when `github_base`
+    /// itself is a loopback test server).
+    pub async fn download_github_archive(&self, github_base: &str, target: &GitHubTarget) -> Result<Vec<u8>> {
+        let base = parse_base(github_base)?;
+        let is_test_loopback =
+            base.scheme() == "http" && base.host_str().is_some_and(is_loopback_host);
+        if base.scheme() != "https" && !is_test_loopback {
+            bail!("GitHub archive downloads require https://");
+        }
+        let mut url = base.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("{github_base:?} cannot be used as a base address"))?;
+            segs.pop_if_empty();
+            for part in target.repo.split('/') {
+                segs.push(part);
+            }
+            segs.push("archive");
+            match &target.git_ref {
+                GitHubRef::Head => {
+                    segs.push("HEAD.zip");
+                }
+                GitHubRef::Branch(branch) => {
+                    segs.push("refs");
+                    segs.push("heads");
+                    let mut parts = branch.split('/').peekable();
+                    while let Some(part) = parts.next() {
+                        if parts.peek().is_none() {
+                            segs.push(&format!("{part}.zip"));
+                        } else {
+                            segs.push(part);
+                        }
+                    }
+                }
+                GitHubRef::Tag(tag) => {
+                    segs.push("refs");
+                    segs.push("tags");
+                    let mut parts = tag.split('/').peekable();
+                    while let Some(part) = parts.next() {
+                        if parts.peek().is_none() {
+                            segs.push(&format!("{part}.zip"));
+                        } else {
+                            segs.push(part);
+                        }
+                    }
+                }
+            }
+        }
+
+        let what = &target.repo;
+        let deadline = Instant::now() + Duration::from_secs(30 * 60);
+        for _ in 0..=MAX_CLASSIC_REDIRECTS {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("downloading {what} from GitHub timed out");
+            }
+            let response = self
+                .http
+                .get(url.clone())
+                .header("Accept", "application/zip, application/octet-stream, */*")
+                .timeout(remaining)
+                .send()
+                .await
+                .with_context(|| format!("downloading {what} from GitHub"))?;
+            if response.status().is_redirection() {
+                let Some(loc) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    bail!("GitHub returned a redirect without a Location header for {what}");
+                };
+                let next = url
+                    .join(loc)
+                    .with_context(|| format!("invalid redirect {loc:?} while downloading {what}"))?;
+                let next_host = next.host_str().unwrap_or_default();
+                if is_test_loopback {
+                    if !same_origin(&next, &base) {
+                        bail!("test GitHub download redirected off-origin to {next}");
+                    }
+                } else {
+                    if next.scheme() != "https" {
+                        bail!("GitHub download for {what} redirected to non-https URL ({next})");
+                    }
+                    if !is_allowed_github_download_host(next_host) {
+                        bail!("GitHub download for {what} redirected to disallowed host {next_host:?}");
+                    }
+                }
+                url = next;
+                continue;
+            }
+            return read_bounded_with_progress(
+                response,
+                github_base,
+                what,
+                MAX_ZIP_BYTES,
+                self.progress.as_deref(),
+                None,
+            )
+            .await;
+        }
+        bail!("too many redirects while downloading {what} from GitHub")
+    }
+
+    /// Fetches an addon's `README.md` from a GitHub raw host (normally
+    /// [`GITHUB_RAW_URL`]), matching `classic-addon-manager`:
+    /// `{raw_base}/{repo}/refs/heads/{branch}/README.md` (with empty `branch`
+    /// defaulting to `main`). Returns `Ok(None)` on HTTP 404.
+    pub async fn github_readme_from(&self, raw_base: &str, repo: &str, branch: &str) -> Result<Option<String>> {
+        let repo = repo.trim().trim_matches('/');
+        if !is_valid_github_repo(repo) {
+            return Ok(None);
+        }
+        let branch = match branch.trim() {
+            "" => "main",
+            b => b,
+        };
+        if !is_valid_git_branch(branch) {
+            return Ok(None);
+        }
+
+        let mut url = parse_base(raw_base)?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("{raw_base:?} cannot be used as a README base URL"))?;
+            segs.pop_if_empty();
+            for part in repo.split('/') {
+                segs.push(part);
+            }
+            segs.push("refs");
+            segs.push("heads");
+            for part in branch.split('/') {
+                segs.push(part);
+            }
+            segs.push("README.md");
+        }
+
+        let base_scheme = url.scheme().to_string();
+        for _ in 0..=3 {
+            let response = self
+                .http
+                .get(url.clone())
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .with_context(|| format!("could not fetch README.md for {repo}"))?;
+            if response.status().is_redirection() {
+                let Some(loc) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                    bail!("README redirect for {repo} had no Location header");
+                };
+                let next = url.join(loc).context("invalid redirect while fetching README.md")?;
+                if base_scheme == "https" && next.scheme() != "https" {
+                    bail!("refusing insecure redirect while fetching README.md for {repo}");
+                }
+                url = next;
+                continue;
+            }
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let body = read_bounded(
+                response,
+                raw_base,
+                "README.md",
+                crate::markdown::MAX_README_BYTES as u64,
+            )
+            .await?;
+            let text = String::from_utf8_lossy(&body).into_owned();
+            return Ok(if text.trim().is_empty() { None } else { Some(text) });
+        }
+        bail!("too many redirects while fetching README.md for {repo}")
+    }
+
+    /// Downloads an addon icon or README image from a safe host over HTTPS (or
+    /// plain HTTP only when `allow_http` is set), following up to 5 redirects
+    /// while validating every hop against [`crate::markdown::is_safe_image_url`]
+    /// and capping size at [`crate::markdown::MAX_IMAGE_BYTES`].
+    pub async fn fetch_image(&self, url: &str, allowed_hosts: &[String], allow_http: bool) -> Result<Vec<u8>> {
+        let mut current = reqwest::Url::parse(url).context("invalid image URL")?;
+        if !crate::markdown::is_safe_image_url(&current, allowed_hosts, allow_http) {
+            bail!("refusing to fetch image from untrusted host or scheme: {current}");
+        }
+        let base_scheme = current.scheme().to_string();
+        for _ in 0..=5 {
+            let response = self
+                .http
+                .get(current.clone())
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await
+                .with_context(|| format!("could not fetch image {current}"))?;
+            if response.status().is_redirection() {
+                let Some(loc) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                    bail!("image redirect had no Location header");
+                };
+                let next = current.join(loc).context("invalid image redirect")?;
+                if base_scheme == "https" && next.scheme() != "https" {
+                    bail!("refusing insecure redirect while fetching image");
+                }
+                if !crate::markdown::is_safe_image_url(&next, allowed_hosts, allow_http) {
+                    bail!("refusing image redirect to untrusted host: {next}");
+                }
+                current = next;
+                continue;
+            }
+            return read_bounded(
+                response,
+                current.host_str().unwrap_or("image host"),
+                "README image",
+                crate::markdown::MAX_IMAGE_BYTES,
+            )
+            .await;
+        }
+        bail!("too many redirects while fetching image")
+    }
+}
+
+fn ensure_auth_transport_safe(url: &reqwest::Url, allow_http: bool) -> Result<()> {
+    if url.scheme() == "https" {
+        return Ok(());
+    }
+    if url.scheme() == "http" && allow_http && url.host_str().is_some_and(is_loopback_host) {
+        return Ok(());
+    }
+    bail!("refusing to send auth credentials over insecure URL {url}");
+}
+
+fn apply_bearer(
+    req: reqwest::RequestBuilder,
+    url: &reqwest::Url,
+    token: &str,
+    allow_http: bool,
+) -> Result<reqwest::RequestBuilder> {
+    ensure_auth_transport_safe(url, allow_http)?;
+    Ok(req.bearer_auth(token))
+}
+
+fn validate_discord_auth_url(raw: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw).context("server returned an invalid Discord auth URL")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("refusing Discord auth URL with embedded credentials");
+    }
+    if url.scheme() == "https"
+        && url.host_str().is_some_and(|h| h.eq_ignore_ascii_case("discord.com"))
+        && url.path() == "/oauth2/authorize"
+    {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if url.scheme() == "http"
+        && url.host_str().is_some_and(|h| h == "127.0.0.1" || h == "localhost")
+    {
+        return Ok(());
+    }
+    bail!("refusing untrusted auth URL {raw:?} (expected https://discord.com/oauth2/authorize)");
+}
+
+async fn read_bounded(response: reqwest::Response, base_url: &str, what: &str, limit: u64) -> Result<Vec<u8>> {
+    read_bounded_with_progress(response, base_url, what, limit, None, None).await
+}
+
+async fn read_bounded_with_progress(
+    response: reqwest::Response,
+    base_url: &str,
+    what: &str,
+    limit: u64,
+    progress: Option<&ProgressFn>,
+    expected_sha256: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut response = response
+        .error_for_status()
+        .with_context(|| format!("{base_url} refused to send {what}"))?;
+    let total = response.content_length();
+    if total.is_some_and(|len| len > limit) {
+        bail!("{what} from {base_url} is larger than the {} allowed", human_limit(limit));
+    }
+    let initial_cap = total.unwrap_or(0).min(16 * 1024 * 1024) as usize;
+    let mut body = Vec::with_capacity(initial_cap);
+    let mut hasher = expected_sha256.map(|_| Sha256::new());
+    let started = Instant::now();
+    let mut last_report: Option<Instant> = None;
+    let report_threshold = total.is_some_and(|t| t >= 64 * 1024);
+    if let Some(cb) = progress {
+        if report_threshold {
+            cb(what, 0, total);
+            last_report = Some(started);
+        }
+    }
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("downloading {what} from {base_url}"))?
+    {
+        if body.len() as u64 + chunk.len() as u64 > limit {
+            bail!("{what} from {base_url} is larger than the {} allowed", human_limit(limit));
+        }
+        if let Some(h) = hasher.as_mut() {
+            h.update(&chunk);
+        }
+        body.extend_from_slice(&chunk);
+        if let Some(cb) = progress {
+            let now = Instant::now();
+            let should_report = match last_report {
+                Some(prev) => now.duration_since(prev) >= Duration::from_millis(90),
+                None => body.len() >= 64 * 1024 || now.duration_since(started) >= Duration::from_millis(150),
+            };
+            if should_report {
+                cb(what, body.len() as u64, total);
+                last_report = Some(now);
+            }
+        }
+    }
+    if let Some(cb) = progress {
+        if last_report.is_some() {
+            cb(what, body.len() as u64, total.or(Some(body.len() as u64)));
+        }
+    }
+    if let (Some(expected), Some(h)) = (expected_sha256, hasher) {
+        let actual = hex::encode(h.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            bail!(
+                "the download of {what} does not match the checksum the server listed \
+                 (it may have changed on the server; try again)"
+            );
+        }
+    }
+    Ok(body)
+}
+
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn classic_client_header() -> String {
+    format!("add-on-me {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn is_valid_classic_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.ends_with('.')
+        && !name.ends_with(' ')
+        && clean_rel_path(name).as_deref() == Some(name)
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() { None } else { Some(s.to_string()) }
+}
+
+fn null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
+/// Deserializes a list of strings from `null`, a JSON array of strings, or a
+/// comma-separated JSON string (as `https://aac.gaijin.dev/addons` sends for `keywords`).
+fn string_or_vec<'de, D>(d: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<String>),
+        One(String),
+    }
+    match Option::<OneOrMany>::deserialize(d)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::Many(v)) => Ok(v),
+        Some(OneOrMany::One(s)) => Ok(s
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect()),
+    }
+}
+
+/// Deserializes an optional percentage (0..=100) from `null`, an integer, or a float.
+fn opt_percentage<'de, D>(d: D) -> std::result::Result<Option<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Num {
+        Int(i64),
+        Float(f64),
+    }
+    Ok(match Option::<Num>::deserialize(d)? {
+        None => None,
+        Some(Num::Int(n)) => u8::try_from(n).ok().filter(|&p| p <= 100),
+        Some(Num::Float(f)) if f.is_finite() && (0.0..=100.0).contains(&f) => Some(f.round() as u8),
+        Some(Num::Float(_)) => None,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ClassicManifest {
+    #[serde(deserialize_with = "null_default")]
+    name: String,
+    #[serde(deserialize_with = "null_default")]
+    alias: String,
+    #[serde(deserialize_with = "null_default")]
+    dependencies: Vec<String>,
+    #[serde(deserialize_with = "null_default")]
+    description: String,
+    #[serde(deserialize_with = "null_default")]
+    author: String,
+    #[serde(deserialize_with = "null_default")]
+    repo: String,
+    #[serde(deserialize_with = "null_default")]
+    branch: String,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(deserialize_with = "string_or_vec")]
+    tags: Vec<String>,
+    #[serde(deserialize_with = "string_or_vec")]
+    keywords: Vec<String>,
+    #[serde(default)]
+    downloads: Option<i64>,
+    #[serde(default, deserialize_with = "opt_percentage")]
+    like_percentage: Option<u8>,
+    #[serde(default)]
+    votes: Option<i64>,
+    #[serde(default)]
+    kofi: Option<String>,
+    #[serde(default)]
+    added_at: Option<String>,
+    #[serde(default)]
+    warning: Option<String>,
+    #[serde(default)]
+    library: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ClassicTag {
+    #[serde(deserialize_with = "null_default")]
+    sha: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ClassicRelease {
+    #[serde(deserialize_with = "null_default")]
+    tag_name: String,
+    #[serde(deserialize_with = "null_default")]
+    body: String,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(deserialize_with = "null_default")]
+    tag: ClassicTag,
+    #[serde(deserialize_with = "null_default")]
+    sha256: String,
+    #[serde(deserialize_with = "null_default")]
+    size_bytes: u64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ClassicReleaseWithTag {
+    #[serde(deserialize_with = "null_default")]
+    release: ClassicRelease,
+}
+
+fn decode_classic_envelope<T: serde::de::DeserializeOwned + Default>(body: &[u8], base_url: &str) -> Result<T> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        status: bool,
+        #[serde(default, deserialize_with = "null_default")]
+        message: String,
+        #[serde(default)]
+        data: Option<serde_json::Value>,
+    }
+    let env: Envelope = serde_json::from_slice(body)
+        .with_context(|| format!("{base_url} sent an unexpected response"))?;
+    if !env.status {
+        let msg = if env.message.is_empty() { "request rejected" } else { &env.message };
+        bail!("{base_url}: {msg}");
+    }
+    match env.data {
+        None | Some(serde_json::Value::Null) => Ok(T::default()),
+        Some(data) => serde_json::from_value(data)
+            .with_context(|| format!("{base_url} sent an unexpected data payload")),
+    }
+}
+
+fn normalize_go_time(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.starts_with("0001-01-01") {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn classic_to_remote(m: ClassicManifest, release: Option<&ClassicRelease>) -> RemoteAddon {
+    let display_name = if !m.alias.trim().is_empty() {
+        m.alias.trim().to_string()
+    } else {
+        m.name.replace('_', " ")
+    };
+    let alias = if display_name != m.name { m.name.clone() } else { String::new() };
+
+    let mut tags: Vec<String> = m
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if m.library && !tags.iter().any(|t| t == "library") {
+        tags.push("library".into());
+    }
+    tags.sort();
+    tags.dedup();
+
+    let mut keywords: Vec<String> = m
+        .keywords
+        .into_iter()
+        .map(|k| k.trim().to_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    keywords.sort();
+    keywords.dedup();
+
+    let mut dependencies = Vec::new();
+    for d in m.dependencies {
+        if is_valid_classic_name(&d) && !dependencies.contains(&d) {
+            dependencies.push(d);
+        }
+    }
+
+    let long_description = release
+        .map(|r| r.body.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+
+    let (version, size, sha256, published_at, commit, has_release) = match release {
+        Some(r) if !r.tag_name.is_empty() && !r.sha256.trim().is_empty() && r.size_bytes > 0 => (
+            r.tag_name.clone(),
+            r.size_bytes,
+            r.sha256.trim().to_ascii_lowercase(),
+            normalize_go_time(r.published_at.as_deref()),
+            non_empty_trimmed(Some(&r.tag.sha)).map(|s| s.to_ascii_lowercase()),
+            true,
+        ),
+        _ => (String::new(), 0, String::new(), None, None, false),
+    };
+
+    RemoteAddon {
+        info: AddonInfo {
+            id: m.name.clone(),
+            name: display_name,
+            alias,
+            version,
+            release: None,
+            description: m.description,
+            long_description,
+            path: m.name,
+            tags,
+            author: m.author.trim().to_string(),
+            repo: m.repo.trim().trim_matches('/').to_string(),
+            branch: m.branch.trim().to_string(),
+            icon: non_empty_trimmed(m.icon.as_deref()),
+            dependencies,
+            keywords,
+            warning: non_empty_trimmed(m.warning.as_deref()),
+            library: m.library,
+            kofi: non_empty_trimmed(m.kofi.as_deref()),
+            added_at: normalize_go_time(m.added_at.as_deref()),
+            published_at,
+            commit,
+            downloads: m.downloads.and_then(|d| u64::try_from(d).ok()),
+            like_percentage: m.like_percentage,
+            votes: m.votes.and_then(|v| u64::try_from(v).ok()),
+            size,
+            sha256,
+            sync: Vec::new(),
+            data_key: None,
+            data_release: None,
+            data_signature: None,
+            restricted: false,
+            signature: None,
+        },
+        has_release,
+    }
+}
+
+/// The base URL with a trailing slash, so relative joins keep its path.
+fn parse_base(base_url: &str) -> Result<reqwest::Url> {
+    let with_slash = format!("{}/", base_url.trim_end_matches('/'));
+    reqwest::Url::parse(&with_slash).with_context(|| format!("{base_url:?} is not a valid address"))
+}
+
+fn human_limit(bytes: u64) -> String {
+    crate::app::human_size(bytes)
+}
+
+/// Checks and tidies a source URL typed by the user.
+pub fn normalize_url(input: &str) -> Result<String> {
+    let trimmed = input.trim();
+    let with_scheme = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        // No scheme typed: https, the only kind allowed outside development.
+        format!("https://{trimmed}")
+    };
+    let url = reqwest::Url::parse(&with_scheme).with_context(|| format!("{trimmed:?} is not a valid address"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("{trimmed:?} is not an http:// or https:// address");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("leave the user name and password out of the address (they would be saved in plain text)");
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls() {
+        assert_eq!(normalize_url(" localhost:3000/ ").unwrap(), "https://localhost:3000");
+        assert_eq!(normalize_url("HTTP://Example.org").unwrap(), "http://example.org");
+        assert_eq!(normalize_url("https://a.example/addons/").unwrap(), "https://a.example/addons");
+        assert!(normalize_url("ftp://x").is_err());
+        assert!(normalize_url("http://me:secret@host").is_err());
+        assert!(normalize_url("").is_err());
+    }
+
+    /// A tiny misbehaving server for the test below.
+    async fn start(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    fn addon(size: u64) -> AddonInfo {
+        AddonInfo {
+            id: "x".into(),
+            name: "X".into(),
+            version: "1".into(),
+            size,
+            sha256: hex::encode(Sha256::digest(b"hello")),
+            ..AddonInfo::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_redirects_oversized_bodies_and_odd_ids() {
+        use axum::{http::header, response::IntoResponse, routing::get};
+        let base = start(
+            axum::Router::new()
+                .route("/api/addons", get(|| async {
+                    axum::Json(serde_json::json!([
+                        {"id": "ok", "name": "Ok", "version": "1", "size": 1, "sha256": "00"},
+                        {"id": "../evil", "name": "Evil", "version": "1", "size": 1, "sha256": "00"}
+                    ]))
+                }))
+                .route("/api/addons/x/download", get(|| async { vec![b'a'; 100_000] }))
+                .route("/moved/api/addons", get(|| async {
+                    (axum::http::StatusCode::FOUND, [(header::LOCATION, "http://example.org/")]).into_response()
+                })),
+        )
+        .await;
+        let api = Api::new().unwrap();
+
+        let list = api.list(&base).await.unwrap();
+        assert_eq!(list.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["ok"]);
+
+        let err = format!("{:#}", api.list(&format!("{base}/moved")).await.unwrap_err());
+        assert!(err.contains("redirect"), "{err}");
+
+        // The server listed 5 bytes but sends 100,000.
+        let err = format!("{:#}", api.download(&base, &addon(5)).await.unwrap_err());
+        assert!(err.contains("larger than"), "{err}");
+        let err = format!("{:#}", api.download(&base, &addon(MAX_ZIP_BYTES + 1)).await.unwrap_err());
+        assert!(err.contains("larger than"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn classic_catalog_list_release_and_redirected_download() {
+        use axum::{
+            http::{header, HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        let payload = b"classic-zip-bytes".to_vec();
+        let sha = hex::encode(Sha256::digest(&payload));
+        let size = payload.len() as u64;
+
+        // Separate asset host to verify redirects work and strip X-Client headers.
+        let asset_body = payload.clone();
+        let asset_base = start(axum::Router::new().route(
+            "/assets/OpenAddon.zip",
+            get(move |headers: HeaderMap| {
+                let body = asset_body.clone();
+                async move {
+                    assert!(headers.get("x-client").is_none(), "x-client leaked to asset host");
+                    body
+                }
+            }),
+        ))
+        .await;
+
+        let redirect_target = format!("{asset_base}/assets/OpenAddon.zip");
+        let sha_for_latest = sha.clone();
+        let sha_for_rel = sha.clone();
+        let base = start(
+            axum::Router::new()
+                .route(
+                    "/addons",
+                    get(|| async {
+                        axum::Json(serde_json::json!([
+                            {
+                                "name": "OpenAddon",
+                                "alias": "Open Addon",
+                                "dependencies": ["CoreLib"],
+                                "author": "dev",
+                                "description": "Example addon.",
+                                "repo": "example/OpenAddon",
+                                "branch": "main",
+                                "icon": "https://cdn.example.org/openaddon.png",
+                                "tags": ["UI"],
+                                "keywords": "HUD, overlay, ,HUD",
+                                "downloads": 4200,
+                                "like_percentage": 96,
+                                "votes": 50,
+                                "kofi": "devuser",
+                                "added_at": "2026-09-21T10:00:00Z",
+                                "warning": "Requires CoreLib",
+                                "library": false
+                            },
+                            {
+                                "name": "CoreLib",
+                                "alias": null,
+                                "dependencies": null,
+                                "author": null,
+                                "description": null,
+                                "repo": null,
+                                "tags": null,
+                                "keywords": ["core", "utils"],
+                                "like_percentage": 89.6,
+                                "library": true
+                            }
+                        ]))
+                    }),
+                )
+                .route(
+                    "/latest_releases",
+                    post(move || {
+                        let sha = sha_for_latest.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "status": true,
+                                "data": {
+                                    "OpenAddon": {
+                                        "release": {
+                                            "tag_name": "v1.2.0",
+                                            "body": "Initial release",
+                                            "published_at": "2026-10-01T12:00:00Z",
+                                            "tag": { "sha": "A1B2C3D4" },
+                                            "sha256": sha,
+                                            "size_bytes": size
+                                        }
+                                    }
+                                }
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/addon/OpenAddon/release/latest",
+                    get(move || {
+                        let sha = sha_for_rel.clone();
+                        async move {
+                            axum::Json(serde_json::json!({
+                                "status": true,
+                                "data": {
+                                    "release": {
+                                        "tag_name": "v1.2.0",
+                                        "published_at": "2026-10-01T12:00:00Z",
+                                        "sha256": sha,
+                                        "size_bytes": size
+                                    }
+                                }
+                            }))
+                        }
+                    }),
+                )
+                .route(
+                    "/addon/OpenAddon/download",
+                    get(move || {
+                        let loc = redirect_target.clone();
+                        async move { (StatusCode::FOUND, [(header::LOCATION, loc)]).into_response() }
+                    }),
+                ),
+        )
+        .await;
+
+        let api = Api::new().unwrap();
+        assert!(api.probe_classic(&base).await.unwrap());
+
+        let list = api.list_classic(&base).await.unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].info.id, "OpenAddon");
+        assert_eq!(list[0].info.name, "Open Addon");
+        assert_eq!(list[0].info.version, "v1.2.0");
+        assert_eq!(list[0].info.author, "dev");
+        assert_eq!(list[0].info.repo, "example/OpenAddon");
+        assert_eq!(list[0].info.branch, "main");
+        assert_eq!(list[0].info.icon.as_deref(), Some("https://cdn.example.org/openaddon.png"));
+        assert_eq!(list[0].info.dependencies, vec!["CoreLib"]);
+        assert_eq!(list[0].info.keywords, vec!["hud", "overlay"]);
+        assert_eq!(list[0].info.downloads, Some(4200));
+        assert_eq!(list[0].info.like_percentage, Some(96));
+        assert_eq!(list[0].info.votes, Some(50));
+        assert_eq!(list[0].info.kofi.as_deref(), Some("devuser"));
+        assert_eq!(list[0].info.added_at.as_deref(), Some("2026-09-21T10:00:00Z"));
+        assert_eq!(list[0].info.published_at.as_deref(), Some("2026-10-01T12:00:00Z"));
+        assert_eq!(list[0].info.commit.as_deref(), Some("a1b2c3d4"));
+        assert_eq!(list[0].info.warning.as_deref(), Some("Requires CoreLib"));
+        assert!(!list[0].info.library);
+        assert!(list[0].has_release);
+        assert_eq!(list[1].info.id, "CoreLib");
+        assert_eq!(list[1].info.tags, vec!["library"]);
+        assert_eq!(list[1].info.keywords, vec!["core", "utils"]);
+        assert_eq!(list[1].info.like_percentage, Some(90));
+        assert!(list[1].info.library);
+        assert!(!list[1].has_release);
+
+        let rel = api.classic_release(&base, "OpenAddon", "latest").await.unwrap();
+        assert_eq!(rel.tag_name, "v1.2.0");
+        // Plain http redirect is refused when allow_http is false...
+        assert!(api.download_classic(&base, "OpenAddon", &rel, false).await.is_err());
+        // ...and succeeds when allowed (e.g. local test server).
+        let got = api.download_classic(&base, "OpenAddon", &rel, true).await.unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[tokio::test]
+    async fn certificate_size_symlink_and_image_host_restrictions() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Oversized CA file is rejected.
+        let huge = tmp.path().join("huge.pem");
+        std::fs::write(&huge, vec![b'a'; (MAX_CA_CERT_BYTES + 1) as usize]).unwrap();
+        assert!(Api::with_certificate(Some(&huge)).is_err());
+
+        #[cfg(unix)]
+        {
+            let real = tmp.path().join("real.pem");
+            std::fs::write(&real, b"not-a-cert").unwrap();
+            let link = tmp.path().join("link.pem");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let err = Api::with_certificate(Some(&link)).err().unwrap().to_string();
+            assert!(err.contains("symlink"), "{err}");
+        }
+
+        // Untrusted image host is refused before making any request.
+        let api = Api::new().unwrap();
+        let err = api
+            .fetch_image("https://evil.example/tracker.png", &[], false)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("untrusted host"), "{err}");
+
+        // Redirect from an allowed host to an untrusted host is refused.
+        use axum::{
+            http::{header, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Router,
+        };
+        let redir_srv = start(
+            Router::new().route(
+                "/img.png",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "https://evil.example/track.png")],
+                    )
+                        .into_response()
+                }),
+            ),
+        )
+        .await;
+        let err = api
+            .fetch_image(&format!("{redir_srv}/img.png"), &["127.0.0.1".into()], true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("untrusted host"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn streaming_sha256_progress_and_github_url_parsing() {
+        // 1. GitHub URL parsing (valid forms + strict rejection of unsafe inputs).
+        let t = parse_github_url("https://github.com/Plushie/MyAddon.git/", "").unwrap();
+        assert_eq!(t.repo, "Plushie/MyAddon");
+        assert_eq!(t.repo_name, "MyAddon");
+        assert_eq!(t.git_ref, GitHubRef::Head);
+        assert_eq!(t.canonical_url(), "https://github.com/Plushie/MyAddon");
+
+        let t = parse_github_url("https://github.com/Plushie/MyAddon/tree/feat/ui", "").unwrap();
+        assert_eq!(t.git_ref, GitHubRef::Branch("feat/ui".into()));
+        assert_eq!(t.branch_hint(), "feat/ui");
+
+        let t = parse_github_url("https://github.com/Plushie/MyAddon/releases/tag/v2.1.0", "").unwrap();
+        assert_eq!(t.git_ref, GitHubRef::Tag("v2.1.0".into()));
+        assert_eq!(t.version_hint(), Some("v2.1.0"));
+
+        let t = parse_github_url("https://github.com/Plushie/MyAddon/archive/refs/heads/dev.zip", "").unwrap();
+        assert_eq!(t.git_ref, GitHubRef::Branch("dev".into()));
+
+        let t = parse_github_url("Plushie/MyAddon@beta", "").unwrap();
+        assert_eq!(t.git_ref, GitHubRef::Branch("beta".into()));
+
+        let t = parse_github_url("Plushie/MyAddon", "release-2").unwrap();
+        assert_eq!(t.git_ref, GitHubRef::Branch("release-2".into()));
+
+        for bad in [
+            "",
+            "http://github.com/Plushie/MyAddon",
+            "https://evil.example/Plushie/MyAddon",
+            "https://user:pass@github.com/Plushie/MyAddon",
+            "https://github.com/Plushie",
+            "https://github.com/Plushie/MyAddon/issues/1",
+            "https://github.com/Plushie/MyAddon/tree/../etc",
+        ] {
+            assert!(parse_github_url(bad, "").is_err(), "should reject {bad:?}");
+        }
+
+        // 2. Streaming SHA-256 verification + progress callbacks.
+        use axum::{
+            http::{header, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Router,
+        };
+        let payload = vec![b'Z'; 96 * 1024];
+        let good_sha = hex::encode(Sha256::digest(&payload));
+        let mut tampered = payload.clone();
+        tampered[2048] ^= 0xff;
+        let payload_ok = payload.clone();
+        let payload_gh = payload.clone();
+        let srv = start(
+            Router::new()
+                .route("/api/addons/ok/download", get(move || async move { payload_ok.clone() }))
+                .route("/api/addons/bad/download", get(move || async move { tampered.clone() }))
+                .route(
+                    "/Plushie/MyAddon/archive/HEAD.zip",
+                    get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/codeload/head.zip")]).into_response() }),
+                )
+                .route("/codeload/head.zip", get(move || async move { payload_gh.clone() }))
+                .route(
+                    "/Plushie/BadRedir/archive/HEAD.zip",
+                    get(|| async {
+                        (
+                            StatusCode::FOUND,
+                            [(header::LOCATION, "https://evil.example/payload.zip")],
+                        )
+                            .into_response()
+                    }),
+                ),
+        )
+        .await;
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<(u64, Option<u64>)>::new()));
+        let events_cb = events.clone();
+        let api = Api::new().unwrap().with_progress(Arc::new(move |_what, done, total| {
+            events_cb.lock().unwrap().push((done, total));
+        }));
+
+        let ok_info = AddonInfo {
+            id: "ok".into(),
+            size: payload.len() as u64,
+            sha256: good_sha.clone(),
+            ..AddonInfo::default()
+        };
+        let got = api.download_authed(&srv, &ok_info, None, true).await.unwrap();
+        assert_eq!(got, payload);
+        let recorded = events.lock().unwrap().clone();
+        assert!(!recorded.is_empty(), "expected progress callback to fire");
+        assert_eq!(recorded.last().unwrap().0, payload.len() as u64);
+
+        let bad_info = AddonInfo {
+            id: "bad".into(),
+            size: payload.len() as u64,
+            sha256: good_sha,
+            ..AddonInfo::default()
+        };
+        let err = api.download_authed(&srv, &bad_info, None, true).await.unwrap_err().to_string();
+        assert!(err.contains("checksum"), "{err}");
+
+        // 3. GitHub archive downloader follows same-origin redirect and blocks off-origin redirects.
+        let target = parse_github_url("https://github.com/Plushie/MyAddon", "").unwrap();
+        let gh_bytes = api.download_github_archive(&srv, &target).await.unwrap();
+        assert_eq!(gh_bytes, payload);
+
+        let evil_target = parse_github_url("https://github.com/Plushie/BadRedir", "").unwrap();
+        let err = api
+            .download_github_archive(&srv, &evil_target)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("off-origin"), "{err}");
+    }
+}

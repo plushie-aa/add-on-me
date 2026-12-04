@@ -1,0 +1,1 @@
+Message of the day: welcome! (Edit this file on the server and the manager copies it to every install.)

@@ -1,0 +1,576 @@
+// Modal overlay dialogs built on the shared ModalDialog shell.
+
+import { LineEdit, ScrollView, Spinner } from "std-widgets.slint";
+import { Theme, Colors, MarkdownBlock, UpdatePreviewItem } from "theme.slint";
+import { AccentButton, SoftButton, CheckBox, Badge, ModalDialog, MarkdownView } from "components.slint";
+
+// "Install from a file / GitHub URL" modal dialog with drag-and-drop highlight.
+export component InstallLocalDialog inherits ModalDialog {
+    in property <bool> busy;
+    in property <bool> can-browse;
+    in property <bool> dragging-file;
+    // 0 = local .zip file, 1 = GitHub repository URL.
+    in-out property <int> install-mode: 0;
+    in-out property <string> local-zip;
+    in-out property <string> github-url;
+    in-out property <string> github-branch;
+    in-out property <string> github-folder;
+    in property <string> local-error;
+    callback browse();
+    callback install-local(string);
+    callback install-github(string, string, string);
+
+    title: root.install-mode == 1 ? "Install from GitHub URL" : "Install from a file";
+    max-dialog-width: 560px;
+    closable: !root.busy;
+    card-border-width: root.dragging-file && root.install-mode == 0 ? 2px : 1px;
+    card-border-color: root.dragging-file && root.install-mode == 0 ? Theme.accent : Colors.border;
+
+    public function focus-path() {
+        dialog-focus.focus();
+    }
+
+    dialog-focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape && !root.busy {
+                root.close-requested();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            spacing: 12px;
+            // Mode selector: Local .zip vs GitHub URL.
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Rectangle {
+                    height: 28px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.install-mode == 0 ? Theme.accent.with-alpha(0.75) : Colors.border;
+                    background: root.install-mode == 0 ? Theme.accent.with-alpha(0.2) : #ffffff0c;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Text {
+                            text: "Local .zip file";
+                            color: root.install-mode == 0 ? Theme.accent : Colors.text-soft;
+                            font-size: 12px;
+                            font-weight: root.install-mode == 0 ? 600 : 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea {
+                        enabled: !root.busy;
+                        mouse-cursor: pointer;
+                        clicked => { root.install-mode = 0; }
+                    }
+                }
+                Rectangle {
+                    height: 28px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: root.install-mode == 1 ? Theme.accent.with-alpha(0.75) : Colors.border;
+                    background: root.install-mode == 1 ? Theme.accent.with-alpha(0.2) : #ffffff0c;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        Text {
+                            text: "GitHub URL";
+                            color: root.install-mode == 1 ? Theme.accent : Colors.text-soft;
+                            font-size: 12px;
+                            font-weight: root.install-mode == 1 ? 600 : 500;
+                            vertical-alignment: center;
+                        }
+                    }
+                    TouchArea {
+                        enabled: !root.busy;
+                        mouse-cursor: pointer;
+                        clicked => { root.install-mode = 1; }
+                    }
+                }
+            }
+
+            if root.install-mode == 0: VerticalLayout {
+                spacing: 12px;
+                Text {
+                    text: "Drop an addon .zip here or choose one on this computer. It is unpacked into your addon folder and listed under This computer, where it can be updated and removed like the others.";
+                    color: Colors.text-soft;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    height: 68px;
+                    border-radius: 10px;
+                    border-width: root.dragging-file ? 2px : 1px;
+                    border-color: root.dragging-file ? Theme.accent : Colors.border;
+                    background: root.dragging-file
+                        ? Theme.accent.with-alpha(0.16)
+                        : drop-touch.has-hover && root.can-browse && !root.busy
+                            ? Colors.card-hover
+                            : Colors.inset;
+                    animate background { duration: 100ms; }
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 4px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        Text {
+                            text: root.dragging-file
+                                ? "Release to select .zip file"
+                                : "Drag and drop a .zip file here";
+                            color: root.dragging-file ? Theme.accent : Colors.text;
+                            font-size: 13px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            text: root.can-browse
+                                ? "or click here to browse"
+                                : "or enter the full path below";
+                            color: Colors.muted;
+                            font-size: 11px;
+                            horizontal-alignment: center;
+                        }
+                    }
+                    drop-touch := TouchArea {
+                        enabled: root.can-browse && !root.busy;
+                        mouse-cursor: root.can-browse ? pointer : default;
+                        clicked => { root.browse(); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    zip-path := LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Full path, e.g. /home/you/Downloads/my-addon.zip";
+                        text <=> root.local-zip;
+                        accepted => { if !root.busy && root.local-zip != "" { root.install-local(root.local-zip); } }
+                    }
+                    if root.can-browse: SoftButton { text: "Browse…"; enabled: !root.busy; clicked => { root.browse(); } }
+                }
+                Text {
+                    text: "Optional: a file with the same name ending in .kdl next to the zip (my-addon.kdl) gives it a name, tags, a folder and a description.";
+                    color: Colors.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.install-mode == 1: VerticalLayout {
+                spacing: 10px;
+                Text {
+                    text: "Paste a GitHub repository URL (or owner/repo). The archive is downloaded over HTTPS from GitHub, validated for main.lua, and installed into your addon folder while preserving any existing .data/.";
+                    color: Colors.text-soft;
+                    wrap: word-wrap;
+                }
+                github-url-input := LineEdit {
+                    placeholder-text: "https://github.com/owner/repo (or owner/repo)";
+                    text <=> root.github-url;
+                    accepted => {
+                        if !root.busy && root.github-url != "" {
+                            root.install-github(root.github-url, root.github-branch, root.github-folder);
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Branch or tag (optional, defaults to repo default)";
+                        text <=> root.github-branch;
+                        accepted => {
+                            if !root.busy && root.github-url != "" {
+                                root.install-github(root.github-url, root.github-branch, root.github-folder);
+                            }
+                        }
+                    }
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Folder name (optional, defaults to repo name)";
+                        text <=> root.github-folder;
+                        accepted => {
+                            if !root.busy && root.github-url != "" {
+                                root.install-github(root.github-url, root.github-branch, root.github-folder);
+                            }
+                        }
+                    }
+                }
+                Text {
+                    text: "Also supports branch URLs (…/tree/dev) and tag URLs (…/releases/tag/v1.0). Installed addons appear under GitHub and can be reinstalled, disabled, or removed anytime.";
+                    color: Colors.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+
+            if root.local-error != "": Rectangle {
+                background: Colors.error.with-alpha(0.12);
+                border-radius: 8px;
+                HorizontalLayout {
+                    padding: 10px;
+                    Text { text: root.local-error; color: Colors.error; wrap: word-wrap; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                padding-top: 4px;
+                if root.busy: VerticalLayout {
+                    alignment: center;
+                    Spinner { indeterminate: true; width: 16px; height: 16px; }
+                }
+                SoftButton { text: "Cancel"; enabled: !root.busy; clicked => { root.close-requested(); } }
+                AccentButton {
+                    text: root.busy ? "Installing…" : "Install";
+                    enabled: !root.busy && (root.install-mode == 1 ? root.github-url != "" : root.local-zip != "");
+                    clicked => {
+                        if root.install-mode == 1 {
+                            root.install-github(root.github-url, root.github-branch, root.github-folder);
+                        } else {
+                            root.install-local(root.local-zip);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Full README.md reader dialog.
+export component ReadmeDialog inherits ModalDialog {
+    in property <[MarkdownBlock]> blocks;
+    max-dialog-width: 740px;
+    max-dialog-height: 560px;
+
+    public function focus-dialog() {
+        readme-focus.focus();
+    }
+
+    readme-focus := FocusScope {
+        vertical-stretch: 1;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close-requested();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            spacing: 12px;
+            Rectangle { height: 1px; background: Colors.border; }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding: 4px;
+                    padding-right: 12px;
+                    alignment: start;
+                    MarkdownView {
+                        blocks: root.blocks;
+                        max-blocks: 0;
+                        max-image-height: 420px;
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                SoftButton { text: "Close"; clicked => { root.close-requested(); } }
+            }
+        }
+    }
+}
+
+// Update Preview dialog with per-addon checkboxes and live total download size.
+export component UpdatePreviewDialog inherits ModalDialog {
+    in property <bool> busy;
+    in property <[UpdatePreviewItem]> items;
+    in property <string> note;
+    in property <int> selected-count;
+    in property <string> total-size;
+    callback toggle-item(int);
+    callback select-all(bool);
+    callback confirm();
+
+    title: root.items.length == 1
+        ? "1 addon update available"
+        : root.items.length + " addon updates available";
+    subtitle: "Choose which updates to install.";
+    max-dialog-width: 620px;
+    max-dialog-height: 480px;
+    closable: !root.busy;
+
+    public function focus-dialog() {
+        preview-focus.focus();
+    }
+
+    preview-focus := FocusScope {
+        vertical-stretch: 1;
+        key-pressed(event) => {
+            if event.text == Key.Escape && !root.busy {
+                root.close-requested();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            spacing: 10px;
+            if root.note != "": Rectangle {
+                background: Colors.attention.with-alpha(0.12);
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.attention.with-alpha(0.4);
+                HorizontalLayout {
+                    padding: 8px;
+                    Text {
+                        text: root.note;
+                        color: Colors.attention;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+            if root.items.length > 1: HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                SoftButton {
+                    text: "Select all";
+                    height: 24px;
+                    enabled: !root.busy && root.selected-count < root.items.length;
+                    clicked => { root.select-all(true); }
+                }
+                SoftButton {
+                    text: "Select none";
+                    height: 24px;
+                    enabled: !root.busy && root.selected-count > 0;
+                    clicked => { root.select-all(false); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: root.selected-count + " of " + root.items.length + " selected"
+                        + (root.total-size != "" ? " · " + root.total-size : "");
+                    color: Colors.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle { height: 1px; background: Colors.border; }
+            ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    spacing: 8px;
+                    padding-right: 8px;
+                    alignment: start;
+                    for u[i] in root.items: Rectangle {
+                        background: u.selected ? Colors.inset : Colors.window;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: u.selected ? Theme.accent.with-alpha(0.35) : Colors.border;
+                        row-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            enabled: !root.busy;
+                            clicked => { root.toggle-item(i); }
+                        }
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 10px;
+                            VerticalLayout {
+                                alignment: center;
+                                CheckBox {
+                                    checked: u.selected;
+                                    enabled: !root.busy;
+                                    toggled => { root.toggle-item(i); }
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: u.name;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        color: u.selected ? Colors.text : Colors.muted;
+                                        vertical-alignment: center;
+                                    }
+                                    Badge {
+                                        text: u.old-version != "" && u.old-version != u.new-version
+                                            ? u.old-version + " → " + u.new-version
+                                            : u.new-version;
+                                        tint: Colors.attention;
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    if u.size != "": Text {
+                                        text: u.size;
+                                        color: Colors.muted;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    if u.source-name != "": Text {
+                                        text: u.source-name;
+                                        color: Colors.muted;
+                                        font-size: 11px;
+                                    }
+                                    if u.summary != "": Text {
+                                        text: u.summary;
+                                        color: Colors.text-soft;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                padding-top: 4px;
+                SoftButton {
+                    text: "Cancel";
+                    enabled: !root.busy;
+                    clicked => { root.close-requested(); }
+                }
+                AccentButton {
+                    text: root.selected-count == 0
+                        ? "Select updates"
+                        : root.selected-count == 1
+                            ? "Update 1 addon" + (root.total-size != "" ? " (" + root.total-size + ")" : "")
+                            : "Update " + root.selected-count + " addons" + (root.total-size != "" ? " (" + root.total-size + ")" : "");
+                    enabled: !root.busy && root.selected-count > 0;
+                    clicked => { root.confirm(); }
+                }
+            }
+        }
+    }
+}
+
+// Security consent gate for an unreviewed bundled `add-on-me.kdl` beside the binary.
+export component BundledConfigDialog inherits ModalDialog {
+    in property <string> config-path;
+    in property <[string]> items;
+    callback apply();
+    callback ignore();
+
+    title: "⚠ Bundled configuration detected";
+    subtitle: root.config-path;
+    max-dialog-width: 560px;
+    max-dialog-height: 460px;
+    closable: false;
+    accent-color: Colors.attention;
+    card-border-color: Colors.attention.with-alpha(0.55);
+
+    VerticalLayout {
+        vertical-stretch: 1;
+        spacing: 12px;
+        Rectangle {
+            background: Colors.attention.with-alpha(0.12);
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Colors.attention.with-alpha(0.45);
+            VerticalLayout {
+                padding: 10px;
+                spacing: 4px;
+                Text {
+                    text: "Only apply this file if you trust whoever gave you this download.";
+                    color: Colors.attention;
+                    font-size: 12px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: "An untrusted or planted add-on-me.kdl (for example, in a shared Downloads folder or a repackaged zip) can add third-party addon servers. Delete the file if you did not expect it.";
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+        Text {
+            text: "Changes this file wants to apply:";
+            color: Colors.muted;
+            font-size: 12px;
+            font-weight: 600;
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 6px;
+                padding-right: 8px;
+                alignment: start;
+                for item in root.items: Rectangle {
+                    background: Colors.inset;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    HorizontalLayout {
+                        padding: 8px;
+                        Text {
+                            text: item;
+                            color: Colors.text-soft;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 4px;
+            SoftButton {
+                text: "Ignore";
+                clicked => { root.ignore(); }
+            }
+            AccentButton {
+                text: "Apply config";
+                clicked => { root.apply(); }
+            }
+        }
+    }
+}
+
+// First-run "Start at login?" prompt — shown strictly after any bundled config warning.
+export component AutostartDialog inherits ModalDialog {
+    callback respond(bool);
+
+    title: "Start at login?";
+    max-dialog-width: 480px;
+    closable: false;
+
+    VerticalLayout {
+        spacing: 12px;
+        Text {
+            text: "Would you like add on me to start automatically in the system tray when you log in so your addons stay up to date in the background?";
+            color: Colors.text-soft;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        Text {
+            text: "You can change this anytime in Settings → Installing → Startup.";
+            color: Colors.muted;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 4px;
+            SoftButton {
+                text: "Not now";
+                clicked => { root.respond(false); }
+            }
+            AccentButton {
+                text: "Start at login";
+                clicked => { root.respond(true); }
+            }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+id "dark-theme"
+name "Dark Theme"
+alias "DT"
+author "add on me"
+version "2.1.1"
+release 2
+description "Example ArcheAge Classic addon with a nested folder."
+path "DarkTheme"
+tags "example" "theme"
