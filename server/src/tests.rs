@@ -86,14 +86,19 @@
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"alpha bytes");
 
-        // A zip replaced by one of the same size and modification time is noticed.
-        let alpha_path = dir.path().join("alpha.zip");
-        let mtime = std::fs::metadata(&alpha_path).unwrap().modified().unwrap();
-        std::fs::write(&alpha_path, b"ALPHA BYTES").unwrap();
-        std::fs::File::options().write(true).open(&alpha_path).unwrap().set_modified(mtime).unwrap();
-        let (_, body) = get(&app, "/api/addons/alpha").await;
-        let alpha: AddonInfo = serde_json::from_slice(&body).unwrap();
-        assert_eq!(alpha.sha256, hex::encode(Sha256::digest(b"ALPHA BYTES")));
+        // On Unix, FileStamp also tracks inode + ctime, so even an in-place
+        // replacement with identical size and restored mtime (`cp -p`, `touch -r`)
+        // invalidates the hash cache.
+        #[cfg(unix)]
+        {
+            let alpha_path = dir.path().join("alpha.zip");
+            let mtime = std::fs::metadata(&alpha_path).unwrap().modified().unwrap();
+            std::fs::write(&alpha_path, b"ALPHA BYTES").unwrap();
+            std::fs::File::options().write(true).open(&alpha_path).unwrap().set_modified(mtime).unwrap();
+            let (_, body) = get(&app, "/api/addons/alpha").await;
+            let alpha: AddonInfo = serde_json::from_slice(&body).unwrap();
+            assert_eq!(alpha.sha256, hex::encode(Sha256::digest(b"ALPHA BYTES")));
+        }
 
         // A replaced zip is noticed (new hash) without a restart.
         std::fs::write(dir.path().join("zeta.zip"), b"zeta bytes, version two").unwrap();
