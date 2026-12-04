@@ -96,8 +96,9 @@ fn read_file_map(path: &Path) -> Result<BTreeMap<String, String>> {
     if !meta.is_file() || meta.len() > MAX_CREDS_BYTES {
         bail!("credentials file {} is invalid or too large", path.display());
     }
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     let map: BTreeMap<String, String> = serde_json::from_slice(&bytes).unwrap_or_default();
+    zeroize_slice(&mut bytes);
     Ok(map)
 }
 

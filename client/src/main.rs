@@ -71,8 +71,8 @@ struct Ctx {
     signing_in: Arc<Mutex<HashSet<String>>>,
     /// Pending updates shown in the Update Preview dialog alongside each item's checkbox state.
     pending_updates: Arc<Mutex<Vec<(app::PendingUpdate, bool)>>>,
-    /// Profile `.kdl` path awaiting user confirmation in the Profile Import dialog.
-    pending_profile_import: Arc<Mutex<Option<PathBuf>>>,
+    /// Parsed profile preview awaiting user confirmation in the Profile Import dialog.
+    pending_profile_import: Arc<Mutex<Option<app::ProfileImportPreview>>>,
     /// Current responsive grid column count (1..=4), updated from window width.
     grid_columns: Arc<AtomicUsize>,
 }
@@ -856,10 +856,10 @@ fn open_window(ctx: &Ctx) {
                 ctx.runtime.spawn(async move {
                     match app::preview_import_profile(&c.shared, profile_path).await {
                         Ok(preview) => {
-                            *c.pending_profile_import.lock().unwrap() = Some(preview.path.clone());
                             let display_path = preview.path.display().to_string();
-                            let items = preview.items;
+                            let items = preview.items.clone();
                             let unpinned = preview.has_unpinned_sources;
+                            *c.pending_profile_import.lock().unwrap() = Some(preview);
                             c.with_ui(move |ui| {
                                 ui.set_profile_import_path(display_path.into());
                                 ui.set_profile_import_items(ModelRc::from(Rc::new(VecModel::from(
@@ -879,11 +879,11 @@ fn open_window(ctx: &Ctx) {
     ui.on_confirm_import_profile({
         let ctx = ctx.clone();
         move || {
-            let Some(path) = ctx.pending_profile_import.lock().unwrap().take() else {
+            let Some(preview) = ctx.pending_profile_import.lock().unwrap().take() else {
                 return;
             };
             run(&ctx, "Importing addon profile…".into(), move |c| async move {
-                app::import_profile(&c.shared, &c.api, path).await
+                app::import_reviewed_profile(&c.shared, &c.api, preview).await
             });
         }
     });

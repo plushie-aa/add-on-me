@@ -733,7 +733,7 @@ impl Api {
             bail!("{repo:?} is not a valid GitHub owner/repository");
         }
         let base = parse_base(github_base)?;
-        let is_test_loopback = base.host_str().is_some_and(is_loopback_host);
+        let is_test_loopback = cfg!(test) && base.host_str().is_some_and(is_loopback_host);
         if base.scheme() != "https" && !(base.scheme() == "http" && is_test_loopback) {
             bail!("GitHub release downloads require https://");
         }
@@ -874,7 +874,13 @@ impl Api {
             bail!("invalid client update target {:?}", target.target);
         }
         let ver = version.trim();
-        if ver.is_empty() || ver.contains('/') || ver.contains('\\') || ver.contains("..") {
+        if ver.is_empty()
+            || ver.len() > 128
+            || ver.contains("..")
+            || !ver
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+        {
             bail!("invalid client update version {version:?}");
         }
         if target.size == 0 || target.size > crate::self_update::MAX_CLIENT_BINARY_BYTES {
@@ -1146,7 +1152,7 @@ impl Api {
     pub async fn download_github_archive(&self, github_base: &str, target: &GitHubTarget) -> Result<Vec<u8>> {
         let base = parse_base(github_base)?;
         let is_test_loopback =
-            base.scheme() == "http" && base.host_str().is_some_and(is_loopback_host);
+            cfg!(test) && base.scheme() == "http" && base.host_str().is_some_and(is_loopback_host);
         if base.scheme() != "https" && !is_test_loopback {
             bail!("GitHub archive downloads require https://");
         }

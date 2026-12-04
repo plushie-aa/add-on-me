@@ -11,11 +11,15 @@ use super::Shared;
 
 /// Summary of what importing a `.kdl` profile will do, shown for explicit user
 /// confirmation before adding any remote sources or installing addons.
+///
+/// Holds the already-parsed [`AddonProfile`] so confirming the dialog imports
+/// the exact contents the user reviewed without re-reading from disk (no TOCTOU).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileImportPreview {
     pub path: PathBuf,
     pub items: Vec<String>,
     pub has_unpinned_sources: bool,
+    pub(crate) profile: crate::settings::AddonProfile,
 }
 
 /// Loads and validates a `.kdl` addon profile without modifying settings or
@@ -107,16 +111,36 @@ pub async fn preview_import_profile(shared: &Shared, path: PathBuf) -> Result<Pr
         path,
         items,
         has_unpinned_sources,
+        profile,
     })
 }
 
-/// Imports a confirmed `.kdl` profile: adds missing sources, refreshes their
-/// lists, installs missing addons, and restores disabled states and per-file
-/// sync opt-outs.
+/// Imports a `.kdl` profile that was already parsed and reviewed in
+/// [`preview_import_profile`] without re-reading the file from disk.
+pub async fn import_reviewed_profile(
+    shared: &Shared,
+    api: &Api,
+    preview: ProfileImportPreview,
+) -> Result<String> {
+    import_parsed_profile(shared, api, preview.profile).await
+}
+
+/// Imports a confirmed `.kdl` profile from disk: adds missing sources, refreshes
+/// their lists, installs missing addons, and restores disabled states and
+/// per-file sync opt-outs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn import_profile(shared: &Shared, api: &Api, path: PathBuf) -> Result<String> {
     let profile = tokio::task::spawn_blocking(move || crate::settings::AddonProfile::load(&path))
         .await
         .context("reading the addon profile failed")??;
+    import_parsed_profile(shared, api, profile).await
+}
+
+async fn import_parsed_profile(
+    shared: &Shared,
+    api: &Api,
+    profile: crate::settings::AddonProfile,
+) -> Result<String> {
 
     // 1. Validate and add missing sources.
     let mut added_sources = 0usize;

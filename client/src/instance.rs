@@ -192,8 +192,8 @@ mod windows_pipe {
             INVALID_HANDLE_VALUE,
         },
         Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_WRITE, OPEN_EXISTING,
-            PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_WRITE_DATA, OPEN_EXISTING,
+            PIPE_ACCESS_INBOUND, ReadFile, SYNCHRONIZE, WriteFile,
         },
         System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
@@ -299,7 +299,7 @@ mod windows_pipe {
             let handle = unsafe {
                 CreateFileW(
                     wide_name.as_ptr(),
-                    FILE_GENERIC_WRITE,
+                    FILE_WRITE_DATA | SYNCHRONIZE,
                     0,
                     null(),
                     OPEN_EXISTING,

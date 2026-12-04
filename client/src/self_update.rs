@@ -376,7 +376,12 @@ pub fn replace_executable_for_target(exe_path: &Path, new_bytes: &[u8], target: 
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .with_context(|| format!("finding parent folder of {}", exe_path.display()))?;
-    if !parent.is_dir() {
+    let parent_meta = std::fs::symlink_metadata(parent)
+        .with_context(|| format!("inspecting parent folder {}", parent.display()))?;
+    if parent_meta.file_type().is_symlink() {
+        bail!("refusing to self-update inside symlinked folder {}", parent.display());
+    }
+    if !parent_meta.is_dir() {
         bail!("parent folder {} is not a directory", parent.display());
     }
 

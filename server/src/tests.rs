@@ -1295,7 +1295,22 @@
         assert_eq!(mem_ids, vec!["member-addon", "pub-addon"]);
         assert!(mem_addons.iter().find(|a| a.id == "member-addon").unwrap().restricted);
         assert!(!mem_addons.iter().find(|a| a.id == "pub-addon").unwrap().restricted);
-        assert_eq!(get_authed(&app, "/api/addons/member-addon/download", &member_tok).await.0, StatusCode::OK);
+        let dl_res = app
+            .clone()
+            .oneshot(
+                Request::get("/api/addons/member-addon/download")
+                    .header(header::AUTHORIZATION, format!("Bearer {member_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_res.status(), StatusCode::OK);
+        assert_eq!(
+            dl_res.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-store"),
+            "auth-gated downloads must not be cached by shared proxies"
+        );
         assert_eq!(get_authed(&app, "/api/addons/officer-addon/download", &member_tok).await.0, StatusCode::FORBIDDEN);
 
         // /api/auth/info reports explicit status ("ok", "unauthorized", "forbidden").
@@ -1585,6 +1600,19 @@
                 Some(ip_b),
             )
             .is_ok());
+
+        // Per-IP poll rate limit blocks cycling random login_ids from one abusive IP.
+        for i in 0..60 {
+            let fake_id = format!("{i:064x}");
+            assert!(auth.check_poll_rate_limit_for_ip(&fake_id, Some(ip_a)).is_ok());
+        }
+        let next_fake = format!("{:064x}", 999);
+        assert_eq!(
+            auth.check_poll_rate_limit_for_ip(&next_fake, Some(ip_a)),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        // Legitimate user on ip_b can still poll!
+        assert!(auth.check_poll_rate_limit_for_ip(&next_fake, Some(ip_b)).is_ok());
 
         // Referrer-Policy: no-referrer is sent and oversized auth POST bodies (>4 KiB) are rejected.
         let dir = tempfile::tempdir().unwrap();

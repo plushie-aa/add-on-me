@@ -235,12 +235,14 @@ async fn auth_discord_callback(
 
 async fn auth_discord_poll(
     State(state): State<AppState>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<DiscordPollRequest>,
 ) -> Response {
     let Some(ref auth) = state.auth else {
         return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
     };
-    if let Err(st) = auth.check_poll_rate_limit(&req.login_id) {
+    let ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
+    if let Err(st) = auth.check_poll_rate_limit_for_ip(&req.login_id, ip) {
         return (st, "too many auth requests").into_response();
     }
     match auth.poll_login(req) {
@@ -345,7 +347,8 @@ async fn download_client_binary(
     headers: HeaderMap,
     UrlPath(target): UrlPath<String>,
 ) -> Result<Response, ApiError> {
-    if state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates) {
+    let restricted = state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates);
+    if restricted {
         let member = authenticate_request(&state, &headers).await?;
         if member.is_none() {
             return Err(AuthFailure::Unauthorized("Discord sign-in required").into());
@@ -386,7 +389,7 @@ async fn download_client_binary(
         .collect();
     let filename = if safe_name.is_empty() { "add-on-me" } else { safe_name.as_str() };
     println!("download client {target} ({len} bytes)");
-    Ok((
+    let mut res = (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (header::CONTENT_LENGTH, len.to_string()),
@@ -397,7 +400,12 @@ async fn download_client_binary(
         ],
         Body::from_stream(ReaderStream::new(file)),
     )
-        .into_response())
+        .into_response();
+    if restricted {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
+    Ok(res)
 }
 
 async fn get_addon(
@@ -447,10 +455,12 @@ async fn download_addon(
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let (path, _) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
+    let mut restricted = false;
     if state.auth.is_some() {
         let config = read_config(&path, &id).await?;
         let policy = policy_of(&config);
         if addon_requires_auth(&state, &policy) {
+            restricted = true;
             let member = authenticate_request(&state, &headers).await?;
             check_addon_policy(&state, member.as_ref(), &policy)?;
         }
@@ -461,7 +471,7 @@ async fn download_addon(
     // Take the length from the open file so it matches what is streamed.
     let len = file.metadata().await.context("reading file size")?.len();
     println!("download {id} ({len} bytes)");
-    Ok((
+    let mut res = (
         [
             (header::CONTENT_TYPE, "application/zip".to_string()),
             (header::CONTENT_LENGTH, len.to_string()),
@@ -472,7 +482,12 @@ async fn download_addon(
         ],
         Body::from_stream(ReaderStream::new(file)),
     )
-        .into_response())
+        .into_response();
+    if restricted {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
+    Ok(res)
 }
 
 async fn download_addon_icon(
@@ -526,7 +541,8 @@ async fn download_synced_file(
     let wanted = clean_rel_path(&path).ok_or(ADDON_NOT_FOUND)?;
     let config = read_config(&zip_path, &id).await?;
     let policy = policy_of(&config);
-    if addon_requires_auth(&state, &policy) {
+    let restricted = addon_requires_auth(&state, &policy);
+    if restricted {
         let member = authenticate_request(&state, &headers).await?;
         check_addon_policy(&state, member.as_ref(), &policy)?;
     }
@@ -552,12 +568,17 @@ async fn download_synced_file(
     };
     let len = file.metadata().await.context("reading file size")?.len();
     println!("sync {id}/{wanted} ({len} bytes)");
-    Ok((
+    let mut res = (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (header::CONTENT_LENGTH, len.to_string()),
         ],
         Body::from_stream(ReaderStream::new(file)),
     )
-        .into_response())
+        .into_response();
+    if restricted {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
+    Ok(res)
 }

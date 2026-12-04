@@ -23,6 +23,14 @@ const MAX_LOCAL_KDL_BYTES: u64 = 256 * 1024;
 pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
+    let zip_meta = std::fs::symlink_metadata(zip_path)
+        .with_context(|| format!("could not read {}", zip_path.display()))?;
+    if zip_meta.file_type().is_symlink() {
+        bail!("refusing to follow symlink for {}", zip_path.display());
+    }
+    if !zip_meta.is_file() {
+        bail!("{} is not a regular file", zip_path.display());
+    }
     let file = std::fs::File::open(zip_path)
         .with_context(|| format!("could not read {}", zip_path.display()))?;
     let mut bytes = Vec::new();

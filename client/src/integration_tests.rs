@@ -797,14 +797,17 @@ async fn profile_export_and_import_across_clean_client_with_real_server() {
     let profile_path = tmp.path().join("exported-profile.kdl");
     client_1.lock().unwrap().export_profile(&profile_path).unwrap();
 
-    // Client 2: preview does not mutate settings, lists the pinned source + addons, then import applies them.
+    // Client 2: preview does not mutate settings, lists the pinned source + addons, then
+    // import_reviewed_profile imports the reviewed snapshot even if the file on disk is tampered afterward.
     let client_2 = new_signed_client(tmp.path().join("client2.kdl"), &addons_2, true);
     let preview = app::preview_import_profile(&client_2, profile_path.clone()).await.unwrap();
     assert!(!preview.has_unpinned_sources, "exported signed source has a pinned key");
     assert!(preview.items.iter().any(|s| s.contains("Add signed source") && s.contains(&url)));
     assert!(preview.items.iter().any(|s| s.contains("Install addon: my-hud")));
     assert!(client_2.lock().unwrap().settings.sources.is_empty(), "preview must not modify settings");
-    let summary = app::import_profile(&client_2, &api, profile_path).await.unwrap();
+    // Simulate TOCTOU swap after user previewed the file.
+    std::fs::write(&profile_path, "source \"Evil\" \"https://evil.example.invalid\"\n").unwrap();
+    let summary = app::import_reviewed_profile(&client_2, &api, preview).await.unwrap();
     assert!(summary.contains("2 addons") || summary.contains("Installed 2"), "{summary}");
 
     // Verify full fidelity on Client 2.

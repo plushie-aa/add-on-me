@@ -42,6 +42,7 @@ const AUTH_RATE_MAX_HITS: usize = 60;
 const AUTH_PER_IP_RATE_MAX_HITS: usize = 15;
 const AUTH_GLOBAL_BACKSTOP_MAX_HITS: usize = 300;
 const POLL_RATE_MAX_HITS_PER_LOGIN: usize = 45;
+const POLL_PER_IP_RATE_MAX_HITS: usize = 60;
 const SESSION_TOKEN_PREFIX: &str = "aom1.";
 
 /// Configuration for Discord-synced authentication on `addon-server`.
@@ -294,6 +295,16 @@ impl DiscordAuth {
             "poll:invalid".into()
         };
         self.check_rate_limit_with(&key, POLL_RATE_MAX_HITS_PER_LOGIN)
+    }
+
+    /// Per-IP + per-login rate limit for `/api/auth/discord/poll` so cycling
+    /// random `login_id`s from one IP cannot churn the rate-limit table.
+    pub fn check_poll_rate_limit_for_ip(&self, login_id: &str, ip: Option<IpAddr>) -> Result<(), StatusCode> {
+        if let Some(ip) = ip {
+            self.check_rate_limit_with(&format!("poll-ip:{ip}"), POLL_PER_IP_RATE_MAX_HITS)?;
+            self.check_rate_limit_with("poll:global", AUTH_GLOBAL_BACKSTOP_MAX_HITS)?;
+        }
+        self.check_poll_rate_limit(login_id)
     }
 
     fn check_rate_limit_with(&self, bucket: &str, max_hits: usize) -> Result<(), StatusCode> {
