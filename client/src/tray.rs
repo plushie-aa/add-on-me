@@ -991,12 +991,8 @@ mod win {
 
         // Write BGRA pixels into the DIB.
         let dst = std::slice::from_raw_parts_mut(bits as *mut u8, SIZE * SIZE * 4);
-        for (px, out) in argb.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            let (a, r, g, b) = (px[0], px[1], px[2], px[3]);
-            out[0] = b;
-            out[1] = g;
-            out[2] = r;
-            out[3] = a;
+        for (&[a, r, g, b], out) in argb.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+            *out = [b, g, r, a];
         }
 
         let mask_bmp = CreateBitmap(SIZE as i32, SIZE as i32, 1, 1, null());

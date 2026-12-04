@@ -360,10 +360,9 @@ fn open_window(ctx: &Ctx) {
     ui.set_can_browse(file_chooser().is_some());
     ui.set_running_gpu(ctx.drawing.gpu);
     ui.set_renderer_forced(ctx.drawing.forced);
-    // Reset column count to match a freshly opened window's default 860px width.
-    let cols = 2usize;
+    // Compute initial grid column count for the default 860px window width and sidebar state.
+    let cols = grid_columns_for_width(860.0, first.sidebar_open);
     ctx.grid_columns.store(cols, Ordering::Relaxed);
-    ui.set_grid_columns(cols as i32);
     apply(&ui, first, cols, &signing_in);
     spawn_icon_fetches(ctx);
 
@@ -392,8 +391,12 @@ fn open_window(ctx: &Ctx) {
 
     ui.on_set_sidebar_open({
         let ctx = ctx.clone();
+        let weak = ui.as_weak();
         move |open| {
             let result = ctx.shared.lock().unwrap().set_sidebar_open(open);
+            if let Some(ui) = weak.upgrade() {
+                sync_grid_columns(&ctx, &ui, Some(open));
+            }
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
             }
@@ -1107,23 +1110,17 @@ fn open_window(ctx: &Ctx) {
 
     ui.on_set_view_mode({
         let ctx = ctx.clone();
+        let weak = ui.as_weak();
         move |grid| {
+            if let Some(ui) = weak.upgrade() {
+                let cols = window_grid_columns(&ui, None);
+                ctx.grid_columns.store(cols, Ordering::Relaxed);
+            }
             let mode = if grid { settings::ViewMode::Grid } else { settings::ViewMode::List };
             let result = ctx.shared.lock().unwrap().set_view_mode(mode);
             refresh_view(&ctx);
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
-            }
-        }
-    });
-
-    ui.on_set_grid_columns({
-        let ctx = ctx.clone();
-        move |cols| {
-            let cols = (cols.clamp(1, 4)) as usize;
-            let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
-            if prev != cols && ctx.shared.lock().unwrap().settings.view_mode == settings::ViewMode::Grid {
-                refresh_view(&ctx);
             }
         }
     });
@@ -1237,9 +1234,9 @@ fn open_window(ctx: &Ctx) {
     });
 
 
-    // Native OS file drag-and-drop into "Install from file" (or anywhere on the
-    // window with a .zip when no mandatory modal is open).
+    // Native OS file drag-and-drop & live responsive Grid column recalculation.
     ui.window().on_winit_window_event({
+        let ctx = ctx.clone();
         let weak = ui.as_weak();
         move |_win, event| {
             use slint::winit_030::{winit::event::WindowEvent, EventResult};
@@ -1247,6 +1244,19 @@ fn open_window(ctx: &Ctx) {
                 return EventResult::Propagate;
             };
             match event {
+                WindowEvent::Resized(size) => {
+                    let scale = ui.window().scale_factor().max(0.5);
+                    let logical_w = size.width as f32 / scale;
+                    if logical_w > 0.0 {
+                        let cols = grid_columns_for_width(logical_w, ui.get_sidebar_open());
+                        let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
+                        if prev != cols
+                            && ctx.shared.lock().unwrap().settings.view_mode == settings::ViewMode::Grid
+                        {
+                            refresh_view(&ctx);
+                        }
+                    }
+                }
                 WindowEvent::HoveredFile(_) => {
                     if !ui.get_busy()
                         && !ui.get_show_bundled_prompt()
@@ -1302,7 +1312,46 @@ fn open_window(ctx: &Ctx) {
     });
 
     let _ = ui.show();
+    let sync_ctx = ctx.clone();
+    let sync_weak = ui.as_weak();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = sync_weak.upgrade() {
+            sync_grid_columns(&sync_ctx, &ui, None);
+        }
+    });
     WINDOW.with(|w| *w.borrow_mut() = Some(ui));
+}
+
+/// Responsive grid column count for the given logical window width and sidebar state.
+fn grid_columns_for_width(logical_window_width: f32, sidebar_open: bool) -> usize {
+    let content = logical_window_width - if sidebar_open { 204.0 } else { 0.0 };
+    if content >= 1200.0 {
+        4
+    } else if content >= 880.0 {
+        3
+    } else if content >= 560.0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Computes the responsive grid column count for the current live window size.
+fn window_grid_columns(ui: &AppWindow, sidebar_override: Option<bool>) -> usize {
+    let scale = ui.window().scale_factor().max(0.5);
+    let phys_w = ui.window().size().width;
+    let logical_w = if phys_w > 0 { phys_w as f32 / scale } else { 860.0 };
+    let sidebar = sidebar_override.unwrap_or_else(|| ui.get_sidebar_open());
+    grid_columns_for_width(logical_w, sidebar)
+}
+
+/// Updates `ctx.grid_columns` for the current window size and reflows the Grid if needed.
+fn sync_grid_columns(ctx: &Ctx, ui: &AppWindow, sidebar_override: Option<bool>) {
+    let cols = window_grid_columns(ui, sidebar_override);
+    let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
+    if prev != cols && ctx.shared.lock().unwrap().settings.view_mode == settings::ViewMode::Grid {
+        refresh_view(ctx);
+    }
 }
 
 /// Opens a validated `https://` URL (or `http://` only when `allow_http` is enabled)
@@ -1963,6 +2012,7 @@ fn empty_list_item() -> ListItem {
         section_has_body: false,
         section_first: false,
         section_last: false,
+        grid_cols: 0,
         addon: AddonRow::default(),
         grid_cards: ModelRc::default(),
     }
@@ -1993,6 +2043,7 @@ fn build_list_items(
                 }
                 out.push(ListItem {
                     kind: "addon-grid-row".into(),
+                    grid_cols: cols as i32,
                     grid_cards: ModelRc::from(Rc::new(VecModel::from(cards))),
                     ..empty_list_item()
                 });
@@ -2254,5 +2305,20 @@ mod drop_tests {
         assert_eq!(format_compact_metrics(Some(88), 0), "★ 88%");
         assert_eq!(format_compact_metrics(None, 420), "420");
         assert_eq!(format_compact_metrics(None, 0), "");
+    }
+
+    #[test]
+    fn computes_responsive_grid_columns() {
+        // Default 860px window fits 2 columns even with the 204px sidebar open (656px content).
+        assert_eq!(grid_columns_for_width(860.0, true), 2);
+        assert_eq!(grid_columns_for_width(860.0, false), 2);
+        // Narrow min-width window drops to 1 column with sidebar, 2 columns when sidebar is hidden.
+        assert_eq!(grid_columns_for_width(640.0, true), 1);
+        assert_eq!(grid_columns_for_width(640.0, false), 2);
+        // Wider windows scale up cleanly to 3 and 4 columns.
+        assert_eq!(grid_columns_for_width(1100.0, true), 3);
+        assert_eq!(grid_columns_for_width(900.0, false), 3);
+        assert_eq!(grid_columns_for_width(1420.0, true), 4);
+        assert_eq!(grid_columns_for_width(1220.0, false), 4);
     }
 }

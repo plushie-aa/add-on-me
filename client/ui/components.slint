@@ -83,56 +83,97 @@ export component Chevron inherits Rectangle {
     }
 }
 
-// View mode toggle button with crisp drawn list/grid icon (no emoji/font-glyph dependency).
+// Segmented List / Grid view mode toggle with active mode highlight.
 export component ViewToggleButton inherits Rectangle {
     in property <bool> grid-view;
     callback clicked();
-    height: 32px;
+    height: 28px;
     border-radius: 6px;
     border-width: 1px;
     border-color: Colors.border;
-    background: touch.pressed ? #ffffff26
-        : touch.has-hover ? #ffffff1c
-        : #ffffff10;
-    animate background { duration: 90ms; }
+    background: Colors.inset;
     HorizontalLayout {
-        padding-left: 11px;
-        padding-right: 12px;
-        spacing: 7px;
-        alignment: center;
-        VerticalLayout {
-            alignment: center;
-            if root.grid-view: VerticalLayout {
-                spacing: 2.5px;
+        padding: 2px;
+        spacing: 2px;
+        Rectangle {
+            border-radius: 4px;
+            background: !root.grid-view ? Theme.accent.with-alpha(0.22)
+                : list-touch.has-hover ? #ffffff12 : transparent;
+            border-width: !root.grid-view ? 1px : 0px;
+            border-color: Theme.accent.with-alpha(0.45);
+            animate background { duration: 90ms; }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 5px;
                 alignment: center;
-                Rectangle { width: 12px; height: 2px; border-radius: 1px; background: Colors.text; }
-                Rectangle { width: 12px; height: 2px; border-radius: 1px; background: Colors.text; }
-                Rectangle { width: 12px; height: 2px; border-radius: 1px; background: Colors.text; }
-            }
-            if !root.grid-view: VerticalLayout {
-                spacing: 2px;
-                alignment: center;
-                HorizontalLayout {
+                VerticalLayout {
+                    alignment: center;
                     spacing: 2px;
-                    Rectangle { width: 5px; height: 5px; border-radius: 1px; background: Colors.text; }
-                    Rectangle { width: 5px; height: 5px; border-radius: 1px; background: Colors.text; }
+                    Rectangle { width: 10px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
+                    Rectangle { width: 10px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
+                    Rectangle { width: 10px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
                 }
-                HorizontalLayout {
-                    spacing: 2px;
-                    Rectangle { width: 5px; height: 5px; border-radius: 1px; background: Colors.text; }
-                    Rectangle { width: 5px; height: 5px; border-radius: 1px; background: Colors.text; }
+                Text {
+                    text: "List";
+                    font-size: 11.5px;
+                    font-weight: !root.grid-view ? 600 : 500;
+                    color: !root.grid-view ? Colors.text : Colors.muted;
+                    vertical-alignment: center;
+                }
+            }
+            list-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.grid-view {
+                        root.clicked();
+                    }
                 }
             }
         }
-        Text {
-            text: root.grid-view ? "List" : "Grid";
-            color: Colors.text;
-            vertical-alignment: center;
+        Rectangle {
+            border-radius: 4px;
+            background: root.grid-view ? Theme.accent.with-alpha(0.22)
+                : grid-touch.has-hover ? #ffffff12 : transparent;
+            border-width: root.grid-view ? 1px : 0px;
+            border-color: Theme.accent.with-alpha(0.45);
+            animate background { duration: 90ms; }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 5px;
+                alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 2px;
+                        Rectangle { width: 4px; height: 4px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                        Rectangle { width: 4px; height: 4px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                    }
+                    HorizontalLayout {
+                        spacing: 2px;
+                        Rectangle { width: 4px; height: 4px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                        Rectangle { width: 4px; height: 4px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                    }
+                }
+                Text {
+                    text: "Grid";
+                    font-size: 11.5px;
+                    font-weight: root.grid-view ? 600 : 500;
+                    color: root.grid-view ? Colors.text : Colors.muted;
+                    vertical-alignment: center;
+                }
+            }
+            grid-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if !root.grid-view {
+                        root.clicked();
+                    }
+                }
+            }
         }
-    }
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
     }
 }
 

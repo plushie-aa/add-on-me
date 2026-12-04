@@ -65,16 +65,7 @@ export component AppWindow inherits Window {
     in property <[SidebarSourceItem]> sidebar-sources;
     in property <bool> sidebar-has-servers;
     in property <bool> sidebar-has-local;
-    in-out property <int> grid-columns: 2;
     property <length> content-width: root.width - ((!root.show-settings && root.sidebar-open) ? 204px : 0px);
-    property <int> computed-grid-columns: root.content-width >= 1460px ? 4
-        : root.content-width >= 1100px ? 3
-        : root.content-width >= 720px ? 2
-        : 1;
-    changed computed-grid-columns => {
-        root.grid-columns = root.computed-grid-columns;
-        root.set-grid-columns(root.computed-grid-columns);
-    }
     // Quick filter pills & update badge counts.
     in-out property <int> filter-index: 0;
     in property <int> count-all;
@@ -202,7 +193,6 @@ export component AppWindow inherits Window {
     callback set-sort(int, bool);
     callback set-installed-first(bool);
     callback set-view-mode(bool); // true = grid, false = list
-    callback set-grid-columns(int);
     callback install-local(string);
     callback install-github(string, string, string);
     callback browse();
@@ -686,25 +676,29 @@ export component AppWindow inherits Window {
                                             padding-bottom: item.section-last ? 10px : 8px;
                                             spacing: 8px;
                                             alignment: start;
-                                            for card in item.grid-cards: AddonCard {
-                                                width: max(220px, (addon-list.visible-width - 50px - (max(1, root.grid-columns) - 1) * 8px) / max(1, root.grid-columns));
-                                                compact: true;
-                                                flat: false;
-                                                addon: card;
-                                                busy: root.busy;
-                                                confirming: root.confirm-remove-id == card.id;
-                                                expanded: root.expanded-key == card.source-url + "|" + card.id;
-                                                install => { root.confirm-remove-id = ""; root.install(card.source-url, card.id); }
-                                                set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(card.id, on); }
-                                                ask-remove => { root.confirm-remove-id = card.id; }
-                                                cancel-remove => { root.confirm-remove-id = ""; }
-                                                remove => { root.confirm-remove-id = ""; root.remove(card.id); }
-                                                open-url(u) => { root.open-url(u); }
-                                                open-folder(p) => { root.open-folder(p); }
-                                                toggle-file-sync(path, on) => { root.toggle-file-sync(card.source-url, card.id, path, on); }
-                                                tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
-                                                toggle-details => { root.toggle-card-details(card.source-url, card.id, self.expanded); }
-                                                open-readme => { root.open-card-readme(card); }
+                                            for card in item.grid-cards: VerticalLayout {
+                                                alignment: start;
+                                                width: max(160px, ((addon-list.visible-width > 0px ? addon-list.visible-width : root.content-width) - 52px - (max(1, item.grid-cols) - 1) * 8px) / max(1, item.grid-cols));
+                                                AddonCard {
+                                                    min-height: 96px;
+                                                    compact: true;
+                                                    flat: false;
+                                                    addon: card;
+                                                    busy: root.busy;
+                                                    confirming: root.confirm-remove-id == card.id;
+                                                    expanded: root.expanded-key == card.source-url + "|" + card.id;
+                                                    install => { root.confirm-remove-id = ""; root.install(card.source-url, card.id); }
+                                                    set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(card.id, on); }
+                                                    ask-remove => { root.confirm-remove-id = card.id; }
+                                                    cancel-remove => { root.confirm-remove-id = ""; }
+                                                    remove => { root.confirm-remove-id = ""; root.remove(card.id); }
+                                                    open-url(u) => { root.open-url(u); }
+                                                    open-folder(p) => { root.open-folder(p); }
+                                                    toggle-file-sync(path, on) => { root.toggle-file-sync(card.source-url, card.id, path, on); }
+                                                    tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
+                                                    toggle-details => { root.toggle-card-details(card.source-url, card.id, self.expanded); }
+                                                    open-readme => { root.open-card-readme(card); }
+                                                }
                                             }
                                         }
                                     }

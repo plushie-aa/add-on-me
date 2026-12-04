@@ -441,6 +441,7 @@ export component AddonCard inherits Rectangle {
     callback open-readme();
     callback toggle-file-sync(string, bool);
 
+    clip: !root.flat;
     border-radius: root.flat ? 0px : 7px;
     border-width: root.flat ? 0px : 1px;
     border-color: root.expanded ? Theme.accent.with-alpha(0.5)
@@ -474,7 +475,7 @@ export component AddonCard inherits Rectangle {
         HorizontalLayout {
             spacing: 9px;
             if addon.has-icon: VerticalLayout {
-                alignment: center;
+                alignment: root.compact ? start : center;
                 Rectangle {
                     width: root.compact ? 26px : 28px;
                     height: root.compact ? 26px : 28px;
@@ -493,13 +494,15 @@ export component AddonCard inherits Rectangle {
             }
             VerticalLayout {
                 horizontal-stretch: 1;
-                alignment: center;
+                min-width: 0px;
+                alignment: root.compact ? start : center;
                 spacing: 2.5px;
                 // Primary title + version + status row (proportioned cleanly below SourceHeading).
                 HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
                     Text {
+                        min-width: 0px;
                         text: addon.name;
                         font-size: 13px;
                         font-weight: 600;
@@ -508,6 +511,7 @@ export component AddonCard inherits Rectangle {
                         vertical-alignment: center;
                     }
                     if !root.compact && addon.alias != "": Text {
+                        min-width: 0px;
                         text: addon.alias;
                         color: Colors.muted;
                         font-size: 11.5px;
@@ -515,6 +519,7 @@ export component AddonCard inherits Rectangle {
                         overflow: elide;
                     }
                     if !root.compact && addon.author != "": Text {
+                        min-width: 0px;
                         text: "by " + addon.author;
                         color: Colors.muted;
                         font-size: 11.5px;
@@ -543,6 +548,7 @@ export component AddonCard inherits Rectangle {
                     spacing: 5px;
                     alignment: start;
                     if root.compact && addon.author != "": Text {
+                        min-width: 0px;
                         text: "by " + addon.author;
                         color: Colors.muted;
                         font-size: 11px;
@@ -577,12 +583,13 @@ export component AddonCard inherits Rectangle {
                     }
                 }
                 if addon.description != "": Text {
+                    min-width: 0px;
                     text: addon.description;
                     color: Colors.text-soft;
                     font-size: 12px;
                     overflow: elide;
                 }
-                HorizontalLayout {
+                if !root.compact || addon.tags.length > 0 || addon.note != "": HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
                     for tag in addon.tags: VerticalLayout {
@@ -590,13 +597,14 @@ export component AddonCard inherits Rectangle {
                         Tag { text: tag; clicked => { root.tag-clicked(tag); } }
                     }
                     if addon.note != "": Text {
+                        min-width: 0px;
                         text: addon.note;
                         color: addon.tone == "error" ? Colors.error : Colors.muted;
                         font-size: 11px;
                         overflow: elide;
                         vertical-alignment: center;
                     }
-                    HorizontalLayout {
+                    if !root.compact: HorizontalLayout {
                         spacing: 3px;
                         alignment: start;
                         Text {
@@ -632,16 +640,41 @@ export component AddonCard inherits Rectangle {
                 }
             }
         }
-        if root.compact: AddonActions {
-            addon: root.addon;
-            busy: root.busy;
-            confirming: root.confirming;
-            compact: true;
-            install => { root.install(); }
-            set-enabled(on) => { root.set-enabled(on); }
-            ask-remove => { root.ask-remove(); }
-            cancel-remove => { root.cancel-remove(); }
-            remove => { root.remove(); }
+        if root.compact && !root.expanded: Rectangle { vertical-stretch: 1; }
+        if root.compact: HorizontalLayout {
+            spacing: 6px;
+            if !root.confirming: HorizontalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+                alignment: start;
+                Text {
+                    text: root.expanded ? "Hide details" : "Details";
+                    color: Colors.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Chevron {
+                        width: 9px;
+                        height: 9px;
+                        direction: root.expanded ? "up" : "down";
+                        stroke-color: Colors.muted;
+                    }
+                }
+            }
+            AddonActions {
+                horizontal-stretch: root.confirming ? 1 : 0;
+                addon: root.addon;
+                busy: root.busy;
+                confirming: root.confirming;
+                compact: true;
+                install => { root.install(); }
+                set-enabled(on) => { root.set-enabled(on); }
+                ask-remove => { root.ask-remove(); }
+                cancel-remove => { root.cancel-remove(); }
+                remove => { root.remove(); }
+            }
         }
 
         // ---- Details: README / longer description, facts, and files.
