@@ -75,6 +75,10 @@ struct Ctx {
     pending_profile_import: Arc<Mutex<Option<app::ProfileImportPreview>>>,
     /// Current responsive grid column count (1..=4), updated from window width.
     grid_columns: Arc<AtomicUsize>,
+    /// Latest logical window `(width, height)` captured from resize events (flushed to settings).
+    window_size: Arc<Mutex<Option<(u32, u32)>>>,
+    /// Dedup keys for desktop notifications already shown in this session.
+    notified_updates: Arc<Mutex<HashSet<String>>>,
 }
 
 /// How this run draws its window (decided once, at start-up).
@@ -238,6 +242,8 @@ fn main() -> Result<()> {
         pending_updates: Arc::default(),
         pending_profile_import: Arc::default(),
         grid_columns: Arc::new(AtomicUsize::new(2)),
+        window_size: Arc::default(),
+        notified_updates: Arc::default(),
     };
     *ctx_slot.lock().unwrap() = Some(ctx.clone());
 
@@ -303,6 +309,7 @@ fn main() -> Result<()> {
 
     // Cleanly tear down window, tray, runtime, and single-instance lock before
     // spawning a newly self-updated executable.
+    flush_window_size(&ctx);
     let relaunch_in_tray = ctx.ui.lock().unwrap().is_none() && start_in_tray;
     let restart = ctx.restart_exe.lock().unwrap().take();
     WINDOW.with(|w| {
@@ -348,13 +355,15 @@ fn open_window(ctx: &Ctx) {
         }
     };
     *ctx.ui.lock().unwrap() = Some(ui.as_weak());
-    let (first, saved_query) = {
+    let (first, saved_query, saved_size) = {
         let mut app = ctx.shared.lock().unwrap();
         // Activate lazy README Markdown parsing in the GUI (parse only the expanded card).
         app.set_expanded_key(String::new());
-        (app.snapshot(), app.query.clone())
+        (app.snapshot(), app.query.clone(), app.saved_window_size())
     };
     let signing_in = ctx.signing_in.lock().unwrap().clone();
+    ui.window()
+        .set_size(slint::LogicalSize::new(saved_size.0 as f32, saved_size.1 as f32));
     ui.set_install_dir(first.install_dir.clone().into());
     ui.set_accent_text(first.accent.clone().into());
     ui.set_self_update_url(first.self_update_url.clone().into());
@@ -363,8 +372,8 @@ fn open_window(ctx: &Ctx) {
     ui.set_can_browse(file_chooser().is_some());
     ui.set_running_gpu(ctx.drawing.gpu);
     ui.set_renderer_forced(ctx.drawing.forced);
-    // Compute initial grid column count for the default 860px window width and sidebar state.
-    let cols = grid_columns_for_width(860.0, first.sidebar_open);
+    // Compute initial grid column count for the restored logical window width and sidebar state.
+    let cols = grid_columns_for_width(saved_size.0 as f32, first.sidebar_open);
     ctx.grid_columns.store(cols, Ordering::Relaxed);
     apply(&ui, first, cols, &signing_in);
     spawn_icon_fetches(ctx);
@@ -815,6 +824,15 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move |on, minutes| {
             let result = ctx.shared.lock().unwrap().set_auto_update(on, minutes.max(1) as u32);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_set_tray_notifications({
+        let ctx = ctx.clone();
+        move |on| {
+            let result = ctx.shared.lock().unwrap().set_tray_notifications(on);
+            refresh_view(&ctx);
             show_result(&ctx, result);
         }
     });
@@ -1277,10 +1295,12 @@ fn open_window(ctx: &Ctx) {
     });
 
 
-    // Native OS file drag-and-drop & live responsive Grid column recalculation.
+    // Native OS file drag-and-drop, window-size persistence & live responsive Grid recalculation.
+    let resize_save_timer = Rc::new(slint::Timer::default());
     ui.window().on_winit_window_event({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
+        let resize_save_timer = resize_save_timer.clone();
         move |_win, event| {
             use slint::winit_030::{winit::event::WindowEvent, EventResult};
             let Some(ui) = weak.upgrade() else {
@@ -1290,6 +1310,7 @@ fn open_window(ctx: &Ctx) {
                 WindowEvent::Resized(size) => {
                     let scale = ui.window().scale_factor().max(0.5);
                     let logical_w = size.width as f32 / scale;
+                    let logical_h = size.height as f32 / scale;
                     if logical_w > 0.0 {
                         let cols = grid_columns_for_width(logical_w, ui.get_sidebar_open());
                         let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
@@ -1298,6 +1319,18 @@ fn open_window(ctx: &Ctx) {
                         {
                             refresh_view(&ctx);
                         }
+                    }
+                    let w = logical_w.round() as u32;
+                    let h = logical_h.round() as u32;
+                    // Ignore minimized (0x0) or transient tiny sizes on Windows.
+                    if w >= settings::MIN_WINDOW_WIDTH && h >= settings::MIN_WINDOW_HEIGHT {
+                        *ctx.window_size.lock().unwrap() = Some((w, h));
+                        let save_ctx = ctx.clone();
+                        resize_save_timer.start(
+                            slint::TimerMode::SingleShot,
+                            std::time::Duration::from_millis(500),
+                            move || flush_window_size(&save_ctx),
+                        );
                     }
                 }
                 WindowEvent::HoveredFile(_) => {
@@ -1679,6 +1712,7 @@ fn choose_file(spec: FileDialogSpec) -> Option<String> {
 
 /// Drops the window; the update timer and the tray icon carry on.
 fn close_to_tray(ctx: &Ctx) {
+    flush_window_size(ctx);
     *ctx.ui.lock().unwrap() = None;
     ctx.shared.lock().unwrap().set_expanded_key(String::new());
     // Dropped from the event loop rather than inside one of its own callbacks.
@@ -1711,8 +1745,29 @@ fn update_selected(ctx: &Ctx, only_ids: Option<HashSet<String>>) {
     });
 }
 
+/// Persists the latest captured logical window size to `settings.kdl`.
+fn flush_window_size(ctx: &Ctx) {
+    let Some((w, h)) = *ctx.window_size.lock().unwrap() else {
+        return;
+    };
+    let _ = ctx.shared.lock().unwrap().set_window_size(w, h);
+}
+
+/// Sends a desktop/tray notification once per `dedup_key` when notifications
+/// are enabled in Settings.
+fn notify_once(ctx: &Ctx, dedup_key: &str, title: &str, body: &str) {
+    if !ctx.shared.lock().unwrap().settings.tray_notifications {
+        return;
+    }
+    if !ctx.notified_updates.lock().unwrap().insert(dedup_key.to_string()) {
+        return;
+    }
+    ctx.tray.notify(title, body);
+}
+
 /// Checks for an app self-update in the background without blocking addon
-/// operations; updates the window banner when a newer signed release is found.
+/// operations; updates the window banner and emits a desktop notification when
+/// a newer signed release is found.
 fn spawn_background_app_update_check(ctx: &Ctx) {
     if ctx
         .checking_app_update
@@ -1724,8 +1779,23 @@ fn spawn_background_app_update_check(ctx: &Ctx) {
     let ctx = ctx.clone();
     ctx.runtime.clone().spawn(async move {
         let _ = app::check_app_update(&ctx.shared, &ctx.api).await;
+        let found = ctx
+            .shared
+            .lock()
+            .unwrap()
+            .available_app_update
+            .as_ref()
+            .map(|u| (u.version.clone(), u.release));
         ctx.checking_app_update.store(false, Ordering::SeqCst);
         refresh_view(&ctx);
+        if let Some((version, release)) = found {
+            notify_once(
+                &ctx,
+                &format!("app:{version}:{release}"),
+                "add on me update available",
+                &format!("Version {version} is ready to install."),
+            );
+        }
     });
 }
 
@@ -1786,6 +1856,37 @@ where
         ctx.with_ui(|ui| ui.set_download_progress(-1.0));
         refresh_view(&ctx);
         spawn_icon_fetches(&ctx);
+        // When running minimized in the tray, notify on completed auto-updates
+        // or newly detected pending addon updates (deduplicated per session).
+        if ctx.ui.lock().unwrap().is_none() {
+            if let Ok(msg) = &result {
+                if msg.starts_with("Updated ") {
+                    notify_once(&ctx, &format!("addon-updated:{msg}"), "add on me — Addons updated", msg);
+                } else {
+                    let mut pending: Vec<String> = {
+                        let app = ctx.shared.lock().unwrap();
+                        app.items()
+                            .into_iter()
+                            .filter_map(|item| match item {
+                                app::Item::Addon(r) if r.action == "Update" => Some(format!("{}@{}", r.id, r.version)),
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    pending.sort();
+                    pending.dedup();
+                    if !pending.is_empty() {
+                        let count = pending.len();
+                        let key = format!("addon-pending:{}", pending.join(","));
+                        let body = format!(
+                            "{count} addon update{} ready to install in add on me.",
+                            if count == 1 { " is" } else { "s are" }
+                        );
+                        notify_once(&ctx, &key, "Addon updates available", &body);
+                    }
+                }
+            }
+        }
         show_result(&ctx, result);
     });
 }
@@ -2014,6 +2115,7 @@ fn apply(ui: &AppWindow, s: Snapshot, grid_columns: usize, signing_in: &HashSet<
     ui.set_auto_detect_install_dir(s.auto_detect_install_dir);
     ui.set_auto_update(s.auto_update);
     ui.set_update_interval(s.update_interval_minutes as i32);
+    ui.set_tray_notifications(s.tray_notifications);
     ui.set_app_version(s.app_version.into());
     ui.set_self_update_enabled(s.self_update_enabled);
     ui.set_app_update_pinned_key(s.self_update_key.into());

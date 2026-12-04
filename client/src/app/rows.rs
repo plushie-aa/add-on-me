@@ -1450,6 +1450,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
             busy: self.busy,
             auto_update: self.settings.auto_update,
             update_interval_minutes: self.settings.update_interval_minutes,
+            tray_notifications: self.settings.tray_notifications,
             accent: self.settings.accent.clone(),
             renderer: self.settings.renderer,
             allow_http: self.settings.allow_http,

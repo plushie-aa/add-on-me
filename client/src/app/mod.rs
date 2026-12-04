@@ -481,6 +481,7 @@ pub struct Snapshot {
     pub busy: bool,
     pub auto_update: bool,
     pub update_interval_minutes: u32,
+    pub tray_notifications: bool,
     pub accent: String,
     pub renderer: Renderer,
     pub allow_http: bool,
@@ -1203,6 +1204,48 @@ impl App {
         } else {
             "Automatic updates are off.".into()
         })
+    }
+
+    pub fn set_tray_notifications(&mut self, on: bool) -> Result<String> {
+        self.settings.tray_notifications = on;
+        self.save()?;
+        Ok(if on {
+            "Desktop update notifications are on.".into()
+        } else {
+            "Desktop update notifications are off.".into()
+        })
+    }
+
+    /// Returns the last saved logical window `(width, height)`, falling back to defaults.
+    pub fn saved_window_size(&self) -> (u32, u32) {
+        use crate::settings::{
+            DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
+            MIN_WINDOW_WIDTH,
+        };
+        let w = self
+            .settings
+            .window_width
+            .unwrap_or(DEFAULT_WINDOW_WIDTH)
+            .clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+        let h = self
+            .settings
+            .window_height
+            .unwrap_or(DEFAULT_WINDOW_HEIGHT)
+            .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        (w, h)
+    }
+
+    /// Saves the logical window `(width, height)` when it changed.
+    pub fn set_window_size(&mut self, width: u32, height: u32) -> Result<()> {
+        use crate::settings::{MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
+        let w = width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
+        let h = height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT);
+        if self.settings.window_width == Some(w) && self.settings.window_height == Some(h) {
+            return Ok(());
+        }
+        self.settings.window_width = Some(w);
+        self.settings.window_height = Some(h);
+        self.save()
     }
 
     pub fn set_accent(&mut self, text: &str) -> Result<String> {

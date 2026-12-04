@@ -46,6 +46,51 @@ impl Tray {
     pub fn available(&self) -> bool {
         self.available.load(Ordering::Relaxed)
     }
+
+    /// Shows a best-effort native OS desktop/tray notification (Windows
+    /// notification-area toast via `Shell_NotifyIconW` `NIF_INFO`, Linux
+    /// `org.freedesktop.Notifications.Notify` over session D-Bus).
+    pub fn notify(&self, title: &str, body: &str) {
+        if title.trim().is_empty() && body.trim().is_empty() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::notify(title, body);
+        }
+        #[cfg(windows)]
+        {
+            if let Some(handle) = &self.shutdown {
+                handle.notify(title, body);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (title, body);
+        }
+    }
+}
+
+/// Copies `text` as null-terminated UTF-16 into `dst`, truncating cleanly on a
+/// Unicode scalar boundary so surrogate pairs are never split.
+#[cfg(any(windows, test))]
+fn copy_wide_truncated(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    if dst.is_empty() {
+        return;
+    }
+    let max_units = dst.len() - 1;
+    let mut pos = 0;
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut buf);
+        if pos + units.len() > max_units {
+            break;
+        }
+        dst[pos..pos + units.len()].copy_from_slice(units);
+        pos += units.len();
+    }
+    dst[pos] = 0;
 }
 
 #[cfg(windows)]
@@ -115,6 +160,35 @@ mod linux {
     };
 
     use super::TrayEvent;
+
+    pub(super) fn notify(title: &str, body: &str) {
+        let title = title.to_string();
+        let body = body.to_string();
+        let _ = thread::Builder::new().name("tray-notify".into()).spawn(move || {
+            use std::collections::HashMap;
+            let Ok(conn) = zbus::blocking::Connection::session() else {
+                return;
+            };
+            let actions: Vec<&str> = Vec::new();
+            let hints: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::new();
+            let _ = conn.call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "add on me",
+                    0u32,
+                    "add-on-me",
+                    title.as_str(),
+                    body.as_str(),
+                    actions,
+                    hints,
+                    5000i32,
+                ),
+            );
+        });
+    }
 
     pub(super) fn spawn(
         accent: u32,
@@ -871,7 +945,7 @@ mod win {
         ptr::{null, null_mut},
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
-            Arc,
+            Arc, Mutex,
         },
         thread,
     };
@@ -884,7 +958,10 @@ mod win {
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW},
+            Shell::{
+                Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+                NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+            },
             WindowsAndMessaging::{
                 AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
                 DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
@@ -896,18 +973,34 @@ mod win {
         },
     };
 
-    use super::{app_icon_argb32, TrayEvent, MENU_ITEMS};
+    use super::{app_icon_argb32, copy_wide_truncated, TrayEvent, MENU_ITEMS};
 
     const WM_TRAYICON: u32 = WM_APP + 1;
+    const WM_NOTIFY_BALLOON: u32 = WM_APP + 2;
     const TRAY_UID: u32 = 1;
 
     pub(super) struct Shutdown {
         hwnd: Arc<AtomicUsize>,
         closing: Arc<AtomicBool>,
+        pending_notify: Arc<Mutex<Option<(String, String)>>>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
     impl Shutdown {
+        pub(super) fn notify(&self, title: &str, body: &str) {
+            if self.closing.load(Ordering::SeqCst) {
+                return;
+            }
+            let h = self.hwnd.load(Ordering::SeqCst);
+            if h == 0 {
+                return;
+            }
+            *self.pending_notify.lock().unwrap() = Some((title.to_string(), body.to_string()));
+            unsafe {
+                PostMessageW(h as HWND, WM_NOTIFY_BALLOON, 0, 0);
+            }
+        }
+
         pub(super) fn stop(mut self) {
             self.closing.store(true, Ordering::SeqCst);
             let h = self.hwnd.load(Ordering::SeqCst);
@@ -924,6 +1017,7 @@ mod win {
 
     struct WinState {
         on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>,
+        pending_notify: Arc<Mutex<Option<(String, String)>>>,
         taskbar_created: u32,
         nid: NOTIFYICONDATAW,
     }
@@ -939,17 +1033,20 @@ mod win {
     ) -> Shutdown {
         let hwnd = Arc::new(AtomicUsize::new(0));
         let closing = Arc::new(AtomicBool::new(false));
+        let pending_notify: Arc<Mutex<Option<(String, String)>>> = Arc::default();
         let hwnd_t = hwnd.clone();
         let closing_t = closing.clone();
+        let notify_t = pending_notify.clone();
         let handle = thread::Builder::new()
             .name("tray".into())
             .spawn(move || unsafe {
-                run_win_tray(accent, &available, &hwnd_t, &closing_t, on_event);
+                run_win_tray(accent, &available, &hwnd_t, &closing_t, notify_t, on_event);
             })
             .expect("spawning the tray thread");
         Shutdown {
             hwnd,
             closing,
+            pending_notify,
             handle: Some(handle),
         }
     }
@@ -1016,6 +1113,7 @@ mod win {
         available: &AtomicBool,
         hwnd_slot: &AtomicUsize,
         closing: &AtomicBool,
+        pending_notify: Arc<Mutex<Option<(String, String)>>>,
         on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>,
     ) {
         let hinstance = GetModuleHandleW(null());
@@ -1067,7 +1165,12 @@ mod win {
         }
 
         STATE.with(|s| {
-            *s.borrow_mut() = Some(WinState { on_event: on_event.clone(), taskbar_created, nid });
+            *s.borrow_mut() = Some(WinState {
+                on_event: on_event.clone(),
+                pending_notify,
+                taskbar_created,
+                nid,
+            });
         });
         hwnd_slot.store(hwnd as usize, Ordering::SeqCst);
         available.store(true, Ordering::Relaxed);
@@ -1100,9 +1203,25 @@ mod win {
             PostQuitMessage(0);
             return 0;
         }
+        if msg == WM_NOTIFY_BALLOON {
+            let payload = STATE.with(|s| {
+                let borrow = s.borrow();
+                let st = borrow.as_ref()?;
+                let (title, body) = st.pending_notify.lock().unwrap().take()?;
+                Some((st.nid, title, body))
+            });
+            if let Some((mut nid, title, body)) = payload {
+                nid.uFlags = NIF_INFO;
+                nid.dwInfoFlags = NIIF_INFO;
+                copy_wide_truncated(&mut nid.szInfoTitle, &title);
+                copy_wide_truncated(&mut nid.szInfo, &body);
+                Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+            return 0;
+        }
         if msg == WM_TRAYICON {
             let mouse_msg = (lparam as u32) & 0xffff;
-            if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
+            if mouse_msg == WM_LBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK || mouse_msg == NIN_BALLOONUSERCLICK {
                 STATE.with(|s| {
                     if let Some(st) = s.borrow().as_ref() {
                         (st.on_event)(TrayEvent::Open);
@@ -1178,5 +1297,20 @@ mod tests {
     #[test]
     fn sni_menu_layout_matches_items() {
         linux::test_sni_layout();
+    }
+
+    #[test]
+    fn wide_notification_truncation_preserves_utf16_boundaries() {
+        let mut buf = [0xFFFFu16; 6]; // holds at most 5 UTF-16 units + null
+        copy_wide_truncated(&mut buf, "hello world");
+        assert_eq!(String::from_utf16_lossy(&buf[..5]), "hello");
+        assert_eq!(buf[5], 0);
+
+        // Emoji '🚀' is 2 UTF-16 code units; with 4 ASCII chars before it (total 6 > 5),
+        // it must not split the surrogate pair.
+        copy_wide_truncated(&mut buf, "abcd🚀z");
+        assert_eq!(String::from_utf16_lossy(&buf[..4]), "abcd");
+        assert_eq!(buf[4], 0);
+        assert_eq!(buf[5], 0);
     }
 }

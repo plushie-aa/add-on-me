@@ -92,6 +92,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
@@ -122,15 +126,41 @@ jobs:
           chmod 600 "$KEY_FILE"
           printf '%s\n' "$CLIENT_SIGNING_KEY" > "$KEY_FILE"
 
+          # Read annotated tag message (empty for lightweight tags) for in-app release notes.
+          TAG_NOTES=""
+          if [ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true)" = "tag" ]; then
+            TAG_NOTES="$(git tag -l --format='%(contents)' "${GITHUB_REF_NAME}")"
+          fi
+          export TAG_NOTES VERSION ADDON_MANAGER_RELEASE
+
           mkdir -p staging/client
           cp artifacts/add-on-me-windows-x86_64.exe staging/client/
           cp artifacts/add-on-me-linux-x86_64 staging/client/
-          cat > staging/client/release.kdl <<EOF
-          version "${VERSION}"
-          release ${ADDON_MANAGER_RELEASE}
-          target "windows-x86_64" "add-on-me-windows-x86_64.exe"
-          target "linux-x86_64" "add-on-me-linux-x86_64"
-          EOF
+          python3 - <<'PY'
+          import json, os
+
+          version = os.environ["VERSION"]
+          release = os.environ["ADDON_MANAGER_RELEASE"]
+          raw_notes = os.environ.get("TAG_NOTES", "").replace("\r\n", "\n").strip()
+          # Keep printable UTF-8 + newlines/tabs so json.dumps(ensure_ascii=False)
+          # never emits JSON-only \uXXXX escapes (KDL v2 uses \u{...}).
+          notes = "".join(ch for ch in raw_notes if ch in ("\n", "\t") or ord(ch) >= 0x20)
+          if len(notes) > 2000:
+              notes = notes[:1997].rstrip() + "..."
+
+          lines = [
+              f"version {json.dumps(version, ensure_ascii=False)}",
+              f"release {release}",
+          ]
+          if notes:
+              lines.append(f"notes {json.dumps(notes, ensure_ascii=False)}")
+          lines.extend([
+              'target "windows-x86_64" "add-on-me-windows-x86_64.exe"',
+              'target "linux-x86_64" "add-on-me-linux-x86_64"',
+          ])
+          with open("staging/client/release.kdl", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
 
           chmod +x artifacts/addon-server-linux-x86_64
           ./artifacts/addon-server-linux-x86_64 sign --client --dedicated-key \

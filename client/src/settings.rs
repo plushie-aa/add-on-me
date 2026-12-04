@@ -317,12 +317,18 @@ pub struct Settings {
     pub auto_update: bool,
     /// How often to check when `auto_update` is on.
     pub update_interval_minutes: u32,
+    /// Show OS tray/desktop notifications when background checks find or apply updates.
+    pub tray_notifications: bool,
     /// Signed self-updates for the Addon Manager binary itself.
     pub self_update: SelfUpdateSettings,
     /// Window accent colour, `#rrggbb`.
     pub accent: String,
     /// How the window is drawn (read when the app starts).
     pub renderer: Renderer,
+    /// Last saved logical window width in pixels (restored on next launch).
+    pub window_width: Option<u32>,
+    /// Last saved logical window height in pixels (restored on next launch).
+    pub window_height: Option<u32>,
     pub sort: SortBy,
     pub descending: bool,
     /// Keep installed addons at the top whatever the sort.
@@ -354,6 +360,12 @@ pub const DEFAULT_INTERVAL_MINUTES: u32 = 30;
 pub const MIN_INTERVAL_MINUTES: u32 = 1;
 pub const MAX_INTERVAL_MINUTES: u32 = 7 * 24 * 60;
 pub const DEFAULT_ACCENT: &str = "#60cdff";
+pub const DEFAULT_WINDOW_WIDTH: u32 = 860;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 600;
+pub const MIN_WINDOW_WIDTH: u32 = 640;
+pub const MIN_WINDOW_HEIGHT: u32 = 420;
+pub const MAX_WINDOW_WIDTH: u32 = 7680;
+pub const MAX_WINDOW_HEIGHT: u32 = 4320;
 
 /// How the window is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -481,9 +493,12 @@ impl Default for Settings {
             autostart_prompted: false,
             auto_update: true,
             update_interval_minutes: DEFAULT_INTERVAL_MINUTES,
+            tray_notifications: true,
             self_update: SelfUpdateSettings::default(),
             accent: DEFAULT_ACCENT.into(),
             renderer: Renderer::Software,
+            window_width: None,
+            window_height: None,
             sort: SortBy::Name,
             descending: false,
             installed_first: true,
@@ -717,6 +732,27 @@ impl Settings {
                         }
                         settings.update_interval_minutes = minutes as u32;
                     }
+                    if let Some(v) = node.get("notifications") {
+                        settings.tray_notifications = v
+                            .as_bool()
+                            .context("notifications needs #true or #false")?;
+                    }
+                }
+                "window" => {
+                    if let Some(v) = node.get("width") {
+                        let w = v
+                            .as_integer()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .context("window width needs a positive whole number")?;
+                        settings.window_width = Some(w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH));
+                    }
+                    if let Some(v) = node.get("height") {
+                        let h = v
+                            .as_integer()
+                            .and_then(|n| u32::try_from(n).ok())
+                            .context("window height needs a positive whole number")?;
+                        settings.window_height = Some(h.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT));
+                    }
                 }
                 "appearance" => {
                     if let Some(v) = node.get("accent") {
@@ -851,9 +887,10 @@ impl Settings {
             out += "autostart-prompted #true\n";
         }
         out += &format!(
-            "auto-update {} interval-minutes={}\n",
+            "auto-update {} interval-minutes={} notifications={}\n",
             if self.auto_update { "#true" } else { "#false" },
-            self.update_interval_minutes
+            self.update_interval_minutes,
+            kdl_bool(self.tray_notifications),
         );
         {
             let su = &self.self_update;
@@ -876,6 +913,13 @@ impl Settings {
             kdl_string(&self.accent),
             kdl_string(self.renderer.key())
         );
+        if let (Some(w), Some(h)) = (self.window_width, self.window_height) {
+            out += &format!(
+                "window width={} height={}\n",
+                w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+                h.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+            );
+        }
         out += &format!(
             "list sort={} order={} installed-first={} view={} sidebar={}",
             kdl_string(self.sort.key()),
@@ -1917,6 +1961,7 @@ mod tests {
             autostart_prompted: true,
             auto_update: false,
             update_interval_minutes: 45,
+            tray_notifications: false,
             self_update: SelfUpdateSettings {
                 enabled: false,
                 url: Some("https://addons.example.org".into()),
@@ -1925,6 +1970,8 @@ mod tests {
             },
             accent: "#ff8800".into(),
             renderer: Renderer::OpenGl,
+            window_width: Some(1024),
+            window_height: Some(720),
             sort: SortBy::Tag,
             descending: true,
             installed_first: false,
@@ -2258,5 +2305,31 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link).unwrap();
             assert!(BundledConfig::load(&link).unwrap_err().to_string().contains("symbolic link"));
         }
+    }
+
+    #[test]
+    fn window_size_and_tray_notifications_round_trip() {
+        let mut s = Settings::default();
+        assert!(s.tray_notifications);
+        assert_eq!(s.window_width, None);
+        assert_eq!(s.window_height, None);
+
+        s.window_width = Some(1280);
+        s.window_height = Some(820);
+        s.tray_notifications = false;
+        let kdl = s.to_kdl();
+        assert!(kdl.contains("window width=1280 height=820"), "{kdl}");
+        assert!(kdl.contains("notifications=#false"), "{kdl}");
+
+        let loaded = Settings::parse(&kdl).unwrap();
+        assert_eq!(loaded.window_width, Some(1280));
+        assert_eq!(loaded.window_height, Some(820));
+        assert!(!loaded.tray_notifications);
+
+        // Out-of-range hand-edited dimensions are clamped safely.
+        let clamped = Settings::parse("window width=100 height=99999\n").unwrap();
+        assert_eq!(clamped.window_width, Some(MIN_WINDOW_WIDTH));
+        assert_eq!(clamped.window_height, Some(MAX_WINDOW_HEIGHT));
+        assert!(clamped.tray_notifications, "notifications defaults to true when omitted");
     }
 }

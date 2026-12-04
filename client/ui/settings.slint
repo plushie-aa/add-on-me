@@ -13,6 +13,7 @@ export component SettingsPage inherits Rectangle {
     in-out property <bool> auto-detect-install-dir;
     in-out property <bool> auto-update;
     in-out property <int> update-interval;
+    in-out property <bool> tray-notifications;
     in-out property <bool> allow-http;
     in-out property <bool> allow-unsigned;
     in-out property <string> accent-text;
@@ -49,6 +50,7 @@ export component SettingsPage inherits Rectangle {
     callback open-folder(string);
     callback open-url(string);
     callback set-auto-update(bool, int);
+    callback set-tray-notifications(bool);
     callback set-autostart(bool);
     callback export-profile();
     callback import-profile();
@@ -420,6 +422,11 @@ export component SettingsPage inherits Rectangle {
                                 edited(minutes) => { root.set-auto-update(root.auto-update, minutes); }
                             }
                             Text { text: "minutes"; color: Colors.text; vertical-alignment: center; }
+                        }
+                        Switch {
+                            text: "Show desktop notifications for updates";
+                            checked <=> root.tray-notifications;
+                            toggled => { root.set-tray-notifications(self.checked); }
                         }
                     }
 

@@ -50,6 +50,7 @@ export component AppWindow inherits Window {
     in-out property <bool> auto-detect-install-dir;
     in-out property <bool> auto-update;
     in-out property <int> update-interval;
+    in-out property <bool> tray-notifications;
     in-out property <bool> allow-http;
     in-out property <bool> allow-unsigned;
     in-out property <string> accent-text;
@@ -175,6 +176,7 @@ export component AppWindow inherits Window {
     callback open-url(string);
     callback open-folder(string);
     callback set-auto-update(bool, int);
+    callback set-tray-notifications(bool);
     callback set-autostart(bool);
     callback respond-autostart-prompt(bool);
     callback export-profile();
@@ -730,6 +732,7 @@ export component AppWindow inherits Window {
                     auto-detect-install-dir <=> root.auto-detect-install-dir;
                     auto-update <=> root.auto-update;
                     update-interval <=> root.update-interval;
+                    tray-notifications <=> root.tray-notifications;
                     allow-http <=> root.allow-http;
                     allow-unsigned <=> root.allow-unsigned;
                     accent-text <=> root.accent-text;
@@ -765,6 +768,7 @@ export component AppWindow inherits Window {
                     open-folder(p) => { root.open-folder(p); }
                     open-url(u) => { root.open-url(u); }
                     set-auto-update(on, mins) => { root.set-auto-update(on, mins); }
+                    set-tray-notifications(on) => { root.set-tray-notifications(on); }
                     set-autostart(on) => { root.set-autostart(on); }
                     export-profile => { root.export-profile(); }
                     import-profile => { root.import-profile(); }
