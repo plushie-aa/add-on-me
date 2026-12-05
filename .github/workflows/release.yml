@@ -188,6 +188,8 @@ jobs:
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
+          body: |
+            > **Note for Windows users:** The Windows `.exe` is currently unsigned (no paid Authenticode certificate), so Windows Defender SmartScreen may warn on first run. Click **More info → Run anyway** to launch it. In-app self-updates are still cryptographically verified with Ed25519 + SHA-256.
           files: artifacts/*
 
   docker-publish:
