@@ -212,11 +212,15 @@ async fn prometheus_metrics(
             )
                 .into_response();
         }
-    } else if let Some(Extension(ConnectInfo(addr))) = connect {
-        if !addr.ip().to_canonical().is_loopback() {
+    } else {
+        let is_proxied = headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded");
+        let non_loopback = connect
+            .as_ref()
+            .is_some_and(|Extension(ConnectInfo(addr))| !addr.ip().to_canonical().is_loopback());
+        if is_proxied || non_loopback {
             return (
                 StatusCode::FORBIDDEN,
-                "metrics endpoint is restricted to loopback unless --metrics-token is configured",
+                "metrics endpoint is restricted to direct loopback requests unless --metrics-token is configured",
             )
                 .into_response();
         }

@@ -267,7 +267,12 @@ impl DiscordAuth {
         if self.trusted_proxies.is_empty() || !self.trusted_proxies.contains(&peer_ip) {
             return Some(peer_ip);
         }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let values: Vec<&str> = headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        for xff in values.into_iter().rev() {
             for part in xff.rsplit(',') {
                 if let Ok(ip) = part.trim().parse::<IpAddr>() {
                     let canon = ip.to_canonical();

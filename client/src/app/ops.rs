@@ -20,7 +20,7 @@ use crate::{
 
 use super::deps::{install_missing_dependencies, sort_addons_txt_for};
 use super::local::{install_local, refresh_local};
-use super::rows::{same_dir, same_publisher};
+use super::rows::{cam_has_update, same_dir, same_publisher};
 use super::*;
 async fn fetch_source_list(
     api: &Api,
@@ -1031,6 +1031,58 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                     size: download_size,
                     summary,
                     release_notes,
+                    sync_only: !zip_needed,
+                });
+            }
+        }
+        // Also include Classic Addon Manager (CAM) unmanaged addons that have an update available.
+        if source_entry.kind == SourceKind::Classic {
+            let cam_matches: Vec<(RemoteAddon, String)> = {
+                let app = shared.lock().unwrap();
+                let source = app.source_for(&source_entry);
+                let unmanaged = app.detected_unmanaged();
+                list.iter()
+                    .filter(|remote| {
+                        remote.has_release
+                            && !addons.iter().any(|m| m.id == remote.info.id)
+                            && !matches!(app.trust(&source, &remote.info), Trust::Rejected(_))
+                    })
+                    .filter_map(|remote| {
+                        let d = unmanaged.iter().find(|d| {
+                            d.folder.eq_ignore_ascii_case(&remote.info.path)
+                                || d.folder.eq_ignore_ascii_case(&remote.info.id)
+                        })?;
+                        let DetectedOrigin::ClassicManager(cam) = &d.origin else {
+                            return None;
+                        };
+                        cam_has_update(cam, remote).then(|| (remote.clone(), cam.version.clone()))
+                    })
+                    .collect()
+            };
+            for (remote, old_ver) in cam_matches {
+                let notes_raw = remote
+                    .info
+                    .release_notes
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let summary = notes_raw
+                    .and_then(first_changelog_line)
+                    .or_else(|| first_changelog_line(&remote.info.long_description))
+                    .unwrap_or_else(|| "New release".into());
+                let release_notes = notes_raw
+                    .map(|n| truncate_notes(n, 4000))
+                    .unwrap_or_default();
+                pending.push(PendingUpdate {
+                    id: remote.info.id.clone(),
+                    name: remote.info.name.clone(),
+                    source_name: source_entry.name.clone(),
+                    old_version: old_ver,
+                    new_version: remote.info.version.clone(),
+                    size: remote.info.size,
+                    summary,
+                    release_notes,
+                    sync_only: false,
                 });
             }
         }
@@ -1051,6 +1103,7 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                     .as_deref()
                     .map(|n| truncate_notes(n, 4000))
                     .unwrap_or_default(),
+                sync_only: false,
             });
         }
     }
@@ -1096,7 +1149,227 @@ pub async fn update_selected(
     update_selected_inner(shared, api, selected_ids, false).await
 }
 
-/// Background update pass that respects per-source poll floors and `Retry-After` backoff.
+/// Silently syncs changed synced files for an installed addon without updating its zip.
+/// - When the installed zip already matches the server, syncs all active `info.sync` files
+///   (and prunes files the server no longer syncs).
+/// - When a newer zip update is pending, still syncs any changed active `live=#true` files
+///   without advancing the addon's installed zip/release metadata.
+async fn sync_files_only(
+    shared: &Shared,
+    api: &Api,
+    source: &Source,
+    remote: &RemoteAddon,
+    m: &ManagedAddon,
+) -> Result<Outcome> {
+    if source.kind != SourceKind::Signed {
+        return Ok(Outcome::default());
+    }
+    let info = &remote.info;
+    if info.sync.is_empty() && m.synced.is_empty() {
+        return Ok(Outcome::default());
+    }
+    let (mut record, owned_by_others, other_paths, allow_http, auth_token) = {
+        let app = shared.lock().unwrap();
+        app.check_url_allowed(&source.url)?;
+        if let Trust::Rejected(why) = app.trust_uncached(source, info) {
+            bail!("{} is {why}", info.name);
+        }
+        let Some(existing) = app.settings.addon(&m.id).cloned() else {
+            return Ok(Outcome::default());
+        };
+        if existing.source.url != source.url {
+            return Ok(Outcome::default());
+        }
+        match compare(&existing, info) {
+            Change::Older | Change::ChangedWithoutNewRelease => return Ok(Outcome::default()),
+            Change::Same | Change::Newer => {}
+        }
+        let (others, paths) = app.other_addon_ownership(&existing.id, &existing.install_dir);
+        let token = app.credentials.get(&source.url);
+        (existing, others, paths, app.settings.allow_http, token)
+    };
+    if !record.install_dir.is_dir() {
+        return Ok(Outcome::default());
+    }
+    let zip_needed = record.files.is_empty()
+        || !record.sha256.eq_ignore_ascii_case(&info.sha256)
+        || record.path != info.path;
+
+    let mut outcome = Outcome::default();
+    if !zip_needed {
+        sync_files(
+            api,
+            source,
+            info,
+            auth_token.as_deref(),
+            allow_http,
+            &mut record,
+            &owned_by_others,
+            &other_paths,
+            &mut outcome,
+        )
+        .await?;
+        record.release = info.release;
+        record.data_release = info.data_release;
+        record.source = source.clone();
+        let changed_meta = outcome.changed()
+            || shared.lock().unwrap().settings.addon(&record.id).is_some_and(|cur| {
+                cur.release != record.release
+                    || cur.data_release != record.data_release
+                    || cur.synced != record.synced
+            });
+        if changed_meta {
+            save_record(shared, &record)?;
+        }
+        return Ok(outcome);
+    }
+
+    // A newer zip is pending: still sync active `live=#true` files silently without touching the zip.
+    let live_files: Vec<addon_shared::SyncFile> = info
+        .sync
+        .iter()
+        .filter(|f| f.live && !record.is_sync_disabled(&f.target))
+        .cloned()
+        .collect();
+    if live_files.is_empty() {
+        return Ok(Outcome::default());
+    }
+    let dest = record.install_dir.clone();
+    let targets: Vec<String> = live_files.iter().map(|f| f.target.clone()).collect();
+    for t in &targets {
+        if clean_rel_path(t).as_deref() != Some(t.as_str()) {
+            bail!("{}'s config asks to sync to an unsafe path: {t:?}", info.name);
+        }
+    }
+    {
+        let (dest, targets, zip_files, owned, owned_dirs) = (
+            dest.clone(),
+            targets.clone(),
+            record.files.clone(),
+            owned_by_others.clone(),
+            other_paths.clone(),
+        );
+        let addon_path = record.path.clone();
+        let previously: Vec<String> = record.synced.iter().map(|s| s.target.clone()).collect();
+        tokio::task::spawn_blocking(move || {
+            installer::check_sync_targets(&dest, &addon_path, &targets, &zip_files, &previously, &owned, &owned_dirs, false)
+        })
+        .await
+        .context("the sync task failed")??;
+    }
+    let mut stale_files = Vec::new();
+    for file in &live_files {
+        let (d, t, s) = (dest.clone(), file.target.clone(), file.sha256.clone());
+        let stale = tokio::task::spawn_blocking(move || installer::needs_sync(&d, &t, &s))
+            .await
+            .context("the sync task failed")?;
+        if stale {
+            stale_files.push(file.clone());
+        } else {
+            record.synced.retain(|s| s.target != file.target);
+            record.synced.push(SyncedFile {
+                target: file.target.clone(),
+                sha256: file.sha256.to_ascii_lowercase(),
+            });
+        }
+    }
+    if !stale_files.is_empty() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut downloads = tokio::task::JoinSet::new();
+        for file in stale_files {
+            let sem = sem.clone();
+            let api = api.clone();
+            let url = source.url.clone();
+            let addon_id = info.id.clone();
+            let tok = auth_token.clone();
+            downloads.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let res = api
+                    .download_synced_authed(&url, &addon_id, &file, tok.as_deref(), allow_http)
+                    .await;
+                (file, res)
+            });
+        }
+        let mut first_err: Option<anyhow::Error> = None;
+        while let Some(done) = downloads.join_next().await {
+            let (file, res) = done.context("a sync download task failed")?;
+            let bytes = match res {
+                Ok(b) => b,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            };
+            let (d, t) = (dest.clone(), file.target.clone());
+            tokio::task::spawn_blocking(move || installer::write_synced(&d, &t, &bytes))
+                .await
+                .context("the sync task failed")??;
+            outcome.synced_written += 1;
+            record.synced.retain(|s| s.target != file.target);
+            record.synced.push(SyncedFile {
+                target: file.target.clone(),
+                sha256: file.sha256.to_ascii_lowercase(),
+            });
+        }
+        if let Some(err) = first_err {
+            record.synced.sort_by(|a, b| a.target.cmp(&b.target));
+            let _ = save_record(shared, &record);
+            return Err(err);
+        }
+    }
+    record.synced.sort_by(|a, b| a.target.cmp(&b.target));
+    record.data_release = info.data_release;
+    let changed_meta = outcome.changed()
+        || shared.lock().unwrap().settings.addon(&record.id).is_some_and(|cur| {
+            cur.data_release != record.data_release || cur.synced != record.synced
+        });
+    if changed_meta {
+        save_record(shared, &record)?;
+    }
+    Ok(outcome)
+}
+
+/// Silently syncs all changed synced files across currently fetched signed sources without prompting.
+pub async fn sync_all_changed_files(shared: &Shared, api: &Api) -> (Vec<String>, Vec<String>) {
+    let jobs: Vec<(Source, RemoteAddon, ManagedAddon)> = {
+        let app = shared.lock().unwrap();
+        app.settings
+            .addons
+            .iter()
+            .filter_map(|m| {
+                let source = app.source_for(&m.source);
+                if source.kind != SourceKind::Signed {
+                    return None;
+                }
+                let Ok(list) = app.remote.get(&m.source.url)? else {
+                    return None;
+                };
+                let remote = list.iter().find(|r| r.info.id == m.id)?.clone();
+                if remote.info.sync.is_empty() && m.synced.is_empty() {
+                    return None;
+                }
+                Some((source, remote, m.clone()))
+            })
+            .collect()
+    };
+    let mut changes = Vec::new();
+    let mut errors = Vec::new();
+    for (source, remote, m) in jobs {
+        match sync_files_only(shared, api, &source, &remote, &m).await {
+            Ok(outcome) if outcome.changed() => {
+                changes.push(outcome.describe(&remote.info, &m.install_dir));
+            }
+            Ok(_) => {}
+            Err(e) => errors.push(format!("{}: {e:#}", m.name)),
+        }
+    }
+    (changes, errors)
+}
+
+/// Background update pass that respects per-source poll floors, `Retry-After` backoff, and per-server
+/// `auto_update` (synced files always update automatically; addon zips auto-install only when enabled on that server).
 pub async fn background_update_check(shared: &Shared, api: &Api) -> Result<String> {
     update_selected_inner(shared, api, None, true).await
 }
@@ -1123,7 +1396,8 @@ async fn update_selected_inner(
         if !background || !due_sources.is_empty() {
             app.last_refreshed = Some(now);
             app.readmes.clear();
-            app.images.clear();
+            app.images
+                .retain(|_, state| matches!(state, ImageState::Loading | ImageState::Loaded(Some(_))));
         }
         (due_sources, app.settings.addons.clone())
     };
@@ -1154,9 +1428,20 @@ async fn update_selected_inner(
             let Some(remote) = list.iter().find(|a| a.info.id == m.id) else {
                 continue; // No longer offered: leave it alone.
             };
-            // Use the source as it is in Settings now (its key may have been re-pinned).
+            // Use the source as it is in Settings now (its key or auto_update flag may have changed).
             let source = shared.lock().unwrap().source_for(&m.source);
             if source.kind == SourceKind::Classic && !remote.has_release {
+                continue;
+            }
+            if background && !source.auto_update {
+                // Per-server addon auto-updating is off: still sync changed files silently without asking.
+                match sync_files_only(shared, api, &source, remote, m).await {
+                    Ok(outcome) if outcome.changed() => {
+                        changes.push(outcome.describe(&remote.info, &m.install_dir));
+                    }
+                    Ok(_) => {}
+                    Err(e) => errors.push(format!("{}: {e:#}", m.name)),
+                }
                 continue;
             }
             if compare_remote(&source, m, remote) == Change::Newer && !remote.info.dependencies.is_empty() {
@@ -1176,13 +1461,66 @@ async fn update_selected_inner(
                 Err(e) => errors.push(format!("{}: {e:#}", m.name)),
             }
         }
+        // Also update Classic Addon Manager (CAM) unmanaged addons that have an update available
+        // (in background mode, only when auto-update is enabled for the Classic catalog).
+        if source_entry.kind == SourceKind::Classic {
+            let (source, cam_updates): (Source, Vec<(RemoteAddon, PathBuf)>) = {
+                let app = shared.lock().unwrap();
+                let source = app.source_for(&source_entry);
+                if background && !source.auto_update {
+                    (source, Vec::new())
+                } else {
+                    let unmanaged = app.detected_unmanaged();
+                    let matches = list
+                        .iter()
+                        .filter(|remote| {
+                            remote.has_release
+                                && selected_ids.is_none_or(|ids| ids.contains(&remote.info.id))
+                                && !addons.iter().any(|m| m.id == remote.info.id)
+                                && !matches!(app.trust(&source, &remote.info), Trust::Rejected(_))
+                        })
+                        .filter_map(|remote| {
+                            let d = unmanaged.iter().find(|d| {
+                                d.folder.eq_ignore_ascii_case(&remote.info.path)
+                                    || d.folder.eq_ignore_ascii_case(&remote.info.id)
+                            })?;
+                            let DetectedOrigin::ClassicManager(cam) = &d.origin else {
+                                return None;
+                            };
+                            cam_has_update(cam, remote).then(|| (remote.clone(), d.install_dir.clone()))
+                        })
+                        .collect();
+                    (source, matches)
+                }
+            };
+            for (remote, install_dir) in cam_updates {
+                if !remote.info.dependencies.is_empty() {
+                    if let Err(e) =
+                        install_missing_dependencies(shared, api, &source, &remote, &list, &install_dir).await
+                    {
+                        errors.push(format!("{}: {e:#}", remote.info.name));
+                        continue;
+                    }
+                }
+                match apply_remote(shared, api, &source, &remote, false).await {
+                    Ok(outcome) if outcome.changed() => {
+                        changes.push(outcome.describe(&remote.info, &install_dir));
+                        if !dirs_to_sort.iter().any(|d| same_dir(d, &install_dir)) {
+                            dirs_to_sort.push(install_dir);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => errors.push(format!("{}: {e:#}", remote.info.name)),
+                }
+            }
+        }
         for dir in dirs_to_sort {
             sort_addons_txt_for(shared, &dir).await;
         }
     }
-    // Addons installed from local zips: reinstall those whose zip changed.
+    // Addons installed from local zips: reinstall on explicit update; in background only refresh their status.
     for (record, read) in refresh_local(shared).await {
-        if selected_ids.is_some_and(|ids| !ids.contains(&record.id)) {
+        if background || selected_ids.is_some_and(|ids| !ids.contains(&record.id)) {
             continue;
         }
         // Unreadable zips are shown in the list; unchanged ones need nothing.

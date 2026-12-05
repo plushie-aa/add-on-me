@@ -47,6 +47,7 @@ export component SettingsPage inherits Rectangle {
     callback remove-source(int);
     callback move-source(int, int);
     callback rename-source(int, string);
+    callback set-source-auto-update(int, bool);
     callback discord-sign-in(string);
     callback cancel-discord-sign-in(string);
     callback discord-sign-out(string);
@@ -119,6 +120,8 @@ export component SettingsPage inherits Rectangle {
             // Tab 0: Sources
             ScrollView {
                 visible: root.settings-tab == 0;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.width;
                 VerticalLayout {
                     padding: 18px;
                     spacing: 14px;
@@ -193,6 +196,17 @@ export component SettingsPage inherits Rectangle {
                                                 pad-x: 8px;
                                                 clicked => { root.copy-text(s.key); }
                                             }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        padding-top: 2px;
+                                        spacing: 8px;
+                                        alignment: start;
+                                        Switch {
+                                            text: "Auto-update addons";
+                                            checked: s.auto-update;
+                                            enabled: !root.busy;
+                                            toggled => { root.set-source-auto-update(i, self.checked); }
                                         }
                                     }
                                 }
@@ -351,6 +365,8 @@ export component SettingsPage inherits Rectangle {
             // Tab 1: Installing
             ScrollView {
                 visible: root.settings-tab == 1;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.width;
                 VerticalLayout {
                     padding: 18px;
                     spacing: 14px;
@@ -413,14 +429,14 @@ export component SettingsPage inherits Rectangle {
 
                     Card {
                         title: "Automatic updates";
-                        hint: "Checks when the app starts and then on this schedule, also while it sits in the tray. Installs newer signed releases and changed synced files.";
+                        hint: "Checks when the app starts and on this schedule, also while in the tray. Synced files always update automatically without asking; addon updates auto-install only for servers with Auto-update enabled in Sources.";
                         HorizontalLayout {
                             spacing: 10px;
                             alignment: start;
                             VerticalLayout {
                                 alignment: center;
                                 Switch {
-                                    text: "Update addons automatically, every";
+                                    text: "Check for updates automatically, every";
                                     checked <=> root.auto-update;
                                     toggled => { root.set-auto-update(self.checked, root.update-interval); }
                                 }
@@ -555,6 +571,8 @@ export component SettingsPage inherits Rectangle {
             // Tab 2: Appearance
             ScrollView {
                 visible: root.settings-tab == 2;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.width;
                 VerticalLayout {
                     padding: 18px;
                     spacing: 14px;
@@ -613,6 +631,8 @@ export component SettingsPage inherits Rectangle {
             // Tab 3: Advanced
             ScrollView {
                 visible: root.settings-tab == 3;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.width;
                 VerticalLayout {
                     padding: 18px;
                     spacing: 14px;
@@ -683,6 +703,7 @@ export component SettingsPage inherits Rectangle {
             // Tab 4: Changelog
             ScrollView {
                 visible: root.settings-tab == 4;
+                horizontal-scrollbar-policy: always-off;
                 viewport-width: self.width;
                 VerticalLayout {
                     padding: 18px;
@@ -811,6 +832,8 @@ export component SettingsPage inherits Rectangle {
             // Tab 5: Credits
             ScrollView {
                 visible: root.settings-tab == 5;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.width;
                 VerticalLayout {
                     padding: 18px;
                     spacing: 14px;

@@ -162,6 +162,9 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
     ui.set_publish_server_signed_in(data.signed_in);
     ui.set_publish_server_auth_user(data.auth_user.into());
     ui.set_publish_is_reviewer(data.is_reviewer);
+    if !data.is_reviewer && ui.get_publish_tab() == 3 {
+        ui.set_publish_tab(0);
+    }
     ui.set_publish_local_key(data.local_key.into());
     ui.set_publish_registered_key(data.registered_key.into());
     ui.set_publish_key_linked(key_linked);
@@ -424,6 +427,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
                 auth_status: auth_status.into(),
                 signing_in: signing_in.contains(&src.url),
                 publish_enabled: auth.is_some_and(|a| a.publish_enabled),
+                auto_update: src.auto_update,
             }
         })
         .collect();

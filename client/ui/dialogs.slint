@@ -261,6 +261,8 @@ export component ReadmeDialog inherits ModalDialog {
             Rectangle { height: 1px; background: Colors.border; }
             ScrollView {
                 vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.width;
                 VerticalLayout {
                     padding: 4px;
                     padding-right: 12px;
@@ -356,6 +358,8 @@ export component UpdatePreviewDialog inherits ModalDialog {
             Rectangle { height: 1px; background: Colors.border; }
             ScrollView {
                 vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.width;
                 VerticalLayout {
                     spacing: 8px;
                     padding-right: 8px;
@@ -520,6 +524,8 @@ export component BundledConfigDialog inherits ModalDialog {
         }
         ScrollView {
             vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            viewport-width: self.width;
             VerticalLayout {
                 spacing: 6px;
                 padding-right: 8px;
@@ -610,6 +616,8 @@ export component ProfileImportDialog inherits ModalDialog {
         }
         ScrollView {
             vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            viewport-width: self.width;
             VerticalLayout {
                 spacing: 6px;
                 padding-right: 8px;

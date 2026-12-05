@@ -111,9 +111,10 @@ pub fn is_skipped_addon_subpath(rel: &str) -> bool {
 }
 
 pub fn is_lua_rel_path(rel: &str) -> bool {
-    rel.rsplit('/')
-        .next()
-        .is_some_and(|name| name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".lua"))
+    rel.rsplit('/').next().is_some_and(|name| {
+        let b = name.as_bytes();
+        b.len() > 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".lua")
+    })
 }
 
 pub fn inspect_file(path: &Path) -> MainLuaStatus {
@@ -1335,5 +1336,14 @@ return { run = run }
         assert!(info.warnings.iter().any(|w| w.contains("ffi")), "{:?}", info.warnings);
         assert!(info.warnings.iter().any(|w| w.contains("loadstring")), "{:?}", info.warnings);
         assert!(info.warnings.iter().any(|w| w.contains("debug.")), "{:?}", info.warnings);
+    }
+
+    #[test]
+    fn is_lua_rel_path_handles_non_ascii_without_panicking() {
+        assert!(!is_lua_rel_path("café.md"));
+        assert!(!is_lua_rel_path("é.txt"));
+        assert!(!is_lua_rel_path("日本語"));
+        assert!(is_lua_rel_path("한글.lua"));
+        assert!(is_lua_rel_path("sub/한.LUA"));
     }
 }

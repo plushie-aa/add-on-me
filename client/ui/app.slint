@@ -151,7 +151,7 @@ export component AppWindow inherits Window {
     in-out property <string> publish-draft-notes;
     in-out property <string> publish-draft-zip;
     in-out property <string> publish-draft-icon;
-    in property <string> publish-draft-warnings;
+    in-out property <string> publish-draft-warnings;
     in-out property <string> publish-collab-addon-id;
     in-out property <string> publish-collab-discord-id;
     in-out property <string> publish-collab-name;
@@ -188,6 +188,7 @@ export component AppWindow inherits Window {
     callback remove-source(int);
     callback move-source(int, int);
     callback rename-source(int, string);
+    callback set-source-auto-update(int, bool);
     callback discord-sign-in(string);
     callback cancel-discord-sign-in(string);
     callback discord-sign-out(string);
@@ -313,7 +314,7 @@ export component AppWindow inherits Window {
     main-focus := FocusScope {
         key-pressed(event) => {
             if event.modifiers.control && (event.text == "f" || event.text == "F") {
-                if !root.show-bundled-prompt && !root.show-autostart-prompt {
+                if !root.busy && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-profile-import {
                     root.show-settings = false;
                     root.show-publish = false;
                     root.show-local = false;
@@ -348,7 +349,7 @@ export component AppWindow inherits Window {
                 }
             }
             if event.text == Key.Escape {
-                if root.show-bundled-prompt {
+                if root.show-bundled-prompt || root.show-autostart-prompt {
                     return reject;
                 }
                 if root.show-readme {
@@ -525,27 +526,49 @@ export component AppWindow inherits Window {
 
             if root.app-update-banner: Rectangle {
                 vertical-stretch: 0;
-                background: Theme.accent.with-alpha(0.14);
+                background: Theme.accent.with-alpha(0.12);
+                // Left accent stripe matching the changelog & sidebar highlights.
+                Rectangle {
+                    x: 0;
+                    y: 0;
+                    width: 3px;
+                    height: parent.height;
+                    background: Theme.accent;
+                }
                 HorizontalLayout {
-                    padding: 8px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
                     padding-left: 16px;
                     padding-right: 14px;
                     spacing: 10px;
                     VerticalLayout {
-                        horizontal-stretch: 1;
                         alignment: center;
-                        spacing: 2px;
-                        Text {
-                            text: "Update available: add on me v" + root.app-update-version;
-                            color: Colors.text;
-                            font-weight: 600;
-                            font-size: 13px;
+                        Rectangle {
+                            background: Theme.accent.with-alpha(0.22);
+                            border-radius: 999px;
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 9px;
+                                padding-top: 3px;
+                                padding-bottom: 3px;
+                                Text {
+                                    text: "v" + root.app-update-version;
+                                    color: Theme.accent;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
                         }
-                        if root.app-update-notes-blocks.length > 0: MarkdownView {
-                            blocks: root.app-update-notes-blocks;
-                            compact: true;
-                            max-blocks: 3;
-                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: "Update available — a new version of add on me is ready to install.";
+                        color: Colors.text;
+                        font-weight: 500;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
                     VerticalLayout {
                         alignment: center;
@@ -577,7 +600,7 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.accent.with-alpha(0.35); }
+                Rectangle { y: parent.height - 1px; height: 1px; background: Theme.accent.with-alpha(0.32); }
             }
 
             // ---- Pages (Addons page with collapsible Sources sidebar & Settings page)
@@ -886,6 +909,7 @@ export component AppWindow inherits Window {
                     remove-source(i) => { root.remove-source(i); }
                     move-source(i, delta) => { root.move-source(i, delta); }
                     rename-source(i, name) => { root.rename-source(i, name); }
+                    set-source-auto-update(i, on) => { root.set-source-auto-update(i, on); }
                     discord-sign-in(url) => { root.discord-sign-in(url); }
                     cancel-discord-sign-in(url) => { root.cancel-discord-sign-in(url); }
                     discord-sign-out(url) => { root.discord-sign-out(url); }
@@ -945,7 +969,7 @@ export component AppWindow inherits Window {
                     draft-notes <=> root.publish-draft-notes;
                     draft-zip <=> root.publish-draft-zip;
                     draft-icon <=> root.publish-draft-icon;
-                    draft-warnings: root.publish-draft-warnings;
+                    draft-warnings <=> root.publish-draft-warnings;
                     collab-addon-id <=> root.publish-collab-addon-id;
                     collab-discord-id <=> root.publish-collab-discord-id;
                     collab-name <=> root.publish-collab-name;

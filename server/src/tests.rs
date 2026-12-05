@@ -1866,3 +1866,141 @@
             bad_report.publish_issues
         );
     }
+
+    #[tokio::test]
+    async fn publish_security_regressions_key_recovery_timestamp_dot_data_and_metrics_proxy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog_dir = tmp.path().join("catalog");
+        let publish_dir = catalog_dir.join(".publish");
+        std::fs::create_dir_all(&catalog_dir).unwrap();
+        let server_key = SigningKey::from_bytes(&[41u8; 32]);
+        let svc = Arc::new(
+            PublishService::new(PublishConfig {
+                state_dir: publish_dir.clone(),
+                signing_key: server_key,
+                reviewer_roles: vec!["999000000000000001".into()],
+                allowed_roles: vec![],
+                review_updates: false,
+            })
+            .unwrap(),
+        );
+        let alice = VerifiedMember {
+            user: addon_shared::AuthUser {
+                id: "100000000000000001".into(),
+                username: "alice".into(),
+            },
+            roles: vec![],
+        };
+        let key1 = SigningKey::from_bytes(&[42u8; 32]);
+        let key2 = SigningKey::from_bytes(&[43u8; 32]);
+        let pub1 = addon_shared::format_public_key(&key1.verifying_key());
+        let pub2 = addon_shared::format_public_key(&key2.verifying_key());
+
+        // 1. Register key1, then recover to key2 (sets force_review_next = true).
+        let ch1 = svc.issue_key_challenge(&alice).unwrap();
+        let sig1 = addon_shared::publish::sign_key_registration(&alice.user.id, &ch1.nonce, &key1);
+        svc.register_key(
+            &alice,
+            addon_shared::publish::RegisterKeyRequest {
+                challenge_id: ch1.challenge_id,
+                public_key: pub1,
+                signature: sig1,
+                replace: false,
+                old_key_signature: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let ch2 = svc.issue_key_challenge(&alice).unwrap();
+        let sig2 = addon_shared::publish::sign_key_registration(&alice.user.id, &ch2.nonce, &key2);
+        let resp = svc
+            .register_key(
+                &alice,
+                addon_shared::publish::RegisterKeyRequest {
+                    challenge_id: ch2.challenge_id,
+                    public_key: pub2.clone(),
+                    signature: sig2,
+                    replace: true,
+                    old_key_signature: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(resp.message.contains("recovery mode"), "{}", resp.message);
+
+        // Re-registering the SAME key2 must NOT clear force_review_next!
+        let ch3 = svc.issue_key_challenge(&alice).unwrap();
+        let sig3 = addon_shared::publish::sign_key_registration(&alice.user.id, &ch3.nonce, &key2);
+        let resp2 = svc
+            .register_key(
+                &alice,
+                addon_shared::publish::RegisterKeyRequest {
+                    challenge_id: ch3.challenge_id,
+                    public_key: pub2,
+                    signature: sig3,
+                    replace: false,
+                    old_key_signature: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp2.message.contains("recovery mode"),
+            "re-registering key must preserve force_review_next: {}",
+            resp2.message
+        );
+
+        // 2. Extreme timestamp (i64::MIN) must return 400 Bad Request, not panic.
+        let app_state = crate::catalog::AppState::with_options(catalog_dir.clone(), None, Some(Arc::clone(&svc)));
+        let ts_err = svc
+            .submit(
+                &app_state,
+                &alice,
+                addon_shared::publish::PublishSubmitRequest {
+                    id: "valid-addon".into(),
+                    name: "Valid".into(),
+                    version: "1.0.0".into(),
+                    description: String::new(),
+                    long_description: String::new(),
+                    path: "Valid".into(),
+                    tags: vec![],
+                    author: "alice".into(),
+                    repo: String::new(),
+                    branch: String::new(),
+                    dependencies: vec![],
+                    keywords: vec![],
+                    library: false,
+                    kofi: None,
+                    notes: String::new(),
+                    zip_base64: String::new(),
+                    icon_base64: None,
+                    icon_ext: None,
+                    timestamp: i64::MIN,
+                    signature: "AAAA".into(),
+                },
+            )
+            .await
+            .expect_err("i64::MIN timestamp must be rejected without panicking");
+        assert_eq!(ts_err.status, StatusCode::BAD_REQUEST);
+
+        // 3. Proxied /metrics without a configured token must be rejected with 403 Forbidden.
+        let metrics = Arc::new(ServerMetrics::default());
+        let app_open = router_with_metrics(
+            catalog_dir,
+            None,
+            Some(Arc::clone(&svc)),
+            metrics,
+            None,
+        );
+        let proxied_res = app_open
+            .oneshot(
+                Request::get("/metrics")
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxied_res.status(), StatusCode::FORBIDDEN);
+    }

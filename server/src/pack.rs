@@ -11,7 +11,7 @@ use anyhow::Context;
 
 use crate::catalog::{ICON_EXTENSIONS, MAX_ICON_BYTES};
 use crate::signing::{
-    brace_delta, set_top_level_kdl_node, sign_addons_with_options, write_replacing, SignOptions,
+    set_top_level_kdl_node, sign_addons_with_options, write_replacing, SignOptions,
 };
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackOptions {
@@ -51,12 +51,6 @@ pub async fn pack_addon(
         anyhow::bail!("{} is not a directory", opts.addon_dir.display());
     }
 
-    let main_status = addon_shared::main_lua::inspect_addon_dir(&opts.addon_dir);
-    if let Some(problem) = main_status.problem() {
-        anyhow::bail!("{} cannot be packed: {problem}", opts.addon_dir.display());
-    }
-    let lua_meta = main_status.info().cloned().unwrap_or_default();
-
     let canonical = opts
         .addon_dir
         .canonicalize()
@@ -76,6 +70,12 @@ pub async fn pack_addon(
     if addon_path.contains('/') || addon_path.contains('\\') || clean_rel_path(&addon_path).as_deref() != Some(addon_path.as_str()) {
         anyhow::bail!("invalid addon folder path {addon_path:?}");
     }
+
+    let main_status = addon_shared::main_lua::inspect_addon_dir(&canonical);
+    if let Some(problem) = main_status.problem() {
+        anyhow::bail!("{} cannot be packed: {problem}", opts.addon_dir.display());
+    }
+    let lua_meta = main_status.info().cloned().unwrap_or_default();
 
     let id = match &opts.id {
         Some(explicit) => explicit.trim().to_string(),
@@ -173,10 +173,10 @@ pub async fn pack_addon(
     if let Some(ref ver) = effective_version {
         updated = set_top_level_kdl_node(&updated, "version", &format!("version {}", kdl_quote(ver)));
     }
-    if !has_top_level_kdl_node(&updated, "path") {
+    if opts.path.is_some() || existing_cfg.path != addon_path {
         updated = set_top_level_kdl_node(&updated, "path", &format!("path {}", kdl_quote(&addon_path)));
     }
-    if !has_top_level_kdl_node(&updated, "release") && sign_key.is_none() {
+    if existing_cfg.release.is_none() && sign_key.is_none() {
         updated = set_top_level_kdl_node(&updated, "release", "release 1");
     }
     parse_config(&updated, &id).with_context(|| format!("validating {}", kdl_path.display()))?;
@@ -255,25 +255,6 @@ fn sanitize_id(folder_name: &str) -> String {
         }
     }
     out.trim_matches('.').to_string()
-}
-
-fn has_top_level_kdl_node(text: &str, key: &str) -> bool {
-    let mut depth: i32 = 0;
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim_start();
-        if depth == 0
-            && trimmed
-                .strip_prefix(key)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
-        {
-            return true;
-        }
-        depth += brace_delta(trimmed);
-        if depth < 0 {
-            depth = 0;
-        }
-    }
-    false
 }
 
 const MAX_PACK_FILES: usize = 20_000;

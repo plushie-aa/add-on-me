@@ -113,7 +113,7 @@ export component PublishPage inherits Rectangle {
     in-out property <string> draft-notes;
     in-out property <string> draft-zip;
     in-out property <string> draft-icon;
-    in property <string> draft-warnings;
+    in-out property <string> draft-warnings;
 
     // Collaborator request inputs.
     in-out property <string> collab-addon-id;
@@ -146,128 +146,139 @@ export component PublishPage inherits Rectangle {
             horizontal-stretch: 0;
             width: 214px;
             background: Colors.bar;
-            VerticalLayout {
-                padding: 10px;
-                padding-top: 14px;
-                spacing: 6px;
-                alignment: start;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.width;
+                VerticalLayout {
+                    padding: 10px;
+                    padding-top: 14px;
+                    spacing: 6px;
+                    alignment: start;
 
-                Text {
-                    text: "SERVERS";
-                    color: Colors.muted;
-                    font-size: 10px;
-                    font-weight: 700;
-                    letter-spacing: 0.8px;
-                }
-                for src in root.sources: Rectangle {
-                    visible: src.kind == "signed";
-                    height: src.kind == "signed" ? 44px : 0px;
-                    border-radius: 8px;
-                    background: src.url == root.selected-server-url
-                        ? Theme.accent.with-alpha(0.16)
-                        : (srv-ta.has-hover ? #ffffff0c : transparent);
-                    border-width: src.url == root.selected-server-url ? 1px : 0px;
-                    border-color: Theme.accent.with-alpha(0.45);
-                    animate background { duration: 90ms; }
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 10px;
-                        spacing: 8px;
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 3px;
-                                height: 22px;
-                                border-radius: 1.5px;
-                                background: src.url == root.selected-server-url ? Theme.accent : transparent;
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            horizontal-stretch: 1;
-                            spacing: 2px;
-                            Text {
-                                text: src.name;
-                                color: src.url == root.selected-server-url ? Colors.text : Colors.text-soft;
-                                font-size: 12.5px;
-                                font-weight: src.url == root.selected-server-url ? 600 : 500;
-                                overflow: elide;
-                            }
-                            HorizontalLayout {
-                                spacing: 5px;
-                                alignment: start;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 3px;
-                                        background: !src.auth-enabled ? Colors.muted
-                                            : src.auth-user == "" ? Colors.attention
-                                            : src.publish-enabled ? Colors.ok
-                                            : Colors.muted;
+                    Text {
+                        text: "SERVERS";
+                        color: Colors.muted;
+                        font-size: 10px;
+                        font-weight: 700;
+                        letter-spacing: 0.8px;
+                    }
+                    VerticalLayout {
+                        spacing: 0px;
+                        for src in root.sources: VerticalLayout {
+                            padding-bottom: src.kind == "signed" ? 6px : 0px;
+                            if src.kind == "signed": Rectangle {
+                                height: 44px;
+                                border-radius: 8px;
+                                background: src.url == root.selected-server-url
+                                    ? Theme.accent.with-alpha(0.16)
+                                    : (srv-ta.has-hover ? #ffffff0c : transparent);
+                                border-width: src.url == root.selected-server-url ? 1px : 0px;
+                                border-color: Theme.accent.with-alpha(0.45);
+                                animate background { duration: 90ms; }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 3px;
+                                            height: 22px;
+                                            border-radius: 1.5px;
+                                            background: src.url == root.selected-server-url ? Theme.accent : transparent;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text {
+                                            text: src.name;
+                                            color: src.url == root.selected-server-url ? Colors.text : Colors.text-soft;
+                                            font-size: 12.5px;
+                                            font-weight: src.url == root.selected-server-url ? 600 : 500;
+                                            overflow: elide;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            alignment: start;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 6px;
+                                                    height: 6px;
+                                                    border-radius: 3px;
+                                                    background: !src.auth-enabled ? Colors.muted
+                                                        : src.auth-user == "" ? Colors.attention
+                                                        : src.publish-enabled ? Colors.ok
+                                                        : Colors.muted;
+                                                }
+                                            }
+                                            Text {
+                                                text: !src.auth-enabled ? "No Discord auth"
+                                                    : src.auth-user == "" ? "Sign in required"
+                                                    : src.publish-enabled ? "@" + src.auth-user
+                                                    : "Publishing off";
+                                                color: src.auth-user != "" && src.publish-enabled ? Colors.ok : Colors.muted;
+                                                font-size: 10.5px;
+                                                overflow: elide;
+                                            }
+                                        }
                                     }
                                 }
-                                Text {
-                                    text: !src.auth-enabled ? "No Discord auth"
-                                        : src.auth-user == "" ? "Sign in required"
-                                        : src.publish-enabled ? "@" + src.auth-user
-                                        : "Publishing off";
-                                    color: src.auth-user != "" && src.publish-enabled ? Colors.ok : Colors.muted;
-                                    font-size: 10.5px;
-                                    overflow: elide;
+                                srv-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-server(src.url); }
                                 }
                             }
                         }
                     }
-                    srv-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.select-server(src.url); }
-                    }
-                }
 
-                if root.publish-ready: VerticalLayout {
-                    padding-top: 6px;
-                    spacing: 4px;
-
-                    Rectangle { height: 1px; background: Colors.border; }
-
-                    VerticalLayout {
+                    if root.publish-ready: VerticalLayout {
                         padding-top: 6px;
-                        padding-bottom: 2px;
-                        Text {
-                            text: "STUDIO";
-                            color: Colors.muted;
-                            font-size: 10px;
-                            font-weight: 700;
-                            letter-spacing: 0.8px;
+                        spacing: 4px;
+
+                        Rectangle { height: 1px; background: Colors.border; }
+
+                        VerticalLayout {
+                            padding-top: 6px;
+                            padding-bottom: 2px;
+                            Text {
+                                text: "STUDIO";
+                                color: Colors.muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                            }
                         }
-                    }
-                    SettingsTab {
-                        text: "Submit / Update";
-                        hint: "Upload an addon or release";
-                        active: root.publish-tab == 0;
-                        clicked => { root.publish-tab = 0; }
-                    }
-                    SettingsTab {
-                        text: "My Addons";
-                        hint: "Owned, shared & collaborators";
-                        active: root.publish-tab == 1;
-                        clicked => { root.publish-tab = 1; }
-                    }
-                    SettingsTab {
-                        text: "Author Key";
-                        hint: "Ed25519 key linked to Discord";
-                        active: root.publish-tab == 2;
-                        clicked => { root.publish-tab = 2; }
-                    }
-                    if root.is-reviewer: SettingsTab {
-                        text: root.pending-review-total > 0
-                            ? "Review Queue (" + root.pending-review-total + ")"
-                            : "Review Queue";
-                        hint: "Approve addons & collaborators";
-                        active: root.publish-tab == 3;
-                        clicked => { root.publish-tab = 3; }
+                        SettingsTab {
+                            text: "Submit / Update";
+                            hint: "Upload an addon or release";
+                            active: root.publish-tab == 0;
+                            clicked => { root.publish-tab = 0; }
+                        }
+                        SettingsTab {
+                            text: "My Addons";
+                            hint: "Owned, shared & collaborators";
+                            active: root.publish-tab == 1;
+                            clicked => { root.publish-tab = 1; }
+                        }
+                        SettingsTab {
+                            text: "Author Key";
+                            hint: "Ed25519 key linked to Discord";
+                            active: root.publish-tab == 2;
+                            clicked => { root.publish-tab = 2; }
+                        }
+                        if root.is-reviewer: SettingsTab {
+                            text: root.pending-review-total > 0
+                                ? "Review Queue (" + root.pending-review-total + ")"
+                                : "Review Queue";
+                            hint: "Approve addons & collaborators";
+                            active: root.publish-tab == 3;
+                            clicked => { root.publish-tab = 3; }
+                        }
                     }
                 }
             }
@@ -744,11 +755,15 @@ export component PublishPage inherits Rectangle {
                                                     root.draft-name = addon.name;
                                                     root.draft-version = addon.version;
                                                     root.draft-path = addon.path;
+                                                    root.draft-author = "";
                                                     root.draft-description = addon.description;
                                                     root.draft-repo = addon.repo;
                                                     root.draft-branch = addon.branch;
                                                     root.draft-tags = addon.tags-csv;
                                                     root.draft-notes = "";
+                                                    root.draft-zip = "";
+                                                    root.draft-icon = "";
+                                                    root.draft-warnings = "";
                                                     root.publish-tab = 0;
                                                 }
                                             }

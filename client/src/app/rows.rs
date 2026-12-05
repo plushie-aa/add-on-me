@@ -2025,7 +2025,7 @@ impl App {
             app_update_version: self
                 .available_app_update
                 .as_ref()
-                .map(|u| u.version.clone())
+                .map(|u| u.version.trim().trim_start_matches(['v', 'V']).to_string())
                 .unwrap_or_default(),
             app_update_notes: self
                 .available_app_update
@@ -2119,7 +2119,7 @@ pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_fir
 
 /// Matches `classic-addon-manager`'s `has_update` rule for an addon recorded in
 /// `managed_addons.json`.
-fn cam_has_update(cam: &CamAddon, remote: &RemoteAddon) -> bool {
+pub(crate) fn cam_has_update(cam: &CamAddon, remote: &RemoteAddon) -> bool {
     if !remote.has_release || remote.info.version.is_empty() {
         return false;
     }
@@ -2354,11 +2354,12 @@ fn format_timestamp(raw: &str) -> Option<String> {
     if s.is_empty() {
         return None;
     }
-    if s.len() >= 10 && s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
-        Some(s[..10].to_string())
-    } else {
-        Some(s.to_string())
+    if s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
+        if let Some(date) = s.get(..10) {
+            return Some(date.to_string());
+        }
     }
+    Some(s.to_string())
 }
 
 fn sync_note(info: &AddonInfo, is_enabled: impl Fn(&str) -> bool) -> Option<String> {

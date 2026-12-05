@@ -172,7 +172,9 @@ fn main() -> Result<()> {
             let Some(ctx) = ctx_slot.lock().unwrap().clone() else { return };
             let _ = slint::invoke_from_event_loop(move || match event {
                 tray::TrayEvent::Open => open_window(&ctx),
-                tray::TrayEvent::CheckNow => update_all(&ctx),
+                tray::TrayEvent::CheckNow => run(&ctx, "Checking for updates…".into(), |c| async move {
+                    app::background_update_check(&c.shared, &c.api).await
+                }),
                 tray::TrayEvent::Quit => {
                     let _ = slint::quit_event_loop();
                 }
@@ -221,22 +223,9 @@ fn main() -> Result<()> {
         });
     }
 
-    let (due, anything_to_list, app_update_due) = {
-        let app = ctx.shared.lock().unwrap();
-        let local = app.settings.addons.iter().any(|m| m.source.local_path().is_some());
-        (
-            app.auto_update_due(),
-            !app.settings.sources.is_empty() || local,
-            app.app_update_check_due_with(&ctx.api),
-        )
-    };
-    if due {
-        update_all(&ctx);
-    } else if anything_to_list {
-        run(&ctx, "Fetching the addon list…".into(), |c| async move { app::refresh(&c.shared, &c.api).await });
-    }
-    if app_update_due {
-        spawn_background_app_update_check(&ctx);
+    let has_bundled = ctx.shared.lock().unwrap().pending_bundled.is_some();
+    if !has_bundled {
+        kick_off_startup_checks(&ctx);
     }
 
     let timer = slint::Timer::default();
@@ -245,9 +234,10 @@ fn main() -> Result<()> {
         move || {
             let (due, app_due, refreshed_label) = {
                 let app = ctx.shared.lock().unwrap();
+                let ready = !app.busy && app.pending_bundled.is_none();
                 (
-                    !app.busy && app.background_update_due(&ctx.api),
-                    app.app_update_check_due_with(&ctx.api),
+                    ready && app.background_update_due(&ctx.api),
+                    app.pending_bundled.is_none() && app.app_update_check_due_with(&ctx.api),
                     app.last_refreshed_label(),
                 )
             };
@@ -341,7 +331,11 @@ fn open_window(ctx: &Ctx) {
 
     ui.on_refresh({
         let ctx = ctx.clone();
-        move || run(&ctx, "Fetching the addon list…".into(), |c| async move { app::refresh(&c.shared, &c.api).await })
+        move || {
+            run(&ctx, "Fetching the addon list…".into(), |c| async move {
+                refresh_and_sync_files(&c).await
+            })
+        }
     });
 
     ui.on_refresh_source({
@@ -349,7 +343,15 @@ fn open_window(ctx: &Ctx) {
         move |key| {
             let key = key.to_string();
             run(&ctx, "Refreshing source…".into(), move |c| async move {
-                app::refresh_source(&c.shared, &c.api, &key).await
+                let mut msg = app::refresh_source(&c.shared, &c.api, &key).await?;
+                let (synced, sync_errs) = app::sync_all_changed_files(&c.shared, &c.api).await;
+                if !synced.is_empty() {
+                    msg = format!("{msg} {}", synced.join(" "));
+                }
+                if !sync_errs.is_empty() {
+                    anyhow::bail!("{msg} Sync problems: {}", sync_errs.join("; "));
+                }
+                Ok(msg)
             })
         }
     });
@@ -401,7 +403,7 @@ fn open_window(ctx: &Ctx) {
             if let Some(key) = key {
                 let result = ctx.shared.lock().unwrap().set_selected_source(&key);
                 ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
-                refresh_view(&ctx);
+                refresh_view_and_icons(&ctx);
                 if let Err(e) = result {
                     show_result(&ctx, Err(e));
                 }
@@ -477,6 +479,19 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move |index, name| {
             let result = ctx.shared.lock().unwrap().rename_source(index.max(0) as usize, &name);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_set_source_auto_update({
+        let ctx = ctx.clone();
+        move |index, enabled| {
+            let result = ctx
+                .shared
+                .lock()
+                .unwrap()
+                .set_source_auto_update(index.max(0) as usize, enabled);
             refresh_view(&ctx);
             show_result(&ctx, result);
         }
@@ -964,12 +979,22 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move || {
             run(&ctx, "Checking for updates…".into(), |c| async move {
-                let (pending, warnings) = app::preview_updates(&c.shared, &c.api).await?;
+                let (pending_all, mut warnings) = app::preview_updates(&c.shared, &c.api).await?;
+                // Synced files always update silently without prompting.
+                let (synced_msgs, sync_errs) = app::sync_all_changed_files(&c.shared, &c.api).await;
+                warnings.extend(sync_errs);
+                let pending: Vec<app::PendingUpdate> =
+                    pending_all.into_iter().filter(|u| !u.sync_only).collect();
                 if pending.is_empty() {
+                    let base = if synced_msgs.is_empty() {
+                        "Everything is up to date.".to_string()
+                    } else {
+                        synced_msgs.join(" ")
+                    };
                     if warnings.is_empty() {
-                        return Ok("Everything is up to date.".into());
+                        return Ok(base);
                     }
-                    anyhow::bail!("Everything reachable is up to date. Problems: {}", warnings.join("; "));
+                    anyhow::bail!("{base} Problems: {}", warnings.join("; "));
                 }
                 let count = pending.len();
                 let note = if warnings.is_empty() {
@@ -985,10 +1010,15 @@ fn open_window(ctx: &Ctx) {
                     ui.set_update_preview_note(note.into());
                     ui.set_show_update_preview(true);
                 });
-                Ok(if count == 1 {
-                    "1 addon update available.".into()
+                let suffix = if synced_msgs.is_empty() {
+                    String::new()
                 } else {
-                    format!("{count} addon updates available.")
+                    format!(" {}", synced_msgs.join(" "))
+                };
+                Ok(if count == 1 {
+                    format!("1 addon update available.{suffix}")
+                } else {
+                    format!("{count} addon updates available.{suffix}")
                 })
             });
         }
@@ -1052,9 +1082,7 @@ fn open_window(ctx: &Ctx) {
             let ok = result.is_ok();
             show_result(&ctx, result);
             if ok {
-                run(&ctx, "Fetching the addon list…".into(), |c| async move {
-                    app::refresh(&c.shared, &c.api).await
-                });
+                kick_off_startup_checks(&ctx);
             }
         }
     });
@@ -1064,7 +1092,11 @@ fn open_window(ctx: &Ctx) {
         move || {
             let result = ctx.shared.lock().unwrap().ignore_bundled_config();
             refresh_view(&ctx);
+            let ok = result.is_ok();
             show_result(&ctx, result);
+            if ok {
+                kick_off_startup_checks(&ctx);
+            }
         }
     });
 
@@ -1178,6 +1210,7 @@ fn open_window(ctx: &Ctx) {
                 search_timer.stop();
                 *pending_query.borrow_mut() = String::new();
                 ctx.shared.lock().unwrap().query.clear();
+                ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
                 refresh_view_and_icons(&ctx);
                 return;
             }
@@ -1189,6 +1222,7 @@ fn open_window(ctx: &Ctx) {
                 std::time::Duration::from_millis(80),
                 move || {
                     ctx.shared.lock().unwrap().query = pending_query.borrow().clone();
+                    ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
                     refresh_view_and_icons(&ctx);
                 },
             );
@@ -1597,6 +1631,8 @@ fn open_window(ctx: &Ctx) {
                         if prev != cols
                             && ctx.shared.lock().unwrap().settings.view_mode == settings::ViewMode::Grid
                         {
+                            ui.set_expanded_row_y(-1.0);
+                            ui.set_expanded_base_viewport_h(0.0);
                             refresh_view(&ctx);
                         }
                     }
@@ -1682,6 +1718,8 @@ fn sync_grid_columns(ctx: &Ctx, ui: &AppWindow, sidebar_override: Option<bool>) 
     let cols = window_grid_columns(ui, sidebar_override);
     let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
     if prev != cols && ctx.shared.lock().unwrap().settings.view_mode == settings::ViewMode::Grid {
+        ui.set_expanded_row_y(-1.0);
+        ui.set_expanded_base_viewport_h(0.0);
         refresh_view(ctx);
     }
 }
@@ -1724,8 +1762,40 @@ fn close_to_tray(ctx: &Ctx) {
     });
 }
 
-fn update_all(ctx: &Ctx) {
-    update_selected(ctx, None);
+async fn refresh_and_sync_files(c: &Ctx) -> Result<String> {
+    let mut msg = app::refresh(&c.shared, &c.api).await?;
+    let (synced, sync_errs) = app::sync_all_changed_files(&c.shared, &c.api).await;
+    if !synced.is_empty() {
+        msg = format!("{msg} {}", synced.join(" "));
+    }
+    if !sync_errs.is_empty() {
+        anyhow::bail!("{msg} Sync problems: {}", sync_errs.join("; "));
+    }
+    Ok(msg)
+}
+
+fn kick_off_startup_checks(ctx: &Ctx) {
+    let (due, anything_to_list, app_update_due) = {
+        let app = ctx.shared.lock().unwrap();
+        let local = app.settings.addons.iter().any(|m| m.source.local_path().is_some());
+        (
+            app.auto_update_due(),
+            !app.settings.sources.is_empty() || local,
+            app.app_update_check_due_with(&ctx.api),
+        )
+    };
+    if due {
+        run(ctx, "Checking for updates…".into(), |c| async move {
+            app::background_update_check(&c.shared, &c.api).await
+        });
+    } else if anything_to_list {
+        run(ctx, "Fetching the addon list…".into(), |c| async move {
+            refresh_and_sync_files(&c).await
+        });
+    }
+    if app_update_due {
+        spawn_background_app_update_check(ctx);
+    }
 }
 
 fn update_selected(ctx: &Ctx, only_ids: Option<HashSet<String>>) {
@@ -1917,7 +1987,14 @@ fn refresh_view_returning_icons(ctx: &Ctx) -> Option<Vec<markdown::ImageSource>>
     let targets = std::mem::take(&mut snapshot.icon_targets);
     let cols = ctx.grid_columns.load(Ordering::Relaxed).clamp(1, 4);
     let signing_in = ctx.signing_in.lock().unwrap().clone();
-    ctx.with_ui(move |ui| apply(&ui, snapshot, cols, &signing_in));
+    let shared = ctx.shared.clone();
+    ctx.with_ui(move |ui| {
+        let was_expanded = !ui.get_expanded_key().is_empty();
+        apply(&ui, snapshot, cols, &signing_in);
+        if was_expanded && ui.get_expanded_key().is_empty() {
+            shared.lock().unwrap().set_expanded_key(String::new());
+        }
+    });
     Some(targets)
 }
 

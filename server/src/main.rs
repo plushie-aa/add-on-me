@@ -170,6 +170,15 @@ enum Command {
     },
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PublishQuotaFlags {
+    max_addons_per_user: Option<usize>,
+    max_total_addons: Option<usize>,
+    max_user_storage_bytes: Option<u64>,
+    max_total_storage_bytes: Option<u64>,
+    pending_ttl: Option<Duration>,
+}
+
 #[derive(Debug, PartialEq)]
 struct ServeArgs {
     dir: PathBuf,
@@ -189,7 +198,7 @@ struct ServeArgs {
     publish_allowed_roles: Vec<String>,
     publish_review_updates: bool,
     publish_dir: Option<PathBuf>,
-    publish_quotas: PublishQuotas,
+    publish_quotas: PublishQuotaFlags,
     trusted_proxies: Vec<std::net::IpAddr>,
     metrics_token: Option<String>,
 }
@@ -223,7 +232,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
     let mut publish_allowed_roles: Vec<String> = Vec::new();
     let mut publish_review_updates = false;
     let mut publish_dir: Option<PathBuf> = None;
-    let mut publish_quotas = PublishQuotas::default();
+    let mut publish_quotas = PublishQuotaFlags::default();
     let mut trusted_proxies: Vec<std::net::IpAddr> = Vec::new();
     let mut metrics_token: Option<String> = None;
     let mut health_addr: SocketAddr = "127.0.0.1:3000".parse()?;
@@ -314,34 +323,36 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                 publish_dir = Some(PathBuf::from(value(&mut args, "--publish-dir", "a folder")?));
             }
             ("serve", "--publish-max-addons-per-user") => {
-                publish_quotas.max_addons_per_user =
+                publish_quotas.max_addons_per_user = Some(
                     value(&mut args, "--publish-max-addons-per-user", "a non-negative integer")?
                         .parse::<usize>()
-                        .context("--publish-max-addons-per-user must be 0 or a positive integer")?;
+                        .context("--publish-max-addons-per-user must be 0 or a positive integer")?,
+                );
             }
             ("serve", "--publish-max-total-addons") => {
-                publish_quotas.max_total_addons =
+                publish_quotas.max_total_addons = Some(
                     value(&mut args, "--publish-max-total-addons", "a non-negative integer")?
                         .parse::<usize>()
-                        .context("--publish-max-total-addons must be 0 or a positive integer")?;
+                        .context("--publish-max-total-addons must be 0 or a positive integer")?,
+                );
             }
             ("serve", "--publish-max-user-storage-mib") => {
                 let mib = value(&mut args, "--publish-max-user-storage-mib", "MiB")?
                     .parse::<u64>()
                     .context("--publish-max-user-storage-mib must be 0 or a positive integer")?;
-                publish_quotas.max_user_storage_bytes = mib.saturating_mul(1024 * 1024);
+                publish_quotas.max_user_storage_bytes = Some(mib.saturating_mul(1024 * 1024));
             }
             ("serve", "--publish-max-total-storage-mib") => {
                 let mib = value(&mut args, "--publish-max-total-storage-mib", "MiB")?
                     .parse::<u64>()
                     .context("--publish-max-total-storage-mib must be 0 or a positive integer")?;
-                publish_quotas.max_total_storage_bytes = mib.saturating_mul(1024 * 1024);
+                publish_quotas.max_total_storage_bytes = Some(mib.saturating_mul(1024 * 1024));
             }
             ("serve", "--publish-pending-ttl-hours") => {
                 let hours = value(&mut args, "--publish-pending-ttl-hours", "hours")?
                     .parse::<u64>()
                     .context("--publish-pending-ttl-hours must be 0 or a positive integer")?;
-                publish_quotas.pending_ttl = Duration::from_secs(hours.saturating_mul(3600));
+                publish_quotas.pending_ttl = Some(Duration::from_secs(hours.saturating_mul(3600)));
             }
             ("serve", "--metrics-token") => {
                 metrics_token = Some(value(&mut args, "--metrics-token", "a bearer token")?);
@@ -544,10 +555,10 @@ fn env_bool(name: &str) -> bool {
 }
 
 fn build_discord_auth(args: &ServeArgs) -> anyhow::Result<Option<Arc<DiscordAuth>>> {
-    let guild_id = args
-        .discord_guild
-        .clone()
-        .or_else(|| env_secret("DISCORD_GUILD_ID").ok().flatten());
+    let guild_id = match args.discord_guild.clone() {
+        Some(g) => Some(g),
+        None => env_secret("DISCORD_GUILD_ID")?,
+    };
     let Some(guild_id) = guild_id else {
         return Ok(None);
     };
@@ -562,11 +573,11 @@ fn build_discord_auth(args: &ServeArgs) -> anyhow::Result<Option<Arc<DiscordAuth
     }
     let require_auth_all = args.require_auth || env_bool("ADDON_REQUIRE_AUTH");
     let auth_client_updates = args.auth_client_updates || env_bool("ADDON_AUTH_CLIENT_UPDATES");
-    let public_url = args
-        .public_url
-        .clone()
-        .or_else(|| env_secret("ADDON_PUBLIC_URL").ok().flatten())
-        .context("Discord auth requires --public-url URL (or ADDON_PUBLIC_URL)")?;
+    let public_url = match args.public_url.clone() {
+        Some(u) => Some(u),
+        None => env_secret("ADDON_PUBLIC_URL")?,
+    }
+    .context("Discord auth requires --public-url URL (or ADDON_PUBLIC_URL)")?;
     let client_id = env_secret("DISCORD_CLIENT_ID")?
         .context("Discord auth requires DISCORD_CLIENT_ID (or DISCORD_CLIENT_ID_FILE)")?;
     let client_secret = env_secret("DISCORD_CLIENT_SECRET")?
@@ -951,30 +962,58 @@ fn build_publish_service(
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| args.dir.join(".publish"));
-    let mut quotas = args.publish_quotas.clone();
-    if let Ok(v) = std::env::var("PUBLISH_MAX_ADDONS_PER_USER") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            quotas.max_addons_per_user = n;
+    let mut quotas = PublishQuotas::default();
+    if let Some(n) = args.publish_quotas.max_addons_per_user {
+        quotas.max_addons_per_user = n;
+    } else if let Ok(v) = std::env::var("PUBLISH_MAX_ADDONS_PER_USER") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            quotas.max_addons_per_user = trimmed
+                .parse::<usize>()
+                .with_context(|| format!("invalid PUBLISH_MAX_ADDONS_PER_USER {trimmed:?}"))?;
         }
     }
-    if let Ok(v) = std::env::var("PUBLISH_MAX_TOTAL_ADDONS") {
-        if let Ok(n) = v.trim().parse::<usize>() {
-            quotas.max_total_addons = n;
+    if let Some(n) = args.publish_quotas.max_total_addons {
+        quotas.max_total_addons = n;
+    } else if let Ok(v) = std::env::var("PUBLISH_MAX_TOTAL_ADDONS") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            quotas.max_total_addons = trimmed
+                .parse::<usize>()
+                .with_context(|| format!("invalid PUBLISH_MAX_TOTAL_ADDONS {trimmed:?}"))?;
         }
     }
-    if let Ok(v) = std::env::var("PUBLISH_MAX_USER_STORAGE_MIB") {
-        if let Ok(n) = v.trim().parse::<u64>() {
-            quotas.max_user_storage_bytes = n.saturating_mul(1024 * 1024);
+    if let Some(b) = args.publish_quotas.max_user_storage_bytes {
+        quotas.max_user_storage_bytes = b;
+    } else if let Ok(v) = std::env::var("PUBLISH_MAX_USER_STORAGE_MIB") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let mib = trimmed
+                .parse::<u64>()
+                .with_context(|| format!("invalid PUBLISH_MAX_USER_STORAGE_MIB {trimmed:?}"))?;
+            quotas.max_user_storage_bytes = mib.saturating_mul(1024 * 1024);
         }
     }
-    if let Ok(v) = std::env::var("PUBLISH_MAX_TOTAL_STORAGE_MIB") {
-        if let Ok(n) = v.trim().parse::<u64>() {
-            quotas.max_total_storage_bytes = n.saturating_mul(1024 * 1024);
+    if let Some(b) = args.publish_quotas.max_total_storage_bytes {
+        quotas.max_total_storage_bytes = b;
+    } else if let Ok(v) = std::env::var("PUBLISH_MAX_TOTAL_STORAGE_MIB") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let mib = trimmed
+                .parse::<u64>()
+                .with_context(|| format!("invalid PUBLISH_MAX_TOTAL_STORAGE_MIB {trimmed:?}"))?;
+            quotas.max_total_storage_bytes = mib.saturating_mul(1024 * 1024);
         }
     }
-    if let Ok(v) = std::env::var("PUBLISH_PENDING_TTL_HOURS") {
-        if let Ok(n) = v.trim().parse::<u64>() {
-            quotas.pending_ttl = Duration::from_secs(n.saturating_mul(3600));
+    if let Some(ttl) = args.publish_quotas.pending_ttl {
+        quotas.pending_ttl = ttl;
+    } else if let Ok(v) = std::env::var("PUBLISH_PENDING_TTL_HOURS") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let hours = trimmed
+                .parse::<u64>()
+                .with_context(|| format!("invalid PUBLISH_PENDING_TTL_HOURS {trimmed:?}"))?;
+            quotas.pending_ttl = Duration::from_secs(hours.saturating_mul(3600));
         }
     }
     let cfg = PublishConfig {
@@ -1036,10 +1075,10 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         wait_for_shutdown_signal().await;
         on_signal.graceful_shutdown(Some(Duration::from_secs(10)));
     });
-    let metrics_token = args
-        .metrics_token
-        .clone()
-        .or_else(|| env_secret("ADDON_METRICS_TOKEN").ok().flatten());
+    let metrics_token = match args.metrics_token.clone() {
+        Some(t) => Some(t),
+        None => env_secret("ADDON_METRICS_TOKEN")?,
+    };
     let limits = Limits {
         max_connections: args.max_connections,
         max_connections_per_ip: args.max_connections_per_ip,
@@ -1207,7 +1246,7 @@ mod tests {
             publish_allowed_roles: Vec::new(),
             publish_review_updates: false,
             publish_dir: None,
-            publish_quotas: PublishQuotas::default(),
+            publish_quotas: PublishQuotaFlags::default(),
             trusted_proxies: Vec::new(),
             metrics_token: None,
         });
@@ -1257,7 +1296,7 @@ mod tests {
             publish_allowed_roles: Vec::new(),
             publish_review_updates: false,
             publish_dir: None,
-            publish_quotas: PublishQuotas::default(),
+            publish_quotas: PublishQuotaFlags::default(),
             trusted_proxies: Vec::new(),
             metrics_token: None,
         });

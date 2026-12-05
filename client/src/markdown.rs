@@ -228,16 +228,19 @@ impl Builder {
     }
 
     fn handle_html(&mut self, raw: &str, is_block: bool) {
-        // Ignore HTML comments outside code blocks.
-        let trimmed = raw.trim();
-        if trimmed.starts_with("<!--") {
-            return;
-        }
-        // Scan all tags in `raw` in a single linear O(n) pass.
-        let mut cursor = raw;
+        // Strip all HTML comments inline so trailing tags/text after a comment are preserved.
+        let cleaned = strip_html_comments(raw);
+        let mut cursor = cleaned.as_ref();
+        let mut skip_tag: Option<&'static str> = None;
+
         while let Some(lt) = cursor.find('<') {
+            let before = &cursor[..lt];
+            if is_block && skip_tag.is_none() && !before.trim().is_empty() {
+                self.push_text(&decode_basic_entities(before));
+            }
             let after_lt = &cursor[lt + 1..];
             let Some(gt) = after_lt.find('>') else {
+                cursor = "";
                 break;
             };
             let inner = after_lt[..gt].trim();
@@ -247,6 +250,22 @@ impl Builder {
                 continue;
             }
             let lower = inner.to_ascii_lowercase();
+            let tag_name = lower.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+
+            if let Some(closing) = skip_tag {
+                if tag_name == closing {
+                    skip_tag = None;
+                }
+                continue;
+            }
+            if tag_name == "script" {
+                skip_tag = Some("/script");
+                continue;
+            }
+            if tag_name == "style" {
+                skip_tag = Some("/style");
+                continue;
+            }
 
             if matches!(lower.as_str(), "hr" | "hr/" | "hr /") {
                 if is_block {
@@ -259,7 +278,7 @@ impl Builder {
                 self.push_text("\n");
                 continue;
             }
-            if matches!(lower.as_str(), "/p" | "/div") {
+            if matches!(lower.as_str(), "/p" | "/div" | "/summary" | "/li") {
                 if !self.buf.is_empty() && !self.buf.ends_with('\n') {
                     self.push_text("\n");
                 }
@@ -310,7 +329,16 @@ impl Builder {
             }
         }
         if is_block {
-            self.flush_pending_images();
+            if skip_tag.is_none() && !cursor.trim().is_empty() {
+                self.push_text(&decode_basic_entities(cursor));
+            }
+            if let Some(kind) = self.html_heading_kind.take() {
+                self.flush_text_block(kind);
+            } else if !self.buf.is_empty() {
+                self.flush_list_item();
+            } else {
+                self.flush_pending_images();
+            }
         }
     }
 }
@@ -399,7 +427,7 @@ pub fn parse(input: &str) -> Vec<Block> {
                     b.flush_text_block(kind);
                 }
                 TagEnd::Paragraph => {
-                    if let Some(kind) = b.html_heading_kind {
+                    if let Some(kind) = b.html_heading_kind.take() {
                         b.flush_text_block(kind);
                     } else if b.item_depth > 0 {
                         b.flush_list_item();
@@ -446,6 +474,7 @@ pub fn parse(input: &str) -> Vec<Block> {
                     if !rendered.is_empty() {
                         b.push_block(Block::simple("code", rendered));
                     }
+                    b.flush_pending_images();
                 }
                 TagEnd::Image => {
                     if let Some(cap) = b.image_capture.take() {
@@ -551,12 +580,30 @@ fn strip_simple_tags(s: &str) -> String {
     out
 }
 
+fn strip_html_comments(raw: &str) -> std::borrow::Cow<'_, str> {
+    if !raw.contains("<!--") {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        match after.find("-->") {
+            Some(end) => rest = &after[end + 3..],
+            None => return std::borrow::Cow::Owned(out),
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 fn format_table(rows: &[Vec<String>]) -> String {
     let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     if cols == 0 {
         return String::new();
     }
-    let mut widths = vec![0usize; cols];
+    let mut widths = vec![3usize; cols];
     for row in rows {
         for (idx, cell) in row.iter().enumerate() {
             widths[idx] = widths[idx].max(cell.chars().count().min(36));
@@ -569,10 +616,19 @@ fn format_table(rows: &[Vec<String>]) -> String {
                 out.push_str(" │ ");
             }
             let cell = row.get(c_idx).map(String::as_str).unwrap_or("");
-            out.push_str(cell);
             let len = cell.chars().count();
-            if len < w && c_idx + 1 < cols {
-                for _ in 0..(w - len) {
+            let shown_len = if len > w {
+                for ch in cell.chars().take(w.saturating_sub(1)) {
+                    out.push(ch);
+                }
+                out.push('…');
+                w
+            } else {
+                out.push_str(cell);
+                len
+            };
+            if shown_len < w && c_idx + 1 < cols {
+                for _ in 0..(w - shown_len) {
                     out.push(' ');
                 }
             }
@@ -583,7 +639,7 @@ fn format_table(rows: &[Vec<String>]) -> String {
                 if c_idx > 0 {
                     out.push_str("─┼─");
                 }
-                for _ in 0..w.max(3) {
+                for _ in 0..w {
                     out.push('─');
                 }
             }
@@ -615,40 +671,67 @@ fn clean_image_dest(raw: &str) -> String {
 }
 
 fn parse_html_attr(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let mut pos = 0;
-    while pos < lower.len() {
-        let rest = &lower[pos..];
-        let Some(rel) = rest.find(name) else { break };
-        let start = pos + rel;
-        let before_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
-        let after = start + name.len();
-        if before_ok {
-            let mut eq = after;
-            while matches!(tag.as_bytes().get(eq), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                eq += 1;
-            }
-            if tag.as_bytes().get(eq) == Some(&b'=') {
-                let mut val_start = eq + 1;
-                while matches!(tag.as_bytes().get(val_start), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                    val_start += 1;
-                }
-                let val_rest = &tag[val_start..];
-                if let Some(after_q) = val_rest.strip_prefix('"') {
-                    return after_q.split_once('"').map(|(v, _)| v.to_string());
-                }
-                if let Some(after_q) = val_rest.strip_prefix('\'') {
-                    return after_q.split_once('\'').map(|(v, _)| v.to_string());
-                }
-                let end = val_rest
-                    .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-                    .unwrap_or(val_rest.len());
-                if end > 0 {
-                    return Some(val_rest[..end].to_string());
-                }
-            }
+    let bytes = tag.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
         }
-        pos = after;
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':' | b'.'))
+        {
+            i += 1;
+        }
+        if i == name_start {
+            // Advance past any unexpected character cleanly on a UTF-8 boundary.
+            if let Some(ch) = tag[i..].chars().next() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        let attr_name = &tag[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // consume '='
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < len && bytes[i] != quote {
+                i += 1;
+            }
+            let slice = &tag[val_start..i];
+            if i < len {
+                i += 1; // consume closing quote
+            }
+            slice
+        } else {
+            let val_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
+                i += 1;
+            }
+            &tag[val_start..i]
+        };
+        if attr_name.eq_ignore_ascii_case(name) {
+            return Some(val.to_string());
+        }
     }
     None
 }
@@ -1130,5 +1213,52 @@ Read [the guide][g].
 
         std::os::unix::fs::symlink(&outside, addon.join("docs")).unwrap();
         assert!(load_local_image(&addon, "docs/secret.png").is_none());
+    }
+
+    #[test]
+    fn html_comments_blocks_unclosed_headings_attrs_and_table_images() {
+        // Leading comment followed by HTML paragraph & img must not drop trailing content.
+        let md = "\
+<!-- banner -->
+<p align=\"center\">Welcome to <b>My Addon</b></p>
+
+<!-- note --><img data-src=\"wrong.png\" alt=\"src=fake\" src=\"real.png\">
+
+<h1>Unclosed heading
+
+Normal paragraph after unclosed heading.
+
+| A | B |
+| - | - |
+| ![pic](tbl.png) | x |
+";
+        let blocks = parse(md);
+        assert!(
+            blocks.iter().any(|b| b.kind == "p" && b.text == "Welcome to My Addon"),
+            "{blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|b| b.kind == "image" && b.image_url == "real.png" && b.text == "src=fake"),
+            "{blocks:?}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|b| b.kind == "p" && b.text == "Normal paragraph after unclosed heading."),
+            "unclosed <h1> must not leak into next paragraph: {blocks:?}"
+        );
+        assert!(
+            blocks.iter().any(|b| b.kind == "image" && b.image_url == "tbl.png"),
+            "table images must flush at end of table: {blocks:?}"
+        );
+        let table = blocks.iter().find(|b| b.kind == "code").expect("table block");
+        let lines: Vec<&str> = table.text.lines().collect();
+        assert!(lines.len() >= 3, "{table:?}");
+        // Column separator `│` and `┼` must align at the same character index.
+        let bar_pos = lines[0].chars().position(|c| c == '│').unwrap();
+        let cross_pos = lines[1].chars().position(|c| c == '┼').unwrap();
+        assert_eq!(bar_pos, cross_pos, "table columns misaligned:\n{}", table.text);
     }
 }

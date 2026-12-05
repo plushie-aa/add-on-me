@@ -591,7 +591,10 @@ impl PublishService {
         let staged_dir = self.config.state_dir.join("staged");
         let history_dir = self.config.state_dir.join("history");
         let (staged_bytes, history_bytes) = tokio::task::spawn_blocking(move || {
-            (dir_total_bytes(&staged_dir), dir_total_bytes(&history_dir))
+            (
+                dir_total_bytes(&staged_dir, None),
+                dir_total_bytes(&history_dir, None),
+            )
         })
         .await
         .unwrap_or((0, 0));
@@ -613,7 +616,7 @@ impl PublishService {
         sig: &str,
     ) -> Result<String, PublishError> {
         let now = now_unix_secs();
-        if (now - timestamp).abs() > PUBLISH_TIMESTAMP_WINDOW_SECS {
+        if now.abs_diff(timestamp) > PUBLISH_TIMESTAMP_WINDOW_SECS as u64 {
             return Err(PublishError::bad_request(
                 "Signed request timestamp is too far from server clock (check your system clock and retry).",
             ));
@@ -791,7 +794,11 @@ impl PublishService {
 
         let _guard = self.write_lock.lock().await;
         let mut st = self.snapshot_state().await;
-        let mut force_review_next = false;
+        let mut force_review_next = !self.is_reviewer(member)
+            && st
+                .keys
+                .get(&member.user.id)
+                .is_some_and(|k| k.force_review_next);
         let mut audit_action: &'static str = "key_register";
         let mut audit_detail = String::new();
         if let Some(existing) = st.keys.get(&member.user.id) {
@@ -1088,11 +1095,22 @@ impl PublishService {
                 )));
             }
         } else {
-            if self.quotas.max_total_addons > 0 && st.addons.len() >= self.quotas.max_total_addons {
-                return Err(PublishError::too_many_requests(format!(
-                    "Server addon quota reached ({} published addons).",
-                    self.quotas.max_total_addons
-                )));
+            if self.quotas.max_total_addons > 0 {
+                let pending_new_total = st
+                    .submissions
+                    .iter()
+                    .filter(|s| {
+                        s.status == "pending"
+                            && !s.is_update
+                            && !(s.submitter_id == member.user.id && s.addon_id.eq_ignore_ascii_case(&id))
+                    })
+                    .count();
+                if st.addons.len().saturating_add(pending_new_total) >= self.quotas.max_total_addons {
+                    return Err(PublishError::too_many_requests(format!(
+                        "Server addon quota reached ({} published/pending addons).",
+                        self.quotas.max_total_addons
+                    )));
+                }
             }
             if self.quotas.max_addons_per_user > 0 {
                 let owned_count = st
@@ -1100,9 +1118,19 @@ impl PublishService {
                     .values()
                     .filter(|a| a.owner_id == member.user.id)
                     .count();
-                if owned_count >= self.quotas.max_addons_per_user {
+                let pending_new_user = st
+                    .submissions
+                    .iter()
+                    .filter(|s| {
+                        s.status == "pending"
+                            && !s.is_update
+                            && s.submitter_id == member.user.id
+                            && !s.addon_id.eq_ignore_ascii_case(&id)
+                    })
+                    .count();
+                if owned_count.saturating_add(pending_new_user) >= self.quotas.max_addons_per_user {
                     return Err(PublishError::too_many_requests(format!(
-                        "You have reached the per-account limit of {} published addons.",
+                        "You have reached the per-account limit of {} published/pending addons.",
                         self.quotas.max_addons_per_user
                     )));
                 }
@@ -1146,23 +1174,32 @@ impl PublishService {
         // Enforce per-user and global storage quotas before writing anything to disk.
         let incoming_bytes = zip_bytes.len() as u64 + icon_data.as_ref().map_or(0, |(_, b)| b.len() as u64);
         if self.quotas.max_user_storage_bytes > 0 || self.quotas.max_total_storage_bytes > 0 {
+            let quota_owner_id = existing_addon
+                .as_ref()
+                .map_or(member.user.id.as_str(), |a| a.owner_id.as_str());
             let owned_ids: Vec<String> = st
                 .addons
                 .values()
-                .filter(|a| a.owner_id == member.user.id && a.id != id)
+                .filter(|a| a.owner_id == quota_owner_id && a.id != id)
                 .map(|a| a.id.clone())
                 .collect();
             let user_pending_bytes: u64 = st
                 .submissions
                 .iter()
                 .filter(|s| {
-                    s.status == "pending"
-                        && s.submitter_id == member.user.id
-                        && !s.addon_id.eq_ignore_ascii_case(&id)
+                    if s.status != "pending" || s.addon_id.eq_ignore_ascii_case(&id) {
+                        return false;
+                    }
+                    let sub_owner = st
+                        .addons
+                        .get(&s.addon_id)
+                        .map_or(s.submitter_id.as_str(), |a| a.owner_id.as_str());
+                    sub_owner == quota_owner_id
                 })
                 .map(|s| s.zip_size)
                 .sum();
             let catalog_dir = (*app_state.dir).clone();
+            let state_dir = self.config.state_dir.clone();
             let staged_dir = self.config.state_dir.join("staged");
             let history_dir = self.config.state_dir.join("history");
             let (user_live_bytes, total_bytes) = tokio::task::spawn_blocking(move || {
@@ -1172,9 +1209,9 @@ impl PublishService {
                         user_live = user_live.saturating_add(m.len());
                     }
                 }
-                let total = dir_total_bytes(&catalog_dir)
-                    .saturating_add(dir_total_bytes(&staged_dir))
-                    .saturating_add(dir_total_bytes(&history_dir));
+                let total = dir_total_bytes(&catalog_dir, Some(&state_dir))
+                    .saturating_add(dir_total_bytes(&staged_dir, None))
+                    .saturating_add(dir_total_bytes(&history_dir, None));
                 (user_live, total)
             })
             .await
@@ -1755,6 +1792,25 @@ impl PublishService {
             if is_reserved_addon_id(&sub.addon_id) {
                 return Err(PublishError::bad_request("Addon ID is reserved."));
             }
+            if self.quotas.max_total_addons > 0 && st.addons.len() >= self.quotas.max_total_addons {
+                return Err(PublishError::too_many_requests(format!(
+                    "Server addon quota reached ({} published addons).",
+                    self.quotas.max_total_addons
+                )));
+            }
+            if self.quotas.max_addons_per_user > 0 {
+                let owned_count = st
+                    .addons
+                    .values()
+                    .filter(|a| a.owner_id == sub.submitter_id)
+                    .count();
+                if owned_count >= self.quotas.max_addons_per_user {
+                    return Err(PublishError::too_many_requests(format!(
+                        "Submitter has reached the per-account limit of {} published addons.",
+                        self.quotas.max_addons_per_user
+                    )));
+                }
+            }
             if existing.is_some()
                 || st.addons.keys().any(|k| k.eq_ignore_ascii_case(&sub.addon_id))
             {
@@ -1920,10 +1976,29 @@ impl PublishService {
             });
         }
 
+        let owner_matches = st
+            .addons
+            .get(&cr.addon_id)
+            .ok_or_else(|| PublishError::not_found(format!("Addon {:?} no longer exists.", cr.addon_id)))?
+            .owner_id
+            == cr.owner_id;
+        if !owner_matches {
+            st.collaborator_requests[idx].status = "cancelled".into();
+            st.collaborator_requests[idx].review_note =
+                "Cancelled: addon ownership changed before review.".into();
+            let cr_for_db = st.collaborator_requests[idx].clone();
+            self.commit_tx(st, move |tx| tx.upsert_collab_request(&cr_for_db))
+                .await
+                .map_err(PublishError::internal)?;
+            return Err(PublishError::conflict(
+                "Addon ownership changed since this collaborator request was submitted; request cancelled.",
+            ));
+        }
+
         let addon = st
             .addons
             .get_mut(&cr.addon_id)
-            .ok_or_else(|| PublishError::not_found(format!("Addon {:?} no longer exists.", cr.addon_id)))?;
+            .expect("checked above");
         if !addon
             .collaborators
             .iter()
@@ -2116,10 +2191,23 @@ impl PublishService {
         let _listing_guard = app_state.listing_build.lock().await;
         let dir = (*app_state.dir).clone();
         let history_dir = self.history_addon_dir(&addon_id);
+        let unpublished_root = self.config.state_dir.join("history").join("_unpublished");
         let id_io = addon_id.clone();
         let fallback_rel = addon.release;
+        let ts_quarantine = now_unix_secs();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let _ = archive_live_release(&dir, &history_dir, &id_io, fallback_rel);
+            // Move archived history out of `history/<id>` so a future owner of the same ID
+            // cannot inherit or roll back into the previous owner's releases.
+            if let Ok(meta) = std::fs::symlink_metadata(&history_dir) {
+                if !meta.file_type().is_symlink() && meta.is_dir() {
+                    let _ = std::fs::create_dir_all(&unpublished_root);
+                    let dest = unpublished_root.join(format!("{id_io}-{ts_quarantine}"));
+                    if std::fs::rename(&history_dir, &dest).is_err() {
+                        let _ = std::fs::remove_dir_all(&history_dir);
+                    }
+                }
+            }
             for suffix in ["zip", "kdl", "sig", "data.sig"] {
                 let p = dir.join(format!("{id_io}.{suffix}"));
                 let _ = remove_no_symlink(&p);
@@ -2276,8 +2364,9 @@ impl PublishService {
         let addon_for_db = addon_mut.clone();
         let mut updated_reqs = Vec::new();
         for r in &mut st.collaborator_requests {
-            if r.addon_id == addon_id && r.collaborator_id == new_owner_id && r.status == "pending" {
+            if r.addon_id == addon_id && r.status == "pending" {
                 r.status = "cancelled".into();
+                r.review_note = "Cancelled: addon ownership was transferred.".into();
                 updated_reqs.push(r.clone());
             }
         }
@@ -2386,6 +2475,12 @@ impl PublishService {
             .get(&addon_id)
             .cloned()
             .ok_or_else(|| PublishError::not_found(format!("Published addon {addon_id:?} not found.")))?;
+        if req.target_release >= addon.release {
+            return Err(PublishError::bad_request(format!(
+                "Target release {} must be older than current release {}.",
+                req.target_release, addon.release
+            )));
+        }
         let target_str = req.target_release.to_string();
         let sig_key = self.verify_owner_or_reviewer_manage_action(
             &st,
@@ -2429,6 +2524,12 @@ impl PublishService {
 
         let mut rolled = addon.clone();
         if let Some(cfg) = archived_cfg {
+            if !cfg.path.is_empty() && cfg.path != addon.path {
+                return Err(PublishError::bad_request(format!(
+                    "Archived release folder ({:?}) does not match current addon folder ({:?}).",
+                    cfg.path, addon.path
+                )));
+            }
             if let Some(n) = cfg.name {
                 rolled.name = n;
             }
@@ -2657,6 +2758,7 @@ fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<ValidatedZip> {
     }
     let mut declared_unpacked: u64 = 0;
     let mut all_files: Vec<(usize, String)> = Vec::new();
+    let mut all_dirs: Vec<String> = Vec::new();
     let mut seen_files_lower: HashSet<String> = HashSet::new();
     let mut seen_dirs_lower: HashSet<String> = HashSet::new();
     let mut roots: HashMap<String, usize> = HashMap::new();
@@ -2710,7 +2812,18 @@ fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<ValidatedZip> {
             if seen_files_lower.contains(&low) {
                 bail!("zip has a file/directory collision at {rel:?}");
             }
-            seen_dirs_lower.insert(low);
+            let mut prefix = String::new();
+            for seg in rel.split('/') {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(&seg.to_ascii_lowercase());
+                if seen_files_lower.contains(&prefix) {
+                    bail!("zip has a file/directory collision at {rel:?}");
+                }
+                seen_dirs_lower.insert(prefix.clone());
+            }
+            all_dirs.push(rel);
         } else {
             if !seen_files_lower.insert(low.clone()) || seen_dirs_lower.contains(&low) {
                 bail!("zip contains duplicate or colliding file/directory names ({rel:?})");
@@ -2748,11 +2861,16 @@ fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<ValidatedZip> {
         );
     }
 
-    // Reject any entry outside `<root_name>/` (exact case) so stray files cannot hide outside validation.
+    // Reject any entry outside `<root_name>/` (exact case) so stray files/dirs cannot hide outside validation.
     let prefix = format!("{root_name}/");
     for (_, rel) in &all_files {
         if !rel.starts_with(&prefix) {
             bail!("zip contains file {rel:?} outside the addon folder {root_name:?}");
+        }
+    }
+    for rel in &all_dirs {
+        if rel != &root_name && !rel.starts_with(&prefix) {
+            bail!("zip contains directory {rel:?} outside the addon folder {root_name:?}");
         }
     }
 
@@ -3304,7 +3422,9 @@ fn now_unix_secs() -> i64 {
 
 fn is_reserved_addon_id(id: &str) -> bool {
     let low = id.to_ascii_lowercase();
-    matches!(low.as_str(), "client" | "publisher" | "data") || zip_segment_problem(id).is_some()
+    matches!(low.as_str(), "client" | "publisher" | "data")
+        || low.ends_with(".data")
+        || zip_segment_problem(id).is_some()
 }
 
 fn catalog_has_id_or_path_collision(dir: &Path, id: &str, folder: &str) -> anyhow::Result<Option<String>> {
@@ -3322,7 +3442,9 @@ fn catalog_has_id_or_path_collision(dir: &Path, id: &str, folder: &str) -> anyho
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if ext.eq_ignore_ascii_case("zip") && stem.eq_ignore_ascii_case(id) {
+        if (ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("sig"))
+            && stem.eq_ignore_ascii_case(id)
+        {
             return Ok(Some(format!("Addon ID {id:?} is already taken on this server.")));
         }
         if ext.eq_ignore_ascii_case("kdl") {
@@ -3502,8 +3624,8 @@ fn prune_history<T>(items: &mut Vec<T>, max_len: usize, can_drop: impl Fn(&T) ->
     dropped
 }
 
-fn dir_total_bytes(dir: &Path) -> u64 {
-    fn walk(dir: &Path, depth: usize, acc: &mut u64) {
+fn dir_total_bytes(dir: &Path, skip_dir: Option<&Path>) -> u64 {
+    fn walk(dir: &Path, skip_dir: Option<&Path>, depth: usize, acc: &mut u64) {
         if depth > 8 {
             return;
         }
@@ -3512,6 +3634,11 @@ fn dir_total_bytes(dir: &Path) -> u64 {
         };
         for entry in rd.flatten() {
             let path = entry.path();
+            if let Some(skip) = skip_dir {
+                if path == skip {
+                    continue;
+                }
+            }
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
@@ -3521,12 +3648,12 @@ fn dir_total_bytes(dir: &Path) -> u64 {
             if meta.is_file() {
                 *acc = acc.saturating_add(meta.len());
             } else if meta.is_dir() {
-                walk(&path, depth + 1, acc);
+                walk(&path, skip_dir, depth + 1, acc);
             }
         }
     }
     let mut total = 0u64;
-    walk(dir, 0, &mut total);
+    walk(dir, skip_dir, 0, &mut total);
     total
 }
 

@@ -141,7 +141,8 @@ pub async fn check_app_update(shared: &Shared, api: &Api) -> Result<String> {
             if changed {
                 app.app_update_dismissed = false;
             }
-            let msg = format!("Update available: add on me v{}.", update.version);
+            let ver = update.version.trim().trim_start_matches(['v', 'V']);
+            let msg = format!("Update available: add on me v{ver}.");
             app.app_update_status = msg.clone();
             app.available_app_update = Some(update);
             Ok(msg)
@@ -218,18 +219,19 @@ pub async fn apply_app_update(shared: &Shared, api: &Api, exe_path: PathBuf) -> 
     .await
     .context("the app update task failed")??;
 
+    let ver = update.version.trim().trim_start_matches(['v', 'V']).to_string();
     {
         let mut app = shared.lock().unwrap();
         app.settings.self_update.min_release = app.settings.self_update.min_release.max(update.release);
         app.available_app_update = None;
         app.app_update_dismissed = false;
-        app.app_update_status = format!("Updated to v{}. Restarting…", update.version);
+        app.app_update_status = format!("Updated to v{ver}. Restarting…");
         app.save()?;
     }
     Ok((
         replaced,
         expected_sha,
-        format!("Updated add on me to v{}. Restarting…", update.version),
+        format!("Updated add on me to v{ver}. Restarting…"),
     ))
 }
 

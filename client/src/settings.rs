@@ -41,6 +41,8 @@ pub struct Source {
     /// Pinned Ed25519 publisher key (`ed25519:…`), or `None` for Classic/dev sources.
     pub key: Option<String>,
     pub kind: SourceKind,
+    /// When true, background update checks automatically install newer addon releases without prompting.
+    pub auto_update: bool,
 }
 
 impl Source {
@@ -50,6 +52,7 @@ impl Source {
             url: format!("file://{}", path.display()),
             key: None,
             kind: SourceKind::Signed,
+            auto_update: false,
         }
     }
 
@@ -63,6 +66,7 @@ impl Source {
             url: canonical_url,
             key: None,
             kind: SourceKind::Signed,
+            auto_update: false,
         }
     }
 
@@ -504,6 +508,7 @@ pub fn default_classic_source() -> Source {
         url: crate::api::CLASSIC_CATALOG_URL.into(),
         key: None,
         kind: SourceKind::Classic,
+        auto_update: false,
     }
 }
 
@@ -1145,7 +1150,8 @@ impl BundledConfig {
             let already_seeded = settings.seeded_sources.iter().any(|u| u.eq_ignore_ascii_case(norm));
             if !already_present && !already_seeded {
                 let key = src.key.as_deref().unwrap_or("(no key)");
-                lines.push(format!("Add server: {} — {} (pinned key: {})", src.name, src.url, key));
+                let auto = if src.auto_update { ", auto-update on" } else { "" };
+                lines.push(format!("Add server: {} — {} (pinned key: {}{auto})", src.name, src.url, key));
             }
         }
         if is_first_run {
@@ -1529,11 +1535,18 @@ fn parse_source(node: &KdlNode) -> Result<Source> {
             Some(text.to_string())
         }
     };
+    let auto_update = match node.get("auto-update") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .with_context(|| format!("source {name:?}: auto-update= needs #true or #false"))?,
+    };
     Ok(Source {
         name: name.to_string(),
         url: url.to_string(),
         key,
         kind,
+        auto_update,
     })
 }
 
@@ -1744,6 +1757,9 @@ pub(crate) fn source_line(source: &Source) -> String {
     if let Some(key) = &source.key {
         line += &format!(" key={}", kdl_string(key));
     }
+    if source.auto_update {
+        line += " auto-update=#true";
+    }
     line
 }
 
@@ -1832,6 +1848,7 @@ mod tests {
                     url: "http://127.0.0.1:3000".into(),
                     key: None,
                     kind: SourceKind::Signed,
+                    auto_update: false,
                 },
                 Source {
                     name: "Friend's \"mirror\"".into(),
@@ -1840,12 +1857,14 @@ mod tests {
                         &ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key(),
                     )),
                     kind: SourceKind::Signed,
+                    auto_update: true,
                 },
                 Source {
                     name: "ArcheAge Classic".into(),
                     url: "https://aac.gaijin.dev".into(),
                     key: None,
                     kind: SourceKind::Classic,
+                    auto_update: false,
                 },
             ],
             seeded_sources: vec!["https://example.org/addons".into()],
@@ -1883,6 +1902,7 @@ mod tests {
                     url: "http://127.0.0.1:3000".into(),
                     key: None,
                     kind: SourceKind::Signed,
+                    auto_update: false,
                 },
                 install_dir: SAMPLE_ADDONS_DIR.into(),
                 files: vec!["CoolAddon/init.lua".into(), "CoolAddon/sub dir/ünïcode.txt".into()],

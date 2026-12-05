@@ -20,6 +20,7 @@
             url: url.into(),
             key: None,
             kind: SourceKind::Signed,
+            auto_update: false,
         }];
         app.settings.default_install_dir = Some(install_dir.to_path_buf());
         app.settings.allow_http = true;
@@ -466,6 +467,7 @@
             url: "http://127.0.0.1:8".into(),
             key: None,
             kind: SourceKind::Signed,
+            auto_update: false,
         });
         app.remote.insert("http://127.0.0.1:8".into(), Err("could not reach it".into()));
         let sections: Vec<(String, bool)> = app
@@ -841,6 +843,7 @@
                 url: "http://127.0.0.1:9".into(),
                 key: None,
                 kind: SourceKind::Signed,
+                auto_update: false,
             },
             install_dir: tmp.path().join("unplugged-drive"),
             files: vec!["Gone/a.txt".into()],
@@ -1150,6 +1153,7 @@
                 url: api_url.clone(),
                 key: None,
                 kind: SourceKind::Classic,
+                auto_update: false,
             }];
             app.cam_managed_path = Some(cam_json);
         }
@@ -1389,6 +1393,7 @@
             url: base_url.clone(),
             key: None,
             kind: SourceKind::Classic,
+            auto_update: false,
         }];
         app.github_raw_url = base_url.clone();
         app.cam_managed_path = None;
@@ -2248,6 +2253,7 @@ return pack
             url: url.clone(),
             key: None,
             kind: SourceKind::Signed,
+            auto_update: false,
         }];
         app.settings.default_install_dir = None; // force first install attempt to fail
         app.settings.allow_http = true;
@@ -2613,6 +2619,7 @@ return pack
                 url: url_b.clone(),
                 key: None,
                 kind: SourceKind::Signed,
+                auto_update: false,
             });
             app.save().unwrap();
         }
@@ -2697,12 +2704,14 @@ return pack
             url: classic_url.into(),
             kind: SourceKind::Classic,
             key: None,
+            auto_update: false,
         };
         let signed_source = Source {
             name: "Guild".into(),
             url: signed_url.into(),
             kind: SourceKind::Signed,
             key: None,
+            auto_update: false,
         };
 
         let mut app = shared.lock().unwrap();
@@ -2786,4 +2795,129 @@ return pack
             std::time::Instant::now() - (GITHUB_APP_UPDATE_MIN_INTERVAL + std::time::Duration::from_secs(5)),
         );
         assert!(app.app_update_check_due_with(&api));
+    }
+
+    #[tokio::test]
+    async fn per_server_auto_update_and_always_sync_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let served_a = tmp.path().join("served_a");
+        let served_b = tmp.path().join("served_b");
+        let addons = tmp.path().join("AddOns");
+        std::fs::create_dir_all(&served_a).unwrap();
+        std::fs::create_dir_all(&served_b).unwrap();
+        std::fs::create_dir_all(&addons).unwrap();
+
+        let key_a = SigningKey::from_bytes(&[31u8; 32]);
+        let key_b = SigningKey::from_bytes(&[32u8; 32]);
+        let data_key_a = SigningKey::from_bytes(&[33u8; 32]);
+
+        std::fs::write(served_a.join("a1.zip"), make_zip(&[("AddonA/main.lua", "return { version = '1.0' }")])).unwrap();
+        write(served_a.join("a1/news.txt"), "news v1");
+        write(served_a.join("a1/prices.json"), "{\"v\":1}");
+        write(
+            served_a.join("a1.kdl"),
+            "name \"Addon A\"\nversion \"1.0\"\nrelease 1\npath \"AddonA\"\nsync {\n  file \"news.txt\" to=\"AddonA/news.txt\"\n  file \"prices.json\" to=\"AddonA/prices.json\" live=#true\n}\n",
+        );
+        addon_server::sign_data_addons(&served_a, &data_key_a, &[], false, false).await.unwrap();
+        addon_server::sign_addons(&served_a, &key_a, &[], false).await.unwrap();
+
+        std::fs::write(served_b.join("b1.zip"), make_zip(&[("AddonB/main.lua", "return { version = '1.0' }")])).unwrap();
+        write(served_b.join("b1.kdl"), "name \"Addon B\"\nversion \"1.0\"\nrelease 1\npath \"AddonB\"\n");
+        addon_server::sign_addons(&served_b, &key_b, &[], false).await.unwrap();
+
+        let url_a = start_server(served_a.clone()).await;
+        let url_b = start_server(served_b.clone()).await;
+        let settings_path = tmp.path().join("settings.kdl");
+        let shared = signed_app(settings_path.clone(), &url_a, &addons, &key_a);
+        {
+            let mut app = shared.lock().unwrap();
+            app.settings.sources[0].name = "Server A".into();
+            app.settings.sources.push(Source {
+                name: "Server B".into(),
+                url: url_b.clone(),
+                key: Some(addon_shared::format_public_key(&key_b.verifying_key())),
+                kind: SourceKind::Signed,
+                auto_update: false,
+            });
+            app.poll_jitter = std::time::Duration::ZERO;
+            // Enable per-server auto-update ONLY on Server B (index 1).
+            app.set_source_auto_update(1, true).unwrap();
+        }
+        // Verify auto-update persists cleanly across settings reload.
+        let reloaded = Settings::load(&settings_path).unwrap();
+        assert!(!reloaded.sources[0].auto_update);
+        assert!(reloaded.sources[1].auto_update);
+
+        let api = Api::new().unwrap();
+        refresh(&shared, &api).await.unwrap();
+        install(&shared, &api, &url_a, "a1").await.unwrap();
+        install(&shared, &api, &url_b, "b1").await.unwrap();
+        assert_eq!(std::fs::read_to_string(addons.join("AddonA/prices.json")).unwrap(), "{\"v\":1}");
+        assert_eq!(std::fs::read_to_string(addons.join("AddonA/news.txt")).unwrap(), "news v1");
+
+        // Publish zip v2 on BOTH Server A and Server B, AND update live prices.json on Server A.
+        std::fs::write(served_a.join("a1.zip"), make_zip(&[("AddonA/main.lua", "return { version = '2.0' }")])).unwrap();
+        write(served_a.join("a1/prices.json"), "{\"v\":2}");
+        addon_server::sign_addons_with_options(
+            &served_a,
+            &key_a,
+            &["a1".into()],
+            &addon_server::SignOptions {
+                bump: true,
+                version: Some("2.0".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        addon_server::sign_data_addons(&served_a, &data_key_a, &[], true, false).await.unwrap();
+
+        std::fs::write(served_b.join("b1.zip"), make_zip(&[("AddonB/main.lua", "return { version = '2.0' }")])).unwrap();
+        addon_server::sign_addons_with_options(
+            &served_b,
+            &key_b,
+            &["b1".into()],
+            &addon_server::SignOptions {
+                bump: true,
+                version: Some("2.0".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Force both sources due for background poll.
+        shared.lock().unwrap().source_last_fetched.clear();
+        background_update_check(&shared, &api).await.unwrap();
+
+        // Server B (auto_update=true) auto-installed zip v2 without prompting.
+        assert_eq!(shared.lock().unwrap().settings.addon("b1").unwrap().version, "2.0");
+        assert!(std::fs::read_to_string(addons.join("AddonB/main.lua")).unwrap().contains("2.0"));
+
+        // Server A (auto_update=false) did NOT auto-install zip v2, BUT DID silently sync live prices.json!
+        assert_eq!(shared.lock().unwrap().settings.addon("a1").unwrap().version, "1.0");
+        assert!(std::fs::read_to_string(addons.join("AddonA/main.lua")).unwrap().contains("1.0"));
+        assert_eq!(std::fs::read_to_string(addons.join("AddonA/prices.json")).unwrap(), "{\"v\":2}");
+
+        // Now install a1 v2 explicitly, then change ONLY static news.txt (same zip sha256) on Server A.
+        update_selected(&shared, &api, None).await.unwrap();
+        assert_eq!(shared.lock().unwrap().settings.addon("a1").unwrap().version, "2.0");
+        write(served_a.join("a1/news.txt"), "news v2");
+        addon_server::sign_addons_with_options(
+            &served_a,
+            &key_a,
+            &["a1".into()],
+            &addon_server::SignOptions { bump: true, ..Default::default() },
+        )
+        .await
+        .unwrap();
+
+        // Preview marks sync-only updates with sync_only=true, and sync_all_changed_files applies it silently.
+        let (pending, _) = preview_updates(&shared, &api).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].sync_only, "sync-only change should set sync_only=true");
+        let (synced_msgs, sync_errs) = sync_all_changed_files(&shared, &api).await;
+        assert!(sync_errs.is_empty(), "{sync_errs:?}");
+        assert!(!synced_msgs.is_empty());
+        assert_eq!(std::fs::read_to_string(addons.join("AddonA/news.txt")).unwrap(), "news v2");
     }

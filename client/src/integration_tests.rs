@@ -664,6 +664,7 @@ async fn multi_source_parallel_preview_and_selective_update_with_unreachable_ser
         url: "http://127.0.0.1:9".into(),
         key: None,
         kind: crate::settings::SourceKind::Signed,
+        auto_update: false,
     });
 
     std::fs::write(served_a.join("addon-a.zip"), make_zip(&[("AddonA/main.lua", "return { v = 2 }")])).unwrap();

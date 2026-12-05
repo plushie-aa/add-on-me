@@ -379,14 +379,20 @@ pub async fn sign_data_addons(
     force: bool,
 ) -> anyhow::Result<SignDataReport> {
     let public = addon_shared::format_public_key(&key.verifying_key());
+    let verifying = key.verifying_key();
     let key_path = dir.join(DATA_KEY_FILE);
-    let same_key = check_key_file(&key_path, key, replace_key)?;
 
     let mut candidates: Vec<(String, anyhow::Result<AddonInfo>)> = Vec::new();
     if ids.is_empty() {
         for (path, result) in read_addons(dir).await? {
             match result {
                 Ok(info) if has_live_sync(&info) => {
+                    // Skip addons that pin a different per-addon `data-key` when signing with the server key.
+                    if let Some(ref dk) = info.data_key {
+                        if parse_public_key(dk) != Some(verifying) {
+                            continue;
+                        }
+                    }
                     candidates.push((path.display().to_string(), Ok(info)));
                 }
                 Ok(_) => {}
@@ -407,13 +413,33 @@ pub async fn sign_data_addons(
         }
     }
 
-    let verifying = key.verifying_key();
+    // Only check/write server-wide `data.pub` when at least one candidate relies on it (not a per-addon `data-key`).
+    let needs_server_data_pub = ids.is_empty()
+        || candidates.iter().any(|(_, res)| {
+            res.as_ref()
+                .is_ok_and(|info| info.data_key.as_deref().and_then(parse_public_key) != Some(verifying))
+        });
+    let same_key = if needs_server_data_pub {
+        check_key_file(&key_path, key, replace_key)?
+    } else {
+        true
+    };
+
     let mut problems = Vec::new();
     let mut work = Vec::new();
     let mut skipped = Vec::new();
     for (name, result) in candidates {
         match result {
             Ok(info) => {
+                if let Some(ref dk) = info.data_key {
+                    if parse_public_key(dk) != Some(verifying) {
+                        problems.push(format!(
+                            "{name}: {}.kdl pins a different data-key ({dk}); sign it with that key instead",
+                            info.id
+                        ));
+                        continue;
+                    }
+                }
                 if !force && verify_data(&info, &verifying).is_ok() {
                     skipped.push(info.id);
                     continue;
@@ -439,7 +465,7 @@ pub async fn sign_data_addons(
         debug_assert_eq!(verify_data(&info, &verifying), Ok(()));
         signed.push((info.id, next_release));
     }
-    if !same_key {
+    if needs_server_data_pub && !same_key {
         write_replacing(&key_path, format!("{public}\n").as_bytes())?;
     }
     Ok(SignDataReport { signed, skipped })
@@ -769,37 +795,6 @@ fn find_inline_comment(line: &str) -> Option<&str> {
         }
     }
     None
-}
-
-pub(crate) fn brace_delta(line: &str) -> i32 {
-    let code = match find_inline_comment(line) {
-        Some(c) => &line[..line.len() - c.len()],
-        None => line,
-    };
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut delta = 0;
-    for b in code.bytes() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_quotes {
-            if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_quotes = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_quotes = true,
-            b'{' => delta += 1,
-            b'}' => delta -= 1,
-            _ => {}
-        }
-    }
-    delta
 }
 
 /// Atomically writes `path` via a unique sibling temp file (`sync_all` + `persist`), refusing symlinks.

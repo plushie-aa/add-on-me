@@ -18,7 +18,7 @@ pub use ops::{
     add_classic_source, add_source, background_update_check, begin_discord_login, begin_image_fetches,
     begin_readme_fetch, finish_icon_fetch, finish_image_fetch, finish_readme_fetch, install,
     poll_discord_login_once, preview_updates, readme_targets_for, refresh, refresh_source, remove,
-    rescan_detected_async, set_enabled, set_file_sync, update_selected,
+    rescan_detected_async, set_enabled, set_file_sync, sync_all_changed_files, update_selected,
 };
 #[cfg(test)]
 pub use ops::icon_targets;
@@ -265,6 +265,7 @@ pub struct PendingUpdate {
     pub size: u64,
     pub summary: String,
     pub release_notes: String,
+    pub sync_only: bool,
 }
 
 /// One line of the addon list, ready to display.
@@ -1040,9 +1041,35 @@ impl App {
             }
             (SourceKind::Signed, None) => format!("Added {name} without a publisher key (development only)."),
         };
-        self.settings.sources.push(Source { name, url, key, kind });
+        self.settings.sources.push(Source {
+            name,
+            url,
+            key,
+            kind,
+            auto_update: false,
+        });
         self.save()?;
         Ok(message)
+    }
+
+    pub fn set_source_auto_update(&mut self, index: usize, enabled: bool) -> Result<String> {
+        if index >= self.settings.sources.len() {
+            bail!("no source at index {index}");
+        }
+        let url = self.settings.sources[index].url.clone();
+        let name = self.settings.sources[index].name.clone();
+        self.settings.sources[index].auto_update = enabled;
+        for addon in &mut self.settings.addons {
+            if addon.source.url == url {
+                addon.source.auto_update = enabled;
+            }
+        }
+        self.save()?;
+        Ok(if enabled {
+            format!("Automatic addon updates enabled for {name:?}.")
+        } else {
+            format!("Automatic addon updates disabled for {name:?} (synced files still update automatically).")
+        })
     }
 
     /// Removes a source without uninstalling its addons.
@@ -1187,9 +1214,9 @@ impl App {
         self.settings.update_interval_minutes = minutes;
         self.save()?;
         Ok(if on {
-            format!("Addons will be updated automatically every {minutes} minutes.")
+            format!("Background update checks and file syncing will run every {minutes} minutes.")
         } else {
-            "Automatic updates are off.".into()
+            "Scheduled background checks are off.".into()
         })
     }
 
