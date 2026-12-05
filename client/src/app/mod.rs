@@ -14,8 +14,8 @@ pub use local::{install_github, install_local};
 #[cfg(test)]
 use local::read_local_zip;
 pub use ops::{
-    add_classic_source, add_source, begin_discord_login, begin_image_fetches, begin_readme_fetch,
-    finish_image_fetch, finish_readme_fetch, icon_targets, install, poll_discord_login_once,
+    add_classic_source, add_source, background_update_check, begin_discord_login, begin_image_fetches,
+    begin_readme_fetch, finish_image_fetch, finish_readme_fetch, icon_targets, install, poll_discord_login_once,
     preview_updates, readme_targets_for, refresh, refresh_source, remove, set_enabled, set_file_sync,
     update_selected,
 };
@@ -41,7 +41,7 @@ use addon_shared::{is_loopback_host, parse_public_key, verify, AddonInfo, Signat
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::{
-    api::{normalize_url, RemoteAddon, GITHUB_RAW_URL, GITHUB_WEB_URL},
+    api::{normalize_url, Api, RemoteAddon, GITHUB_RAW_URL, GITHUB_WEB_URL},
     detected::{self, DetectedAddon, DetectedOrigin},
     markdown::{self, DecodedImage, ImageSource},
     self_update::{self, AvailableUpdate},
@@ -54,6 +54,29 @@ use crate::{
 use local::expand_tilde;
 use ops::{live_sync_out_of_date, static_sync_out_of_date};
 pub type Shared = Arc<Mutex<App>>;
+
+/// Polite minimum interval between automatic background polls of a third-party
+/// Classic catalog (`aac.gaijin.dev`). Startup and manual refreshes still run
+/// immediately.
+pub const CLASSIC_BACKGROUND_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+/// Polite minimum interval between automatic background GitHub Releases app
+/// self-update checks.
+pub const GITHUB_APP_UPDATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+/// Polite minimum interval between automatic background self-update checks
+/// against a self-hosted `addon-server`.
+pub const SERVER_APP_UPDATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Maximum per-session random jitter added to background polling (5 minutes).
+const POLL_JITTER_MAX_SECS: u64 = 5 * 60;
+
+fn random_poll_jitter() -> std::time::Duration {
+    let mut buf = [0u8; 4];
+    if getrandom::fill(&mut buf).is_ok() {
+        let secs = (u32::from_le_bytes(buf) as u64) % (POLL_JITTER_MAX_SECS + 1);
+        std::time::Duration::from_secs(secs)
+    } else {
+        std::time::Duration::ZERO
+    }
+}
 
 /// Cached state of a GitHub `README.md` lookup for `(repo, branch)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +179,11 @@ pub struct App {
     pub save_blocked: Option<String>,
     /// When the last "update everything" check started.
     pub last_check: Option<std::time::Instant>,
+    /// When each source (by URL) was last fetched from the network.
+    pub(crate) source_last_fetched: HashMap<String, std::time::Instant>,
+    /// Per-session random jitter added to background poll intervals so clients
+    /// don't synchronize requests on the same second.
+    poll_jitter: std::time::Duration,
     /// What's typed in the search box.
     pub query: String,
     /// Active quick filter pill on the Addons page.
@@ -714,6 +742,8 @@ impl App {
             busy: false,
             save_blocked,
             last_check: None,
+            source_last_fetched: HashMap::new(),
+            poll_jitter: random_poll_jitter(),
             query: String::new(),
             filter: FilterBy::All,
             local: HashMap::new(),
@@ -1284,15 +1314,93 @@ impl App {
         self.settings.auto_update && self.last_check.is_none_or(|t| t.elapsed() >= interval)
     }
 
-    /// True when automatic app self-update checks are enabled, a server+key are
-    /// configured, and the check interval has elapsed.
-    pub fn app_update_check_due(&self) -> bool {
-        let su = &self.settings.self_update;
-        if !su.enabled || su.url.is_none() || self.effective_self_update_keys().is_empty() {
+    /// True if the user has at least one addon installed from a Classic catalog
+    /// source (either managed by us from `source_url` or tracked on disk by the
+    /// official Classic Addon Manager).
+    pub(crate) fn has_installed_from_classic_source(&self, source_url: &str) -> bool {
+        self.settings.addons.iter().any(|m| m.source.url == source_url)
+            || self
+                .detected
+                .iter()
+                .any(|d| matches!(d.origin, DetectedOrigin::ClassicManager(_)))
+    }
+
+    /// True when `source` is due to be polled by an automatic background timer.
+    ///
+    /// Respects:
+    /// - active `Retry-After` backoff for the source's origin
+    /// - skipping Classic catalogs when already fetched once and no addons are
+    ///   installed from them
+    /// - a 6-hour minimum background floor for Classic catalogs (+ session jitter)
+    pub fn source_background_poll_due(&self, source: &Source, api: &Api) -> bool {
+        if api.backoff_remaining(&source.url).is_some() {
             return false;
         }
-        let interval = std::time::Duration::from_secs(self.settings.update_interval_minutes as u64 * 60);
-        self.last_app_update_check.is_none_or(|t| t.elapsed() >= interval)
+        let user_interval = std::time::Duration::from_secs(self.settings.update_interval_minutes as u64 * 60);
+        let min_interval = match source.kind {
+            SourceKind::Classic => {
+                if self.source_last_fetched.contains_key(&source.url)
+                    && !self.has_installed_from_classic_source(&source.url)
+                {
+                    return false;
+                }
+                user_interval.max(CLASSIC_BACKGROUND_MIN_INTERVAL) + self.poll_jitter
+            }
+            SourceKind::Signed => user_interval + self.poll_jitter,
+        };
+        self.source_last_fetched
+            .get(&source.url)
+            .is_none_or(|t| t.elapsed() >= min_interval)
+    }
+
+    /// True when an automatic background update pass has at least one source or
+    /// local zip due to be checked.
+    pub fn background_update_due(&self, api: &Api) -> bool {
+        if !self.settings.auto_update {
+            return false;
+        }
+        if self.last_check.is_none() {
+            return true;
+        }
+        let user_interval = std::time::Duration::from_secs(self.settings.update_interval_minutes as u64 * 60);
+        let has_local = self.settings.addons.iter().any(|m| m.source.local_path().is_some());
+        if has_local && self.last_check.is_none_or(|t| t.elapsed() >= user_interval) {
+            return true;
+        }
+        ops::collect_sources(self, true)
+            .iter()
+            .any(|s| self.source_background_poll_due(s, api))
+    }
+
+    /// True when automatic app self-update checks are enabled, a server+key are
+    /// configured, the origin is not in `Retry-After` backoff, and the polite
+    /// minimum check interval has elapsed.
+    pub fn app_update_check_due_with(&self, api: &Api) -> bool {
+        let su = &self.settings.self_update;
+        let Some(ref target) = su.url else {
+            return false;
+        };
+        if !su.enabled || self.effective_self_update_keys().is_empty() {
+            return false;
+        }
+        let is_github = addon_shared::is_valid_github_repo(target);
+        let backoff_url = if is_github {
+            self.github_web_url.as_str()
+        } else {
+            target.as_str()
+        };
+        if api.backoff_remaining(backoff_url).is_some() {
+            return false;
+        }
+        let user_interval = std::time::Duration::from_secs(self.settings.update_interval_minutes as u64 * 60);
+        let floor = if is_github {
+            GITHUB_APP_UPDATE_MIN_INTERVAL
+        } else {
+            SERVER_APP_UPDATE_MIN_INTERVAL
+        };
+        let min_interval = user_interval.max(floor) + self.poll_jitter;
+        self.last_app_update_check
+            .is_none_or(|t| t.elapsed() >= min_interval)
     }
 
     pub fn effective_min_release(&self) -> u64 {
@@ -1444,6 +1552,8 @@ impl App {
 
     /// Keeps a source's addon list (or why it couldn't be had) for display.
     pub(crate) fn store_remote(&mut self, url: &str, result: Result<Vec<RemoteAddon>, String>) {
+        self.source_last_fetched
+            .insert(url.to_string(), std::time::Instant::now());
         if self.source_by_url(url).is_some() {
             self.remote.insert(url.to_string(), result);
         }

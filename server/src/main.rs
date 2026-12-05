@@ -553,6 +553,9 @@ async fn run() -> anyhow::Result<()> {
                 );
             }
             println!("updated {}", report.kdl_path.display());
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
             if let Some(info) = &report.signed {
                 println!(
                     "signed {} (release {}, version {}, sha256 {})",

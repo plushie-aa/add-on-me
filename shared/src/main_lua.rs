@@ -1,44 +1,113 @@
-//! Lightweight Lua 5.1 / LuaJIT validator and metadata extractor for ArcheAge
-//! Classic `main.lua` files.
+//! Lua 5.1 / LuaJIT validator and metadata extractor for ArcheAge Classic
+//! addons, powered by `full_moon`.
 //!
 //! ArcheAge Classic loads each enabled addon by executing `<folder>/main.lua`
 //! and expects it to return a module table (typically with `name`, `author`,
 //! `version`, `desc`, `OnLoad`, `OnUnload`). If `main.lua` is missing, has a
 //! syntax error, or returns `nil` (no top-level `return`), the game's addon
 //! loader crashes and stops loading remaining addons.
+//!
+//! In addition to hard LuaJIT grammar validation across all `.lua` files in an
+//! addon (excluding `.data/`, `.git/`, and `__MACOSX/`), this module computes
+//! non-blocking static warnings for common issues:
+//! - Missing `OnLoad` on a statically constructed returned addon table
+//! - Broken local `require("<addon>/...")` targets that don't exist in the addon
+//! - Calls to standard Lua functions stripped from ArcheAge Classic's sandbox
+//!   (such as `os.execute`, `io.popen`, `io.open`, `dofile`, `loadfile`)
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
-/// Maximum `main.lua` size we read/parse in memory (8 MiB).
+use full_moon::{
+    ast::{
+        Ast, BinOp, Block, Call, Expression, Field, FunctionArgs, FunctionCall, Index, LastStmt,
+        Prefix, Stmt, Suffix, TableConstructor, Var,
+    },
+    tokenizer::{StringLiteralQuoteType, Symbol, TokenReference, TokenType},
+    visitors::Visitor,
+};
+
+/// Maximum single `.lua` file size we read/parse in memory (8 MiB).
 pub const MAX_MAIN_LUA_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum number of files walked when inspecting an addon directory.
+const MAX_ADDON_WALK_FILES: usize = 4096;
+
+/// Maximum number of non-blocking warnings stored per addon.
+const MAX_WARNINGS: usize = 10;
 
 const MAX_SHORT_FIELD_LEN: usize = 200;
 const MAX_DESC_FIELD_LEN: usize = 500;
 
-/// Metadata extracted from an ArcheAge Classic addon's `main.lua`.
+/// Non-blocking warning text used when a statically constructed `main.lua`
+/// addon table does not define `OnLoad`.
+pub const MISSING_ON_LOAD_WARNING: &str =
+    "main.lua does not define OnLoad on the returned addon table";
+
+/// Metadata and non-blocking static warnings extracted from an ArcheAge Classic
+/// addon's Lua files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MainLuaInfo {
     pub name: Option<String>,
     pub author: Option<String>,
     pub version: Option<String>,
     pub description: Option<String>,
+    pub warnings: Vec<String>,
 }
 
-/// Validation result for an addon's `main.lua` on disk.
+impl MainLuaInfo {
+    /// Returns true if none of the metadata fields were extracted.
+    fn has_no_metadata(&self) -> bool {
+        self.name.is_none()
+            && self.author.is_none()
+            && self.version.is_none()
+            && self.description.is_none()
+    }
+
+    /// Returns non-blocking warnings applicable to this addon. Library addons
+    /// suppress the missing-`OnLoad` warning since libraries typically export
+    /// helper functions rather than lifecycle hooks.
+    pub fn warnings_for(&self, is_library: bool) -> Vec<&str> {
+        self.warnings
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !(is_library && is_on_load_warning(w)))
+            .collect()
+    }
+}
+
+/// Returns true if `warning` is the missing-`OnLoad` warning.
+pub fn is_on_load_warning(warning: &str) -> bool {
+    warning == MISSING_ON_LOAD_WARNING
+}
+
+/// Validation result for an addon's Lua scripts on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainLuaStatus {
-    /// `main.lua` is present, syntactically valid Lua, and returns a table/module.
+    /// `main.lua` (and all scanned `.lua` files in the addon) are syntactically
+    /// valid LuaJIT and `main.lua` returns a module/table.
     Valid(MainLuaInfo),
     /// `main.lua` is missing from the addon folder.
     Missing,
     /// `main.lua` exists, but is unreadable or not a valid ArcheAge Classic addon script.
     Invalid(String),
+    /// `main.lua` is valid, but another `.lua` file in the addon failed LuaJIT
+    /// syntax validation.
+    InvalidScript {
+        path: String,
+        reason: String,
+        main_info: Box<MainLuaInfo>,
+    },
 }
 
 impl MainLuaStatus {
     pub fn info(&self) -> Option<&MainLuaInfo> {
         match self {
             MainLuaStatus::Valid(info) => Some(info),
+            MainLuaStatus::InvalidScript { main_info, .. } => Some(main_info),
             MainLuaStatus::Missing | MainLuaStatus::Invalid(_) => None,
         }
     }
@@ -47,39 +116,51 @@ impl MainLuaStatus {
         matches!(self, MainLuaStatus::Valid(_))
     }
 
-    /// Human-readable problem description if `main.lua` is missing or invalid.
+    /// Human-readable hard error if `main.lua` is missing/invalid or any other
+    /// `.lua` file in the addon has a syntax error.
     pub fn problem(&self) -> Option<String> {
         match self {
             MainLuaStatus::Valid(_) => None,
             MainLuaStatus::Missing => Some("Missing main.lua".into()),
             MainLuaStatus::Invalid(why) => Some(format!("Invalid main.lua: {why}")),
+            MainLuaStatus::InvalidScript { path, reason, .. } => {
+                Some(format!("Invalid Lua in {path}: {reason}"))
+            }
+        }
+    }
+
+    /// Non-blocking static warnings when validation succeeded.
+    pub fn warnings(&self) -> &[String] {
+        match self {
+            MainLuaStatus::Valid(info) => &info.warnings,
+            _ => &[],
         }
     }
 }
 
-/// Inspects `path` (expected to be `<addon>/main.lua`) on disk without
-/// following symlinks.
+/// Returns true for non-source subpaths inside an addon folder (user runtime
+/// `.data/`, git metadata `.git/`, macOS `__MACOSX/`).
+pub fn is_skipped_addon_subpath(rel: &str) -> bool {
+    rel.split(['/', '\\']).any(|seg| {
+        seg.eq_ignore_ascii_case(".data")
+            || seg.eq_ignore_ascii_case(".git")
+            || seg.eq_ignore_ascii_case("__macosx")
+    })
+}
+
+/// Returns true if a relative path has a `.lua` extension (case-insensitive).
+pub fn is_lua_rel_path(rel: &str) -> bool {
+    rel.rsplit('/')
+        .next()
+        .is_some_and(|name| name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".lua"))
+}
+
+/// Inspects a single `main.lua` file on disk without following symlinks.
 pub fn inspect_file(path: &Path) -> MainLuaStatus {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return MainLuaStatus::Missing,
-        Err(e) => return MainLuaStatus::Invalid(format!("could not read file: {e}")),
-    };
-    if meta.file_type().is_symlink() {
-        return MainLuaStatus::Invalid("main.lua is a symbolic link".into());
-    }
-    if !meta.is_file() {
-        return MainLuaStatus::Invalid("main.lua is not a regular file".into());
-    }
-    if meta.len() as usize > MAX_MAIN_LUA_BYTES {
-        return MainLuaStatus::Invalid(format!(
-            "main.lua is larger than {} MiB",
-            MAX_MAIN_LUA_BYTES / (1024 * 1024)
-        ));
-    }
-    let bytes = match fs::read(path) {
-        Ok(b) => b,
-        Err(e) => return MainLuaStatus::Invalid(format!("could not read file: {e}")),
+    let bytes = match read_lua_file_no_symlink(path, "main.lua") {
+        Ok(Some(b)) => b,
+        Ok(None) => return MainLuaStatus::Missing,
+        Err(why) => return MainLuaStatus::Invalid(why),
     };
     match parse_and_validate(&bytes) {
         Ok(info) => MainLuaStatus::Valid(info),
@@ -87,13 +168,173 @@ pub fn inspect_file(path: &Path) -> MainLuaStatus {
     }
 }
 
-/// Validates that `bytes` looks like a valid ArcheAge Classic `main.lua`
-/// source file that returns an addon table/module, and extracts optional
-/// `name`, `author`, `version`, and `desc`/`description` metadata from it.
-pub fn parse_and_validate(bytes: &[u8]) -> Result<MainLuaInfo, String> {
-    if bytes.is_empty() {
-        return Err("file is empty".into());
+/// Inspects an entire addon directory on disk without following symlinks:
+/// 1. Validates `main.lua` (must exist, valid LuaJIT, returns a module/table).
+/// 2. Hard-validates LuaJIT grammar on every other `.lua` file under `addon_dir`
+///    (skipping `.data/`, `.git/`, `__MACOSX/`, and symlinks).
+/// 3. Computes non-blocking warnings (missing `OnLoad`, broken local `require`,
+///    and disallowed AAC sandbox calls).
+pub fn inspect_addon_dir(addon_dir: &Path) -> MainLuaStatus {
+    let main_lua_path = addon_dir.join("main.lua");
+    let main_bytes = match read_lua_file_no_symlink(&main_lua_path, "main.lua") {
+        Ok(Some(b)) => b,
+        Ok(None) => return MainLuaStatus::Missing,
+        Err(why) => return MainLuaStatus::Invalid(why),
+    };
+    let (mut info, main_lint) = match parse_main_lua_with_lint(&main_bytes) {
+        Ok(res) => res,
+        Err(why) => return MainLuaStatus::Invalid(why),
+    };
+
+    let folder_name = addon_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    let mut rel_files: Vec<String> = Vec::new();
+    collect_dir_files(addon_dir, "", &mut rel_files);
+    rel_files.sort();
+
+    let files_lower: HashSet<String> = rel_files.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let mut all_lints: Vec<(String, ScriptLint)> = vec![("main.lua".to_string(), main_lint)];
+
+    for rel in &rel_files {
+        if rel.eq_ignore_ascii_case("main.lua") || !is_lua_rel_path(rel) {
+            continue;
+        }
+        let full = addon_dir.join(rel);
+        let bytes = match read_lua_file_no_symlink(&full, rel) {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(reason) => {
+                return MainLuaStatus::InvalidScript {
+                    path: rel.clone(),
+                    reason,
+                    main_info: Box::new(info),
+                };
+            }
+        };
+        match parse_lua_ast(&bytes) {
+            Ok(ast) => all_lints.push((rel.clone(), lint_ast(&ast))),
+            Err(reason) => {
+                return MainLuaStatus::InvalidScript {
+                    path: rel.clone(),
+                    reason,
+                    main_info: Box::new(info),
+                };
+            }
+        }
     }
+
+    append_addon_lint_warnings(&mut info.warnings, folder_name, &files_lower, &all_lints);
+    MainLuaStatus::Valid(info)
+}
+
+/// Validates a `main.lua` plus any additional `.lua` scripts extracted from an
+/// archive (e.g. a `.zip` file), returning `MainLuaInfo` with extracted metadata
+/// and non-blocking warnings, or an error string if `main.lua` or any `.lua`
+/// file fails validation.
+pub fn validate_addon_scripts(
+    folder_name: &str,
+    main_lua_bytes: &[u8],
+    all_rel_files: &[String],
+    extra_lua_scripts: &[(String, Vec<u8>)],
+) -> Result<MainLuaInfo, String> {
+    let (mut info, main_lint) = parse_main_lua_with_lint(main_lua_bytes)?;
+    let files_lower: HashSet<String> = all_rel_files
+        .iter()
+        .filter(|rel| !is_skipped_addon_subpath(rel))
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    let mut all_lints: Vec<(String, ScriptLint)> = vec![("main.lua".to_string(), main_lint)];
+
+    for (rel, bytes) in extra_lua_scripts {
+        if is_skipped_addon_subpath(rel) || rel.eq_ignore_ascii_case("main.lua") {
+            continue;
+        }
+        let ast = parse_lua_ast(bytes).map_err(|why| format!("{rel}: {why}"))?;
+        all_lints.push((rel.clone(), lint_ast(&ast)));
+    }
+
+    append_addon_lint_warnings(&mut info.warnings, folder_name, &files_lower, &all_lints);
+    Ok(info)
+}
+
+/// Validates that `bytes` is syntactically valid Lua 5.1 / LuaJIT source
+/// (without requiring a top-level `return`, suitable for helper `.lua` files).
+pub fn validate_lua_syntax(bytes: &[u8]) -> Result<(), String> {
+    parse_lua_ast(bytes).map(|_| ())
+}
+
+/// Validates that `bytes` is syntactically valid Lua 5.1 / LuaJIT source that
+/// returns an addon table/module, and extracts optional `name`, `author`,
+/// `version`, `desc`/`description` metadata, and single-file non-blocking
+/// warnings from it.
+pub fn parse_and_validate(bytes: &[u8]) -> Result<MainLuaInfo, String> {
+    let (mut info, lint) = parse_main_lua_with_lint(bytes)?;
+    append_sandbox_warnings(&mut info.warnings, &[("main.lua".to_string(), lint)]);
+    cap_warnings(&mut info.warnings);
+    Ok(info)
+}
+
+fn read_lua_file_no_symlink(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("could not read file: {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("{label} is a symbolic link"));
+    }
+    if !meta.is_file() {
+        return Err(format!("{label} is not a regular file"));
+    }
+    if meta.len() as usize > MAX_MAIN_LUA_BYTES {
+        return Err(format!(
+            "{label} is larger than {} MiB",
+            MAX_MAIN_LUA_BYTES / (1024 * 1024)
+        ));
+    }
+    fs::read(path)
+        .map(Some)
+        .map_err(|e| format!("could not read file: {e}"))
+}
+
+fn collect_dir_files(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+    if out.len() >= MAX_ADDON_WALK_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_ADDON_WALK_FILES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if is_skipped_addon_subpath(&rel) {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_dir_files(&entry.path(), &rel, out);
+        } else if ft.is_file() {
+            out.push(rel);
+        }
+    }
+}
+
+fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
     if bytes.len() > MAX_MAIN_LUA_BYTES {
         return Err(format!(
             "file is larger than {} MiB",
@@ -106,470 +347,254 @@ pub fn parse_and_validate(bytes: &[u8]) -> Result<MainLuaInfo, String> {
     if bytes.contains(&0) {
         return Err("file appears to be binary, not Lua source".into());
     }
-
     let lossy = String::from_utf8_lossy(bytes);
-    let mut src = lossy.as_ref();
-    if let Some(rest) = src.strip_prefix('\u{FEFF}') {
-        src = rest;
-    }
-    if src.starts_with("#!") {
-        src = src.split_once('\n').map_or("", |(_, rest)| rest);
-    }
+    let src = lossy.strip_prefix('\u{FEFF}').unwrap_or(&lossy);
+    full_moon::parse(src).map_err(format_parse_errors)
+}
 
-    let tokens = tokenize(src)?;
-    if tokens.is_empty() {
+fn parse_main_lua_with_lint(bytes: &[u8]) -> Result<(MainLuaInfo, ScriptLint), String> {
+    if bytes.is_empty() {
+        return Err("file is empty".into());
+    }
+    let ast = parse_lua_ast(bytes)?;
+    let root = ast.nodes();
+    if root.stmts().next().is_none() && root.last_stmt().is_none() {
         return Err("file contains no Lua code".into());
     }
-    check_balanced_scopes(&tokens)?;
-    extract_and_check_return(&tokens)
+
+    let mut state = ChunkAnalyzer::default();
+    state.visit_block(root);
+    let info = state.finish()?;
+    let lint = lint_ast(&ast);
+    Ok((info, lint))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Token {
-    Ident(String),
-    Str(String),
-    Num(String),
-    LParen,
-    RParen,
-    LBrace,
-    RBrace,
-    LBracket,
-    RBracket,
-    Assign,
-    Dot,
-    Concat,
-    Varargs,
-    Comma,
-    Semi,
-    Colon,
-    Other,
-}
-
-fn tokenize(src: &str) -> Result<Vec<Token>, String> {
-    let b = src.as_bytes();
-    let n = b.len();
-    let mut i = 0;
-    let mut out = Vec::new();
-
-    while i < n {
-        let c = b[i];
-        // Whitespace.
-        if c.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        // Comments: --[[...]] or --...
-        if c == b'-' && i + 1 < n && b[i + 1] == b'-' {
-            i += 2;
-            if let Some((eqs, after_open)) = long_bracket_open(b, i) {
-                i = consume_long_bracket(src, after_open, eqs)
-                    .map_err(|()| "unclosed block comment".to_string())?
-                    .1;
+fn format_parse_errors(errors: Vec<full_moon::Error>) -> String {
+    match errors.first() {
+        Some(err) => {
+            let line = err.range().0.line();
+            let msg = err.error_message();
+            if line > 0 {
+                format!("Lua syntax error on line {line}: {msg}")
             } else {
-                while i < n && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-        // Long-bracket strings: [[...]] or [=[...]=]
-        if c == b'[' {
-            if let Some((eqs, after_open)) = long_bracket_open(b, i) {
-                let (s, next) = consume_long_bracket(src, after_open, eqs)
-                    .map_err(|()| "unclosed long string literal".to_string())?;
-                out.push(Token::Str(s));
-                i = next;
-                continue;
-            }
-            out.push(Token::LBracket);
-            i += 1;
-            continue;
-        }
-        // Quoted strings: "..." or '...'
-        if c == b'"' || c == b'\'' {
-            let (s, next) = consume_quoted_string(src, i)?;
-            out.push(Token::Str(s));
-            i = next;
-            continue;
-        }
-        // Numbers: 123, 1.5, .5, 0x1F, 1ULL
-        if c.is_ascii_digit() || (c == b'.' && i + 1 < n && b[i + 1].is_ascii_digit()) {
-            let start = i;
-            if c == b'0' && i + 1 < n && matches!(b[i + 1], b'x' | b'X') {
-                i += 2;
-                while i < n && b[i].is_ascii_hexdigit() {
-                    i += 1;
-                }
-                if i < n && b[i] == b'.' {
-                    i += 1;
-                    while i < n && b[i].is_ascii_hexdigit() {
-                        i += 1;
-                    }
-                }
-                if i < n && matches!(b[i], b'p' | b'P') {
-                    i += 1;
-                    if i < n && matches!(b[i], b'+' | b'-') {
-                        i += 1;
-                    }
-                    while i < n && b[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-            } else {
-                while i < n && b[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if i < n && b[i] == b'.' {
-                    i += 1;
-                    while i < n && b[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                if i < n && matches!(b[i], b'e' | b'E') {
-                    i += 1;
-                    if i < n && matches!(b[i], b'+' | b'-') {
-                        i += 1;
-                    }
-                    while i < n && b[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-            }
-            // LuaJIT numeric suffixes (ULL, LL, i, etc.)
-            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            out.push(Token::Num(src[start..i].to_string()));
-            continue;
-        }
-        // Identifiers and keywords.
-        if c.is_ascii_alphabetic() || c == b'_' {
-            let start = i;
-            i += 1;
-            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            out.push(Token::Ident(src[start..i].to_string()));
-            continue;
-        }
-        // Punctuation and operators.
-        match c {
-            b'(' => {
-                out.push(Token::LParen);
-                i += 1;
-            }
-            b')' => {
-                out.push(Token::RParen);
-                i += 1;
-            }
-            b'{' => {
-                out.push(Token::LBrace);
-                i += 1;
-            }
-            b'}' => {
-                out.push(Token::RBrace);
-                i += 1;
-            }
-            b']' => {
-                out.push(Token::RBracket);
-                i += 1;
-            }
-            b',' => {
-                out.push(Token::Comma);
-                i += 1;
-            }
-            b';' => {
-                out.push(Token::Semi);
-                i += 1;
-            }
-            b':' => {
-                if i + 1 < n && b[i + 1] == b':' {
-                    out.push(Token::Other);
-                    i += 2;
-                } else {
-                    out.push(Token::Colon);
-                    i += 1;
-                }
-            }
-            b'.' => {
-                if i + 2 < n && b[i + 1] == b'.' && b[i + 2] == b'.' {
-                    out.push(Token::Varargs);
-                    i += 3;
-                } else if i + 1 < n && b[i + 1] == b'.' {
-                    out.push(Token::Concat);
-                    i += 2;
-                } else {
-                    out.push(Token::Dot);
-                    i += 1;
-                }
-            }
-            b'=' => {
-                if i + 1 < n && b[i + 1] == b'=' {
-                    out.push(Token::Other);
-                    i += 2;
-                } else {
-                    out.push(Token::Assign);
-                    i += 1;
-                }
-            }
-            b'~' | b'<' | b'>' | b'/' => {
-                if i + 1 < n && (b[i + 1] == b'=' || (c == b'/' && b[i + 1] == b'/') || (c == b'<' && b[i + 1] == b'<') || (c == b'>' && b[i + 1] == b'>')) {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                out.push(Token::Other);
-            }
-            b'+' | b'-' | b'*' | b'%' | b'^' | b'#' | b'&' | b'|' => {
-                out.push(Token::Other);
-                i += 1;
-            }
-            _ => {
-                let ch = src[i..].chars().next().unwrap_or('?');
-                return Err(format!("unexpected character {ch:?} in Lua source"));
+                format!("Lua syntax error: {msg}")
             }
         }
-    }
-    Ok(out)
-}
-
-/// If `b[pos..]` starts with `[=*[`, returns `(eq_count, index_after_second_bracket)`.
-fn long_bracket_open(b: &[u8], pos: usize) -> Option<(usize, usize)> {
-    if b.get(pos) != Some(&b'[') {
-        return None;
-    }
-    let mut i = pos + 1;
-    let mut eqs = 0;
-    while b.get(i) == Some(&b'=') {
-        eqs += 1;
-        i += 1;
-    }
-    if b.get(i) == Some(&b'[') {
-        Some((eqs, i + 1))
-    } else {
-        None
+        None => "Lua syntax error".into(),
     }
 }
 
-/// Consumes a long-bracket body starting immediately after `[=*[`, returning
-/// `(content, index_after_closing_bracket)`.
-fn consume_long_bracket(src: &str, start: usize, eqs: usize) -> Result<(String, usize), ()> {
-    let b = src.as_bytes();
-    let n = b.len();
-    let mut content_start = start;
-    // Lua strips a single immediate newline right after the opening bracket.
-    if b.get(content_start) == Some(&b'\r') && b.get(content_start + 1) == Some(&b'\n') {
-        content_start += 2;
-    } else if b.get(content_start) == Some(&b'\n') {
-        content_start += 1;
-    }
-    let mut i = content_start;
-    while i < n {
-        if b[i] == b']' {
-            let mut j = i + 1;
-            let mut count = 0;
-            while j < n && b[j] == b'=' && count < eqs {
-                count += 1;
-                j += 1;
-            }
-            if count == eqs && b.get(j) == Some(&b']') {
-                return Ok((src[content_start..i].to_string(), j + 1));
-            }
-        }
-        i += 1;
-    }
-    Err(())
+#[derive(Debug, Default)]
+struct ScriptLint {
+    requires: Vec<String>,
+    disallowed_calls: Vec<String>,
 }
 
-/// Consumes a `"..."` or `'...'` string literal starting at the opening quote.
-fn consume_quoted_string(src: &str, start: usize) -> Result<(String, usize), String> {
-    let b = src.as_bytes();
-    let n = b.len();
-    let quote = b[start];
-    let mut i = start + 1;
-    let mut out = String::new();
-
-    while i < n {
-        let c = b[i];
-        if c == quote {
-            return Ok((out, i + 1));
-        }
-        if c == b'\n' || c == b'\r' {
-            return Err("unclosed string literal".into());
-        }
-        if c == b'\\' {
-            i += 1;
-            if i >= n {
-                return Err("unclosed string escape".into());
-            }
-            match b[i] {
-                b'n' => {
-                    out.push('\n');
-                    i += 1;
-                }
-                b'r' => {
-                    out.push('\r');
-                    i += 1;
-                }
-                b't' => {
-                    out.push('\t');
-                    i += 1;
-                }
-                b'\\' => {
-                    out.push('\\');
-                    i += 1;
-                }
-                b'"' => {
-                    out.push('"');
-                    i += 1;
-                }
-                b'\'' => {
-                    out.push('\'');
-                    i += 1;
-                }
-                b'a' => {
-                    out.push('\x07');
-                    i += 1;
-                }
-                b'b' => {
-                    out.push('\x08');
-                    i += 1;
-                }
-                b'f' => {
-                    out.push('\x0c');
-                    i += 1;
-                }
-                b'v' => {
-                    out.push('\x0b');
-                    i += 1;
-                }
-                b'\r' => {
-                    out.push('\n');
-                    i += 1;
-                    if i < n && b[i] == b'\n' {
-                        i += 1;
-                    }
-                }
-                b'\n' => {
-                    out.push('\n');
-                    i += 1;
-                }
-                b'z' => {
-                    // Lua 5.2+ / LuaJIT: skips following span of whitespace.
-                    i += 1;
-                    while i < n && b[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                }
-                b'x' if i + 2 < n && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() => {
-                    if let Ok(val) = u8::from_str_radix(&src[i + 1..i + 3], 16) {
-                        out.push(val as char);
-                    }
-                    i += 3;
-                }
-                d if d.is_ascii_digit() => {
-                    let mut val: u32 = 0;
-                    let mut digits = 0;
-                    while i < n && digits < 3 && b[i].is_ascii_digit() {
-                        val = val * 10 + (b[i] - b'0') as u32;
-                        i += 1;
-                        digits += 1;
-                    }
-                    if val <= 255 {
-                        out.push(val as u8 as char);
-                    }
-                }
-                _ => {
-                    let ch = src[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            continue;
-        }
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Err("unclosed string literal".into())
+fn lint_ast(ast: &Ast) -> ScriptLint {
+    let mut visitor = ScriptLintVisitor::default();
+    visitor.visit_ast(ast);
+    visitor.lint
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Scope {
-    Paren,
-    Brace,
-    Bracket,
-    Function,
-    If,
-    Do,
-    Repeat,
+#[derive(Default)]
+struct ScriptLintVisitor {
+    lint: ScriptLint,
+    seen_calls: HashSet<String>,
 }
 
-impl Scope {
-    fn label(self) -> &'static str {
-        match self {
-            Scope::Paren => "'('",
-            Scope::Brace => "'{'",
-            Scope::Bracket => "'['",
-            Scope::Function => "'function'",
-            Scope::If => "'if'",
-            Scope::Do => "'do'",
-            Scope::Repeat => "'repeat'",
+impl ScriptLintVisitor {
+    fn record_disallowed(&mut self, name: &str) {
+        if self.seen_calls.insert(name.to_string()) {
+            self.lint.disallowed_calls.push(name.to_string());
         }
     }
 }
 
-fn check_balanced_scopes(tokens: &[Token]) -> Result<(), String> {
-    let mut stack: Vec<Scope> = Vec::new();
-    for tok in tokens {
-        match tok {
-            Token::LParen => stack.push(Scope::Paren),
-            Token::LBrace => stack.push(Scope::Brace),
-            Token::LBracket => stack.push(Scope::Bracket),
-            Token::RParen => match stack.pop() {
-                Some(Scope::Paren) => {}
-                Some(other) => return Err(format!("unexpected ')' while {} is still open", other.label())),
-                None => return Err("unexpected ')'".into()),
-            },
-            Token::RBrace => match stack.pop() {
-                Some(Scope::Brace) => {}
-                Some(other) => return Err(format!("unexpected '}}' while {} is still open", other.label())),
-                None => return Err("unexpected '}'".into()),
-            },
-            Token::RBracket => match stack.pop() {
-                Some(Scope::Bracket) => {}
-                Some(other) => return Err(format!("unexpected ']' while {} is still open", other.label())),
-                None => return Err("unexpected ']'".into()),
-            },
-            Token::Ident(kw) => match kw.as_str() {
-                "function" => stack.push(Scope::Function),
-                "if" => stack.push(Scope::If),
-                "do" => stack.push(Scope::Do),
-                "repeat" => stack.push(Scope::Repeat),
-                "else" | "elseif" => {
-                    if stack.last() != Some(&Scope::If) {
-                        return Err(format!("unexpected '{kw}' without matching 'if'"));
+impl Visitor for ScriptLintVisitor {
+    fn visit_function_call(&mut self, call: &FunctionCall) {
+        let Prefix::Name(prefix_tok) = call.prefix() else {
+            return;
+        };
+        let Some(root_name) = ident_name(prefix_tok) else {
+            return;
+        };
+        let suffixes: Vec<&Suffix> = call.suffixes().collect();
+        match suffixes.as_slice() {
+            // Direct call: `require("...")`, `require "..."`, `dofile(...)`, `loadfile(...)`
+            [Suffix::Call(Call::AnonymousCall(args)), ..] => {
+                if root_name == "require" {
+                    if let Some(target) = first_string_arg(args) {
+                        self.lint.requires.push(target);
+                    }
+                } else if matches!(root_name, "dofile" | "loadfile") {
+                    self.record_disallowed(root_name);
+                }
+            }
+            // Indexed call: `io.popen(...)`, `os.execute(...)`, `package.loadlib(...)`
+            [Suffix::Index(index), Suffix::Call(Call::AnonymousCall(_)), ..] => {
+                let member = match index {
+                    Index::Dot { name, .. } => ident_name(name).map(str::to_string),
+                    Index::Brackets { expression, .. } => match unwrap_parens(expression) {
+                        Expression::String(tok) => decode_string_token(tok),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(member) = member {
+                    if is_disallowed_sandbox_call(root_name, &member) {
+                        self.record_disallowed(&format!("{root_name}.{member}"));
                     }
                 }
-                "end" => match stack.pop() {
-                    Some(Scope::Function | Scope::If | Scope::Do) => {}
-                    Some(other) => return Err(format!("unexpected 'end' while {} is still open", other.label())),
-                    None => return Err("unexpected 'end'".into()),
-                },
-                "until" => match stack.pop() {
-                    Some(Scope::Repeat) => {}
-                    Some(other) => return Err(format!("unexpected 'until' while {} is still open", other.label())),
-                    None => return Err("unexpected 'until' without matching 'repeat'".into()),
-                },
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
-    if let Some(open) = stack.last() {
-        return Err(format!("unclosed {}", open.label()));
+}
+
+fn first_string_arg(args: &FunctionArgs) -> Option<String> {
+    match args {
+        FunctionArgs::String(tok) => decode_string_token(tok),
+        FunctionArgs::Parentheses { arguments, .. } => {
+            let first = arguments.iter().next()?;
+            match unwrap_parens(first) {
+                Expression::String(tok) => decode_string_token(tok),
+                _ => None,
+            }
+        }
+        _ => None,
     }
-    Ok(())
+}
+
+/// Lua standard library calls that are stripped from ArcheAge Classic's sandbox.
+/// Safe timing/formatting calls like `os.time`, `os.date`, `os.clock`, and
+/// `os.difftime` are deliberately allowed.
+fn is_disallowed_sandbox_call(module: &str, member: &str) -> bool {
+    match module {
+        "io" => matches!(
+            member,
+            "popen" | "open" | "lines" | "input" | "output" | "tmpfile"
+        ),
+        "os" => matches!(
+            member,
+            "execute" | "remove" | "rename" | "exit" | "getenv" | "tmpname" | "setlocale"
+        ),
+        "package" => member == "loadlib",
+        _ => false,
+    }
+}
+
+fn append_addon_lint_warnings(
+    warnings: &mut Vec<String>,
+    folder_name: &str,
+    files_lower: &HashSet<String>,
+    all_lints: &[(String, ScriptLint)],
+) {
+    let mut seen_missing_req: HashSet<String> = HashSet::new();
+    for (file, lint) in all_lints {
+        for target in &lint.requires {
+            let Some(subpath) = resolve_local_require_subpath(folder_name, target) else {
+                continue;
+            };
+            if !local_require_exists(&subpath, files_lower) {
+                let dedup = format!("{file}\0{}", target.to_ascii_lowercase());
+                if seen_missing_req.insert(dedup) {
+                    warnings.push(format!(
+                        "{file} requires '{target}', which was not found in this addon"
+                    ));
+                }
+            }
+        }
+    }
+    append_sandbox_warnings(warnings, all_lints);
+    cap_warnings(warnings);
+}
+
+fn append_sandbox_warnings(warnings: &mut Vec<String>, all_lints: &[(String, ScriptLint)]) {
+    let mut seen_call: HashSet<String> = HashSet::new();
+    for (file, lint) in all_lints {
+        for call in &lint.disallowed_calls {
+            if seen_call.insert(call.clone()) {
+                warnings.push(format!(
+                    "{file} calls '{call}', which is typically unavailable in ArcheAge Classic's Lua sandbox"
+                ));
+            }
+        }
+    }
+}
+
+fn cap_warnings(warnings: &mut Vec<String>) {
+    if warnings.len() > MAX_WARNINGS {
+        let extra = warnings.len() - MAX_WARNINGS;
+        warnings.truncate(MAX_WARNINGS);
+        warnings.push(format!(
+            "...and {extra} more Lua warning{}",
+            if extra == 1 { "" } else { "s" }
+        ));
+    }
+}
+
+/// If `target` refers to a file inside this addon's own folder (either
+/// `<folder_name>/...`, `<folder_name>.<mod>`, or `./...`), returns the
+/// normalized `/`-separated subpath inside the addon. Returns `None` for
+/// external/built-in requires such as `"api"`, `"bit"`, or other addons.
+fn resolve_local_require_subpath(folder_name: &str, target: &str) -> Option<String> {
+    let normalized = target.replace('\\', "/");
+    if normalized.is_empty() {
+        return None;
+    }
+
+    let raw_sub = if let Some(rest) = normalized.strip_prefix("./") {
+        let mut s = rest;
+        while let Some(next) = s.strip_prefix("./") {
+            s = next;
+        }
+        s.to_string()
+    } else if !folder_name.is_empty() {
+        if let Some((head, tail)) = normalized.split_once('/') {
+            if !head.eq_ignore_ascii_case(folder_name) {
+                return None;
+            }
+            tail.to_string()
+        } else if let Some((head, tail)) = normalized.split_once('.') {
+            if !head.eq_ignore_ascii_case(folder_name) {
+                return None;
+            }
+            tail.replace('.', "/")
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let trimmed = raw_sub.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn local_require_exists(subpath: &str, files_lower: &HashSet<String>) -> bool {
+    let lower = subpath.to_ascii_lowercase();
+    if lower.ends_with(".lua") && files_lower.contains(&lower) {
+        return true;
+    }
+    let stem = lower.strip_suffix(".lua").unwrap_or(&lower);
+    let as_file = format!("{stem}.lua");
+    let as_init = format!("{stem}/init.lua");
+    if files_lower.contains(&as_file) || files_lower.contains(&as_init) {
+        return true;
+    }
+    // Also handle mixed slash + dot module paths like `MyAddon/sub.helper`.
+    if stem.contains('.') {
+        let dotted = stem.replace('.', "/");
+        if files_lower.contains(&format!("{dotted}.lua"))
+            || files_lower.contains(&format!("{dotted}/init.lua"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -599,6 +624,10 @@ struct TableFields {
     author_exact: bool,
     version_exact: bool,
     description_exact: bool,
+    /// True if this table was constructed from an explicit `{ ... }` literal.
+    from_literal: bool,
+    /// True if `OnLoad` was defined on this table.
+    has_on_load: bool,
 }
 
 impl TableFields {
@@ -609,7 +638,11 @@ impl TableFields {
             "name" => (&mut self.name, &mut self.name_exact, MAX_SHORT_FIELD_LEN),
             "author" => (&mut self.author, &mut self.author_exact, MAX_SHORT_FIELD_LEN),
             "version" => (&mut self.version, &mut self.version_exact, MAX_SHORT_FIELD_LEN),
-            "desc" | "description" => (&mut self.description, &mut self.description_exact, MAX_DESC_FIELD_LEN),
+            "desc" | "description" => (
+                &mut self.description,
+                &mut self.description_exact,
+                MAX_DESC_FIELD_LEN,
+            ),
             _ => return,
         };
         if exact || !*flag {
@@ -635,6 +668,7 @@ impl TableFields {
             author: self.author,
             version: self.version,
             description: self.description,
+            warnings: Vec::new(),
         }
     }
 }
@@ -651,8 +685,7 @@ fn clean_field(raw: &str, max_len: usize) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let capped: String = trimmed.chars().take(max_len).collect();
-    Some(capped)
+    Some(trimmed.chars().take(max_len).collect())
 }
 
 #[derive(Debug, Clone)]
@@ -662,422 +695,428 @@ enum ReturnTarget {
     Expr,
 }
 
-fn extract_and_check_return(tokens: &[Token]) -> Result<MainLuaInfo, String> {
-    let mut scopes: Vec<Scope> = Vec::new();
-    let mut fn_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let mut bracket_depth = 0usize;
-
-    let mut scalars: HashMap<String, ScalarVal> = HashMap::new();
-    let mut tables: HashMap<String, TableFields> = HashMap::new();
-    let mut valid_returns: Vec<ReturnTarget> = Vec::new();
-    let mut saw_invalid_return = false;
-
-    let mut i = 0;
-    while i < tokens.len() {
-        let at_stmt_level = fn_depth == 0 && paren_depth == 0 && brace_depth == 0 && bracket_depth == 0;
-
-        if at_stmt_level {
-            // 1. Chunk-level `return ...`
-            if matches!(&tokens[i], Token::Ident(kw) if kw == "return") {
-                match analyze_return(tokens, i + 1, &scalars, &tables) {
-                    Some(target) => valid_returns.push(target),
-                    None => saw_invalid_return = true,
-                }
-                i += 1;
-                continue;
-            }
-
-            // 2. Top-level `[local] <ident> = <expr>` (single variable assignment).
-            let (is_local, var_idx) = if matches!(&tokens[i], Token::Ident(kw) if kw == "local") {
-                (true, i + 1)
-            } else {
-                (false, i)
-            };
-            if let (Some(Token::Ident(name)), Some(Token::Assign)) =
-                (tokens.get(var_idx), tokens.get(var_idx + 1))
-            {
-                if !is_keyword(name) {
-                    let expr_idx = var_idx + 2;
-                    if matches!(tokens.get(expr_idx), Some(Token::LBrace)) {
-                        let (fields, end_idx) = parse_table_literal(tokens, expr_idx, &scalars);
-                        tables.insert(name.clone(), fields);
-                        scalars.remove(name);
-                        i = end_idx;
-                        continue;
-                    } else if let Some((val, next_idx)) = eval_scalar_expr(tokens, expr_idx, &scalars) {
-                        scalars.insert(name.clone(), val);
-                        tables.remove(name);
-                        i = next_idx;
-                        continue;
-                    } else {
-                        // Unknown runtime expression (e.g. `local addon = require(...)`).
-                        scalars.remove(name);
-                    }
-                    let _ = is_local;
-                }
-            }
-
-            // 3. Top-level table field assignment: `<ident>.<field> = <expr>`
-            if let (
-                Some(Token::Ident(tbl)),
-                Some(Token::Dot),
-                Some(Token::Ident(field)),
-                Some(Token::Assign),
-            ) = (
-                tokens.get(i),
-                tokens.get(i + 1),
-                tokens.get(i + 2),
-                tokens.get(i + 3),
-            ) {
-                if !is_keyword(tbl) {
-                    scalars.remove(tbl);
-                    let entry = tables.entry(tbl.clone()).or_default();
-                    if let Some((val, next_idx)) = eval_scalar_expr(tokens, i + 4, &scalars) {
-                        if let Some(s) = val.as_metadata_str() {
-                            entry.set(field, s.to_string());
-                        }
-                        i = next_idx;
-                        continue;
-                    }
-                }
-            }
-
-            // 4. Top-level bracket field assignment: `<ident>["<field>"] = <expr>`
-            if let (
-                Some(Token::Ident(tbl)),
-                Some(Token::LBracket),
-                Some(Token::Str(field)),
-                Some(Token::RBracket),
-                Some(Token::Assign),
-            ) = (
-                tokens.get(i),
-                tokens.get(i + 1),
-                tokens.get(i + 2),
-                tokens.get(i + 3),
-                tokens.get(i + 4),
-            ) {
-                if !is_keyword(tbl) {
-                    scalars.remove(tbl);
-                    let entry = tables.entry(tbl.clone()).or_default();
-                    if let Some((val, next_idx)) = eval_scalar_expr(tokens, i + 5, &scalars) {
-                        if let Some(s) = val.as_metadata_str() {
-                            entry.set(field, s.to_string());
-                        }
-                        i = next_idx;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        // Advance scope depths for the current token.
-        match &tokens[i] {
-            Token::LParen => {
-                scopes.push(Scope::Paren);
-                paren_depth += 1;
-            }
-            Token::RParen => {
-                scopes.pop();
-                paren_depth = paren_depth.saturating_sub(1);
-            }
-            Token::LBrace => {
-                scopes.push(Scope::Brace);
-                brace_depth += 1;
-            }
-            Token::RBrace => {
-                scopes.pop();
-                brace_depth = brace_depth.saturating_sub(1);
-            }
-            Token::LBracket => {
-                scopes.push(Scope::Bracket);
-                bracket_depth += 1;
-            }
-            Token::RBracket => {
-                scopes.pop();
-                bracket_depth = bracket_depth.saturating_sub(1);
-            }
-            Token::Ident(kw) => match kw.as_str() {
-                "function" => {
-                    scopes.push(Scope::Function);
-                    fn_depth += 1;
-                }
-                "if" => scopes.push(Scope::If),
-                "do" => scopes.push(Scope::Do),
-                "repeat" => scopes.push(Scope::Repeat),
-                "end" => {
-                    if scopes.pop() == Some(Scope::Function) {
-                        fn_depth = fn_depth.saturating_sub(1);
-                    }
-                }
-                "until" => {
-                    scopes.pop();
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let Some(chosen) = valid_returns.last() else {
-        if saw_invalid_return {
-            return Err("does not return an addon table (returns nothing or a primitive value)".into());
-        }
-        return Err("does not return an addon table (missing top-level return statement)".into());
-    };
-
-    let mut info = match chosen {
-        ReturnTarget::InlineTable(fields) => fields.clone().into_info(),
-        ReturnTarget::Ident(name) => tables.get(name).cloned().unwrap_or_default().into_info(),
-        ReturnTarget::Expr => MainLuaInfo::default(),
-    };
-
-    // Fallback when `main.lua` returns an indirect expression (e.g. `return build_addon()`)
-    // but defined a clear top-level addon metadata table.
-    if info == MainLuaInfo::default() {
-        let best = tables
-            .values()
-            .filter(|t| t.count() >= 2)
-            .max_by_key(|t| t.count());
-        if let Some(t) = best {
-            info = t.clone().into_info();
-        }
-    }
-
-    Ok(info)
+#[derive(Default)]
+struct ChunkAnalyzer {
+    scalars: HashMap<String, ScalarVal>,
+    tables: HashMap<String, TableFields>,
+    valid_returns: Vec<ReturnTarget>,
+    saw_invalid_return: bool,
 }
 
-/// Inspects the expression following a chunk-level `return`.
-/// Returns `None` for bare `return` or clearly non-table primitive returns
-/// (`nil`, `true`, `false`, string, number, or a variable known to hold one).
-fn analyze_return(
-    tokens: &[Token],
-    idx: usize,
-    scalars: &HashMap<String, ScalarVal>,
-    tables: &HashMap<String, TableFields>,
-) -> Option<ReturnTarget> {
-    let tok = tokens.get(idx)?;
-    if is_return_terminator(tok) {
-        return None;
-    }
-    // `return { ... }`
-    if matches!(tok, Token::LBrace) {
-        let (fields, _) = parse_table_literal(tokens, idx, scalars);
-        return Some(ReturnTarget::InlineTable(fields));
-    }
-    let next = tokens.get(idx + 1);
-    let ends_immediately = next.is_none_or(is_return_expr_end);
+impl ChunkAnalyzer {
+    /// Walks chunk-level statements and control-flow blocks without descending
+    /// into nested function bodies.
+    fn visit_block(&mut self, block: &Block) {
+        for stmt in block.stmts() {
+            match stmt {
+                Stmt::LocalAssignment(la) => {
+                    let mut exprs = la.expressions().iter();
+                    for name_tok in la.names() {
+                        let Some(name) = ident_name(name_tok) else {
+                            let _ = exprs.next();
+                            continue;
+                        };
+                        match exprs.next() {
+                            Some(expr) => self.record_var_binding(name, expr),
+                            None => {
+                                self.scalars.remove(name);
+                            }
+                        }
+                    }
+                }
+                Stmt::Assignment(assign) => {
+                    let mut exprs = assign.expressions().iter();
+                    for var in assign.variables() {
+                        let expr = exprs.next();
+                        match var {
+                            Var::Name(name_tok) => {
+                                if let Some(name) = ident_name(name_tok) {
+                                    match expr {
+                                        Some(e) => self.record_var_binding(name, e),
+                                        None => {
+                                            self.scalars.remove(name);
+                                        }
+                                    }
+                                }
+                            }
+                            Var::Expression(var_expr) => {
+                                if let Some(e) = expr {
+                                    self.record_table_field_assignment(var_expr, e);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Stmt::FunctionDeclaration(fd) => {
+                    let names: Vec<&str> = fd.name().names().iter().filter_map(ident_name).collect();
+                    let target = match (names.as_slice(), fd.name().method_name().and_then(ident_name)) {
+                        ([tbl], Some(method)) => Some((*tbl, method)),
+                        ([tbl, field], None) => Some((*tbl, *field)),
+                        _ => None,
+                    };
+                    if let Some((tbl, field)) = target {
+                        if field == "OnLoad" {
+                            self.tables.entry(tbl.to_string()).or_default().has_on_load = true;
+                        }
+                    }
+                }
+                Stmt::Do(do_stmt) => self.visit_block(do_stmt.block()),
+                Stmt::If(if_stmt) => {
+                    self.visit_block(if_stmt.block());
+                    if let Some(else_ifs) = if_stmt.else_if() {
+                        for branch in else_ifs {
+                            self.visit_block(branch.block());
+                        }
+                    }
+                    if let Some(else_block) = if_stmt.else_block() {
+                        self.visit_block(else_block);
+                    }
+                }
+                Stmt::While(while_stmt) => self.visit_block(while_stmt.block()),
+                Stmt::Repeat(repeat_stmt) => self.visit_block(repeat_stmt.block()),
+                Stmt::NumericFor(for_stmt) => self.visit_block(for_stmt.block()),
+                Stmt::GenericFor(for_stmt) => self.visit_block(for_stmt.block()),
+                _ => {}
+            }
+        }
 
-    if ends_immediately {
-        match tok {
-            Token::Str(_) | Token::Num(_) => return None,
-            Token::Ident(kw) if matches!(kw.as_str(), "nil" | "true" | "false") => return None,
-            Token::Ident(name) if !is_keyword(name) => {
-                if scalars.contains_key(name) && !tables.contains_key(name) {
+        if let Some(LastStmt::Return(ret)) = block.last_stmt() {
+            match ret.returns().iter().next() {
+                None => self.saw_invalid_return = true,
+                Some(expr) => match self.analyze_return_expr(expr) {
+                    Some(target) => self.valid_returns.push(target),
+                    None => self.saw_invalid_return = true,
+                },
+            }
+        }
+    }
+
+    fn record_var_binding(&mut self, name: &str, expr: &Expression) {
+        let expr = unwrap_parens(expr);
+        if let Expression::TableConstructor(table) = expr {
+            let fields = extract_table_fields(table, &self.scalars);
+            self.tables.insert(name.to_string(), fields);
+            self.scalars.remove(name);
+        } else if let Some(val) = eval_scalar_expr(expr, &self.scalars) {
+            self.scalars.insert(name.to_string(), val);
+            self.tables.remove(name);
+        } else {
+            // Unknown runtime expression (e.g. `local addon = require(...)`).
+            self.scalars.remove(name);
+            self.tables.remove(name);
+        }
+    }
+
+    fn record_table_field_assignment(
+        &mut self,
+        var_expr: &full_moon::ast::VarExpression,
+        rhs: &Expression,
+    ) {
+        let Prefix::Name(tbl_tok) = var_expr.prefix() else {
+            return;
+        };
+        let Some(tbl_name) = ident_name(tbl_tok) else {
+            return;
+        };
+        let mut suffixes = var_expr.suffixes();
+        let (Some(Suffix::Index(index)), None) = (suffixes.next(), suffixes.next()) else {
+            return;
+        };
+        let field_key: String = match index {
+            Index::Dot { name, .. } => match ident_name(name) {
+                Some(k) => k.to_string(),
+                None => return,
+            },
+            Index::Brackets { expression, .. } => {
+                match eval_scalar_expr(expression, &self.scalars) {
+                    Some(ScalarVal::Text(s)) => s,
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+
+        self.scalars.remove(tbl_name);
+        let val = eval_scalar_expr(rhs, &self.scalars);
+        let entry = self.tables.entry(tbl_name.to_string()).or_default();
+        if field_key == "OnLoad" {
+            entry.has_on_load = true;
+        }
+        if let Some(s) = val.as_ref().and_then(ScalarVal::as_metadata_str) {
+            entry.set(&field_key, s.to_string());
+        }
+    }
+
+    /// Inspects the first expression in a chunk-level `return`.
+    /// Returns `None` for clearly non-table primitive returns (`nil`, `true`,
+    /// `false`, string, number, scalar variable, or string concatenation).
+    fn analyze_return_expr(&self, expr: &Expression) -> Option<ReturnTarget> {
+        let expr = unwrap_parens(expr);
+        match expr {
+            Expression::TableConstructor(table) => {
+                Some(ReturnTarget::InlineTable(extract_table_fields(table, &self.scalars)))
+            }
+            Expression::String(_) | Expression::Number(_) => None,
+            Expression::Symbol(tok)
+                if matches!(
+                    tok.token_type(),
+                    TokenType::Symbol {
+                        symbol: Symbol::Nil | Symbol::True | Symbol::False
+                    }
+                ) =>
+            {
+                None
+            }
+            Expression::Var(Var::Name(name_tok)) => {
+                let name = ident_name(name_tok)?;
+                if self.scalars.contains_key(name) && !self.tables.contains_key(name) {
                     return None;
                 }
-                return Some(ReturnTarget::Ident(name.clone()));
+                Some(ReturnTarget::Ident(name.to_string()))
             }
-            _ => {}
-        }
-    }
-    // Check for simple string concatenation return like `return "a" .. "b"`.
-    if let Some((_, after)) = eval_scalar_expr(tokens, idx, scalars) {
-        if tokens.get(after).is_none_or(is_return_expr_end) {
-            return None;
-        }
-    }
-    Some(ReturnTarget::Expr)
-}
-
-fn is_return_terminator(tok: &Token) -> bool {
-    matches!(tok, Token::Semi)
-        || matches!(tok, Token::Ident(kw) if matches!(kw.as_str(), "end" | "else" | "elseif" | "until"))
-}
-
-fn is_return_expr_end(tok: &Token) -> bool {
-    matches!(tok, Token::Comma) || is_return_terminator(tok)
-}
-
-fn is_keyword(s: &str) -> bool {
-    matches!(
-        s,
-        "and"
-            | "break"
-            | "do"
-            | "else"
-            | "elseif"
-            | "end"
-            | "false"
-            | "for"
-            | "function"
-            | "if"
-            | "in"
-            | "local"
-            | "nil"
-            | "not"
-            | "or"
-            | "repeat"
-            | "return"
-            | "then"
-            | "true"
-            | "until"
-            | "while"
-    )
-}
-
-/// Parses a `{ ... }` table literal starting at `start` (which must be `Token::LBrace`),
-/// extracting top-level key/value metadata fields and returning `(fields, index_after_closing_brace)`.
-fn parse_table_literal(
-    tokens: &[Token],
-    start: usize,
-    scalars: &HashMap<String, ScalarVal>,
-) -> (TableFields, usize) {
-    let mut fields = TableFields::default();
-    let mut depth = 0usize;
-    let mut blocks: Vec<Scope> = Vec::new();
-    let mut fn_depth = 0usize;
-    let mut i = start;
-    while i < tokens.len() {
-        if depth == 1 && fn_depth == 0 {
-            // `["key"] = expr`
-            if let (
-                Some(Token::LBracket),
-                Some(Token::Str(key)),
-                Some(Token::RBracket),
-                Some(Token::Assign),
-            ) = (
-                tokens.get(i),
-                tokens.get(i + 1),
-                tokens.get(i + 2),
-                tokens.get(i + 3),
-            ) {
-                if let Some((val, next_idx)) = eval_scalar_expr(tokens, i + 4, scalars) {
-                    if let Some(s) = val.as_metadata_str() {
-                        fields.set(key, s.to_string());
-                    }
-                    i = next_idx;
-                    continue;
+            _ => {
+                if eval_scalar_expr(expr, &self.scalars).is_some() {
+                    return None;
                 }
+                Some(ReturnTarget::Expr)
             }
-            // `key = expr`
-            if let (Token::Ident(key), Some(Token::Assign)) = (&tokens[i], tokens.get(i + 1)) {
-                if !is_keyword(key) {
-                    if let Some((val, next_idx)) = eval_scalar_expr(tokens, i + 2, scalars) {
-                        if let Some(s) = val.as_metadata_str() {
-                            fields.set(key, s.to_string());
-                        }
-                        i = next_idx;
-                        continue;
-                    }
-                }
-            }
-        }
-        match &tokens[i] {
-            Token::LBrace | Token::LParen | Token::LBracket => {
-                depth += 1;
-                i += 1;
-            }
-            Token::RBrace => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-            Token::RParen | Token::RBracket => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            Token::Ident(kw) => {
-                match kw.as_str() {
-                    "function" => {
-                        blocks.push(Scope::Function);
-                        fn_depth += 1;
-                    }
-                    "if" => blocks.push(Scope::If),
-                    "do" => blocks.push(Scope::Do),
-                    "repeat" => blocks.push(Scope::Repeat),
-                    "end" => {
-                        if blocks.pop() == Some(Scope::Function) {
-                            fn_depth = fn_depth.saturating_sub(1);
-                        }
-                    }
-                    "until" => {
-                        blocks.pop();
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            _ => i += 1,
         }
     }
-    (fields, i)
+
+    fn finish(self) -> Result<MainLuaInfo, String> {
+        let Some(chosen) = self.valid_returns.last() else {
+            if self.saw_invalid_return {
+                return Err(
+                    "does not return an addon table (returns nothing or a primitive value)".into(),
+                );
+            }
+            return Err("does not return an addon table (missing top-level return statement)".into());
+        };
+
+        let (mut info, missing_on_load) = match chosen {
+            ReturnTarget::InlineTable(fields) => {
+                let missing = fields.from_literal && !fields.has_on_load;
+                (fields.clone().into_info(), missing)
+            }
+            ReturnTarget::Ident(name) => match self.tables.get(name) {
+                Some(fields) => {
+                    let missing = fields.from_literal && !fields.has_on_load;
+                    (fields.clone().into_info(), missing)
+                }
+                None => (MainLuaInfo::default(), false),
+            },
+            ReturnTarget::Expr => (MainLuaInfo::default(), false),
+        };
+
+        // Fallback when `main.lua` returns an indirect expression (e.g. `return build_addon()`)
+        // but defined a clear top-level addon metadata table.
+        if info.has_no_metadata() {
+            if let Some(best) = self
+                .tables
+                .values()
+                .filter(|t| t.count() >= 2)
+                .max_by_key(|t| t.count())
+            {
+                info = best.clone().into_info();
+            }
+        }
+
+        if missing_on_load {
+            info.warnings.push(MISSING_ON_LOAD_WARNING.to_string());
+        }
+
+        Ok(info)
+    }
 }
 
-/// Evaluates a simple scalar expression (string literal, number literal,
-/// `nil`/`true`/`false`, scalar variable reference, or `..` concatenation of
-/// strings/numbers/scalar variables). Returns `None` for complex expressions
-/// (function calls, table literals, arithmetic, etc.).
-fn eval_scalar_expr(
-    tokens: &[Token],
-    start: usize,
-    scalars: &HashMap<String, ScalarVal>,
-) -> Option<(ScalarVal, usize)> {
-    let first = eval_scalar_atom(tokens.get(start)?, scalars)?;
-    let mut i = start + 1;
-
-    // Handle `a .. b .. c` string concatenation.
-    if matches!(tokens.get(i), Some(Token::Concat)) {
-        let mut combined = first.as_metadata_str()?.to_string();
-        while matches!(tokens.get(i), Some(Token::Concat)) {
-            let rhs = eval_scalar_atom(tokens.get(i + 1)?, scalars)?;
-            combined.push_str(rhs.as_metadata_str()?);
-            i += 2;
-        }
-        if is_expr_continuation(tokens.get(i)) {
-            return None;
-        }
-        return Some((ScalarVal::Text(combined), i));
+fn unwrap_parens(mut expr: &Expression) -> &Expression {
+    while let Expression::Parentheses { expression, .. } = expr {
+        expr = expression;
     }
-
-    if is_expr_continuation(tokens.get(i)) {
-        return None;
-    }
-    Some((first, i))
+    expr
 }
 
-fn eval_scalar_atom(tok: &Token, scalars: &HashMap<String, ScalarVal>) -> Option<ScalarVal> {
-    match tok {
-        Token::Str(s) => Some(ScalarVal::Text(s.clone())),
-        Token::Num(n) => Some(ScalarVal::Number(n.clone())),
-        Token::Ident(kw) if matches!(kw.as_str(), "nil" | "true" | "false") => Some(ScalarVal::Primitive),
-        Token::Ident(name) if !is_keyword(name) => scalars.get(name).cloned(),
+fn ident_name(tok: &TokenReference) -> Option<&str> {
+    match tok.token_type() {
+        TokenType::Identifier { identifier } => Some(identifier.as_str()),
         _ => None,
     }
 }
 
-/// True when the token after an atom continues an expression (like a call,
-/// field access, or binary operator), meaning the expression is not a standalone scalar.
-fn is_expr_continuation(tok: Option<&Token>) -> bool {
-    match tok {
-        None => false,
-        Some(
-            Token::LParen
-            | Token::LBracket
-            | Token::LBrace
-            | Token::Dot
-            | Token::Colon
-            | Token::Concat
-            | Token::Other
-            | Token::Str(_),
-        ) => true,
-        Some(Token::Ident(kw)) if matches!(kw.as_str(), "and" | "or") => true,
-        _ => false,
+fn extract_table_fields(
+    table: &TableConstructor,
+    scalars: &HashMap<String, ScalarVal>,
+) -> TableFields {
+    let mut fields = TableFields {
+        from_literal: true,
+        ..TableFields::default()
+    };
+    for field in table.fields() {
+        match field {
+            Field::NameKey { key, value, .. } => {
+                if let Some(k) = ident_name(key) {
+                    if k == "OnLoad" {
+                        fields.has_on_load = true;
+                    }
+                    if let Some(val) = eval_scalar_expr(value, scalars) {
+                        if let Some(s) = val.as_metadata_str() {
+                            fields.set(k, s.to_string());
+                        }
+                    }
+                }
+            }
+            Field::ExpressionKey { key, value, .. } => {
+                if let Some(ScalarVal::Text(k)) = eval_scalar_expr(key, scalars) {
+                    if k == "OnLoad" {
+                        fields.has_on_load = true;
+                    }
+                    if let Some(val) = eval_scalar_expr(value, scalars) {
+                        if let Some(s) = val.as_metadata_str() {
+                            fields.set(&k, s.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
     }
+    fields
+}
+
+/// Evaluates a simple scalar expression (string literal, number literal,
+/// `nil`/`true`/`false`, scalar variable reference, or `..` concatenation).
+fn eval_scalar_expr(
+    expr: &Expression,
+    scalars: &HashMap<String, ScalarVal>,
+) -> Option<ScalarVal> {
+    match unwrap_parens(expr) {
+        Expression::String(tok) => decode_string_token(tok).map(ScalarVal::Text),
+        Expression::Number(tok) => match tok.token_type() {
+            TokenType::Number { text } => Some(ScalarVal::Number(text.to_string())),
+            _ => None,
+        },
+        Expression::Symbol(tok)
+            if matches!(
+                tok.token_type(),
+                TokenType::Symbol {
+                    symbol: Symbol::Nil | Symbol::True | Symbol::False
+                }
+            ) =>
+        {
+            Some(ScalarVal::Primitive)
+        }
+        Expression::Var(Var::Name(name_tok)) => {
+            let name = ident_name(name_tok)?;
+            scalars.get(name).cloned()
+        }
+        Expression::BinaryOperator {
+            lhs,
+            binop: BinOp::TwoDots(_),
+            rhs,
+        } => {
+            let left = eval_scalar_expr(lhs, scalars)?;
+            let right = eval_scalar_expr(rhs, scalars)?;
+            let mut combined = left.as_metadata_str()?.to_string();
+            combined.push_str(right.as_metadata_str()?);
+            Some(ScalarVal::Text(combined))
+        }
+        _ => None,
+    }
+}
+
+fn decode_string_token(tok: &TokenReference) -> Option<String> {
+    let TokenType::StringLiteral {
+        literal,
+        quote_type,
+        ..
+    } = tok.token_type()
+    else {
+        return None;
+    };
+    match quote_type {
+        StringLiteralQuoteType::Brackets => {
+            let s = literal
+                .strip_prefix("\r\n")
+                .or_else(|| literal.strip_prefix('\n'))
+                .unwrap_or(literal.as_str());
+            Some(s.to_string())
+        }
+        StringLiteralQuoteType::Single | StringLiteralQuoteType::Double => {
+            Some(unescape_quoted_lua_string(literal.as_str()))
+        }
+        _ => Some(literal.to_string()),
+    }
+}
+
+fn unescape_quoted_lua_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('a') => out.push('\x07'),
+            Some('b') => out.push('\x08'),
+            Some('f') => out.push('\x0C'),
+            Some('v') => out.push('\x0B'),
+            Some('\n') => out.push('\n'),
+            Some('\r') => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            Some('z') => {
+                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    chars.next();
+                }
+            }
+            Some('x') => {
+                let mut hex = String::with_capacity(2);
+                for _ in 0..2 {
+                    if let Some(&h) = chars.peek() {
+                        if h.is_ascii_hexdigit() {
+                            hex.push(h);
+                            chars.next();
+                        }
+                    }
+                }
+                if hex.len() == 2 {
+                    if let Ok(byte) = u8::from_str_radix(&hex, 16) {
+                        out.push(byte as char);
+                    }
+                }
+            }
+            Some(d) if d.is_ascii_digit() => {
+                let mut val = (d as u32) - ('0' as u32);
+                for _ in 0..2 {
+                    if let Some(&next_d) = chars.peek() {
+                        if next_d.is_ascii_digit() {
+                            val = val * 10 + ((next_d as u32) - ('0' as u32));
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if let Ok(byte) = u8::try_from(val) {
+                    out.push(byte as char);
+                }
+            }
+            Some(other) => out.push(other),
+            None => break,
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1113,6 +1152,7 @@ return hello_world_addon
             info.description.as_deref(),
             Some("A tiny example addon that prints a greeting in chat.")
         );
+        assert!(info.warnings.is_empty(), "unexpected warnings: {:?}", info.warnings);
     }
 
     #[test]
@@ -1122,7 +1162,8 @@ return {
     name = 'Direct',
     author = [[Plushie]],
     version = 2.5,
-    ["description"] = "Inline return table"
+    ["description"] = "Inline return table",
+    OnLoad = function() end
 }
 "#;
         let info = parse_and_validate(inline.as_bytes()).unwrap();
@@ -1130,6 +1171,7 @@ return {
         assert_eq!(info.author.as_deref(), Some("Plushie"));
         assert_eq!(info.version.as_deref(), Some("2.5"));
         assert_eq!(info.description.as_deref(), Some("Inline return table"));
+        assert!(info.warnings.is_empty(), "unexpected warnings: {:?}", info.warnings);
 
         let assigned = r#"
 -- Leading comment with fake return
@@ -1143,6 +1185,7 @@ addon.name = "Assigned"
 addon.author = "Winterflame"
 addon.version = MAJOR .. ".4.2"
 addon["desc"] = "Built via assignments"
+function addon:OnLoad() end
 return addon
 "#;
         let info = parse_and_validate(assigned.as_bytes()).unwrap();
@@ -1150,6 +1193,7 @@ return addon
         assert_eq!(info.author.as_deref(), Some("Winterflame"));
         assert_eq!(info.version.as_deref(), Some("1.4.2"));
         assert_eq!(info.description.as_deref(), Some("Built via assignments"));
+        assert!(info.warnings.is_empty(), "unexpected warnings: {:?}", info.warnings);
     }
 
     #[test]
@@ -1165,10 +1209,14 @@ return addon
                     do local x = 0x10ULL end\n\
                 end\n\
             end\n\
+            goto done\n\
+            ::done::\n\
+            function addon.OnLoad() end\n\
             return addon\n";
         let info = parse_and_validate(lua.as_bytes()).unwrap();
         assert_eq!(info.author.as_deref(), Some("Bob"));
         assert_eq!(info.version.as_deref(), Some("v3.0"));
+        assert!(info.warnings.is_empty(), "unexpected warnings: {:?}", info.warnings);
     }
 
     #[test]
@@ -1196,10 +1244,92 @@ return addon
         assert!(parse_and_validate(b"return 123").is_err());
         assert!(parse_and_validate(b"return \"hello\"").is_err());
         assert!(parse_and_validate(b"local x = \"nope\"\nreturn x").is_err());
-        // Syntax errors
+        // Lexical & scope errors
         assert!(parse_and_validate(b"local a = \"unclosed\nreturn {}").is_err());
         assert!(parse_and_validate(b"local function f() return {} -- missing end").is_err());
         assert!(parse_and_validate(b"local t = { a = 1 return t").is_err());
         assert!(parse_and_validate(b"end\nreturn {}").is_err());
+        // Full grammar errors (caught by full_moon, missed by simple token balancers)
+        assert!(parse_and_validate(b"local x = 1 + * 2\nreturn {}").is_err());
+        assert!(parse_and_validate(b"local t = { a = 1 b = 2 }\nreturn t").is_err());
+        assert!(parse_and_validate(b"if true print('missing then') end\nreturn {}").is_err());
+        assert!(parse_and_validate(b"local = 5\nreturn {}").is_err());
+    }
+
+    #[test]
+    fn validates_all_addon_lua_files_and_reports_non_blocking_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let addon = dir.path().join("CoolHud");
+        fs::create_dir_all(addon.join("sub")).unwrap();
+        fs::create_dir_all(addon.join(".data")).unwrap();
+
+        // `.data/*.lua` holds runtime user data and must NOT fail syntax checks.
+        fs::write(addon.join(".data/saved.lua"), "not valid lua !!!").unwrap();
+        fs::write(
+            addon.join("main.lua"),
+            r#"
+local api = require("api")
+local other = require("OtherLibrary/util")
+local helper = require("coolhud/sub/helper")
+local missing = require("CoolHud/does_not_exist")
+local now = os.time()
+local addon = { name = "Cool HUD", version = "1.0" }
+return addon
+"#,
+        )
+        .unwrap();
+        fs::write(
+            addon.join("sub/helper.lua"),
+            r#"
+local function run()
+    os.execute("echo hi")
+    io.popen("ls")
+end
+return { run = run }
+"#,
+        )
+        .unwrap();
+
+        let status = inspect_addon_dir(&addon);
+        assert!(status.is_valid(), "warnings should not fail validation: {status:?}");
+        let info = status.info().unwrap();
+        assert_eq!(info.name.as_deref(), Some("Cool HUD"));
+        // Missing OnLoad warning present for normal addons, suppressed for libraries.
+        assert!(info.warnings.iter().any(|w| is_on_load_warning(w)));
+        assert!(
+            !info.warnings_for(true).iter().any(|w| is_on_load_warning(w)),
+            "libraries should suppress OnLoad warning"
+        );
+        // Missing local require flagged; valid local require & external requires NOT flagged.
+        assert!(
+            info.warnings
+                .iter()
+                .any(|w| w.contains("CoolHud/does_not_exist")),
+            "expected missing local require warning: {:?}",
+            info.warnings
+        );
+        assert!(
+            !info
+                .warnings
+                .iter()
+                .any(|w| w.contains("requires 'coolhud/sub/helper'")
+                    || w.contains("requires 'OtherLibrary")
+                    || w.contains("requires 'api'")),
+            "valid or external requires must not warn: {:?}",
+            info.warnings
+        );
+        // Disallowed sandbox calls flagged; safe `os.time()` NOT flagged.
+        assert!(info.warnings.iter().any(|w| w.contains("os.execute")));
+        assert!(info.warnings.iter().any(|w| w.contains("io.popen")));
+        assert!(!info.warnings.iter().any(|w| w.contains("os.time")));
+
+        // Breaking a helper `.lua` file triggers a hard InvalidScript error while preserving main.lua metadata.
+        fs::write(addon.join("sub/helper.lua"), "local x = 1 + * 2\n").unwrap();
+        let broken = inspect_addon_dir(&addon);
+        assert!(!broken.is_valid());
+        let problem = broken.problem().expect("expected hard error");
+        assert!(problem.contains("sub/helper.lua"), "{problem}");
+        assert!(problem.contains("Lua syntax error"), "{problem}");
+        assert_eq!(broken.info().and_then(|i| i.name.as_deref()), Some("Cool HUD"));
     }
 }

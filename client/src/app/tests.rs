@@ -60,7 +60,7 @@
         let served = tmp.path().join("served");
         let addons = tmp.path().join("game/AddOns");
         std::fs::create_dir_all(&served).unwrap();
-        std::fs::write(served.join("cool.zip"), make_zip(&[("Cool-v1/main.lua", "return { v = 1 }"), ("Cool-v1/old.lua", "x")])).unwrap();
+        std::fs::write(served.join("cool.zip"), make_zip(&[("Cool-v1/main.lua", "return { v = 1 }"), ("Cool-v1/old.lua", "-- old")])).unwrap();
         write(served.join("cool.kdl"), "name \"Cool Addon\"\nversion \"1.0\"\npath \"Cool\"\n");
         let url = start_server(served.clone()).await;
         let settings_path = tmp.path().join("settings.kdl");
@@ -670,7 +670,7 @@
         std::fs::create_dir_all(&served).unwrap();
         std::fs::write(served.join("trusted.zip"), make_zip(&[("Trusted/main.lua", "return { ok = true }")])).unwrap();
         write(served.join("trusted.kdl"), "path \"Trusted\"\n");
-        std::fs::write(served.join("evil.zip"), make_zip(&[("Trusted/main.lua", "return { evil = true }"), ("Trusted/patch.lua", "evil")])).unwrap();
+        std::fs::write(served.join("evil.zip"), make_zip(&[("Trusted/main.lua", "return { evil = true }"), ("Trusted/patch.lua", "-- evil")])).unwrap();
         write(served.join("evil.kdl"), "path \"Evil\"\n");
         std::fs::write(served.join("squat.zip"), make_zip(&[("Squat/main.lua", "return {}")])).unwrap();
         write(served.join("squat.kdl"), "path \"Trusted\"\n");
@@ -696,7 +696,7 @@
         let addons = tmp.path().join("AddOns");
         let zip = tmp.path().join("downloads/My Addon.zip");
         std::fs::create_dir_all(zip.parent().unwrap()).unwrap();
-        std::fs::write(&zip, make_zip(&[("MyAddon-v1/main.lua", "return { v = 1 }"), ("MyAddon-v1/old.lua", "x")])).unwrap();
+        std::fs::write(&zip, make_zip(&[("MyAddon-v1/main.lua", "return { v = 1 }"), ("MyAddon-v1/old.lua", "-- old")])).unwrap();
         let settings_path = tmp.path().join("s.kdl");
         let shared = app_with(settings_path.clone(), "http://127.0.0.1:9", &addons);
         {
@@ -1291,7 +1291,7 @@
         // Configure self-update leaving key empty -> pins /api/client/publisher-key (or /api/publisher-key).
         let msg = configure_self_update(&shared, &api, &url, "").await.unwrap();
         assert!(msg.contains("ed25519:"), "{msg}");
-        assert!(shared.lock().unwrap().app_update_check_due());
+        assert!(shared.lock().unwrap().app_update_check_due_with(&api));
 
         // Check detects v9.9.9 with release notes and sets the banner flag.
         let msg = check_app_update(&shared, &api).await.unwrap();
@@ -1795,7 +1795,8 @@ local addon = {
     name = "Hand Crafted",
     author = "Crafter",
     version = "0.9.3",
-    desc = "Parsed straight from main.lua."
+    desc = "Parsed straight from main.lua.",
+    OnLoad = function() end
 }
 return addon
 "#,
@@ -1804,6 +1805,15 @@ return addon
         write(addons.join("BrokenManual/main.lua"), "print('oops no return')");
         // 3. Enabled folder in addons.txt missing main.lua completely.
         write(addons.join("NoMain/helper.lua"), "return {}");
+        // 4. Valid main.lua with a broken helper `.lua` file (hard error, blocks enabling).
+        write(addons.join("BrokenHelper/main.lua"), "return { name = 'Broken Helper', OnLoad = function() end }");
+        write(addons.join("BrokenHelper/sub/util.lua"), "local x = 1 + * 2");
+        // 5. Valid Lua with non-blocking warnings (missing OnLoad + missing local require),
+        //    must still be enable-able and NOT turn into Tone::Error.
+        write(
+            addons.join("WarnOnly/main.lua"),
+            "local m = require('WarnOnly/missing_mod')\nreturn { name = 'Warn Only' }",
+        );
         write(addons.join("addons.txt"), "HandCrafted\nNoMain\n");
 
         let shared = app_with(tmp.path().join("settings.kdl"), "http://127.0.0.1:9", &addons);
@@ -1830,6 +1840,20 @@ return addon
         // Refuses to enable an addon whose main.lua is invalid.
         let err = set_enabled(&shared, "BrokenManual", true).await.unwrap_err().to_string();
         assert!(err.contains("Invalid main.lua"), "{err}");
+
+        // Refuses to enable an addon whose helper `.lua` has a syntax error.
+        let broken_helper = rows.iter().find(|r| r.id == "BrokenHelper").unwrap();
+        assert!(broken_helper.warning.contains("sub/util.lua"), "{}", broken_helper.warning);
+        let err = set_enabled(&shared, "BrokenHelper", true).await.unwrap_err().to_string();
+        assert!(err.contains("sub/util.lua"), "{err}");
+
+        // Non-blocking warnings surface in `row.warning` without blocking enabling.
+        let warn_only = rows.iter().find(|r| r.id == "WarnOnly").unwrap();
+        assert!(warn_only.warning.contains("OnLoad"), "{}", warn_only.warning);
+        assert!(warn_only.warning.contains("WarnOnly/missing_mod"), "{}", warn_only.warning);
+        assert_ne!(warn_only.tone, Tone::Error);
+        set_enabled(&shared, "WarnOnly", true).await.unwrap();
+        assert!(addons_txt::list(&addons).unwrap().iter().any(|i| i == "WarnOnly"));
 
         let no_main = rows.iter().find(|r| r.id == "NoMain").unwrap();
         assert_eq!(no_main.warning, "Missing main.lua");
@@ -2812,4 +2836,114 @@ return pack
             assert_eq!(app.settings.selected_source, None);
             assert_eq!(app.snapshot().selected_source, ALL_SOURCES_KEY);
         }
+    }
+
+    #[tokio::test]
+    async fn polite_background_polling_throttles_classic_and_github_and_skips_unsubscribed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let addons = tmp.path().join("AddOns");
+        let settings_path = tmp.path().join("settings.kdl");
+        let shared = app_with(settings_path, "http://127.0.0.1:9", &addons);
+        let api = Api::new().unwrap();
+
+        let classic_url = "https://aac.gaijin.dev";
+        let signed_url = "http://127.0.0.1:9";
+        let classic_source = Source {
+            name: "ArcheAge Classic".into(),
+            url: classic_url.into(),
+            kind: SourceKind::Classic,
+            key: None,
+        };
+        let signed_source = Source {
+            name: "Guild".into(),
+            url: signed_url.into(),
+            kind: SourceKind::Signed,
+            key: None,
+        };
+
+        let mut app = shared.lock().unwrap();
+        app.cam_managed_path = None;
+        app.detected.clear();
+        app.settings.update_interval_minutes = 5;
+        app.poll_jitter = std::time::Duration::ZERO;
+        app.settings.sources = vec![signed_source.clone(), classic_source.clone()];
+        app.last_check = Some(std::time::Instant::now() - std::time::Duration::from_secs(10 * 60));
+
+        // 1. Classic source fetched 10 minutes ago with NO installed addons -> skipped on background polls.
+        app.source_last_fetched.insert(
+            classic_url.into(),
+            std::time::Instant::now() - std::time::Duration::from_secs(10 * 60),
+        );
+        app.source_last_fetched.insert(
+            signed_url.into(),
+            std::time::Instant::now() - std::time::Duration::from_secs(10 * 60),
+        );
+        assert!(!app.source_background_poll_due(&classic_source, &api));
+        assert!(app.source_background_poll_due(&signed_source, &api));
+
+        // Even after 8 hours, an unsubscribed Classic catalog stays quiet in the background.
+        app.source_last_fetched.insert(
+            classic_url.into(),
+            std::time::Instant::now() - std::time::Duration::from_secs(8 * 60 * 60),
+        );
+        assert!(!app.source_background_poll_due(&classic_source, &api));
+
+        // 2. Once the user has an addon installed from the Classic catalog, it polls only after the 6h floor.
+        app.settings.addons.push(ManagedAddon {
+            id: "OpenAddon".into(),
+            name: "OpenAddon".into(),
+            alias: String::new(),
+            author: String::new(),
+            description: String::new(),
+            long_description: String::new(),
+            tags: vec![],
+            keywords: vec![],
+            warning: None,
+            library: false,
+            icon: None,
+            repo: String::new(),
+            branch: String::new(),
+            kofi: None,
+            dependencies: vec![],
+            version: "1.0.0".into(),
+            release: None,
+            data_release: None,
+            path: "OpenAddon".into(),
+            source: classic_source.clone(),
+            install_dir: addons.clone(),
+            sha256: String::new(),
+            files: vec![],
+            synced: vec![],
+            sync_disabled: vec![],
+            disabled: false,
+            added_at: None,
+            published_at: None,
+            commit: None,
+            downloads: None,
+            like_percentage: None,
+            votes: None,
+        });
+        app.source_last_fetched.insert(
+            classic_url.into(),
+            std::time::Instant::now() - std::time::Duration::from_secs(60 * 60), // 1h < 6h floor
+        );
+        assert!(!app.source_background_poll_due(&classic_source, &api));
+        app.source_last_fetched.insert(
+            classic_url.into(),
+            std::time::Instant::now() - (CLASSIC_BACKGROUND_MIN_INTERVAL + std::time::Duration::from_secs(5)),
+        );
+        assert!(app.source_background_poll_due(&classic_source, &api));
+
+        // 3. GitHub Releases app self-update also enforces the 6h floor even when interval-minutes=5.
+        app.settings.self_update.enabled = true;
+        app.settings.self_update.url = Some("plushie-aa/add-on-me".into());
+        app.settings.self_update.key = Some(addon_shared::format_public_key(
+            &SigningKey::from_bytes(&[7; 32]).verifying_key(),
+        ));
+        app.last_app_update_check = Some(std::time::Instant::now() - std::time::Duration::from_secs(2 * 60 * 60));
+        assert!(!app.app_update_check_due_with(&api));
+        app.last_app_update_check = Some(
+            std::time::Instant::now() - (GITHUB_APP_UPDATE_MIN_INTERVAL + std::time::Duration::from_secs(5)),
+        );
+        assert!(app.app_update_check_due_with(&api));
     }

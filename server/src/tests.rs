@@ -783,6 +783,32 @@
             .is_err()
         );
 
+        // Rejects packing a folder with a syntax error in a helper `.lua` file.
+        let bad_helper_dir = tmp.path().join("BadHelperAddon");
+        std::fs::create_dir_all(&bad_helper_dir).unwrap();
+        std::fs::write(
+            bad_helper_dir.join("main.lua"),
+            "return { name = 'Ok', OnLoad = function() end }",
+        )
+        .unwrap();
+        std::fs::write(bad_helper_dir.join("helper.lua"), "local x = 1 + * 2").unwrap();
+        assert!(
+            pack_addon(
+                &PackOptions {
+                    addon_dir: bad_helper_dir,
+                    out_dir: out_dir.clone(),
+                    id: None,
+                    path: None,
+                    version: None,
+                    bump: false,
+                    replace_key: false,
+                },
+                None
+            )
+            .await
+            .is_err()
+        );
+
         // Rejects packing when --dir points inside <ADDON_DIR> (would recursively zip itself).
         assert!(
             pack_addon(
@@ -1635,4 +1661,38 @@
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // GET /api/addons emits an ETag and answers 304 Not Modified on matching If-None-Match.
+        let pub_dir = tempfile::tempdir().unwrap();
+        std::fs::write(pub_dir.path().join("cool.zip"), b"zip").unwrap();
+        std::fs::write(
+            pub_dir.path().join("cool.kdl"),
+            "name \"Cool\"\nversion \"1.0\"\npath \"Cool\"\n",
+        )
+        .unwrap();
+        let pub_app = router(pub_dir.path().to_path_buf());
+        let first = pub_app
+            .clone()
+            .oneshot(Request::get("/api/addons").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let etag = first
+            .headers()
+            .get(header::ETAG)
+            .expect("expected ETag header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let second = pub_app
+            .oneshot(
+                Request::get("/api/addons")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(second.headers().get(header::ETAG).unwrap(), etag.as_str());
     }

@@ -265,7 +265,7 @@ fn main() -> Result<()> {
         (
             app.auto_update_due(),
             !app.settings.sources.is_empty() || local,
-            app.app_update_check_due(),
+            app.app_update_check_due_with(&ctx.api),
         )
     };
     if due {
@@ -286,8 +286,8 @@ fn main() -> Result<()> {
             let (due, app_due, refreshed_label) = {
                 let app = ctx.shared.lock().unwrap();
                 (
-                    !app.busy && app.auto_update_due(),
-                    app.app_update_check_due(),
+                    !app.busy && app.background_update_due(&ctx.api),
+                    app.app_update_check_due_with(&ctx.api),
                     app.last_refreshed_label(),
                 )
             };
@@ -296,7 +296,9 @@ fn main() -> Result<()> {
                 eprintln!("update timer: due = {due}, app_due = {app_due}");
             }
             if due {
-                update_all(&ctx);
+                run(&ctx, "Checking for updates…".into(), |c| async move {
+                    app::background_update_check(&c.shared, &c.api).await
+                });
             }
             if app_due {
                 spawn_background_app_update_check(&ctx);
@@ -919,7 +921,7 @@ fn open_window(ctx: &Ctx) {
             let result = ctx.shared.lock().unwrap().set_self_update_enabled(on);
             refresh_view(&ctx);
             show_result(&ctx, result);
-            if on && ctx.shared.lock().unwrap().app_update_check_due() {
+            if on && ctx.shared.lock().unwrap().app_update_check_due_with(&ctx.api) {
                 spawn_background_app_update_check(&ctx);
             }
         }

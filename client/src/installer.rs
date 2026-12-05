@@ -135,21 +135,51 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
         );
     }
 
-    // Validate the contents of `<root_name>/main.lua` and extract any metadata.
+    // Validate the contents of `<root_name>/main.lua` and every other `.lua`
+    // script inside `<root_name>/` (excluding `.data/`, `.git/`, `__MACOSX/`).
+    let read_zip_lua = |archive: &mut ZipArchive<Cursor<&[u8]>>, idx: usize, label: &str| -> Result<Vec<u8>> {
+        let mut entry = archive
+            .by_index(idx)
+            .with_context(|| format!("reading {label} from the zip"))?;
+        let declared = entry.size();
+        let cap = (main_lua::MAX_MAIN_LUA_BYTES as u64).min(declared);
+        let mut bytes = Vec::with_capacity(cap.min(64 * 1024) as usize);
+        let read_limit = (main_lua::MAX_MAIN_LUA_BYTES as u64) + 1;
+        io::Read::take(&mut entry, read_limit.min(declared.saturating_add(1)))
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("reading {label} from the zip"))?;
+        if bytes.len() as u64 > declared {
+            bail!("a file in the zip is larger than the zip says");
+        }
+        Ok(bytes)
+    };
+
     let main_lua_idx = roots[&root_name];
-    let mut main_entry = archive.by_index(main_lua_idx).context("reading main.lua from the zip")?;
-    let declared = main_entry.size();
-    let cap = (main_lua::MAX_MAIN_LUA_BYTES as u64).min(declared);
-    let mut main_bytes = Vec::with_capacity(cap.min(64 * 1024) as usize);
-    let read_limit = (main_lua::MAX_MAIN_LUA_BYTES as u64) + 1;
-    io::Read::take(&mut main_entry, read_limit.min(declared.saturating_add(1)))
-        .read_to_end(&mut main_bytes)
-        .context("reading main.lua from the zip")?;
-    if main_bytes.len() as u64 > declared {
-        bail!("a file in the zip is larger than the zip says");
+    let main_bytes = read_zip_lua(archive, main_lua_idx, "main.lua")?;
+
+    let prefix = format!("{root_name}/");
+    let mut sub_files: Vec<String> = Vec::new();
+    let mut extra_lua: Vec<(String, Vec<u8>)> = Vec::new();
+    for (idx, rel) in &all_files {
+        let Some(sub) = rel.strip_prefix(&prefix) else {
+            continue;
+        };
+        if main_lua::is_skipped_addon_subpath(sub) {
+            continue;
+        }
+        sub_files.push(sub.to_string());
+        if !sub.eq_ignore_ascii_case("main.lua") && main_lua::is_lua_rel_path(sub) {
+            let bytes = read_zip_lua(archive, *idx, rel)?;
+            extra_lua.push((sub.to_string(), bytes));
+        }
     }
-    let main_lua = main_lua::parse_and_validate(&main_bytes)
-        .map_err(|why| anyhow::anyhow!("invalid archive: {root_name}/main.lua is not a valid ArcheAge Classic addon ({why})"))?;
+
+    let main_lua = main_lua::validate_addon_scripts(&root_name, &main_bytes, &sub_files, &extra_lua)
+        .map_err(|why| {
+            anyhow::anyhow!(
+                "invalid archive: {root_name} is not a valid ArcheAge Classic addon ({why})"
+            )
+        })?;
 
     Ok(ScannedArchive {
         root_name,
@@ -952,7 +982,7 @@ pub(crate) mod tests {
         let v1 = make_zip(&[
             ("Cool-v1/", ""),
             ("Cool-v1/main.lua", "return { version = 'v1' }"),
-            ("Cool-v1/old.lua", "old"),
+            ("Cool-v1/old.lua", "-- old"),
             ("Cool-v1/.data/settings", "migrated = false"),
             ("__MACOSX/._main.lua", "junk"),
         ]);
@@ -1024,6 +1054,25 @@ pub(crate) mod tests {
             );
             assert!(!dest.join("Broken").exists(), "{label}: nothing should be written");
         }
+
+        // Valid main.lua, but a helper `.lua` file has a syntax error -> rejected.
+        let err = install(
+            &make_zip(&[
+                ("BrokenHelper/main.lua", "return { name = 'Ok', OnLoad = function() end }"),
+                ("BrokenHelper/sub/util.lua", "local x = 1 + * 2"),
+            ]),
+            dest,
+            "BrokenHelper",
+            None,
+            &[],
+            &HashMap::new(),
+            &HashSet::new(),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("sub/util.lua"), "{err}");
+        assert!(!dest.join("BrokenHelper").exists());
     }
 
     #[test]

@@ -522,7 +522,10 @@ impl App {    /// The list as the window shows it: a section for addons installe
             FactItem::plain("addons.txt", if d.in_addons_txt { "Listed" } else { "Not listed" }),
         ];
         if let Some(problem) = d.main_lua_problem() {
-            facts.push(FactItem::plain("main.lua", problem));
+            let label = if problem.starts_with("Invalid Lua in ") { "Lua" } else { "main.lua" };
+            facts.push(FactItem::plain(label, problem));
+        } else if let Some(warnings) = d.lua_warnings(remote.is_some_and(|r| r.info.library)) {
+            facts.push(FactItem::plain("Lua check", warnings));
         }
         let lua = d.lua_meta();
         if let Some(r) = remote {
@@ -827,7 +830,9 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     description,
                     tags: Vec::new(),
                     keywords: Vec::new(),
-                    warning: main_lua_problem.unwrap_or_default(),
+                    warning: main_lua_problem
+                        .or_else(|| d.lua_warnings(false))
+                        .unwrap_or_default(),
                     library: false,
                     icon,
                     icon_source,
@@ -919,8 +924,12 @@ impl App {    /// The list as the window shows it: a section for addons installe
             }
         };
         let mut facts = vec![FactItem::plain("Folder", folder.display().to_string()), source_fact];
+        let is_lib = remote_meta.map(|i| i.library).unwrap_or(m.library);
         if let Some(problem) = detected.and_then(|d| d.main_lua_problem()) {
-            facts.push(FactItem::plain("main.lua", problem));
+            let label = if problem.starts_with("Invalid Lua in ") { "Lua" } else { "main.lua" };
+            facts.push(FactItem::plain(label, problem));
+        } else if let Some(warnings) = detected.and_then(|d| d.lua_warnings(is_lib)) {
+            facts.push(FactItem::plain("Lua check", warnings));
         }
         if let Some(release) = m.release {
             facts.push(FactItem::plain("Release", release.to_string()));
@@ -999,7 +1008,8 @@ impl App {    /// The list as the window shows it: a section for addons installe
         } else {
             lua.and_then(|l| l.version.clone()).unwrap_or_default()
         };
-        let warning = combine_warnings(m.warning.as_deref(), detected.and_then(|d| d.main_lua_problem()).as_deref());
+        let lua_note = detected.and_then(|d| d.main_lua_problem().or_else(|| d.lua_warnings(m.library)));
+        let warning = combine_warnings(m.warning.as_deref(), lua_note.as_deref());
         Row {
             source_url: m.source.url.clone(),
             id: m.id.clone(),
@@ -1126,10 +1136,12 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     row.description = desc.to_string();
                 }
             }
-            if let Some(problem) = on_disk.and_then(|d| d.main_lua_problem()) {
+            if let Some(note) = on_disk
+                .and_then(|d| d.main_lua_problem().or_else(|| d.lua_warnings(info.library)))
+            {
                 row.warning = combine_warnings(
                     (!row.warning.is_empty()).then_some(row.warning.as_str()),
-                    Some(&problem),
+                    Some(&note),
                 );
             }
             row.details = match (installed, detected) {

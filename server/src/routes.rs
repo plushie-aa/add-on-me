@@ -4,7 +4,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
 use addon_shared::config::parse_client_release_config;
 use addon_shared::{
-    clean_rel_path, is_valid_target, AddonInfo, AuthInfo, ClientRelease, DiscordPollRequest, DiscordStartRequest,
+    clean_rel_path, is_valid_target, AddonInfo, AuthInfo, DiscordPollRequest, DiscordStartRequest,
     AUTH_DISCORD_CALLBACK_PATH, AUTH_DISCORD_POLL_PATH, AUTH_DISCORD_START_PATH, AUTH_INFO_PATH,
     CLIENT_PUBLISHER_KEY_PATH, CLIENT_RELEASE_PATH, DATA_KEY_PATH, PUBLISHER_KEY_PATH,
 };
@@ -18,6 +18,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
 
 use crate::{
@@ -255,7 +256,7 @@ async fn auth_discord_poll(
 async fn list_addons(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Vec<AddonInfo>>, ApiError> {
+) -> Result<Response, ApiError> {
     let require_all = state.auth.as_ref().is_some_and(|a| a.config().require_auth_all);
     let member = match authenticate_request(&state, &headers).await {
         Ok(m) => m,
@@ -322,14 +323,15 @@ async fn list_addons(
             info
         })
         .collect();
-    Ok(Json(visible))
+    json_with_etag(&headers, &visible, state.auth.is_some())
 }
 
 async fn get_client_release(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ClientRelease>, ApiError> {
-    if state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates) {
+) -> Result<Response, ApiError> {
+    let vary_auth = state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates);
+    if vary_auth {
         let member = authenticate_request(&state, &headers).await?;
         if member.is_none() {
             return Err(AuthFailure::Unauthorized("Discord sign-in required").into());
@@ -339,7 +341,42 @@ async fn get_client_release(
         return Err(ApiError::NotFound("no client release"));
     };
     check_client_signature(&state, &release).await;
-    Ok(Json(release))
+    json_with_etag(&headers, &release, vary_auth)
+}
+
+fn json_with_etag<T: serde::Serialize>(
+    req_headers: &HeaderMap,
+    value: &T,
+    vary_auth: bool,
+) -> Result<Response, ApiError> {
+    let body = serde_json::to_vec(value).context("serializing JSON response")?;
+    let digest = Sha256::digest(&body);
+    let etag = format!("\"{}\"", hex::encode(&digest[..16]));
+    let etag_val = HeaderValue::from_str(&etag).context("formatting ETag")?;
+
+    let matched = req_headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag.as_str()));
+
+    let mut res = if matched {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (
+            [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            body,
+        )
+            .into_response()
+    };
+    res.headers_mut().insert(header::ETAG, etag_val);
+    if vary_auth {
+        res.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Authorization"));
+    }
+    Ok(res)
 }
 
 async fn download_client_binary(

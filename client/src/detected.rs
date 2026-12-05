@@ -68,6 +68,21 @@ impl DetectedAddon {
         self.main_lua.info()
     }
 
+    /// Non-blocking Lua lint warnings (e.g. missing `OnLoad`, broken local
+    /// `require`, or disallowed sandbox calls), joined for UI display.
+    pub fn lua_warnings(&self, is_library: bool) -> Option<String> {
+        let info = self.main_lua.info()?;
+        if !self.main_lua.is_valid() {
+            return None;
+        }
+        let warnings = info.warnings_for(is_library);
+        if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join(" • "))
+        }
+    }
+
     pub fn main_lua_problem(&self) -> Option<String> {
         self.main_lua.problem()
     }
@@ -251,7 +266,7 @@ pub fn scan(install_dir: &Path, cam_managed_path: Option<&Path>) -> Vec<Detected
             continue;
         }
 
-        let main_lua = main_lua::inspect_file(&main_lua_path);
+        let main_lua = main_lua::inspect_addon_dir(&entry.path());
         let files = list_files_under(install_dir, &folder);
         let readme = read_local_readme(&entry.path());
         let origin = match cam_entry {

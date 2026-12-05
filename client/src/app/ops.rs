@@ -118,7 +118,7 @@ pub async fn poll_discord_login_once(
 
 /// Collects configured sources plus (when `include_orphans` is true) any extra
 /// remote sources referenced by installed addons whose source was removed from Settings.
-fn collect_sources(app: &App, include_orphans: bool) -> Vec<Source> {
+pub(super) fn collect_sources(app: &App, include_orphans: bool) -> Vec<Source> {
     let mut sources: Vec<Source> = app.settings.sources.clone();
     if include_orphans {
         for m in app.settings.addons.iter().filter(|m| m.source.local_path().is_none()) {
@@ -1098,16 +1098,48 @@ pub async fn update_selected(
     api: &Api,
     selected_ids: Option<&std::collections::HashSet<String>>,
 ) -> Result<String> {
+    update_selected_inner(shared, api, selected_ids, false).await
+}
+
+/// Polite background update check called by the periodic tray timer. Only polls
+/// sources whose polite background interval has elapsed (e.g. 6 hours minimum
+/// for Classic catalogs, skipping unsubscribed Classic catalogs and any origins
+/// in `Retry-After` backoff).
+pub async fn background_update_check(shared: &Shared, api: &Api) -> Result<String> {
+    update_selected_inner(shared, api, None, true).await
+}
+
+async fn update_selected_inner(
+    shared: &Shared,
+    api: &Api,
+    selected_ids: Option<&std::collections::HashSet<String>>,
+    background: bool,
+) -> Result<String> {
     let (sources, addons) = {
         let mut app = shared.lock().unwrap();
         let now = std::time::Instant::now();
         app.last_check = Some(now);
-        app.last_refreshed = Some(now);
-        app.readmes.clear();
-        app.images.clear();
-        (collect_sources(&app, true), app.settings.addons.clone())
+        let all_sources = collect_sources(&app, true);
+        let due_sources: Vec<Source> = if background {
+            all_sources
+                .into_iter()
+                .filter(|s| app.source_background_poll_due(s, api))
+                .collect()
+        } else {
+            all_sources
+        };
+        if !background || !due_sources.is_empty() {
+            app.last_refreshed = Some(now);
+            app.readmes.clear();
+            app.images.clear();
+        }
+        (due_sources, app.settings.addons.clone())
     };
-    let fetched = fetch_all_sources(shared, api, &sources).await?;
+    let fetched = if sources.is_empty() {
+        Vec::new()
+    } else {
+        fetch_all_sources(shared, api, &sources).await?
+    };
     let mut changes = Vec::new();
     let mut errors = Vec::new();
     for (source_entry, auth_info, res) in fetched {
@@ -1248,7 +1280,7 @@ pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<Str
     tokio::task::spawn_blocking(move || -> Result<()> {
         addons_txt::check_readable(&dir_for_task).context("checking addons.txt")?;
         if enabled {
-            let status = addon_shared::main_lua::inspect_file(&dir_for_task.join(&folder_for_task).join("main.lua"));
+            let status = addon_shared::main_lua::inspect_addon_dir(&dir_for_task.join(&folder_for_task));
             if let Some(problem) = status.problem() {
                 bail!(
                     "Cannot enable {display_for_task}: {problem}. Fix or reinstall it first so ArcheAge Classic can load addons safely."

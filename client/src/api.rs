@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -259,10 +259,30 @@ pub type ProgressFn = dyn Fn(&str, u64, Option<u64>) + Send + Sync;
 /// Shared callback notified during streaming binary downloads.
 pub type ProgressCallback = Arc<ProgressFn>;
 
+/// Maximum cached conditional-GET responses kept in memory per `Api`.
+const MAX_HTTP_CACHE_ENTRIES: usize = 64;
+/// Minimum/maximum backoff honoured from HTTP 429 / 503 `Retry-After`.
+const MIN_RETRY_AFTER: Duration = Duration::from_secs(15);
+const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+struct CachedHttpResponse {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    body: Vec<u8>,
+}
+
+#[derive(Default)]
+struct HttpCache {
+    entries: HashMap<String, CachedHttpResponse>,
+    backoff_until: HashMap<String, Instant>,
+}
+
 #[derive(Clone)]
 pub struct Api {
     http: reqwest::Client,
     progress: Option<ProgressCallback>,
+    cache: Arc<Mutex<HttpCache>>,
 }
 
 impl Api {
@@ -275,7 +295,115 @@ impl Api {
         Api {
             http: self.http.clone(),
             progress: Some(cb),
+            cache: self.cache.clone(),
         }
+    }
+
+    /// If the origin for `base_url` recently asked us to slow down (`429` or
+    /// `503` with `Retry-After`), returns the remaining backoff duration.
+    pub fn backoff_remaining(&self, base_url: &str) -> Option<Duration> {
+        let origin = origin_key_from_str(base_url)?;
+        let now = Instant::now();
+        let mut cache = self.cache.lock().unwrap();
+        match cache.backoff_until.get(&origin).copied() {
+            Some(until) if until > now => Some(until - now),
+            Some(_) => {
+                cache.backoff_until.remove(&origin);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn apply_conditional_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        cache_key: &str,
+    ) -> reqwest::RequestBuilder {
+        let cache = self.cache.lock().unwrap();
+        if let Some(entry) = cache.entries.get(cache_key) {
+            if let Some(ref etag) = entry.etag {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(ref lm) = entry.last_modified {
+                req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+            }
+        }
+        req
+    }
+
+    fn cached_body(&self, cache_key: &str) -> Option<Vec<u8>> {
+        self.cache
+            .lock()
+            .unwrap()
+            .entries
+            .get(cache_key)
+            .map(|e| e.body.clone())
+    }
+
+    fn store_cached_response(
+        &self,
+        cache_key: String,
+        headers: &reqwest::header::HeaderMap,
+        body: &[u8],
+    ) {
+        if body.len() as u64 > MAX_LIST_BYTES {
+            return;
+        }
+        let etag = headers
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_string);
+        let last_modified = headers
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(str::to_string);
+        if etag.is_none() && last_modified.is_none() {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        if cache.entries.len() >= MAX_HTTP_CACHE_ENTRIES && !cache.entries.contains_key(&cache_key) {
+            cache.entries.clear();
+        }
+        cache.entries.insert(
+            cache_key,
+            CachedHttpResponse {
+                etag,
+                last_modified,
+                body: body.to_vec(),
+            },
+        );
+    }
+
+    /// Records a polite per-origin backoff when a server replies `429 Too Many
+    /// Requests` or `503 Service Unavailable` with `Retry-After`. Returns the
+    /// recorded delay if backoff was triggered.
+    fn record_backoff_if_rate_limited(
+        &self,
+        url: &reqwest::Url,
+        response: &reqwest::Response,
+    ) -> Option<Duration> {
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        let delay = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            retry_after.unwrap_or(DEFAULT_RATE_LIMIT_BACKOFF)
+        } else if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            retry_after?
+        } else {
+            return None;
+        };
+        let origin = origin_key(url);
+        let mut cache = self.cache.lock().unwrap();
+        if cache.backoff_until.len() >= MAX_HTTP_CACHE_ENTRIES && !cache.backoff_until.contains_key(&origin) {
+            let now = Instant::now();
+            cache.backoff_until.retain(|_, until| *until > now);
+        }
+        cache.backoff_until.insert(origin, Instant::now() + delay);
+        Some(delay)
     }
 
     /// Like [`Api::new`], also trusting the certificate authority in the PEM
@@ -314,7 +442,11 @@ impl Api {
             .user_agent(concat!("add-on-me/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("setting up the HTTP client")?;
-        Ok(Api { http, progress: None })
+        Ok(Api {
+            http,
+            progress: None,
+            cache: Arc::new(Mutex::new(HttpCache::default())),
+        })
     }
 
     /// GETs `url` and returns the body, refusing redirects, bodies larger than
@@ -334,14 +466,25 @@ impl Api {
         report_progress: bool,
         expected_sha256: Option<&str>,
     ) -> Result<Vec<u8>> {
+        let cache_key = (!report_progress && expected_sha256.is_none())
+            .then(|| conditional_cache_key(&url, token));
         let mut req = self.http.get(url.clone()).timeout(deadline);
         if let Some(tok) = token {
             req = apply_bearer(req, &url, tok, allow_http)?;
+        }
+        if let Some(ref key) = cache_key {
+            req = self.apply_conditional_headers(req, key);
         }
         let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some(body) = cache_key.as_deref().and_then(|k| self.cached_body(k)) {
+                return Ok(body);
+            }
+            bail!("{base_url} returned 304 Not Modified without a cached {what}");
+        }
         if response.status().is_redirection() {
             let to = response
                 .headers()
@@ -349,6 +492,13 @@ impl Api {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("another address");
             bail!("{base_url} redirected to {to}; addon servers must not redirect (if the server moved, use its new address as the source)");
+        }
+        if let Some(delay) = self.record_backoff_if_rate_limited(&url, &response) {
+            bail!(
+                "{base_url} asked us to slow down (HTTP {}); waiting {} before polling again",
+                response.status().as_u16(),
+                format_backoff(delay)
+            );
         }
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             bail!("Sign in with Discord to access {base_url}.");
@@ -359,8 +509,13 @@ impl Api {
         if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
             bail!("{base_url} is temporarily unable to verify Discord membership; try again shortly.");
         }
+        let resp_headers = cache_key.is_some().then(|| response.headers().clone());
         let cb = if report_progress { self.progress.as_deref() } else { None };
-        read_bounded_with_progress(response, base_url, what, limit, cb, expected_sha256).await
+        let body = read_bounded_with_progress(response, base_url, what, limit, cb, expected_sha256).await?;
+        if let (Some(key), Some(headers)) = (cache_key, resp_headers) {
+            self.store_cached_response(key, &headers, &body);
+        }
+        Ok(body)
     }
 
     async fn fetch(&self, url: reqwest::Url, base_url: &str, what: &str, limit: u64, deadline: Duration) -> Result<Vec<u8>> {
@@ -630,14 +785,24 @@ impl Api {
         let url = parse_base(base_url)?
             .join(CLIENT_RELEASE_PATH.trim_start_matches('/'))
             .context("building the app-update address")?;
+        let cache_key = conditional_cache_key(&url, token);
         let mut req = self.http.get(url.clone()).timeout(Duration::from_secs(30));
         if let Some(tok) = token {
             req = apply_bearer(req, &url, tok, allow_http)?;
         }
+        req = self.apply_conditional_headers(req, &cache_key);
         let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            if let Some(body) = self.cached_body(&cache_key) {
+                let release: ClientRelease = serde_json::from_slice(&body)
+                    .with_context(|| format!("{base_url} did not send a valid app release manifest"))?;
+                return Ok(Some(release));
+            }
+            bail!("{base_url} returned 304 Not Modified without a cached app release manifest");
+        }
         if response.status().is_redirection() {
             let to = response
                 .headers()
@@ -646,12 +811,20 @@ impl Api {
                 .unwrap_or("another address");
             bail!("{base_url} redirected to {to}; update servers must not redirect");
         }
+        if let Some(delay) = self.record_backoff_if_rate_limited(&url, &response) {
+            bail!(
+                "{base_url} asked us to slow down (HTTP {}); waiting {} before polling again",
+                response.status().as_u16(),
+                format_backoff(delay)
+            );
+        }
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             bail!("Sign in with Discord to check app updates from {base_url}.");
         }
+        let resp_headers = response.headers().clone();
         let body = read_bounded(
             response,
             base_url,
@@ -659,6 +832,7 @@ impl Api {
             crate::self_update::MAX_CLIENT_RELEASE_BYTES,
         )
         .await?;
+        self.store_cached_response(cache_key, &resp_headers, &body);
         let release: ClientRelease = serde_json::from_slice(&body)
             .with_context(|| format!("{base_url} did not send a valid app release manifest"))?;
         Ok(Some(release))
@@ -751,20 +925,32 @@ impl Api {
             }
         }
 
+        let cache_key = (!report_progress && expected_sha256.is_none())
+            .then(|| conditional_cache_key(&url, None));
         let end = Instant::now() + deadline;
         for _ in 0..=MAX_CLASSIC_REDIRECTS {
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 bail!("downloading {what} from GitHub timed out");
             }
-            let response = self
+            let mut req = self
                 .http
                 .get(url.clone())
                 .header("Accept", "application/octet-stream, application/json, */*")
-                .timeout(remaining)
+                .timeout(remaining);
+            if let Some(ref key) = cache_key {
+                req = self.apply_conditional_headers(req, key);
+            }
+            let response = req
                 .send()
                 .await
                 .with_context(|| format!("could not reach {github_base}/{repo}"))?;
+            if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+                if let Some(body) = cache_key.as_deref().and_then(|k| self.cached_body(k)) {
+                    return Ok(Some(body));
+                }
+                bail!("GitHub returned 304 Not Modified without a cached {what}");
+            }
             if response.status().is_redirection() {
                 let Some(loc) = response
                     .headers()
@@ -792,9 +978,17 @@ impl Api {
                 url = next;
                 continue;
             }
+            if let Some(delay) = self.record_backoff_if_rate_limited(&base, &response) {
+                bail!(
+                    "GitHub asked us to slow down (HTTP {}); waiting {} before checking again",
+                    response.status().as_u16(),
+                    format_backoff(delay)
+                );
+            }
             if response.status() == reqwest::StatusCode::NOT_FOUND {
                 return Ok(None);
             }
+            let resp_headers = cache_key.is_some().then(|| response.headers().clone());
             let bytes = read_bounded_with_progress(
                 response,
                 github_base,
@@ -804,6 +998,9 @@ impl Api {
                 expected_sha256,
             )
             .await?;
+            if let (Some(key), Some(headers)) = (cache_key, resp_headers) {
+                self.store_cached_response(key, &headers, &bytes);
+            }
             return Ok(Some(bytes));
         }
         bail!("too many redirects while downloading {what} from GitHub")
@@ -967,20 +1164,38 @@ impl Api {
     /// from a `classic-addon-manager` server.
     pub async fn list_classic(&self, base_url: &str) -> Result<Vec<RemoteAddon>> {
         let catalog_url = parse_base(base_url)?.join("addons").context("building the catalog address")?;
-        let response = self
+        let cache_key = conditional_cache_key(&catalog_url, None);
+        let req = self
             .http
-            .get(catalog_url)
+            .get(catalog_url.clone())
             .header("Accept", "application/json")
             .header("X-Client", classic_client_header())
             .header("X-Client-OS", std::env::consts::OS)
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(30));
+        let response = self
+            .apply_conditional_headers(req, &cache_key)
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
-        if response.status().is_redirection() {
-            bail!("{base_url} redirected on /addons; use the final address as the source");
-        }
-        let body = read_bounded(response, base_url, "the addon catalog", MAX_LIST_BYTES).await?;
+        let body = if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            self.cached_body(&cache_key)
+                .ok_or_else(|| anyhow::anyhow!("{base_url} returned 304 Not Modified without a cached catalog"))?
+        } else {
+            if response.status().is_redirection() {
+                bail!("{base_url} redirected on /addons; use the final address as the source");
+            }
+            if let Some(delay) = self.record_backoff_if_rate_limited(&catalog_url, &response) {
+                bail!(
+                    "{base_url} asked us to slow down (HTTP {}); waiting {} before polling again",
+                    response.status().as_u16(),
+                    format_backoff(delay)
+                );
+            }
+            let resp_headers = response.headers().clone();
+            let body = read_bounded(response, base_url, "the addon catalog", MAX_LIST_BYTES).await?;
+            self.store_cached_response(cache_key, &resp_headers, &body);
+            body
+        };
         let manifests: Vec<ClassicManifest> = serde_json::from_slice::<Option<Vec<ClassicManifest>>>(&body)
             .with_context(|| format!("{base_url} did not answer like a Classic catalog server"))?
             .unwrap_or_default()
@@ -1011,7 +1226,7 @@ impl Api {
         let payload = serde_json::json!({ "addons": names });
         let response = self
             .http
-            .post(url)
+            .post(url.clone())
             .header("Accept", "application/json")
             .header("X-Client", classic_client_header())
             .header("X-Client-OS", std::env::consts::OS)
@@ -1022,6 +1237,13 @@ impl Api {
             .with_context(|| format!("could not reach {base_url}"))?;
         if response.status().is_redirection() {
             bail!("{base_url} redirected on /latest_releases; use the final address as the source");
+        }
+        if let Some(delay) = self.record_backoff_if_rate_limited(&url, &response) {
+            bail!(
+                "{base_url} asked us to slow down (HTTP {}); waiting {} before polling again",
+                response.status().as_u16(),
+                format_backoff(delay)
+            );
         }
         let body = read_bounded(response, base_url, "the release list", MAX_LIST_BYTES).await?;
         let map: HashMap<String, ClassicReleaseWithTag> = decode_classic_envelope(&body, base_url)?;
@@ -1496,6 +1718,50 @@ fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
     a.scheme() == b.scheme()
         && a.host_str() == b.host_str()
         && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn origin_key(url: &reqwest::Url) -> String {
+    format!(
+        "{}://{}:{}",
+        url.scheme().to_ascii_lowercase(),
+        url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        url.port_or_known_default().unwrap_or(0)
+    )
+}
+
+fn origin_key_from_str(base_url: &str) -> Option<String> {
+    parse_base(base_url).ok().map(|u| origin_key(&u))
+}
+
+fn conditional_cache_key(url: &reqwest::Url, token: Option<&str>) -> String {
+    match token {
+        Some(tok) => {
+            let digest = Sha256::digest(tok.as_bytes());
+            format!("{}|auth:{}", url.as_str(), hex::encode(&digest[..8]))
+        }
+        None => url.as_str().to_string(),
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(secs).clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER))
+}
+
+fn format_backoff(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}h", secs / 3600)
+    } else if secs >= 60 {
+        format!("{}m", secs.div_ceil(60))
+    } else {
+        format!("{secs}s")
+    }
 }
 
 fn classic_client_header() -> String {
@@ -2209,5 +2475,119 @@ mod tests {
             "add-on-me-windows-x86_64.exe"
         );
         assert_eq!(github_client_asset_name("linux-x86_64"), "add-on-me-linux-x86_64");
+    }
+
+    #[tokio::test]
+    async fn conditional_etag_304_caching_and_retry_after_backoff() {
+        use axum::{
+            http::{header, HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let addons_200 = Arc::new(AtomicUsize::new(0));
+        let addons_304 = Arc::new(AtomicUsize::new(0));
+        let a200 = addons_200.clone();
+        let a304 = addons_304.clone();
+
+        let gh_304 = Arc::new(AtomicUsize::new(0));
+        let g304 = gh_304.clone();
+
+        let rate_srv = start(axum::Router::new().route(
+            "/addons",
+            get(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, "90")],
+                    "slow down",
+                )
+                    .into_response()
+            }),
+        ))
+        .await;
+
+        let srv = start(
+            axum::Router::new()
+                .route(
+                    "/addons",
+                    get(move |headers: HeaderMap| {
+                        let a200 = a200.clone();
+                        let a304 = a304.clone();
+                        async move {
+                            if headers
+                                .get(header::IF_NONE_MATCH)
+                                .and_then(|v| v.to_str().ok())
+                                == Some("\"cat-v1\"")
+                            {
+                                a304.fetch_add(1, Ordering::SeqCst);
+                                return (StatusCode::NOT_MODIFIED, [(header::ETAG, "\"cat-v1\"")]).into_response();
+                            }
+                            a200.fetch_add(1, Ordering::SeqCst);
+                            (
+                                [(header::ETAG, "\"cat-v1\"")],
+                                axum::Json(serde_json::json!([
+                                    { "name": "CachedAddon", "author": "dev" }
+                                ])),
+                            )
+                                .into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/latest_releases",
+                    post(|| async { axum::Json(serde_json::json!({ "status": true, "data": {} })) }),
+                )
+                .route(
+                    "/owner/repo/releases/latest/download/client-release.json",
+                    get(move |headers: HeaderMap| {
+                        let g304 = g304.clone();
+                        async move {
+                            if headers
+                                .get(header::IF_NONE_MATCH)
+                                .and_then(|v| v.to_str().ok())
+                                == Some("\"rel-v1\"")
+                            {
+                                g304.fetch_add(1, Ordering::SeqCst);
+                                return (StatusCode::NOT_MODIFIED, [(header::ETAG, "\"rel-v1\"")]).into_response();
+                            }
+                            let rel = ClientRelease {
+                                version: "0.2.0".into(),
+                                release: 2,
+                                notes: String::new(),
+                                expires_at: None,
+                                targets: vec![],
+                                signature: None,
+                            };
+                            ([(header::ETAG, "\"rel-v1\"")], axum::Json(rel)).into_response()
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let api = Api::new().unwrap();
+        // First Classic catalog fetch gets 200; second sends If-None-Match and reuses body on 304.
+        let first = api.list_classic(&srv).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].info.id, "CachedAddon");
+        let second = api.list_classic(&srv).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(addons_200.load(Ordering::SeqCst), 1);
+        assert_eq!(addons_304.load(Ordering::SeqCst), 1);
+
+        // GitHub manifest fetch also sends If-None-Match and reuses body on 304.
+        let r1 = api.github_client_release(&srv, "owner/repo").await.unwrap().unwrap();
+        let r2 = api.github_client_release(&srv, "owner/repo").await.unwrap().unwrap();
+        assert_eq!(r1.version, "0.2.0");
+        assert_eq!(r2.version, "0.2.0");
+        assert_eq!(gh_304.load(Ordering::SeqCst), 1);
+
+        // HTTP 429 with Retry-After records per-origin backoff.
+        assert!(api.backoff_remaining(&rate_srv).is_none());
+        let err = api.list_classic(&rate_srv).await.unwrap_err().to_string();
+        assert!(err.contains("429"), "{err}");
+        let rem = api.backoff_remaining(&rate_srv).expect("expected origin backoff");
+        assert!(rem.as_secs() >= 80 && rem.as_secs() <= 90, "{rem:?}");
     }
 }

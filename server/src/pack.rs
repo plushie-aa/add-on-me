@@ -44,6 +44,7 @@ pub struct PackReport {
     pub skipped_symlinks: usize,
     pub version: Option<String>,
     pub signed: Option<AddonInfo>,
+    pub warnings: Vec<String>,
 }
 
 /// Validates `<addon_dir>/main.lua`, zips `<addon_dir>` cleanly (excluding
@@ -63,8 +64,7 @@ pub async fn pack_addon(
         anyhow::bail!("{} is not a directory", opts.addon_dir.display());
     }
 
-    let main_lua_path = opts.addon_dir.join("main.lua");
-    let main_status = addon_shared::main_lua::inspect_file(&main_lua_path);
+    let main_status = addon_shared::main_lua::inspect_addon_dir(&opts.addon_dir);
     if let Some(problem) = main_status.problem() {
         anyhow::bail!("{} cannot be packed: {problem}", opts.addon_dir.display());
     }
@@ -240,6 +240,12 @@ pub async fn pack_addon(
         None
     };
 
+    let warnings: Vec<String> = lua_meta
+        .warnings_for(existing_cfg.library)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
     Ok(PackReport {
         id,
         path: addon_path,
@@ -249,6 +255,7 @@ pub async fn pack_addon(
         skipped_symlinks,
         version: effective_version,
         signed,
+        warnings,
     })
 }
 
