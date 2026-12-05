@@ -5,11 +5,14 @@ Addon manager for **ArcheAge Classic** with support for private addon repositori
 ## Client (`add-on-me`)
 
 ### Features
-- supports everything in the official archeage classic addon catalogue
-- supports local `.zip` installs via file picker or drag-and-drop into **Install from file** (with an optional matching `.kdl` beside it, or metadata read directly from `main.lua`).
-- connect to `addon-server` sources with optional, toggleable per-file sync
-- export/import addon profiles (`.kdl`) and optional **Start at login (`--tray`)** support
-- safely validates zip layout and `main.lua` before touching disk, preserves `.data/` across updates, and rolls back automatically on failure.
+- supports everything in the official ArcheAge Classic addon catalog
+- install addons from `addon-server` sources with optional toggleable per-file sync
+- start at login (`--tray`) support
+- validates zip layout and full Lua 5.1 / LuaJIT grammar across all `.lua` files in an addon (via `full_moon`), surfaces non-blocking static warnings (missing `OnLoad`, broken local `require`, disallowed sandbox calls)
+- preserves `.data/` across updates
+- supports cryptographically signed (Ed25519 + SHA-256) self-updates from either an `addon-server` or **GitHub Releases**
+
+> **Windows SmartScreen:** Prebuilt Windows `.exe` downloads from GitHub Releases are currently **unsigned**, so Windows Defender SmartScreen may display *"Windows protected your PC"* on first launch. Click **More info → Run anyway** to run it, or build from source below. In-app self-updates are still verified against the app's baked-in Ed25519 signing key and SHA-256 checksum before replacing the executable.
 
 ### Run & build
 
@@ -83,6 +86,7 @@ addons/
 ├── hello-world.zip          # single top-level folder containing a valid main.lua
 ├── hello-world.kdl          # optional metadata & sync config
 ├── hello-world.sig          # written by `addon-server sign`
+├── hello-world.png          # optional drop-in icon (or `<id>/icon.{png,jpg,webp}`; auto-extracted by `pack`)
 └── hello-world/             # source directory for synced files (and optional README.md)
     └── HelloWorld/motd.txt
 ```
@@ -185,13 +189,19 @@ target "windows-x86_64" "add-on-me-windows-x86_64.exe"
 
 Sign with `addon-server sign --client --dedicated-key --bump --expires-in-days 90 --key ~/client.key --dir addons` (writes `client/client.pub` separately from `publisher.pub`) and point the client at the server under **Settings -> Installing -> App updates** (or bake `ADDON_MANAGER_UPDATE_URL`, `ADDON_MANAGER_UPDATE_KEY` / `ADDON_MANAGER_UPDATE_KEYS`, and `ADDON_MANAGER_RELEASE` at build time—baked keys are locked against `settings.kdl` overrides).
 
+#### GitHub Releases self-updates
+You can also self-update directly from **GitHub Releases** without hosting an `addon-server`:
+1. Generate a dedicated client signing key (`addon-server keygen --out client-update.key`), store the private key in GitHub Actions secret `CLIENT_SIGNING_KEY`, and set repository variable `ADDON_MANAGER_UPDATE_KEYS` to the `ed25519:...` public key (comma-separated for key rotation).
+2. Tag an annotated release (`git tag -a v0.2.0 -m "..." && git push origin v0.2.0`)—`.github/workflows/release.yml` bakes `ADDON_MANAGER_UPDATE_URL=<owner>/<repo>` and `ADDON_MANAGER_UPDATE_KEYS` into the binaries, turns the tag annotation into in-app release notes, runs `addon-server sign --client --dedicated-key --json-out`, and attaches `client-release.json` + `client.pub` to the GitHub Release.
+
 ### API routes
 
 | Route | Returns |
 |---|---|
 | `GET /healthz` | `200 OK` (`ok`) health check |
-| `GET /api/addons` | JSON list of addons (metadata, hashes, sync list, signatures) |
+| `GET /api/addons` | JSON list of addons (metadata, hashes, sync list, signatures; supports `ETag` / `304`) |
 | `GET /api/addons/{id}` | Single addon JSON |
+| `GET /api/addons/{id}/icon` | Optional server-hosted addon icon (`<id>.{png,jpg,webp}` or `<id>/icon.*`) |
 | `GET /api/addons/{id}/download` | Addon `.zip` |
 | `GET /api/addons/{id}/files/{path}` | Synced file listed in `<id>.kdl` |
 | `GET /api/publisher-key` | Contents of `publisher.pub` |
