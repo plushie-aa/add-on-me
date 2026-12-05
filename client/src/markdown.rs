@@ -76,9 +76,11 @@ const MAX_BLOCKS: usize = 400;
 
 /// Maximum decoded dimensions before downscaling (guards against image bombs).
 const MAX_DECODE_DIM: u32 = 4096;
-/// Maximum display width/height after downscaling for crisp, low-memory rendering.
+/// Maximum display width/height after downscaling for crisp, low-memory README rendering.
 const MAX_DISPLAY_WIDTH: u32 = 680;
 const MAX_DISPLAY_HEIGHT: u32 = 480;
+/// Maximum display width/height for addon icons (shown at 36–40px logical, up to 2–3× HiDPI).
+pub const MAX_ICON_DIM: u32 = 128;
 
 /// Decoded RGBA8 image ready to convert into a Slint `Image` on the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -820,6 +822,7 @@ fn parse_html_attr(tag: &str, name: &str) -> Option<String> {
 ///   `raw_base` itself is `http://` in tests) AND the host is allowed.
 /// - Relative paths resolve against `{raw_base}/{repo}/refs/heads/{branch}/{path}`
 ///   when `repo` is non-empty, or against `local_dir` (refusing `..` / escapes).
+#[cfg(test)]
 pub fn resolve_image_source(
     raw: &str,
     raw_base: &str,
@@ -829,10 +832,6 @@ pub fn resolve_image_source(
     extra_hosts: &[String],
     allow_http: bool,
 ) -> Option<ImageSource> {
-    let url = clean_image_dest(raw);
-    if url.is_empty() || url.starts_with('#') || url.starts_with("data:") {
-        return None;
-    }
     let mut allowed: Vec<String> = extra_hosts.to_vec();
     if let Some(h) = host_from_url(raw_base) {
         if !allowed.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
@@ -840,16 +839,35 @@ pub fn resolve_image_source(
         }
     }
     let allow_http_eff = allow_http || raw_base.to_ascii_lowercase().starts_with("http://");
+    resolve_image_source_with_hosts(raw, raw_base, repo, branch, local_dir, &allowed, allow_http_eff)
+}
 
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        let rewritten = if lower.starts_with("https://") {
+/// Fast path for [`resolve_image_source`] when the caller has already computed
+/// `allowed_hosts` (including `raw_base`'s host) and `allow_http_eff` once per batch.
+pub fn resolve_image_source_with_hosts(
+    raw: &str,
+    raw_base: &str,
+    repo: &str,
+    branch: &str,
+    local_dir: Option<&Path>,
+    allowed_hosts: &[String],
+    allow_http_eff: bool,
+) -> Option<ImageSource> {
+    let url = clean_image_dest(raw);
+    if url.is_empty() || url.starts_with('#') || url.starts_with("data:") {
+        return None;
+    }
+
+    let is_https = url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://");
+    let is_http = !is_https && url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://");
+    if is_https || is_http {
+        let rewritten = if is_https {
             rewrite_github_blob(&url, raw_base)
         } else {
             url
         };
         let parsed = reqwest::Url::parse(&rewritten).ok()?;
-        if !is_safe_image_url(&parsed, &allowed, allow_http_eff) {
+        if !is_safe_image_url(&parsed, allowed_hosts, allow_http_eff) {
             return None;
         }
         return Some(ImageSource::Remote(parsed.into()));
@@ -872,7 +890,7 @@ pub fn resolve_image_source(
         let base = raw_base.trim_end_matches('/');
         let candidate = format!("{base}/{repo}/refs/heads/{branch}/{rel}");
         let parsed = reqwest::Url::parse(&candidate).ok()?;
-        if !is_safe_image_url(&parsed, &allowed, allow_http_eff) {
+        if !is_safe_image_url(&parsed, allowed_hosts, allow_http_eff) {
             return None;
         }
         return Some(ImageSource::Remote(parsed.into()));
@@ -909,6 +927,16 @@ fn rewrite_github_blob(url: &str, raw_base: &str) -> String {
 /// Decodes PNG/JPEG/GIF/WebP bytes safely with strict dimension/memory limits
 /// and downscales oversized images to fit within [`MAX_DISPLAY_WIDTH`] × [`MAX_DISPLAY_HEIGHT`].
 pub fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
+    decode_image_with_max(bytes, MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT)
+}
+
+/// Decodes an addon icon image, downscaling to [`MAX_ICON_DIM`] × [`MAX_ICON_DIM`]
+/// so the software renderer blits tiny thumbnails with minimal RAM and CPU.
+pub fn decode_icon(bytes: &[u8]) -> Option<DecodedImage> {
+    decode_image_with_max(bytes, MAX_ICON_DIM, MAX_ICON_DIM)
+}
+
+pub fn decode_image_with_max(bytes: &[u8], max_width: u32, max_height: u32) -> Option<DecodedImage> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
     }
@@ -922,10 +950,10 @@ pub fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     reader.limits(limits);
 
     let img = reader.decode().ok()?;
-    let img = if img.width() > MAX_DISPLAY_WIDTH || img.height() > MAX_DISPLAY_HEIGHT {
+    let img = if img.width() > max_width || img.height() > max_height {
         img.resize(
-            MAX_DISPLAY_WIDTH,
-            MAX_DISPLAY_HEIGHT,
+            max_width,
+            max_height,
             image::imageops::FilterType::Triangle,
         )
     } else {
@@ -946,6 +974,15 @@ pub fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
 /// Reads and decodes a local image file safely (never following symlinks on
 /// any intermediate directory or leaf inside `base_dir`, capped at [`MAX_IMAGE_BYTES`]).
 pub fn load_local_image(base_dir: &Path, rel: &str) -> Option<DecodedImage> {
+    load_local_image_with_max(base_dir, rel, MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT)
+}
+
+/// Reads and decodes a local addon icon file safely, downscaling to [`MAX_ICON_DIM`].
+pub fn load_local_icon(base_dir: &Path, rel: &str) -> Option<DecodedImage> {
+    load_local_image_with_max(base_dir, rel, MAX_ICON_DIM, MAX_ICON_DIM)
+}
+
+fn load_local_image_with_max(base_dir: &Path, rel: &str, max_width: u32, max_height: u32) -> Option<DecodedImage> {
     let clean = clean_rel_path(rel)?;
     let mut cur = base_dir.to_path_buf();
     let base_meta = std::fs::symlink_metadata(&cur).ok()?;
@@ -968,7 +1005,7 @@ pub fn load_local_image(base_dir: &Path, rel: &str) -> Option<DecodedImage> {
         }
     }
     let bytes = std::fs::read(&cur).ok()?;
-    decode_image(&bytes)
+    decode_image_with_max(&bytes, max_width, max_height)
 }
 
 #[cfg(test)]
@@ -1144,6 +1181,11 @@ print(x)
         let decoded = decode_image(include_bytes!("../assets/icon.png")).unwrap();
         assert_eq!((decoded.width, decoded.height), (155, 155));
         assert_eq!(decoded.rgba.len(), 155 * 155 * 4);
+
+        // Icon decoding downscales thumbnails to MAX_ICON_DIM (128x128) for low-RAM blitting.
+        let icon = decode_icon(include_bytes!("../assets/icon.png")).unwrap();
+        assert_eq!((icon.width, icon.height), (MAX_ICON_DIM, MAX_ICON_DIM));
+        assert_eq!(icon.rgba.len(), (MAX_ICON_DIM * MAX_ICON_DIM * 4) as usize);
     }
 
     #[test]

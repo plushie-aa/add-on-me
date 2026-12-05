@@ -15,10 +15,12 @@ pub use local::{install_github, install_local};
 use local::read_local_zip;
 pub use ops::{
     add_classic_source, add_source, background_update_check, begin_discord_login, begin_image_fetches,
-    begin_readme_fetch, finish_image_fetch, finish_readme_fetch, icon_targets, install, poll_discord_login_once,
-    preview_updates, readme_targets_for, refresh, refresh_source, remove, set_enabled, set_file_sync,
-    update_selected,
+    begin_readme_fetch, finish_icon_fetch, finish_image_fetch, finish_readme_fetch, install,
+    poll_discord_login_once, preview_updates, readme_targets_for, refresh, refresh_source, remove,
+    rescan_detected_async, set_enabled, set_file_sync, update_selected,
 };
+#[cfg(test)]
+pub use ops::icon_targets;
 #[cfg(test)]
 pub use ops::update_all;
 #[cfg(test)]
@@ -101,6 +103,14 @@ pub struct ReadmeBlock {
     pub indent: i32,
     pub image: Option<Arc<DecodedImage>>,
     pub image_loading: bool,
+}
+
+/// Exact-match cached result of [`App::trust_uncached`] for one signed source addon.
+struct CachedTrust {
+    source_name: String,
+    source_key: String,
+    info: AddonInfo,
+    trust: Trust,
 }
 
 const MAX_CACHED_IMAGES: usize = 256;
@@ -235,6 +245,12 @@ pub struct App {
     parsed_readmes: Mutex<HashMap<u64, Arc<Vec<markdown::Block>>>>,
     /// Cached `canonicalize()` results so `same_dir_cached` avoids repeated syscalls.
     canonical_dirs: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// Exact-match cache for Ed25519 signature checks (`source_url -> addon_id -> CachedTrust`)
+    /// so UI redraws, search, and filtering don't re-run crypto on every frame.
+    trust_cache: Mutex<HashMap<String, HashMap<String, CachedTrust>>>,
+    /// Cached disk scan results keyed by `(install_dir, folder)` so rescans skip
+    /// re-parsing unchanged `.lua` files with `full_moon`.
+    pub(crate) detected_cache: Arc<Mutex<detected::ScanCache>>,
 }
 
 /// A validated bundled `add-on-me.kdl` held until the user clicks Apply or Ignore.
@@ -523,6 +539,8 @@ pub struct Snapshot {
     pub sidebar_sources: Vec<SidebarSource>,
     pub filter: FilterBy,
     pub filter_counts: FilterCounts,
+    pub shown_addon_count: usize,
+    pub icon_targets: Vec<ImageSource>,
     pub pending_update_count: usize,
     pub autostart_supported: bool,
     pub autostart_enabled: bool,
@@ -648,12 +666,29 @@ impl App {
     }
 
     /// Loads `settings_path` and checks for an optional bundled config file
-    /// (typically `add-on-me.kdl` shipped beside the executable).
+    /// (typically `add-on-me.kdl` shipped beside the executable), then scans
+    /// the addon folder synchronously.
     ///
     /// A valid unreviewed bundled config is **not** applied automatically: it
     /// is queued in [`App::pending_bundled`] so the UI can show a security
     /// warning and ask for explicit user consent first.
+    #[allow(dead_code)]
     pub fn open_with_bundled(settings_path: PathBuf, bundled_path: Option<&Path>) -> (App, Option<String>) {
+        Self::open_with_bundled_inner(settings_path, bundled_path, true)
+    }
+
+    /// Like [`App::open_with_bundled`], but defers the initial disk/Lua scan so
+    /// the desktop GUI window can open immediately while `rescan_detected_async`
+    /// runs on a background blocking thread.
+    pub fn open_with_bundled_deferred(settings_path: PathBuf, bundled_path: Option<&Path>) -> (App, Option<String>) {
+        Self::open_with_bundled_inner(settings_path, bundled_path, false)
+    }
+
+    fn open_with_bundled_inner(
+        settings_path: PathBuf,
+        bundled_path: Option<&Path>,
+        scan_now: bool,
+    ) -> (App, Option<String>) {
         let existed = settings_path.exists();
         let mut save_blocked = None;
         let (mut settings, mut message, is_first_run) = match Settings::load(&settings_path) {
@@ -765,6 +800,8 @@ impl App {
             expanded_key: None,
             parsed_readmes: Mutex::default(),
             canonical_dirs: Mutex::default(),
+            trust_cache: Mutex::default(),
+            detected_cache: Arc::default(),
         };
         // Auto-detect ArcheAge Classic's addon folder when enabled, or preselect a default.
         if app.settings.auto_detect_install_dir {
@@ -790,7 +827,9 @@ impl App {
                 None => warn,
             });
         }
-        app.rescan_detected();
+        if scan_now {
+            app.rescan_detected();
+        }
         (app, message)
     }
 
@@ -897,7 +936,10 @@ impl App {
 
     pub fn rescan_detected(&mut self) {
         self.detected = match &self.settings.default_install_dir {
-            Some(dir) => detected::scan(dir, self.cam_managed_path.as_deref()),
+            Some(dir) => {
+                let mut cache = self.detected_cache.lock().unwrap();
+                detected::scan_cached(dir, self.cam_managed_path.as_deref(), &mut cache)
+            }
             None => Vec::new(),
         };
     }
@@ -998,7 +1040,56 @@ impl App {
     /// pinned key always needs a valid signature; a Classic catalog source is
     /// verified via HTTPS + published SHA-256; "allow unsigned" only lets in
     /// addons from signed sources that have no key at all.
+    ///
+    /// Uses an exact-match cache for Ed25519 verification so UI snapshots and
+    /// filtering don't repeat curve math on unchanged manifests. Install/update
+    /// operations call [`App::trust_uncached`] directly for defense-in-depth.
     pub fn trust(&self, source: &Source, info: &AddonInfo) -> Trust {
+        if source.kind == SourceKind::Classic {
+            return if info.path.is_empty() {
+                Trust::Rejected("not trusted: it has no folder (path)".into())
+            } else {
+                Trust::Catalog
+            };
+        }
+        let Some(key_text) = source.key.as_deref() else {
+            return if self.settings.allow_unsigned {
+                Trust::Unsigned
+            } else {
+                Trust::Rejected(format!(
+                    "{} has no publisher key, so its addons can't be checked",
+                    source.name
+                ))
+            };
+        };
+        {
+            let cache = self.trust_cache.lock().unwrap();
+            if let Some(hit) = cache.get(&source.url).and_then(|m| m.get(&info.id)) {
+                if hit.source_key == key_text && hit.source_name == source.name && hit.info == *info {
+                    return hit.trust.clone();
+                }
+            }
+        }
+        let computed = self.trust_uncached(source, info);
+        let mut cache = self.trust_cache.lock().unwrap();
+        let entry = cache.entry(source.url.clone()).or_default();
+        if entry.len() > 2_048 {
+            entry.clear();
+        }
+        entry.insert(
+            info.id.clone(),
+            CachedTrust {
+                source_name: source.name.clone(),
+                source_key: key_text.to_string(),
+                info: info.clone(),
+                trust: computed.clone(),
+            },
+        );
+        computed
+    }
+
+    /// Live, uncached Ed25519 trust verification used at install/update time.
+    pub fn trust_uncached(&self, source: &Source, info: &AddonInfo) -> Trust {
         if source.kind == SourceKind::Classic {
             return if info.path.is_empty() {
                 Trust::Rejected("not trusted: it has no folder (path)".into())
@@ -1091,6 +1182,7 @@ impl App {
         }
         let removed = self.settings.sources.remove(index);
         self.remote.remove(&removed.url);
+        self.trust_cache.lock().unwrap().remove(&removed.url);
         self.source_auth.remove(&removed.url);
         let _ = self.credentials.delete(&removed.url);
         if self.settings.selected_source.as_deref() == Some(removed.url.as_str()) {
@@ -1554,6 +1646,7 @@ impl App {
     pub(crate) fn store_remote(&mut self, url: &str, result: Result<Vec<RemoteAddon>, String>) {
         self.source_last_fetched
             .insert(url.to_string(), std::time::Instant::now());
+        self.trust_cache.lock().unwrap().remove(url);
         if self.source_by_url(url).is_some() {
             self.remote.insert(url.to_string(), result);
         }

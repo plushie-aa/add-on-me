@@ -175,6 +175,16 @@ pub fn inspect_file(path: &Path) -> MainLuaStatus {
 /// 3. Computes non-blocking warnings (missing `OnLoad`, broken local `require`,
 ///    and disallowed AAC sandbox calls).
 pub fn inspect_addon_dir(addon_dir: &Path) -> MainLuaStatus {
+    let mut rel_files: Vec<String> = Vec::new();
+    collect_dir_files(addon_dir, "", &mut rel_files);
+    rel_files.sort();
+    inspect_addon_dir_with_files(addon_dir, &rel_files)
+}
+
+/// Like [`inspect_addon_dir`], but reuses a pre-collected list of relative
+/// paths under `addon_dir` (already excluding `.data/`, `.git/`, `__MACOSX/`,
+/// and symlinks) to avoid walking the directory tree twice.
+pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> MainLuaStatus {
     let main_lua_path = addon_dir.join("main.lua");
     let main_bytes = match read_lua_file_no_symlink(&main_lua_path, "main.lua") {
         Ok(Some(b)) => b,
@@ -191,15 +201,15 @@ pub fn inspect_addon_dir(addon_dir: &Path) -> MainLuaStatus {
         .and_then(|s| s.to_str())
         .unwrap_or("");
 
-    let mut rel_files: Vec<String> = Vec::new();
-    collect_dir_files(addon_dir, "", &mut rel_files);
-    rel_files.sort();
-
-    let files_lower: HashSet<String> = rel_files.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let files_lower: HashSet<String> = rel_files
+        .iter()
+        .filter(|rel| !is_skipped_addon_subpath(rel))
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
     let mut all_lints: Vec<(String, ScriptLint)> = vec![("main.lua".to_string(), main_lint)];
 
-    for rel in &rel_files {
-        if rel.eq_ignore_ascii_case("main.lua") || !is_lua_rel_path(rel) {
+    for rel in rel_files {
+        if is_skipped_addon_subpath(rel) || rel.eq_ignore_ascii_case("main.lua") || !is_lua_rel_path(rel) {
             continue;
         }
         let full = addon_dir.join(rel);

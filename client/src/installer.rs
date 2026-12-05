@@ -56,19 +56,30 @@ pub const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub type CommitFn<'a> = &'a dyn Fn(&[String]) -> Result<()>;
 
 /// Inspects a zip archive, verifying safety rules and that it contains exactly
-/// one top-level folder with a valid ArcheAge Classic `main.lua`, and returns
-/// any metadata (`name`, `author`, `version`, `description`) parsed from `main.lua`.
-pub fn inspect_zip_main_lua(zip_bytes: &[u8]) -> Result<MainLuaInfo> {
+/// one top-level folder with a valid ArcheAge Classic `main.lua`, returning the
+/// scanned structure so [`install_scanned`] can extract it without re-scanning.
+pub fn inspect_zip(zip_bytes: &[u8]) -> Result<ScannedArchive> {
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("not a valid zip file")?;
-    let scanned = scan_archive(&mut archive)?;
-    Ok(scanned.main_lua)
+    scan_archive(&mut archive)
 }
 
-struct ScannedArchive {
+/// Inspects a zip archive and returns just the parsed `main.lua` metadata.
+#[allow(dead_code)]
+pub fn inspect_zip_main_lua(zip_bytes: &[u8]) -> Result<MainLuaInfo> {
+    Ok(inspect_zip(zip_bytes)?.main_lua)
+}
+
+pub struct ScannedArchive {
     root_name: String,
     main_lua: MainLuaInfo,
     all_files: Vec<(usize, String)>,
     all_dirs: Vec<String>,
+}
+
+impl ScannedArchive {
+    pub fn main_lua(&self) -> &MainLuaInfo {
+        &self.main_lua
+    }
 }
 
 fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchive> {
@@ -190,6 +201,7 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn install(
     zip_bytes: &[u8],
     dest: &Path,
@@ -209,16 +221,79 @@ pub fn install(
     if fs::symlink_metadata(&dest_addon).is_ok_and(|m| m.file_type().is_symlink()) {
         bail!("{} is a symbolic link; the manager does not replace links", dest_addon.display());
     }
-
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("the download is not a valid zip file")?;
+    let scanned = scan_archive(&mut archive)?;
+    install_scanned_archive(
+        &mut archive,
+        scanned,
+        dest,
+        addon_path,
+        previous_path,
+        keep_synced,
+        other_paths,
+        reserved,
+        commit,
+    )
+}
 
-    // 1. Validate all archive entries and locate the one top-level folder with a valid `main.lua`.
+/// Installs an already-validated [`ScannedArchive`] without scanning or
+/// re-parsing its `.lua` scripts a second time.
+#[allow(clippy::too_many_arguments)]
+pub fn install_scanned(
+    zip_bytes: &[u8],
+    scanned: ScannedArchive,
+    dest: &Path,
+    addon_path: &str,
+    previous_path: Option<&str>,
+    keep_synced: &[String],
+    other_paths: &HashMap<String, String>,
+    reserved: &HashSet<String>,
+    commit: Option<CommitFn<'_>>,
+) -> Result<Vec<String>> {
+    if addon_path.is_empty() {
+        bail!("the addon has no folder (path)");
+    }
+    check_addon_path(addon_path, other_paths)?;
+    check_no_symlinks(dest, addon_path)?;
+    let dest_addon = dest.join(addon_path);
+    if fs::symlink_metadata(&dest_addon).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("{} is a symbolic link; the manager does not replace links", dest_addon.display());
+    }
+    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("the download is not a valid zip file")?;
+    install_scanned_archive(
+        &mut archive,
+        scanned,
+        dest,
+        addon_path,
+        previous_path,
+        keep_synced,
+        other_paths,
+        reserved,
+        commit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_scanned_archive(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    scanned: ScannedArchive,
+    dest: &Path,
+    addon_path: &str,
+    previous_path: Option<&str>,
+    keep_synced: &[String],
+    _other_paths: &HashMap<String, String>,
+    reserved: &HashSet<String>,
+    commit: Option<CommitFn<'_>>,
+) -> Result<Vec<String>> {
+    let dest_addon = dest.join(addon_path);
+
+    // 1. Reuse the validated archive structure from `inspect_zip`.
     let ScannedArchive {
         root_name,
         all_files,
         all_dirs,
         ..
-    } = scan_archive(&mut archive)?;
+    } = scanned;
 
     // 2. Plan what inside `root_name/` will be extracted into `dest/addon_path`.
     let root_prefix = format!("{root_name}/");
@@ -268,7 +343,7 @@ pub fn install(
             .with_context(|| format!("creating staged directory {sub}"))?;
     }
     for (index, sub, _) in &file_plan {
-        extract_into_stage(&mut archive, *index, &stage_root, sub)
+        extract_into_stage(archive, *index, &stage_root, sub)
             .with_context(|| format!("extracting {sub}"))?;
     }
 

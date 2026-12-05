@@ -274,13 +274,13 @@ async fn list_addons(
         return Err(AuthFailure::Unauthorized("Discord sign-in required").into());
     }
 
-    let full = if let Some(cached) = try_cached_listing(&state).await {
-        cached
+    let cached_hit = if let Some(cached) = try_cached_listing(&state).await {
+        Some(cached)
     } else {
         // Coalesce concurrent cache misses into a single directory scan.
         let _build_guard = state.listing_build.lock().await;
         if let Some(cached) = try_cached_listing(&state).await {
-            cached
+            Some(cached)
         } else {
             let dir_stamp = tokio::fs::metadata(&*state.dir).await.ok().map(|m| FileStamp::of(&m));
             let mut entries = Vec::new();
@@ -296,34 +296,69 @@ async fn list_addons(
             }
             let infos: Vec<AddonInfo> = entries.iter().map(|(i, _)| i.clone()).collect();
             check_signatures(&state, &infos).await;
+            let public_json = if state.auth.is_none() {
+                Some(serialize_json_with_etag(&infos)?)
+            } else {
+                None
+            };
             if !skipped_any {
                 if let Some(dir_stamp) = dir_stamp {
-                    let file_stamps = collect_listing_stamps(&state, &infos).await;
-                    *state.listing_cache.lock().unwrap() = Some(CachedListing {
+                    let file_stamps = Arc::new(collect_listing_stamps(&state, &infos).await);
+                    let built = Arc::new(CachedListing {
                         built_at: Instant::now(),
                         dir_stamp,
                         file_stamps,
-                        addons: entries.clone(),
+                        addons: entries,
+                        public_json,
                     });
+                    *state.listing_cache.lock().unwrap() = Some(built.clone());
+                    Some(built)
+                } else {
+                    if let Some((body, etag)) = public_json {
+                        return Ok(cached_json_response(&headers, &body, &etag, false));
+                    }
+                    return filter_and_respond(&state, &headers, member.as_ref(), &entries);
                 }
             } else {
                 *state.listing_cache.lock().unwrap() = None;
+                if let Some((body, etag)) = public_json {
+                    return Ok(cached_json_response(&headers, &body, &etag, false));
+                }
+                return filter_and_respond(&state, &headers, member.as_ref(), &entries);
             }
-            entries
         }
     };
 
+    let listing = cached_hit.expect("cached listing built above");
+    // Fast path for public (no-auth) servers: serve pre-serialized JSON & ETag
+    // with zero per-request cloning, serialization, or SHA-256 hashing.
+    if state.auth.is_none() {
+        if let Some((ref body, ref etag)) = listing.public_json {
+            return Ok(cached_json_response(&headers, body, etag, false));
+        }
+    }
+
+    filter_and_respond(&state, &headers, member.as_ref(), &listing.addons)
+}
+
+fn filter_and_respond(
+    state: &AppState,
+    headers: &HeaderMap,
+    member: Option<&VerifiedMember>,
+    addons: &[(AddonInfo, AccessPolicy)],
+) -> Result<Response, ApiError> {
     // Filter the cached catalog per caller's verified Discord roles so
     // restricted addons are never leaked to unauthorized users.
-    let visible: Vec<AddonInfo> = full
-        .into_iter()
-        .filter(|(_, policy)| check_addon_policy(&state, member.as_ref(), policy).is_ok())
-        .map(|(mut info, policy)| {
-            info.restricted = addon_requires_auth(&state, &policy);
+    let visible: Vec<AddonInfo> = addons
+        .iter()
+        .filter(|(_, policy)| check_addon_policy(state, member, policy).is_ok())
+        .map(|(info, policy)| {
+            let mut info = info.clone();
+            info.restricted = addon_requires_auth(state, policy);
             info
         })
         .collect();
-    json_with_etag(&headers, &visible, state.auth.is_some())
+    json_with_etag(headers, &visible, state.auth.is_some())
 }
 
 async fn get_client_release(
@@ -344,39 +379,55 @@ async fn get_client_release(
     json_with_etag(&headers, &release, vary_auth)
 }
 
-fn json_with_etag<T: serde::Serialize>(
-    req_headers: &HeaderMap,
+fn serialize_json_with_etag<T: serde::Serialize>(
     value: &T,
-    vary_auth: bool,
-) -> Result<Response, ApiError> {
+) -> Result<(axum::body::Bytes, HeaderValue), ApiError> {
     let body = serde_json::to_vec(value).context("serializing JSON response")?;
     let digest = Sha256::digest(&body);
     let etag = format!("\"{}\"", hex::encode(&digest[..16]));
     let etag_val = HeaderValue::from_str(&etag).context("formatting ETag")?;
+    Ok((axum::body::Bytes::from(body), etag_val))
+}
 
+fn cached_json_response(
+    req_headers: &HeaderMap,
+    body: &axum::body::Bytes,
+    etag_val: &HeaderValue,
+    vary_auth: bool,
+) -> Response {
+    let etag = etag_val.to_str().unwrap_or("");
     let matched = req_headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|s| s.split(','))
         .map(str::trim)
-        .any(|tag| tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag.as_str()));
+        .any(|tag| tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag));
 
     let mut res = if matched {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
         (
             [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-            body,
+            body.clone(),
         )
             .into_response()
     };
-    res.headers_mut().insert(header::ETAG, etag_val);
+    res.headers_mut().insert(header::ETAG, etag_val.clone());
     if vary_auth {
         res.headers_mut()
             .insert(header::VARY, HeaderValue::from_static("Authorization"));
     }
-    Ok(res)
+    res
+}
+
+fn json_with_etag<T: serde::Serialize>(
+    req_headers: &HeaderMap,
+    value: &T,
+    vary_auth: bool,
+) -> Result<Response, ApiError> {
+    let (body, etag_val) = serialize_json_with_etag(value)?;
+    Ok(cached_json_response(req_headers, &body, &etag_val, vary_auth))
 }
 
 async fn download_client_binary(

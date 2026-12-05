@@ -6,8 +6,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fs::{self, Metadata},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use addon_shared::main_lua::{self, MainLuaInfo, MainLuaStatus};
@@ -18,6 +19,53 @@ use crate::addons_txt;
 /// Cap on files listed per detected addon folder so an unexpectedly huge folder
 /// cannot stall the UI.
 const MAX_LISTED_FILES: usize = 5_000;
+/// Cap on cached per-folder scan entries so memory stays bounded.
+const MAX_SCAN_CACHE_ENTRIES: usize = 512;
+
+/// Metadata stamp for detecting on-disk modifications without reading file contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<SystemTime>,
+    size: u64,
+    is_symlink: bool,
+    is_file: bool,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+impl FileStamp {
+    fn of(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        FileStamp {
+            modified: meta.modified().ok(),
+            size: meta.len(),
+            is_symlink: meta.file_type().is_symlink(),
+            is_file: meta.is_file(),
+            #[cfg(unix)]
+            inode: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+struct CachedFolderScan {
+    /// Sorted list of non-skipped relative paths inside the addon folder
+    /// (needed because adding/removing a file can change `require(...)` lint warnings).
+    rel_files: Vec<String>,
+    /// Stamps for `main.lua` and every non-skipped `.lua` file.
+    lua_stamps: Vec<(String, FileStamp)>,
+    main_lua: MainLuaStatus,
+    readme_stamp: Option<(String, FileStamp)>,
+    readme: Option<String>,
+}
+
+/// Reusable in-memory cache across `detected::scan_cached` calls so rescans
+/// skip re-reading and `full_moon`-parsing `.lua` files and `README.md` for
+/// addon folders whose files haven't changed on disk.
+#[derive(Default)]
+pub struct ScanCache {
+    entries: HashMap<(PathBuf, String), CachedFolderScan>,
+}
 
 /// Metadata read from the official `classic-addon-manager`'s `managed_addons.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,7 +272,18 @@ pub fn local_icon_rel<'a>(files: &'a [String], folder: &str) -> Option<&'a str> 
 
 /// Scans `install_dir` for installed addon folders, cross-referencing `addons.txt`
 /// and (optionally) `classic-addon-manager`'s `managed_addons.json`.
+#[cfg(test)]
 pub fn scan(install_dir: &Path, cam_managed_path: Option<&Path>) -> Vec<DetectedAddon> {
+    scan_cached(install_dir, cam_managed_path, &mut ScanCache::default())
+}
+
+/// Like [`scan`], but walks each addon folder once and reuses cached Lua AST
+/// validation and local `README.md` contents from `cache` when file stamps match.
+pub fn scan_cached(
+    install_dir: &Path,
+    cam_managed_path: Option<&Path>,
+    cache: &mut ScanCache,
+) -> Vec<DetectedAddon> {
     if !install_dir.is_dir() {
         return Vec::new();
     }
@@ -244,6 +303,7 @@ pub fn scan(install_dir: &Path, cam_managed_path: Option<&Path>) -> Vec<Detected
     };
 
     let mut detected = Vec::new();
+    let mut live_folders: HashSet<String> = HashSet::new();
     for entry in entries.flatten() {
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -259,16 +319,52 @@ pub fn scan(install_dir: &Path, cam_managed_path: Option<&Path>) -> Vec<Detected
         let lower = folder.to_lowercase();
         let in_addons_txt = addons_txt_names.contains(&folder) || addons_txt_lower.contains(&lower);
         let cam_entry = cam_managed.get(&folder).or_else(|| cam_by_lower.get(&lower).copied());
-        let main_lua_path = entry.path().join("main.lua");
-        let has_main_lua = fs::symlink_metadata(&main_lua_path).is_ok();
+        let addon_dir = entry.path();
+        let main_lua_meta = fs::symlink_metadata(addon_dir.join("main.lua")).ok();
+        let has_main_lua = main_lua_meta.is_some();
 
         if !in_addons_txt && cam_entry.is_none() && !has_main_lua {
             continue;
         }
 
-        let main_lua = main_lua::inspect_addon_dir(&entry.path());
-        let files = list_files_under(install_dir, &folder);
-        let readme = read_local_readme(&entry.path());
+        live_folders.insert(folder.clone());
+
+        // Single directory walk collects the full file list, non-skipped paths for
+        // Lua require validation, stamps for every `.lua` script, and any root `README.md`.
+        let walked = walk_addon_dir(install_dir, &folder, main_lua_meta.as_ref());
+        let cache_key = (install_dir.to_path_buf(), folder.clone());
+        let (main_lua, readme) = if let Some(prev) = cache.entries.get(&cache_key) {
+            let main_lua = if prev.rel_files == walked.rel_files && prev.lua_stamps == walked.lua_stamps {
+                prev.main_lua.clone()
+            } else {
+                main_lua::inspect_addon_dir_with_files(&addon_dir, &walked.rel_files)
+            };
+            let readme = if prev.readme_stamp == walked.readme_stamp {
+                prev.readme.clone()
+            } else {
+                read_readme_file(&addon_dir, walked.readme_stamp.as_ref())
+            };
+            (main_lua, readme)
+        } else {
+            let main_lua = main_lua::inspect_addon_dir_with_files(&addon_dir, &walked.rel_files);
+            let readme = read_readme_file(&addon_dir, walked.readme_stamp.as_ref());
+            (main_lua, readme)
+        };
+
+        if cache.entries.len() >= MAX_SCAN_CACHE_ENTRIES && !cache.entries.contains_key(&cache_key) {
+            cache.entries.clear();
+        }
+        cache.entries.insert(
+            cache_key,
+            CachedFolderScan {
+                rel_files: walked.rel_files,
+                lua_stamps: walked.lua_stamps,
+                main_lua: main_lua.clone(),
+                readme_stamp: walked.readme_stamp,
+                readme: readme.clone(),
+            },
+        );
+
         let origin = match cam_entry {
             Some(cam) => DetectedOrigin::ClassicManager(Box::new(cam.clone())),
             None => DetectedOrigin::Manual,
@@ -277,39 +373,135 @@ pub fn scan(install_dir: &Path, cam_managed_path: Option<&Path>) -> Vec<Detected
             folder,
             install_dir: install_dir.to_path_buf(),
             in_addons_txt,
-            files,
+            files: walked.files,
             readme,
             main_lua,
             origin,
         });
     }
 
+    cache
+        .entries
+        .retain(|(dir, folder), _| dir != install_dir || live_folders.contains(folder));
+
     detected.sort_by_key(|a| a.folder.to_lowercase());
     detected
 }
 
-/// Reads `README.md` (case-insensitive) directly inside `addon_dir`, skipping
-/// symlinks and files larger than [`crate::markdown::MAX_README_BYTES`].
-pub fn read_local_readme(addon_dir: &Path) -> Option<String> {
-    let entries = fs::read_dir(addon_dir).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !name.eq_ignore_ascii_case("readme.md") {
+struct WalkedAddonDir {
+    /// All files relative to `install_dir` (e.g. `"MyAddon/main.lua"`), sorted.
+    files: Vec<String>,
+    /// Non-skipped files relative to `addon_dir` (e.g. `"main.lua"`), sorted.
+    rel_files: Vec<String>,
+    /// Sorted `(rel_path, FileStamp)` for `main.lua` and every non-skipped `.lua` file.
+    lua_stamps: Vec<(String, FileStamp)>,
+    /// Root-level `README.md` (case-insensitive) file name and stamp, if present.
+    readme_stamp: Option<(String, FileStamp)>,
+}
+
+/// Walks `install_dir/folder` once to collect listed files, Lua validation inputs/stamps,
+/// and root `README.md` metadata without following symlinks.
+fn walk_addon_dir(
+    install_dir: &Path,
+    folder: &str,
+    main_lua_meta: Option<&Metadata>,
+) -> WalkedAddonDir {
+    let mut files = Vec::new();
+    let mut rel_files = Vec::new();
+    let mut lua_stamps = Vec::new();
+    let mut readme_stamp: Option<(String, FileStamp)> = None;
+
+    if let Some(meta) = main_lua_meta {
+        lua_stamps.push(("main.lua".to_string(), FileStamp::of(meta)));
+    }
+
+    let addon_dir = install_dir.join(folder);
+    let mut stack: Vec<(String, bool)> = vec![(String::new(), false)];
+    while let Some((sub_dir, skipped)) = stack.pop() {
+        let cur_dir = if sub_dir.is_empty() {
+            addon_dir.clone()
+        } else {
+            addon_dir.join(&sub_dir)
+        };
+        let Ok(entries) = fs::read_dir(&cur_dir) else {
             continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-        if !meta.is_file() || meta.len() == 0 || meta.len() as usize > crate::markdown::MAX_README_BYTES {
-            continue;
-        }
-        let Ok(bytes) = fs::read(&path) else { continue };
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        if !text.trim().is_empty() {
-            return Some(text);
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let sub_rel = if sub_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{sub_dir}/{name}")
+            };
+            let child_skipped = skipped
+                || name.eq_ignore_ascii_case(".data")
+                || name.eq_ignore_ascii_case(".git")
+                || name.eq_ignore_ascii_case("__macosx");
+
+            if ft.is_symlink() {
+                // Record symlinked `.lua` files in `rel_files` + `lua_stamps` so
+                // `inspect_addon_dir_with_files` still rejects them just like before.
+                if !child_skipped && !sub_rel.eq_ignore_ascii_case("main.lua") && main_lua::is_lua_rel_path(&sub_rel) {
+                    if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                        rel_files.push(sub_rel.clone());
+                        lua_stamps.push((sub_rel, FileStamp::of(&meta)));
+                    }
+                }
+                continue;
+            }
+
+            if ft.is_dir() {
+                stack.push((sub_rel, child_skipped));
+            } else if ft.is_file() {
+                if files.len() < MAX_LISTED_FILES {
+                    files.push(format!("{folder}/{sub_rel}"));
+                }
+                if sub_dir.is_empty() && name.eq_ignore_ascii_case("readme.md") && readme_stamp.is_none() {
+                    if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                        if meta.is_file()
+                            && meta.len() > 0
+                            && meta.len() as usize <= crate::markdown::MAX_README_BYTES
+                        {
+                            readme_stamp = Some((name.clone(), FileStamp::of(&meta)));
+                        }
+                    }
+                }
+                if !child_skipped {
+                    if !sub_rel.eq_ignore_ascii_case("main.lua") && main_lua::is_lua_rel_path(&sub_rel) {
+                        if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                            lua_stamps.push((sub_rel.clone(), FileStamp::of(&meta)));
+                        }
+                    }
+                    rel_files.push(sub_rel);
+                }
+            }
         }
     }
-    None
+
+    files.sort();
+    rel_files.sort();
+    lua_stamps.sort_by(|a, b| a.0.cmp(&b.0));
+    WalkedAddonDir {
+        files,
+        rel_files,
+        lua_stamps,
+        readme_stamp,
+    }
+}
+
+fn read_readme_file(addon_dir: &Path, readme_stamp: Option<&(String, FileStamp)>) -> Option<String> {
+    let (name, _) = readme_stamp?;
+    let path = addon_dir.join(name);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() as usize > crate::markdown::MAX_README_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn is_ignored_dir(name: &str) -> bool {
@@ -318,39 +510,6 @@ fn is_ignored_dir(name: &str) -> bool {
         || name.contains(".backup-")
         || name.contains(".failed-")
         || name.contains(".staging-")
-}
-
-/// Walks files under `install_dir/folder` (relative to `install_dir`, `/`-separated,
-/// sorted), skipping symlinks and capping at [`MAX_LISTED_FILES`].
-fn list_files_under(install_dir: &Path, folder: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut stack = vec![folder.to_string()];
-    while let Some(rel_dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(install_dir.join(&rel_dir)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let rel = format!("{rel_dir}/{name}");
-            if ft.is_dir() {
-                stack.push(rel);
-            } else if ft.is_file() {
-                out.push(rel);
-                if out.len() >= MAX_LISTED_FILES {
-                    out.sort();
-                    return out;
-                }
-            }
-        }
-    }
-    out.sort();
-    out
 }
 
 #[cfg(test)]
@@ -513,5 +672,43 @@ return addon
         let missing = found.iter().find(|d| d.folder == "MissingMain").unwrap();
         assert_eq!(missing.main_lua, MainLuaStatus::Missing);
         assert_eq!(missing.main_lua_problem().as_deref(), Some("Missing main.lua"));
+    }
+
+    #[test]
+    fn scan_cached_reuses_unchanged_and_invalidates_on_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let addons = dir.path().join("Addon");
+        fs::create_dir_all(addons.join("FastAddon")).unwrap();
+        fs::write(
+            addons.join("FastAddon/main.lua"),
+            "return { name = 'Fast', version = '1.0', OnLoad = function() end }\n",
+        )
+        .unwrap();
+        fs::write(addons.join("FastAddon/README.md"), "# Initial README\n").unwrap();
+        fs::write(addons.join("addons.txt"), "FastAddon\n").unwrap();
+
+        let mut cache = ScanCache::default();
+        let first = scan_cached(&addons, None, &mut cache);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].lua_meta().and_then(|m| m.version.as_deref()), Some("1.0"));
+        assert_eq!(first[0].readme.as_deref(), Some("# Initial README\n"));
+
+        // Second scan hits cache and returns identical results.
+        let second = scan_cached(&addons, None, &mut cache);
+        assert_eq!(second, first);
+
+        // Editing main.lua (different length/mtime) and README.md invalidates both caches.
+        fs::write(
+            addons.join("FastAddon/main.lua"),
+            "return { name = 'Fast', version = '2.0.1', OnLoad = function() end }\n",
+        )
+        .unwrap();
+        fs::write(addons.join("FastAddon/README.md"), "# Updated README with more content\n").unwrap();
+        let third = scan_cached(&addons, None, &mut cache);
+        assert_eq!(third[0].lua_meta().and_then(|m| m.version.as_deref()), Some("2.0.1"));
+        assert_eq!(
+            third[0].readme.as_deref(),
+            Some("# Updated README with more content\n")
+        );
     }
 }

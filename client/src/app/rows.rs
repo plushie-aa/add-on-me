@@ -1,7 +1,7 @@
 //! Building the window's addon list, filter counts, sorting, search, and details.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::Arc,
 };
@@ -19,21 +19,226 @@ use crate::{
 use super::ops::readme_cache_key;
 use super::*;
 
-impl App {    /// The list as the window shows it: a section for addons installed from
+/// Precomputed lookup maps built once per [`App::items_with_counts`] pass so
+/// rendering large catalogs stays O(N + D + M) instead of O(N × D × M).
+struct RowIndex<'a> {
+    managed_by_id: HashMap<&'a str, &'a ManagedAddon>,
+    detected_by_folder_lower: HashMap<String, Vec<&'a DetectedAddon>>,
+    unmanaged_detected: Vec<&'a DetectedAddon>,
+    unmanaged_by_folder_lower: HashMap<String, &'a DetectedAddon>,
+    /// dependency key (lowercased) -> list of `(owner_id_lower, owner_path_lower, display_name)`.
+    dependents_by_key_lower: HashMap<String, Vec<(String, String, String)>>,
+    offered_folders_lower: HashSet<String>,
+    allowed_hosts: Vec<String>,
+    allow_http_images: bool,
+}
+
+impl<'a> RowIndex<'a> {
+    fn build(app: &'a App) -> Self {
+        let managed_by_id: HashMap<&'a str, &'a ManagedAddon> =
+            app.settings.addons.iter().map(|m| (m.id.as_str(), m)).collect();
+
+        let mut detected_by_folder_lower: HashMap<String, Vec<&'a DetectedAddon>> =
+            HashMap::with_capacity(app.detected.len());
+        for d in &app.detected {
+            detected_by_folder_lower
+                .entry(d.folder.to_ascii_lowercase())
+                .or_default()
+                .push(d);
+        }
+
+        // Index managed addons by lowercased folder/id for O(1) unmanaged filtering.
+        let mut managed_folders_lower: HashMap<String, Vec<&'a ManagedAddon>> =
+            HashMap::with_capacity(app.settings.addons.len() * 2);
+        for m in &app.settings.addons {
+            if !m.path.is_empty() {
+                managed_folders_lower
+                    .entry(m.path.to_ascii_lowercase())
+                    .or_default()
+                    .push(m);
+            }
+            managed_folders_lower
+                .entry(m.id.to_ascii_lowercase())
+                .or_default()
+                .push(m);
+        }
+
+        let mut unmanaged_detected = Vec::new();
+        let mut unmanaged_by_folder_lower: HashMap<String, &'a DetectedAddon> = HashMap::new();
+        for d in &app.detected {
+            let folder_lower = d.folder.to_ascii_lowercase();
+            let is_managed = managed_folders_lower.get(&folder_lower).is_some_and(|list| {
+                list.iter()
+                    .any(|m| app.same_dir_cached(&m.install_dir, &d.install_dir))
+            });
+            if !is_managed {
+                unmanaged_detected.push(d);
+                unmanaged_by_folder_lower.entry(folder_lower).or_insert(d);
+            }
+        }
+
+        let mut dependents_by_key_lower: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+        for other in &app.settings.addons {
+            if other.dependencies.is_empty() {
+                continue;
+            }
+            let owner_id = other.id.to_ascii_lowercase();
+            let owner_path = other.path.to_ascii_lowercase();
+            for dep in &other.dependencies {
+                dependents_by_key_lower
+                    .entry(dep.to_ascii_lowercase())
+                    .or_default()
+                    .push((owner_id.clone(), owner_path.clone(), other.name.clone()));
+            }
+        }
+        for d in &unmanaged_detected {
+            if let DetectedOrigin::ClassicManager(cam) = &d.origin {
+                if cam.dependencies.is_empty() {
+                    continue;
+                }
+                let display = if !cam.alias.trim().is_empty() {
+                    cam.alias.trim().to_string()
+                } else {
+                    d.folder.replace('_', " ")
+                };
+                let owner_folder = d.folder.to_ascii_lowercase();
+                for dep in &cam.dependencies {
+                    dependents_by_key_lower
+                        .entry(dep.to_ascii_lowercase())
+                        .or_default()
+                        .push((owner_folder.clone(), owner_folder.clone(), display.clone()));
+                }
+            }
+        }
+
+        let mut offered_folders_lower = HashSet::new();
+        for s in &app.settings.sources {
+            if let Some(Ok(list)) = app.remote.get(&s.url) {
+                for r in list {
+                    if !r.info.path.is_empty() {
+                        offered_folders_lower.insert(r.info.path.to_ascii_lowercase());
+                    }
+                    if !r.info.id.is_empty() {
+                        offered_folders_lower.insert(r.info.id.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+
+        let allowed_hosts = app.allowed_image_hosts();
+        let allow_http_images = app.allow_http_images();
+
+        RowIndex {
+            managed_by_id,
+            detected_by_folder_lower,
+            unmanaged_detected,
+            unmanaged_by_folder_lower,
+            dependents_by_key_lower,
+            offered_folders_lower,
+            allowed_hosts,
+            allow_http_images,
+        }
+    }
+
+    fn detected_for_managed(&self, app: &App, m: &ManagedAddon) -> Option<&'a DetectedAddon> {
+        if !m.path.is_empty() {
+            if let Some(list) = self.detected_by_folder_lower.get(&m.path.to_ascii_lowercase()) {
+                if let Some(&d) = list
+                    .iter()
+                    .find(|d| app.same_dir_cached(&m.install_dir, &d.install_dir))
+                {
+                    return Some(d);
+                }
+            }
+        }
+        if let Some(list) = self.detected_by_folder_lower.get(&m.id.to_ascii_lowercase()) {
+            if let Some(&d) = list
+                .iter()
+                .find(|d| app.same_dir_cached(&m.install_dir, &d.install_dir))
+            {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    fn find_detected_unmanaged(&self, id_or_path: &str) -> Option<&'a DetectedAddon> {
+        if id_or_path.is_empty() {
+            return None;
+        }
+        self.unmanaged_by_folder_lower
+            .get(&id_or_path.to_ascii_lowercase())
+            .copied()
+    }
+
+    fn dependents_for(&self, id: &str, folder: &str) -> Vec<String> {
+        if self.dependents_by_key_lower.is_empty() {
+            return Vec::new();
+        }
+        let id_low = id.to_ascii_lowercase();
+        let folder_low = folder.to_ascii_lowercase();
+        let mut names = Vec::new();
+        let mut collect_from = |key: &str| {
+            if key.is_empty() {
+                return;
+            }
+            if let Some(entries) = self.dependents_by_key_lower.get(key) {
+                for (owner_id, owner_path, display) in entries {
+                    let is_self = (!id_low.is_empty() && *owner_id == id_low)
+                        || (!folder_low.is_empty() && !owner_path.is_empty() && *owner_path == folder_low);
+                    if !is_self {
+                        names.push(display.clone());
+                    }
+                }
+            }
+        };
+        collect_from(&id_low);
+        if folder_low != id_low {
+            collect_from(&folder_low);
+        }
+        if names.len() > 1 {
+            names.sort_by_key(|n| n.to_lowercase());
+            names.dedup();
+        }
+        names
+    }
+}
+
+impl App {
+    /// True when details (`facts`, `files`, README Markdown blocks) should be
+    /// populated for the card `(source_url, id)`. In headless unit tests
+    /// (`expanded_key == None`) all cards are populated; in the GUI only the
+    /// single expanded card pays for details construction.
+    fn is_card_expanded(&self, source_url: &str, id: &str) -> bool {
+        match self.expanded_key.as_deref() {
+            None => true,
+            Some(active) => {
+                active.len() == source_url.len() + 1 + id.len()
+                    && active.starts_with(source_url)
+                    && active.as_bytes().get(source_url.len()) == Some(&b'|')
+                    && active[source_url.len() + 1..] == *id
+            }
+        }
+    }
+
+    /// The list as the window shows it: a section for addons installed from
     /// zip files on this computer, a section per source (in the order of
     /// Settings → Sources), then one for installed addons whose source was
     /// removed. Within a section, rows are filtered by the search box and
     /// ordered by the sort settings; when sorting by tag, each tag gets a
     /// heading with the addons that have it (an addon with two tags appears
     /// under both), then "untagged".
+    #[cfg(test)]
     pub fn items(&self) -> Vec<Item> {
         self.items_with_counts().0
     }
 
-    fn items_with_counts(&self) -> (Vec<Item>, FilterCounts, usize, String, Vec<SidebarSource>) {
+    fn items_with_counts(&self) -> (Vec<Item>, FilterCounts, usize, usize, String, Vec<SidebarSource>) {
+        let idx = RowIndex::build(self);
         let mut items = Vec::new();
         let mut counts = FilterCounts::default();
         let mut seen_for_counts: HashSet<(String, String)> = HashSet::new();
+        let mut seen_shown: HashSet<(String, String)> = HashSet::new();
         let mut seen_total_addons: HashSet<(String, String)> = HashSet::new();
         let mut seen_total_updates: HashSet<(String, String)> = HashSet::new();
         let mut total_updates = 0usize;
@@ -56,7 +261,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
         let mut sections: Vec<SectionEntry> = Vec::new();
 
         // Addons installed from zip files come first in the unified view.
-        let locals = self.local_rows();
+        let locals = self.local_rows(&idx);
         if !locals.is_empty() {
             sections.push(SectionEntry {
                 heading: SourceHeading {
@@ -69,7 +274,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
             });
         }
         // Detected manual / Classic Addon Manager installs that aren't matched by any loaded source.
-        let detected_rows = self.unmatched_detected_rows();
+        let detected_rows = self.unmatched_detected_rows(&idx);
         if !detected_rows.is_empty() {
             sections.push(SectionEntry {
                 heading: SourceHeading {
@@ -123,7 +328,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
                             "Your Discord account is missing a required role on this server.".into()
                         };
                     }
-                    self.source_rows(source, list)
+                    self.source_rows(source, list, &idx)
                 }
                 Some(Err(why)) => {
                     if auth_enabled && auth_required && auth_user.is_empty() && why.contains("Sign in with Discord") {
@@ -133,11 +338,11 @@ impl App {    /// The list as the window shows it: a section for addons installe
                         heading.note = why.clone();
                         heading.error = true;
                     }
-                    self.record_rows(|m| m.source.url == source.url, "Installed")
+                    self.record_rows(|m| m.source.url == source.url, "Installed", &idx)
                 }
                 None => {
                     heading.note = "Not checked yet".into();
-                    self.record_rows(|m| m.source.url == source.url, "Installed")
+                    self.record_rows(|m| m.source.url == source.url, "Installed", &idx)
                 }
             };
             let status_tone = if heading.error || heading.auth_status == "forbidden" {
@@ -159,7 +364,11 @@ impl App {    /// The list as the window shows it: a section for addons installe
             });
         }
         let github_direct: Vec<Row> = self
-            .record_rows(|m| m.source.is_github_direct() && self.source_by_url(&m.source.url).is_none(), "Installed")
+            .record_rows(
+                |m| m.source.is_github_direct() && self.source_by_url(&m.source.url).is_none(),
+                "Installed",
+                &idx,
+            )
             .into_iter()
             .map(|mut r| {
                 r.tone = Tone::Ok;
@@ -185,6 +394,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     && self.source_by_url(&m.source.url).is_none()
             },
             "",
+            &idx,
         );
         if !others.is_empty() {
             sections.push(SectionEntry {
@@ -274,10 +484,262 @@ impl App {    /// The list as the window shows it: a section for addons installe
                 single_source,
                 &mut counts,
                 &mut seen_for_counts,
+                &mut seen_shown,
             );
         }
 
-        (items, counts, total_updates, effective_selected, sidebar_sources)
+        (
+            items,
+            counts,
+            seen_shown.len(),
+            total_updates,
+            effective_selected,
+            sidebar_sources,
+        )
+    }
+
+    /// Lightweight list of `"id@version"` update keys for tray notifications
+    /// when the window is closed, without building full UI rows, details, or icons.
+    pub fn pending_update_keys(&self) -> Vec<String> {
+        let mut pending = Vec::new();
+        for m in &self.settings.addons {
+            if m.source.local_path().is_some() {
+                if let Some(Ok(info)) = self.local.get(&m.id) {
+                    if local_change(m, info).is_some() {
+                        pending.push(format!("{}@{}", m.id, m.version));
+                    }
+                }
+            }
+        }
+        let unmanaged = self.detected_unmanaged();
+        for source in &self.settings.sources {
+            let Some(Ok(list)) = self.remote.get(&source.url) else {
+                continue;
+            };
+            for remote in list {
+                if !remote.has_release {
+                    continue;
+                }
+                let info = &remote.info;
+                if matches!(self.trust(source, info), Trust::Rejected(_)) {
+                    continue;
+                }
+                if let Some(m) = self.settings.addon(&info.id) {
+                    if m.source.url == source.url && compare_remote(source, m, remote) == Change::Newer {
+                        let ver = if m.version == info.version {
+                            m.version.clone()
+                        } else {
+                            format!("{} → {}", m.version, info.version)
+                        };
+                        pending.push(format!("{}@{ver}", info.id));
+                    }
+                } else if source.kind == SourceKind::Classic {
+                    let detected = unmanaged.iter().copied().find(|d| {
+                        (!info.path.is_empty() && d.folder.eq_ignore_ascii_case(&info.path))
+                            || (!info.id.is_empty() && d.folder.eq_ignore_ascii_case(&info.id))
+                    });
+                    if let Some(d) = detected {
+                        if let DetectedOrigin::ClassicManager(cam) = &d.origin {
+                            if cam_has_update(cam, remote) {
+                                let ver = if cam.version.is_empty() || cam.version == info.version {
+                                    info.version.clone()
+                                } else {
+                                    format!("{} → {}", cam.version, info.version)
+                                };
+                                pending.push(format!("{}@{ver}", info.id));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pending.sort();
+        pending.dedup();
+        pending
+    }
+
+    /// Resolves `(readme_repo, readme_branch, images)` (including the addon's
+    /// icon) for a single card without building the entire catalog list.
+    pub(crate) fn single_card_readme_targets(
+        &self,
+        source_url: &str,
+        id: &str,
+    ) -> (String, String, Vec<ImageSource>) {
+        let allowed_hosts = self.allowed_image_hosts();
+        let allow_http = self.allow_http_images();
+        let mut details = Details::default();
+
+        // 1. Remote source card (the common case).
+        if let Some(source) = self.source_by_url(source_url) {
+            if let Some(Ok(list)) = self.remote.get(&source.url) {
+                if let Some(remote) = list.iter().find(|r| r.info.id == id) {
+                    let info = &remote.info;
+                    let installed = self.settings.addon(&info.id);
+                    let detected = if installed.is_none() {
+                        self.find_detected_unmanaged(&info.path)
+                            .or_else(|| self.find_detected_unmanaged(&info.id))
+                    } else {
+                        None
+                    };
+                    let on_disk = installed.and_then(|m| self.detected_for_managed(m)).or(detected);
+                    let local_dir = installed
+                        .and_then(|m| (!m.path.is_empty()).then(|| m.install_dir.join(&m.path)))
+                        .or_else(|| detected.map(|d| d.install_dir.join(&d.folder)));
+                    let icon_ref = info
+                        .icon
+                        .as_deref()
+                        .or_else(|| installed.and_then(|m| crate::detected::local_icon_rel(&m.files, &m.path)))
+                        .or_else(|| on_disk.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
+                    let icon_source = self
+                        .resolve_icon_with(
+                            icon_ref,
+                            Some(source.url.as_str()),
+                            &info.repo,
+                            &info.branch,
+                            local_dir.as_deref(),
+                            &allowed_hosts,
+                            allow_http,
+                        )
+                        .1;
+                    let (repo, branch, long_desc) = match (installed, detected) {
+                        (Some(m), _) if m.source.url == source.url => {
+                            let (r, b) = if !info.repo.is_empty() {
+                                (info.repo.as_str(), info.branch.as_str())
+                            } else {
+                                (m.repo.as_str(), m.branch.as_str())
+                            };
+                            let ld = if !info.long_description.is_empty() {
+                                &info.long_description
+                            } else {
+                                &m.long_description
+                            };
+                            (r, b, ld.as_str())
+                        }
+                        (Some(m), _) => {
+                            let (r, b) = if !m.repo.is_empty() {
+                                (m.repo.as_str(), m.branch.as_str())
+                            } else {
+                                (info.repo.as_str(), info.branch.as_str())
+                            };
+                            (r, b, m.long_description.as_str())
+                        }
+                        (None, Some(d)) => {
+                            let (r, b) = if !info.repo.is_empty() {
+                                (info.repo.as_str(), info.branch.as_str())
+                            } else if let DetectedOrigin::ClassicManager(cam) = &d.origin {
+                                (cam.repo.as_str(), cam.branch.as_str())
+                            } else {
+                                ("", "")
+                            };
+                            (r, b, info.long_description.as_str())
+                        }
+                        (None, None) => (info.repo.as_str(), info.branch.as_str(), info.long_description.as_str()),
+                    };
+                    details.long_description = long_desc.to_string();
+                    self.populate_readme_with(
+                        &mut details,
+                        repo,
+                        branch,
+                        on_disk.and_then(|d| d.readme.as_deref()),
+                        local_dir.as_deref(),
+                        None,
+                        &allowed_hosts,
+                        allow_http,
+                    );
+                    let mut images = details.readme_images;
+                    if let Some(icon) = icon_source {
+                        if !images.contains(&icon) {
+                            images.push(icon);
+                        }
+                    }
+                    return (details.readme_repo, details.readme_branch, images);
+                }
+            }
+        }
+
+        // 2. Managed addon (local zip, GitHub direct, removed source, or offline source).
+        if let Some(m) = self.settings.addon(id).filter(|m| m.source.url == source_url) {
+            let detected = self.detected_for_managed(m);
+            let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
+            let icon_ref = m
+                .icon
+                .as_deref()
+                .or_else(|| crate::detected::local_icon_rel(&m.files, &m.path))
+                .or_else(|| detected.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
+            let icon_source = self
+                .resolve_icon_with(
+                    icon_ref,
+                    Some(m.source.url.as_str()),
+                    &m.repo,
+                    &m.branch,
+                    local_dir.as_deref(),
+                    &allowed_hosts,
+                    allow_http,
+                )
+                .1;
+            details.long_description = m.long_description.clone();
+            self.populate_readme_with(
+                &mut details,
+                &m.repo,
+                &m.branch,
+                detected.and_then(|d| d.readme.as_deref()),
+                local_dir.as_deref(),
+                None,
+                &allowed_hosts,
+                allow_http,
+            );
+            let mut images = details.readme_images;
+            if let Some(icon) = icon_source {
+                if !images.contains(&icon) {
+                    images.push(icon);
+                }
+            }
+            return (details.readme_repo, details.readme_branch, images);
+        }
+
+        // 3. Unmatched detected addon (`source_url == ""`).
+        if source_url.is_empty() {
+            if let Some(d) = self.find_detected_unmanaged(id) {
+                let local_dir = d.install_dir.join(&d.folder);
+                let (cam_icon, cam_repo, cam_branch) = match &d.origin {
+                    DetectedOrigin::ClassicManager(cam) => {
+                        (cam.icon.as_deref(), cam.repo.as_str(), cam.branch.as_str())
+                    }
+                    DetectedOrigin::Manual => (None, "", ""),
+                };
+                let icon_ref = cam_icon.or_else(|| crate::detected::local_icon_rel(&d.files, &d.folder));
+                let icon_source = self
+                    .resolve_icon_with(
+                        icon_ref,
+                        None,
+                        cam_repo,
+                        cam_branch,
+                        Some(&local_dir),
+                        &allowed_hosts,
+                        allow_http,
+                    )
+                    .1;
+                self.populate_readme_with(
+                    &mut details,
+                    cam_repo,
+                    cam_branch,
+                    d.readme.as_deref(),
+                    Some(&local_dir),
+                    None,
+                    &allowed_hosts,
+                    allow_http,
+                );
+                let mut images = details.readme_images;
+                if let Some(icon) = icon_source {
+                    if !images.contains(&icon) {
+                        images.push(icon);
+                    }
+                }
+                return (details.readme_repo, details.readme_branch, images);
+            }
+        }
+
+        (String::new(), String::new(), Vec::new())
     }
 
     /// Just the addon rows of [`App::items`], in order.
@@ -303,6 +765,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
         force_expanded: bool,
         counts: &mut FilterCounts,
         seen_for_counts: &mut HashSet<(String, String)>,
+        seen_shown: &mut HashSet<(String, String)>,
     ) {
         let query_matched: Vec<Row> = rows
             .into_iter()
@@ -340,6 +803,9 @@ impl App {    /// The list as the window shows it: a section for addons installe
         if collapsed {
             return;
         }
+        for r in &rows {
+            seen_shown.insert((r.source_url.clone(), r.id.clone()));
+        }
         let (sort, descending, installed_first) =
             (self.settings.sort, self.settings.descending, self.settings.installed_first);
         if sort != SortBy::Tag {
@@ -347,22 +813,34 @@ impl App {    /// The list as the window shows it: a section for addons installe
             items.extend(rows.into_iter().map(Item::Addon));
             return;
         }
-        // Group by tag.
-        let mut tags: Vec<String> = rows.iter().flat_map(|r| r.tags.iter().map(|t| t.to_lowercase())).collect();
-        tags.sort();
-        tags.dedup();
-        if descending {
-            tags.reverse();
+        // Group by tag in one pass (avoiding repeated to_lowercase() across nested loops).
+        let mut by_tag: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut untagged_indices: Vec<usize> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            if r.tags.is_empty() {
+                untagged_indices.push(i);
+                continue;
+            }
+            let mut row_tags: Vec<String> = r.tags.iter().map(|t| t.to_lowercase()).collect();
+            row_tags.sort();
+            row_tags.dedup();
+            for tag in row_tags {
+                by_tag.entry(tag).or_default().push(i);
+            }
         }
-        for tag in tags {
-            let mut group: Vec<Row> =
-                rows.iter().filter(|r| r.tags.iter().any(|t| t.to_lowercase() == tag)).cloned().collect();
+        let tag_groups: Vec<(String, Vec<usize>)> = if descending {
+            by_tag.into_iter().rev().collect()
+        } else {
+            by_tag.into_iter().collect()
+        };
+        for (tag, indices) in tag_groups {
+            let mut group: Vec<Row> = indices.into_iter().map(|i| rows[i].clone()).collect();
             sort_rows(&mut group, SortBy::Name, false, installed_first);
             items.push(Item::Tag { name: tag, count: group.len() });
             items.extend(group.into_iter().map(Item::Addon));
         }
-        let mut untagged: Vec<Row> = rows.into_iter().filter(|r| r.tags.is_empty()).collect();
-        if !untagged.is_empty() {
+        if !untagged_indices.is_empty() {
+            let mut untagged: Vec<Row> = untagged_indices.into_iter().map(|i| rows[i].clone()).collect();
             sort_rows(&mut untagged, SortBy::Name, false, installed_first);
             items.push(Item::Tag { name: String::new(), count: untagged.len() });
             items.extend(untagged.into_iter().map(Item::Addon));
@@ -371,27 +849,27 @@ impl App {    /// The list as the window shows it: a section for addons installe
 
     /// Rows for installed addons chosen by `which`, from the settings only
     /// (their source's list isn't available). `status` is shown on each.
-    fn record_rows(&self, which: impl Fn(&ManagedAddon) -> bool, status: &str) -> Vec<Row> {
+    fn record_rows(&self, which: impl Fn(&ManagedAddon) -> bool, status: &str, idx: &RowIndex<'_>) -> Vec<Row> {
         self.settings
             .addons
             .iter()
             .filter(|m| which(m))
             .map(|m| Row {
                 status: if status.is_empty() { format!("From {}", m.source.name) } else { status.to_string() },
-                ..self.record_row(m)
+                ..self.record_row(m, idx)
             })
             .collect()
     }
 
     /// Rows for addons installed from local zips, compared with what each
     /// zip holds now (as of the last refresh).
-    fn local_rows(&self) -> Vec<Row> {
+    fn local_rows(&self, idx: &RowIndex<'_>) -> Vec<Row> {
         self.settings
             .addons
             .iter()
             .filter(|m| m.source.local_path().is_some())
             .map(|m| {
-                let mut row = self.record_row(m);
+                let mut row = self.record_row(m, idx);
                 match self.local.get(&m.id) {
                     None => row.status = "Installed".into(),
                     Some(Err(why)) => {
@@ -451,32 +929,25 @@ impl App {    /// The list as the window shows it: a section for addons installe
             .find(|d| d.folder.eq_ignore_ascii_case(id_or_path))
     }
 
-    fn offered_by_any_source(&self, folder: &str) -> bool {
-        self.settings.sources.iter().any(|s| match self.remote.get(&s.url) {
-            Some(Ok(list)) => list
-                .iter()
-                .any(|r| r.info.path.eq_ignore_ascii_case(folder) || r.info.id.eq_ignore_ascii_case(folder)),
-            _ => false,
-        })
-    }
-
-    fn resolve_icon(
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_icon_with(
         &self,
         icon: Option<&str>,
         source_base: Option<&str>,
         repo: &str,
         branch: &str,
         local_dir: Option<&Path>,
+        allowed_hosts: &[String],
+        allow_http: bool,
     ) -> (Option<Arc<DecodedImage>>, Option<ImageSource>) {
         let Some(raw) = icon.map(str::trim).filter(|s| !s.is_empty()) else {
             return (None, None);
         };
-        let extra_hosts = self.allowed_image_hosts();
         // Server-relative icon path (e.g. `/api/addons/{id}/icon` from addon-server).
         let effective: std::borrow::Cow<'_, str> = if raw.starts_with('/') {
             if let Some(base) = source_base.map(str::trim).filter(|b| {
-                let low = b.to_ascii_lowercase();
-                low.starts_with("https://") || low.starts_with("http://")
+                (b.len() >= 8 && b[..8].eq_ignore_ascii_case("https://"))
+                    || (b.len() >= 7 && b[..7].eq_ignore_ascii_case("http://"))
             }) {
                 let with_slash = format!("{}/", base.trim_end_matches('/'));
                 match reqwest::Url::parse(&with_slash)
@@ -491,14 +962,14 @@ impl App {    /// The list as the window shows it: a section for addons installe
         } else {
             std::borrow::Cow::Borrowed(raw)
         };
-        let src = markdown::resolve_image_source(
+        let src = markdown::resolve_image_source_with_hosts(
             &effective,
             &self.github_raw_url,
             repo,
             branch,
             local_dir,
-            &extra_hosts,
-            self.allow_http_images(),
+            allowed_hosts,
+            allow_http,
         );
         let Some(src) = src else {
             return (None, None);
@@ -510,7 +981,17 @@ impl App {    /// The list as the window shows it: a section for addons installe
         (img, Some(src))
     }
 
-    fn detected_details(&self, d: &DetectedAddon, remote: Option<&RemoteAddon>) -> Details {
+    fn detected_details(
+        &self,
+        d: &DetectedAddon,
+        remote: Option<&RemoteAddon>,
+        card_source_url: &str,
+        idx: &RowIndex<'_>,
+    ) -> Details {
+        let card_id = remote.map(|r| r.info.id.as_str()).unwrap_or(&d.folder);
+        if !self.is_card_expanded(card_source_url, card_id) {
+            return Details::default();
+        }
         let folder = d.install_dir.join(&d.folder);
         let source = match &d.origin {
             DetectedOrigin::ClassicManager(_) => "Classic Addon Manager (managed_addons.json)".to_string(),
@@ -625,16 +1106,25 @@ impl App {    /// The list as the window shows it: a section for addons installe
             _ => ("", ""),
         };
         let local_dir = d.install_dir.join(&d.folder);
-        let card_key = remote.map(|r| format!("|{}" , r.info.id));
-        let _ = card_key;
-        self.populate_readme(&mut details, repo, branch, d.readme.as_deref(), Some(&local_dir), None);
+        let card_key = format!("{card_source_url}|{card_id}");
+        self.populate_readme_with(
+            &mut details,
+            repo,
+            branch,
+            d.readme.as_deref(),
+            Some(&local_dir),
+            Some(&card_key),
+            &idx.allowed_hosts,
+            idx.allow_http_images,
+        );
         details
     }
 
     /// Populates parsed Markdown blocks, resolved images, and GitHub README metadata on `details`.
     /// When `card_key` is `Some` and `self.expanded_key` is `Some` (GUI mode), skips parsing
     /// Markdown blocks and resolving images for collapsed cards so typing/filtering stays instant.
-    fn populate_readme(
+    #[allow(clippy::too_many_arguments)]
+    fn populate_readme_with(
         &self,
         details: &mut Details,
         repo: &str,
@@ -642,6 +1132,8 @@ impl App {    /// The list as the window shows it: a section for addons installe
         local_readme: Option<&str>,
         local_dir: Option<&Path>,
         card_key: Option<&str>,
+        allowed_hosts: &[String],
+        allow_http: bool,
     ) {
         let repo = repo.trim().trim_matches('/');
         let branch = branch.trim();
@@ -687,20 +1179,18 @@ impl App {    /// The list as the window shows it: a section for addons installe
         let img_branch = if use_repo { branch } else { "" };
         let img_dir = if use_repo { None } else { local_dir };
 
-        let extra_hosts = self.allowed_image_hosts();
-        let allow_http = self.allow_http_images();
         let parsed = self.cached_markdown_blocks(md);
         details.readme_blocks.clear();
         details.readme_images.clear();
         for b in parsed.iter() {
             if b.kind == "image" {
-                let resolved = markdown::resolve_image_source(
+                let resolved = markdown::resolve_image_source_with_hosts(
                     &b.image_url,
                     &self.github_raw_url,
                     img_repo,
                     img_branch,
                     img_dir,
-                    &extra_hosts,
+                    allowed_hosts,
                     allow_http,
                 );
                 let (image, image_loading) = match resolved {
@@ -737,10 +1227,11 @@ impl App {    /// The list as the window shows it: a section for addons installe
         }
     }
 
-    fn unmatched_detected_rows(&self) -> Vec<Row> {
-        self.detected_unmanaged()
-            .into_iter()
-            .filter(|d| !self.offered_by_any_source(&d.folder))
+    fn unmatched_detected_rows(&self, idx: &RowIndex<'_>) -> Vec<Row> {
+        idx.unmanaged_detected
+            .iter()
+            .copied()
+            .filter(|d| !idx.offered_folders_lower.contains(&d.folder.to_ascii_lowercase()))
             .map(|d| {
                 let lua = d.lua_meta();
                 let main_lua_problem = d.main_lua_problem();
@@ -810,7 +1301,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     }
                     _ => lua.and_then(|l| l.author.clone()).unwrap_or_default(),
                 };
-                let dependents = self.installed_dependents(&d.folder, &d.folder);
+                let dependents = idx.dependents_for(&d.folder, &d.folder);
                 let local_dir = d.install_dir.join(&d.folder);
                 let (cam_icon, cam_repo, cam_branch) = match &d.origin {
                     DetectedOrigin::ClassicManager(cam) => {
@@ -819,8 +1310,15 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     DetectedOrigin::Manual => (None, "", ""),
                 };
                 let icon_ref = cam_icon.or_else(|| crate::detected::local_icon_rel(&d.files, &d.folder));
-                let (icon, icon_source) =
-                    self.resolve_icon(icon_ref, None, cam_repo, cam_branch, Some(&local_dir));
+                let (icon, icon_source) = self.resolve_icon_with(
+                    icon_ref,
+                    None,
+                    cam_repo,
+                    cam_branch,
+                    Some(&local_dir),
+                    &idx.allowed_hosts,
+                    idx.allow_http_images,
+                );
                 Row {
                     source_url: String::new(),
                     id: d.folder.clone(),
@@ -852,14 +1350,24 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     like_percentage: None,
                     votes: 0,
                     added_at: None,
-                    details: self.detected_details(d, None),
+                    details: self.detected_details(d, None, "", idx),
                 }
             })
             .collect()
     }
 
     /// What an installed addon's card shows when opened.
-    fn installed_details(&self, m: &ManagedAddon, remote_meta: Option<&AddonInfo>) -> Details {
+    fn installed_details(
+        &self,
+        m: &ManagedAddon,
+        remote_meta: Option<&AddonInfo>,
+        card_source_url: &str,
+        detected: Option<&DetectedAddon>,
+        idx: &RowIndex<'_>,
+    ) -> Details {
+        if !self.is_card_expanded(card_source_url, &m.id) {
+            return Details::default();
+        }
         let mut syncable_map: HashMap<&str, bool> = m.synced.iter().map(|s| (s.target.as_str(), false)).collect();
         for t in &m.sync_disabled {
             syncable_map.entry(t.as_str()).or_insert(false);
@@ -902,7 +1410,6 @@ impl App {    /// The list as the window shows it: a section for addons installe
             }
         }
         // Also surface any additional files currently present on disk (e.g. `.data/`).
-        let detected = self.detected_for_managed(m);
         if let Some(d) = detected {
             for f in &d.files {
                 if seen.insert(f.clone()) {
@@ -963,36 +1470,40 @@ impl App {    /// The list as the window shows it: a section for addons installe
             _ => (m.repo.as_str(), m.branch.as_str()),
         };
         let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
-        let card_key = format!("{}|{}", m.source.url, m.id);
-        self.populate_readme(
+        let card_key = format!("{card_source_url}|{}", m.id);
+        self.populate_readme_with(
             &mut details,
             repo,
             branch,
             detected.and_then(|d| d.readme.as_deref()),
             local_dir.as_deref(),
             Some(&card_key),
+            &idx.allowed_hosts,
+            idx.allow_http_images,
         );
         details
     }
 
-    fn record_row(&self, m: &ManagedAddon) -> Row {
+    fn record_row(&self, m: &ManagedAddon, idx: &RowIndex<'_>) -> Row {
         let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
-        let detected = self.detected_for_managed(m);
+        let detected = idx.detected_for_managed(self, m);
         let icon_ref = m
             .icon
             .as_deref()
             .or_else(|| crate::detected::local_icon_rel(&m.files, &m.path))
             .or_else(|| detected.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
-        let (icon, icon_source) = self.resolve_icon(
+        let (icon, icon_source) = self.resolve_icon_with(
             icon_ref,
             Some(m.source.url.as_str()),
             &m.repo,
             &m.branch,
             local_dir.as_deref(),
+            &idx.allowed_hosts,
+            idx.allow_http_images,
         );
         let lua = detected.and_then(|d| d.lua_meta());
         let disabled = m.disabled || detected.is_some_and(|d| !d.in_addons_txt);
-        let dependents = self.installed_dependents(&m.id, &m.path);
+        let dependents = idx.dependents_for(&m.id, &m.path);
         let author = if !m.author.trim().is_empty() {
             m.author.clone()
         } else {
@@ -1017,7 +1528,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
             alias: m.alias.clone(),
             author,
             description,
-            details: self.installed_details(m, None),
+            details: self.installed_details(m, None, &m.source.url, detected, idx),
             tags: m.tags.clone(),
             keywords: m.keywords.clone(),
             warning,
@@ -1056,12 +1567,14 @@ impl App {    /// The list as the window shows it: a section for addons installe
     }
 
     /// Rows for what `source` lists, plus its installed addons it no longer lists.
-    fn source_rows(&self, source: &Source, list: &[RemoteAddon]) -> Vec<Row> {
+    fn source_rows(&self, source: &Source, list: &[RemoteAddon], idx: &RowIndex<'_>) -> Vec<Row> {
         let place = |m: &ManagedAddon| self.place(m);
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(list.len());
+        let mut listed_ids: HashSet<&str> = HashSet::with_capacity(list.len());
         for remote in list {
             let info = &remote.info;
-            let installed = self.settings.addon(&info.id);
+            listed_ids.insert(info.id.as_str());
+            let installed = idx.managed_by_id.get(info.id.as_str()).copied();
             let sync = sync_note(info, |t| match installed {
                 Some(m) => !m.is_sync_disabled(t),
                 None => !self.is_pre_sync_disabled(&info.id, t),
@@ -1069,12 +1582,12 @@ impl App {    /// The list as the window shows it: a section for addons installe
             let trust = self.trust(source, info);
             let unsigned = trust == Trust::Unsigned;
             let detected = if installed.is_none() {
-                self.find_detected_unmanaged(&info.path)
-                    .or_else(|| self.find_detected_unmanaged(&info.id))
+                idx.find_detected_unmanaged(&info.path)
+                    .or_else(|| idx.find_detected_unmanaged(&info.id))
             } else {
                 None
             };
-            let on_disk = installed.and_then(|m| self.detected_for_managed(m)).or(detected);
+            let on_disk = installed.and_then(|m| idx.detected_for_managed(self, m)).or(detected);
             let local_dir = installed
                 .and_then(|m| (!m.path.is_empty()).then(|| m.install_dir.join(&m.path)))
                 .or_else(|| detected.map(|d| d.install_dir.join(&d.folder)));
@@ -1083,15 +1596,17 @@ impl App {    /// The list as the window shows it: a section for addons installe
                 .as_deref()
                 .or_else(|| installed.and_then(|m| crate::detected::local_icon_rel(&m.files, &m.path)))
                 .or_else(|| on_disk.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
-            let (icon, icon_source) = self.resolve_icon(
+            let (icon, icon_source) = self.resolve_icon_with(
                 icon_ref,
                 Some(source.url.as_str()),
                 &info.repo,
                 &info.branch,
                 local_dir.as_deref(),
+                &idx.allowed_hosts,
+                idx.allow_http_images,
             );
             let disabled = match (installed, detected) {
-                (Some(m), _) => m.disabled || self.detected_for_managed(m).is_some_and(|d| !d.in_addons_txt),
+                (Some(m), _) => m.disabled || on_disk.is_some_and(|d| !d.in_addons_txt),
                 (None, Some(d)) => !d.in_addons_txt,
                 (None, None) => false,
             };
@@ -1101,7 +1616,7 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     .filter(|p| !p.is_empty())
                     .or_else(|| detected.map(|d| d.folder.as_str()))
                     .unwrap_or(info.path.as_str());
-                self.installed_dependents(&info.id, folder)
+                idx.dependents_for(&info.id, folder)
             } else {
                 Vec::new()
             };
@@ -1144,69 +1659,87 @@ impl App {    /// The list as the window shows it: a section for addons installe
                     Some(&note),
                 );
             }
-            row.details = match (installed, detected) {
-                // Installed from here: what is on disk, enriched with live source metadata.
-                (Some(m), _) if m.source.url == source.url => self.installed_details(m, Some(info)),
-                // Installed from somewhere else: what is on disk (its "Source" line says where from),
-                // falling back to the listed source's repo for README if needed.
-                (Some(m), _) => {
-                    let mut details = self.installed_details(m, None);
-                    if m.repo.is_empty() && !info.repo.is_empty() {
-                        details.readme_blocks.clear();
-                        details.readme_images.clear();
-                        details.readme_source.clear();
-                        let local_md = self.detected_for_managed(m).and_then(|d| d.readme.as_deref());
-                        let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
+            let expanded = self.is_card_expanded(&source.url, &info.id);
+            row.details = if !expanded {
+                Details::default()
+            } else {
+                match (installed, detected) {
+                    // Installed from here: what is on disk, enriched with live source metadata.
+                    (Some(m), _) if m.source.url == source.url => {
+                        self.installed_details(m, Some(info), &source.url, on_disk, idx)
+                    }
+                    // Installed from somewhere else: what is on disk (its "Source" line says where from),
+                    // falling back to the listed source's repo for README if needed.
+                    (Some(m), _) => {
+                        let mut details = self.installed_details(m, None, &source.url, on_disk, idx);
+                        if m.repo.is_empty() && !info.repo.is_empty() {
+                            details.readme_blocks.clear();
+                            details.readme_images.clear();
+                            details.readme_source.clear();
+                            let local_md = on_disk.and_then(|d| d.readme.as_deref());
+                            let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
+                            let card_key = format!("{}|{}", source.url, info.id);
+                            self.populate_readme_with(
+                                &mut details,
+                                &info.repo,
+                                &info.branch,
+                                local_md,
+                                local_dir.as_deref(),
+                                Some(&card_key),
+                                &idx.allowed_hosts,
+                                idx.allow_http_images,
+                            );
+                        }
+                        details
+                    }
+                    // Already present on disk (manual install or Classic Addon Manager).
+                    (None, Some(d)) => self.detected_details(d, Some(remote), &source.url, idx),
+                    // Not installed: what this source offers.
+                    (None, None) => {
+                        let source_text = format!("{} ({})", source.name, source.url);
+                        let source_fact = if source.url.starts_with("https://") || source.url.starts_with("http://") {
+                            FactItem::linked("Source", source_text, source.url.clone())
+                        } else {
+                            FactItem::plain("Source", source_text)
+                        };
+                        let mut facts = vec![
+                            FactItem::plain("Folder", format!("{} (inside your addon folder)", info.path)),
+                            source_fact,
+                        ];
+                        if let Some(release) = info.release {
+                            facts.push(FactItem::plain("Release", release.to_string()));
+                        }
+                        push_metadata_facts(&mut facts, MetadataView::from_info(info));
+                        facts.push(FactItem::plain("Id", info.id.clone()));
+                        let mut details = Details {
+                            long_description: info.long_description.clone(),
+                            facts,
+                            files: info
+                                .sync
+                                .iter()
+                                .map(|f| {
+                                    DetailFile::syncable(
+                                        f.target.clone(),
+                                        !self.is_pre_sync_disabled(&info.id, &f.target),
+                                        f.live,
+                                    )
+                                })
+                                .collect(),
+                            ..Details::default()
+                        };
                         let card_key = format!("{}|{}", source.url, info.id);
-                        self.populate_readme(
+                        self.populate_readme_with(
                             &mut details,
                             &info.repo,
                             &info.branch,
-                            local_md,
-                            local_dir.as_deref(),
+                            None,
+                            None,
                             Some(&card_key),
+                            &idx.allowed_hosts,
+                            idx.allow_http_images,
                         );
+                        details
                     }
-                    details
-                }
-                // Already present on disk (manual install or Classic Addon Manager).
-                (None, Some(d)) => self.detected_details(d, Some(remote)),
-                // Not installed: what this source offers.
-                (None, None) => {
-                    let source_text = format!("{} ({})", source.name, source.url);
-                    let source_fact = if source.url.starts_with("https://") || source.url.starts_with("http://") {
-                        FactItem::linked("Source", source_text, source.url.clone())
-                    } else {
-                        FactItem::plain("Source", source_text)
-                    };
-                    let mut facts = vec![
-                        FactItem::plain("Folder", format!("{} (inside your addon folder)", info.path)),
-                        source_fact,
-                    ];
-                    if let Some(release) = info.release {
-                        facts.push(FactItem::plain("Release", release.to_string()));
-                    }
-                    push_metadata_facts(&mut facts, MetadataView::from_info(info));
-                    facts.push(FactItem::plain("Id", info.id.clone()));
-                    let mut details = Details {
-                        long_description: info.long_description.clone(),
-                        facts,
-                        files: info
-                            .sync
-                            .iter()
-                            .map(|f| {
-                                DetailFile::syncable(
-                                    f.target.clone(),
-                                    !self.is_pre_sync_disabled(&info.id, &f.target),
-                                    f.live,
-                                )
-                            })
-                            .collect(),
-                        ..Details::default()
-                    };
-                    let card_key = format!("{}|{}", source.url, info.id);
-                    self.populate_readme(&mut details, &info.repo, &info.branch, None, None, Some(&card_key));
-                    details
                 }
             };
             if let Trust::Rejected(why) = &trust {
@@ -1420,8 +1953,8 @@ impl App {    /// The list as the window shows it: a section for addons installe
         }
         // Installed from this source but no longer listed by it.
         for m in &self.settings.addons {
-            if m.source.url == source.url && !list.iter().any(|i| i.info.id == m.id) {
-                rows.push(Row { status: "No longer offered".into(), ..self.record_row(m) });
+            if m.source.url == source.url && !listed_ids.contains(m.id.as_str()) {
+                rows.push(Row { status: "No longer offered".into(), ..self.record_row(m, idx) });
             }
         }
         rows
@@ -1444,7 +1977,19 @@ impl App {    /// The list as the window shows it: a section for addons installe
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let (items, filter_counts, pending_update_count, selected_source, sidebar_sources) = self.items_with_counts();
+        let (items, filter_counts, shown_addon_count, pending_update_count, selected_source, sidebar_sources) =
+            self.items_with_counts();
+        let mut icon_targets = Vec::new();
+        let mut seen_icons: HashSet<&ImageSource> = HashSet::new();
+        for item in &items {
+            if let Item::Addon(r) = item {
+                if let Some(src) = r.icon_source.as_ref() {
+                    if !self.images.contains_key(src) && seen_icons.insert(src) {
+                        icon_targets.push(src.clone());
+                    }
+                }
+            }
+        }
         let autostart_supported = crate::autostart::is_supported();
         let autostart_enabled = autostart_supported && self.autostart_enabled_cached;
         // The startup autostart prompt MUST appear strictly AFTER any bundled
@@ -1476,6 +2021,8 @@ impl App {    /// The list as the window shows it: a section for addons installe
             sidebar_sources,
             filter: self.filter,
             filter_counts,
+            shown_addon_count,
+            icon_targets,
             pending_update_count,
             autostart_supported,
             autostart_enabled,

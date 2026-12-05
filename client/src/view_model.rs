@@ -115,6 +115,12 @@ pub fn parse_color(hex: &str) -> Option<slint::Color> {
     Some(slint::Color::from_rgb_u8((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
+/// Populates static models that never change during the window's lifetime.
+pub fn init_static_models(ui: &AppWindow) {
+    let sort_names: Vec<SharedString> = settings::SortBy::ALL.iter().map(|s| s.label().into()).collect();
+    ui.set_sort_names(ModelRc::from(Rc::new(VecModel::from(sort_names))));
+}
+
 pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: &HashSet<String>) {
     if let Some(accent) = parse_color(&s.accent) {
         let theme = ui.global::<Theme>();
@@ -131,8 +137,6 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     ui.set_allow_http(s.allow_http);
     ui.set_allow_unsigned(s.allow_unsigned);
     ui.set_use_gpu(s.renderer == settings::Renderer::OpenGl);
-    let sort_names: Vec<SharedString> = settings::SortBy::ALL.iter().map(|s| s.label().into()).collect();
-    ui.set_sort_names(ModelRc::from(Rc::new(VecModel::from(sort_names))));
     ui.set_sort_index(settings::SortBy::ALL.iter().position(|x| *x == s.sort).unwrap_or(0) as i32);
     ui.set_sort_descending(s.descending);
     ui.set_installed_first(s.installed_first);
@@ -174,18 +178,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     ui.set_last_refreshed_label(s.last_refreshed_label.into());
     ui.set_has_sources(!s.sources.is_empty());
     ui.set_has_classic_catalog(s.sources.iter().any(|src| src.url == api::CLASSIC_CATALOG_URL));
-    // Distinct addons shown (an addon can appear under several tags).
-    let mut shown: Vec<(String, String)> = s
-        .items
-        .iter()
-        .filter_map(|i| match i {
-            app::Item::Addon(r) => Some((r.source_url.clone(), r.id.clone())),
-            _ => None,
-        })
-        .collect();
-    shown.sort();
-    shown.dedup();
-    ui.set_addon_count(shown.len() as i32);
+    ui.set_addon_count(s.shown_addon_count as i32);
     let items: Vec<ListItem> = build_list_items(s.items, s.view_mode, grid_columns, signing_in);
     if ui.get_show_readme() {
         let open_key = ui.get_readme_dialog_key().to_string();
@@ -422,64 +415,80 @@ fn addon_row(r: app::Row) -> AddonRow {
         author: r.author.into(),
         description: r.description.into(),
         long_description: r.details.long_description.into(),
-        readme_blocks: ModelRc::from(Rc::new(VecModel::from(
-            r.details
-                .readme_blocks
-                .into_iter()
-                .map(|b| {
-                    let (image, has_image, image_width, image_height) = match &b.image {
-                        Some(img) => (
-                            cached_slint_image(img),
-                            true,
-                            img.width as i32,
-                            img.height as i32,
-                        ),
-                        None => (slint::Image::default(), false, 0, 0),
-                    };
-                    MarkdownBlock {
-                        kind: b.kind.into(),
-                        text: b.text.into(),
-                        prefix: b.prefix.into(),
-                        indent: b.indent,
-                        image,
-                        has_image,
-                        image_loading: b.image_loading,
-                        image_width,
-                        image_height,
-                    }
-                })
-                .collect::<Vec<_>>(),
-        ))),
+        readme_blocks: if r.details.readme_blocks.is_empty() {
+            ModelRc::default()
+        } else {
+            ModelRc::from(Rc::new(VecModel::from(
+                r.details
+                    .readme_blocks
+                    .into_iter()
+                    .map(|b| {
+                        let (image, has_image, image_width, image_height) = match &b.image {
+                            Some(img) => (
+                                cached_slint_image(img),
+                                true,
+                                img.width as i32,
+                                img.height as i32,
+                            ),
+                            None => (slint::Image::default(), false, 0, 0),
+                        };
+                        MarkdownBlock {
+                            kind: b.kind.into(),
+                            text: b.text.into(),
+                            prefix: b.prefix.into(),
+                            indent: b.indent,
+                            image,
+                            has_image,
+                            image_loading: b.image_loading,
+                            image_width,
+                            image_height,
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )))
+        },
         readme_loading: r.details.readme_loading,
         readme_source: r.details.readme_source.into(),
         readme_repo: r.details.readme_repo.into(),
         readme_branch: r.details.readme_branch.into(),
-        facts: ModelRc::from(Rc::new(VecModel::from(
-            r.details
-                .facts
-                .into_iter()
-                .map(|f| Fact {
-                    label: f.label.into(),
-                    value: f.value.into(),
-                    link: f.link.unwrap_or_default().into(),
-                })
-                .collect::<Vec<_>>(),
-        ))),
-        files: ModelRc::from(Rc::new(VecModel::from(
-            r.details
-                .files
-                .into_iter()
-                .map(|f| FileEntry {
-                    path: f.path.into(),
-                    syncable: f.syncable,
-                    sync_enabled: f.sync_enabled,
-                    live: f.live,
-                })
-                .collect::<Vec<_>>(),
-        ))),
-        tags: ModelRc::from(Rc::new(VecModel::from(
-            r.tags.into_iter().map(SharedString::from).collect::<Vec<_>>(),
-        ))),
+        facts: if r.details.facts.is_empty() {
+            ModelRc::default()
+        } else {
+            ModelRc::from(Rc::new(VecModel::from(
+                r.details
+                    .facts
+                    .into_iter()
+                    .map(|f| Fact {
+                        label: f.label.into(),
+                        value: f.value.into(),
+                        link: f.link.unwrap_or_default().into(),
+                    })
+                    .collect::<Vec<_>>(),
+            )))
+        },
+        files: if r.details.files.is_empty() {
+            ModelRc::default()
+        } else {
+            ModelRc::from(Rc::new(VecModel::from(
+                r.details
+                    .files
+                    .into_iter()
+                    .map(|f| FileEntry {
+                        path: f.path.into(),
+                        syncable: f.syncable,
+                        sync_enabled: f.sync_enabled,
+                        live: f.live,
+                    })
+                    .collect::<Vec<_>>(),
+            )))
+        },
+        tags: if r.tags.is_empty() {
+            ModelRc::default()
+        } else {
+            ModelRc::from(Rc::new(VecModel::from(
+                r.tags.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+            )))
+        },
         warning: r.warning.into(),
         library: r.library,
         initial: initial.into(),

@@ -161,7 +161,7 @@ fn main() -> Result<()> {
 
     let runtime = tokio::runtime::Runtime::new()?;
     let bundled_path = settings::bundled_config_path();
-    let (app, startup_message) = App::open_with_bundled(settings_path, bundled_path.as_deref());
+    let (app, startup_message) = App::open_with_bundled_deferred(settings_path, bundled_path.as_deref());
 
     // How the window is drawn (Settings → Advanced → Drawing), unless the
     // SLINT_BACKEND variable overrides it:
@@ -237,6 +237,16 @@ fn main() -> Result<()> {
         if let Some(msg) = startup_message {
             ctx.with_ui(move |ui| set_status(&ui, &msg, true));
         }
+    }
+
+    // Run the initial addon-folder scan asynchronously so the window opens immediately
+    // without blocking on disk I/O and Lua AST parsing.
+    {
+        let scan_ctx = ctx.clone();
+        ctx.runtime.clone().spawn(async move {
+            app::rescan_detected_async(&scan_ctx.shared).await;
+            refresh_view_and_icons(&scan_ctx);
+        });
     }
 
     // At start: with automatic updates on, check everything (which also shows
@@ -359,8 +369,10 @@ fn open_window(ctx: &Ctx) {
     // Compute initial grid column count for the restored logical window width and sidebar state.
     let cols = grid_columns_for_width(saved_size.0 as f32, first.sidebar_open);
     ctx.grid_columns.store(cols, Ordering::Relaxed);
+    view_model::init_static_models(&ui);
+    let initial_icons = first.icon_targets.clone();
     apply(&ui, first, cols, &signing_in);
-    spawn_icon_fetches(ctx);
+    spawn_icon_fetches_for(ctx, initial_icons);
 
     ui.on_refresh({
         let ctx = ctx.clone();
@@ -381,8 +393,7 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move |key| {
             ctx.shared.lock().unwrap().toggle_section(&key);
-            refresh_view(&ctx);
-            spawn_icon_fetches(&ctx);
+            refresh_view_and_icons(&ctx);
         }
     });
 
@@ -404,8 +415,7 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move |key| {
             let result = ctx.shared.lock().unwrap().set_selected_source(&key);
-            refresh_view(&ctx);
-            spawn_icon_fetches(&ctx);
+            refresh_view_and_icons(&ctx);
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
             }
@@ -1171,8 +1181,7 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move |idx| {
             ctx.shared.lock().unwrap().filter = app::FilterBy::from_index(idx);
-            refresh_view(&ctx);
-            spawn_icon_fetches(&ctx);
+            refresh_view_and_icons(&ctx);
         }
     });
 
@@ -1189,8 +1198,7 @@ fn open_window(ctx: &Ctx) {
                 search_timer.stop();
                 *pending_query.borrow_mut() = String::new();
                 ctx.shared.lock().unwrap().query.clear();
-                refresh_view(&ctx);
-                spawn_icon_fetches(&ctx);
+                refresh_view_and_icons(&ctx);
                 return;
             }
             *pending_query.borrow_mut() = q;
@@ -1201,8 +1209,7 @@ fn open_window(ctx: &Ctx) {
                 std::time::Duration::from_millis(80),
                 move || {
                     ctx.shared.lock().unwrap().query = pending_query.borrow().clone();
-                    refresh_view(&ctx);
-                    spawn_icon_fetches(&ctx);
+                    refresh_view_and_icons(&ctx);
                 },
             );
         }
@@ -1555,8 +1562,7 @@ where
         };
         ctx.shared.lock().unwrap().busy = false;
         ctx.with_ui(|ui| ui.set_download_progress(-1.0));
-        refresh_view(&ctx);
-        spawn_icon_fetches(&ctx);
+        refresh_view_and_icons(&ctx);
         // When running minimized in the tray, notify on completed auto-updates
         // or newly detected pending addon updates (deduplicated per session).
         if ctx.ui.lock().unwrap().is_none() {
@@ -1564,18 +1570,7 @@ where
                 if msg.starts_with("Updated ") {
                     notify_once(&ctx, &format!("addon-updated:{msg}"), "add on me — Addons updated", msg);
                 } else {
-                    let mut pending: Vec<String> = {
-                        let app = ctx.shared.lock().unwrap();
-                        app.items()
-                            .into_iter()
-                            .filter_map(|item| match item {
-                                app::Item::Addon(r) if r.action == "Update" => Some(format!("{}@{}", r.id, r.version)),
-                                _ => None,
-                            })
-                            .collect()
-                    };
-                    pending.sort();
-                    pending.dedup();
+                    let pending = ctx.shared.lock().unwrap().pending_update_keys();
                     if !pending.is_empty() {
                         let count = pending.len();
                         let key = format!("addon-pending:{}", pending.join(","));
@@ -1593,9 +1588,12 @@ where
 }
 
 /// Fetches any uncached addon icons referenced by the current list in the
-/// background (up to 8 concurrent downloads), refreshing the window in small batches.
-fn spawn_icon_fetches(ctx: &Ctx) {
-    let targets = app::icon_targets(&ctx.shared);
+/// background (up to 8 concurrent downloads), decoding them as compact
+/// thumbnails and refreshing the window in small batches. Skipped while closed to tray.
+fn spawn_icon_fetches_for(ctx: &Ctx, targets: Vec<markdown::ImageSource>) {
+    if targets.is_empty() || ctx.ui.lock().unwrap().is_none() {
+        return;
+    }
     let jobs = app::begin_image_fetches(&ctx.shared, targets);
     if jobs.is_empty() {
         return;
@@ -1610,7 +1608,7 @@ fn spawn_icon_fetches(ctx: &Ctx) {
             let api = ctx.api.clone();
             tasks.spawn(async move {
                 let _permit = permit;
-                app::finish_image_fetch(&shared, &api, src).await;
+                app::finish_icon_fetch(&shared, &api, src).await;
             });
         }
         let mut done = 0usize;
@@ -1624,16 +1622,30 @@ fn spawn_icon_fetches(ctx: &Ctx) {
     });
 }
 
+/// Pushes the current state to the window and kicks off background fetches for
+/// any uncached addon icons already collected by that snapshot (no second catalog pass).
+fn refresh_view_and_icons(ctx: &Ctx) {
+    if let Some(targets) = refresh_view_returning_icons(ctx) {
+        spawn_icon_fetches_for(ctx, targets);
+    }
+}
+
 /// Pushes the current state to the window (all but the addon folder box, which
 /// is left alone so unsaved typing isn't lost). Safe to call from any thread.
 fn refresh_view(ctx: &Ctx) {
+    let _ = refresh_view_returning_icons(ctx);
+}
+
+fn refresh_view_returning_icons(ctx: &Ctx) -> Option<Vec<markdown::ImageSource>> {
     if ctx.ui.lock().unwrap().is_none() {
-        return;
+        return None;
     }
-    let snapshot = ctx.shared.lock().unwrap().snapshot();
+    let mut snapshot = ctx.shared.lock().unwrap().snapshot();
+    let targets = std::mem::take(&mut snapshot.icon_targets);
     let cols = ctx.grid_columns.load(Ordering::Relaxed).clamp(1, 4);
     let signing_in = ctx.signing_in.lock().unwrap().clone();
     ctx.with_ui(move |ui| apply(&ui, snapshot, cols, &signing_in));
+    Some(targets)
 }
 
 fn show_result(ctx: &Ctx, result: Result<String>) {

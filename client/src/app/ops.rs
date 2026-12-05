@@ -166,16 +166,24 @@ async fn fetch_all_sources(
     Ok(results)
 }
 
-/// Re-scans the default addon folder on a blocking thread and stores the result.
-pub(crate) async fn rescan_detected_async(shared: &Shared) {
-    let (dir, cam_path) = {
+/// Re-scans the default addon folder on a blocking thread (reusing the per-folder
+/// file-stamp cache so unchanged `.lua` scripts aren't re-parsed) and stores the result.
+pub async fn rescan_detected_async(shared: &Shared) {
+    let (dir, cam_path, cache) = {
         let app = shared.lock().unwrap();
-        (app.settings.default_install_dir.clone(), app.cam_managed_path.clone())
+        (
+            app.settings.default_install_dir.clone(),
+            app.cam_managed_path.clone(),
+            app.detected_cache.clone(),
+        )
     };
     let found = match dir {
-        Some(dir) => tokio::task::spawn_blocking(move || detected::scan(&dir, cam_path.as_deref()))
-            .await
-            .unwrap_or_default(),
+        Some(dir) => tokio::task::spawn_blocking(move || {
+            let mut guard = cache.lock().unwrap();
+            detected::scan_cached(&dir, cam_path.as_deref(), &mut guard)
+        })
+        .await
+        .unwrap_or_default(),
         None => Vec::new(),
     };
     shared.lock().unwrap().detected = found;
@@ -205,7 +213,10 @@ pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
     let mut app = shared.lock().unwrap();
     app.last_refreshed = Some(std::time::Instant::now());
     app.readmes.clear();
-    app.images.clear();
+    // Retain already-decoded icons/images across refreshes (evict only failed/None
+    // entries so transient fetch errors get retried without re-downloading 100+ icons).
+    app.images
+        .retain(|_, state| matches!(state, ImageState::Loading | ImageState::Loaded(Some(_))));
     let mut found = 0;
     let mut rejected = 0;
     let mut failed = Vec::new();
@@ -439,12 +450,13 @@ pub async fn apply_remote(
     remote: &RemoteAddon,
     force_zip: bool,
 ) -> Result<Outcome> {
-    apply_from(shared, api, source, remote, force_zip, None).await
+    apply_from(shared, api, source, remote, force_zip, None, None).await
 }
 
 /// [`apply_remote`], with the zip either downloaded from `source` (`local_zip`
 /// is `None`) or given directly: the bytes of a zip file on this computer that
-/// the user chose, which needs no server, https or signature.
+/// the user chose, which needs no server, https or signature. When
+/// `pre_scanned` is provided, skips re-scanning and re-parsing the zip's Lua files.
 pub(crate) async fn apply_from(
     shared: &Shared,
     api: &Api,
@@ -452,6 +464,7 @@ pub(crate) async fn apply_from(
     remote: &RemoteAddon,
     force_zip: bool,
     local_zip: Option<Vec<u8>>,
+    pre_scanned: Option<installer::ScannedArchive>,
 ) -> Result<Outcome> {
     let info = &remote.info;
     let mut outcome = Outcome::default();
@@ -459,7 +472,7 @@ pub(crate) async fn apply_from(
         let app = shared.lock().unwrap();
         if local_zip.is_none() {
             app.check_url_allowed(&source.url)?;
-            if let Trust::Rejected(why) = app.trust(source, info) {
+            if let Trust::Rejected(why) = app.trust_uncached(source, info) {
                 bail!("{} is {why}", info.name);
             }
             if source.kind == SourceKind::Classic && !remote.has_release {
@@ -663,7 +676,11 @@ pub(crate) async fn apply_from(
         let was_fresh = was_installed.is_none();
         let keep_disabled = pending.disabled;
         let (files, lua_meta) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let lua_meta = installer::inspect_zip_main_lua(&bytes)?;
+            let scanned = match pre_scanned {
+                Some(s) => s,
+                None => installer::inspect_zip(&bytes)?,
+            };
+            let lua_meta = scanned.main_lua().clone();
             apply_lua_fallbacks(
                 &mut pending.author,
                 &mut pending.version,
@@ -696,8 +713,9 @@ pub(crate) async fn apply_from(
                 }
                 Ok(())
             };
-            let files = installer::install(
+            let files = installer::install_scanned(
                 &bytes,
+                scanned,
                 &dest_for_task,
                 &addon_path,
                 old_path_for_task.as_deref(),
@@ -1196,7 +1214,7 @@ async fn update_selected_inner(
         // Unreadable zips are shown in the list; unchanged ones need nothing.
         let Ok((info, Some(bytes))) = read else { continue };
         let remote = RemoteAddon::from_signed(info.clone());
-        match apply_from(shared, api, &record.source, &remote, true, Some(bytes)).await {
+        match apply_from(shared, api, &record.source, &remote, true, Some(bytes), None).await {
             Ok(outcome) => changes.push(outcome.describe(&info, &record.install_dir)),
             Err(e) => errors.push(format!("{}: {e:#}", record.name)),
         }
@@ -1637,34 +1655,26 @@ pub async fn finish_readme_fetch(shared: &Shared, api: &Api, raw_base: &str, rep
 }
 
 /// Returns `(readme_repo, readme_branch, images)` (including the addon's icon,
-/// if any) for the addon card identified by `(source_url, id)`.
+/// if any) for the addon card identified by `(source_url, id)` without rebuilding
+/// the entire catalog.
 pub fn readme_targets_for(shared: &Shared, source_url: &str, id: &str) -> (String, String, Vec<ImageSource>) {
-    let app = shared.lock().unwrap();
-    for item in app.items() {
-        if let Item::Addon(r) = item {
-            if r.source_url == source_url && r.id == id {
-                let mut images = r.details.readme_images;
-                if let Some(icon) = r.icon_source {
-                    if !images.contains(&icon) {
-                        images.push(icon);
-                    }
-                }
-                return (r.details.readme_repo, r.details.readme_branch, images);
-            }
-        }
-    }
-    (String::new(), String::new(), Vec::new())
+    shared
+        .lock()
+        .unwrap()
+        .single_card_readme_targets(source_url, id)
 }
 
 /// Returns all unique addon icon sources currently visible in the list that
 /// haven't been loaded or started yet.
+#[cfg(test)]
 pub fn icon_targets(shared: &Shared) -> Vec<ImageSource> {
     let app = shared.lock().unwrap();
+    let mut seen: std::collections::HashSet<ImageSource> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for item in app.items() {
         if let Item::Addon(r) = item {
             if let Some(src) = r.icon_source {
-                if !app.images.contains_key(&src) && !out.contains(&src) {
+                if !app.images.contains_key(&src) && seen.insert(src.clone()) {
                     out.push(src);
                 }
             }
@@ -1697,14 +1707,30 @@ pub fn begin_image_fetches(shared: &Shared, sources: Vec<ImageSource>) -> Vec<Im
 
 /// Loads (from disk or HTTPS) and decodes one README image and stores it in `app.images`.
 pub async fn finish_image_fetch(shared: &Shared, api: &Api, source: ImageSource) {
+    finish_image_fetch_inner(shared, api, source, false).await;
+}
+
+/// Loads (from disk or HTTPS) and decodes one addon icon as a compact 128×128
+/// thumbnail and stores it in `app.images`.
+pub async fn finish_icon_fetch(shared: &Shared, api: &Api, source: ImageSource) {
+    finish_image_fetch_inner(shared, api, source, true).await;
+}
+
+async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSource, is_icon: bool) {
     let decoded = match &source {
         ImageSource::Local { base_dir, rel } => {
             let base = base_dir.clone();
             let rel = rel.clone();
-            tokio::task::spawn_blocking(move || markdown::load_local_image(&base, &rel))
-                .await
-                .ok()
-                .flatten()
+            tokio::task::spawn_blocking(move || {
+                if is_icon {
+                    markdown::load_local_icon(&base, &rel)
+                } else {
+                    markdown::load_local_image(&base, &rel)
+                }
+            })
+            .await
+            .ok()
+            .flatten()
         }
         ImageSource::Remote(url) => {
             let (allowed_hosts, allow_http, auth_token) = {
@@ -1728,10 +1754,16 @@ pub async fn finish_image_fetch(shared: &Shared, api: &Api, source: ImageSource)
                 .fetch_image(url, &allowed_hosts, allow_http, auth_token.as_deref())
                 .await
             {
-                Ok(bytes) => tokio::task::spawn_blocking(move || markdown::decode_image(&bytes))
-                    .await
-                    .ok()
-                    .flatten(),
+                Ok(bytes) => tokio::task::spawn_blocking(move || {
+                    if is_icon {
+                        markdown::decode_icon(&bytes)
+                    } else {
+                        markdown::decode_image(&bytes)
+                    }
+                })
+                .await
+                .ok()
+                .flatten(),
                 Err(_) => None,
             }
         }

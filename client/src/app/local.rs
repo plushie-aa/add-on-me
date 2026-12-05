@@ -21,6 +21,11 @@ const MAX_LOCAL_KDL_BYTES: u64 = 256 * 1024;
 /// into what a server would list for it. Without a config, the addon's folder is
 /// the zip's file name without its extension (like `classic-addon-manager`).
 pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
+    let (info, bytes, _) = read_local_zip_scanned(zip_path)?;
+    Ok((info, bytes))
+}
+
+fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>, installer::ScannedArchive)> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
     let zip_meta = std::fs::symlink_metadata(zip_path)
@@ -104,8 +109,9 @@ pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
         }
         stem.to_string()
     };
-    let lua_meta = installer::inspect_zip_main_lua(&bytes)
+    let scanned = installer::inspect_zip(&bytes)
         .with_context(|| format!("in {}", zip_path.display()))?;
+    let lua_meta = scanned.main_lua().clone();
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let info = AddonInfo {
         id,
@@ -142,7 +148,7 @@ pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
         restricted: false,
         signature: None,
     };
-    Ok((info, bytes))
+    Ok((info, bytes, scanned))
 }
 
 /// Expands a leading `~`, `~/`, or `~\` to the user's home directory.
@@ -191,7 +197,7 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
         bail!("{} has characters in its path that can't be saved; move the zip somewhere else", path.display());
     }
     let read_path = path.clone();
-    let (info, bytes) = tokio::task::spawn_blocking(move || read_local_zip(&read_path))
+    let (info, bytes, scanned) = tokio::task::spawn_blocking(move || read_local_zip_scanned(&read_path))
         .await
         .context("reading the zip failed")??;
     let source = Source::local(&path);
@@ -211,7 +217,7 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
         app.local.insert(info.id.clone(), Ok(info.clone()));
     }
     let remote = RemoteAddon::from_signed(info.clone());
-    let outcome = apply_from(shared, api, &source, &remote, true, Some(bytes)).await?;
+    let outcome = apply_from(shared, api, &source, &remote, true, Some(bytes), Some(scanned)).await?;
     rescan_detected_async(shared).await;
     let dest = shared
         .lock()
@@ -287,12 +293,15 @@ pub async fn install_github(
     };
 
     let bytes = api.download_github_archive(&github_web_url, &target).await?;
-    let bytes_for_inspect = bytes.clone();
     let repo_label = target.repo.clone();
-    let lua_meta = tokio::task::spawn_blocking(move || installer::inspect_zip_main_lua(&bytes_for_inspect))
-        .await
-        .context("validating downloaded GitHub archive failed")?
-        .with_context(|| format!("in GitHub archive for {repo_label}"))?;
+    let (bytes, scanned) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let scanned = installer::inspect_zip(&bytes)
+            .with_context(|| format!("in GitHub archive for {repo_label}"))?;
+        Ok((bytes, scanned))
+    })
+    .await
+    .context("validating downloaded GitHub archive failed")??;
+    let lua_meta = scanned.main_lua().clone();
 
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let size = bytes.len() as u64;
@@ -335,7 +344,7 @@ pub async fn install_github(
         signature: None,
     };
     let remote = RemoteAddon::from_signed(info.clone());
-    let outcome = apply_from(shared, api, &source, &remote, true, Some(bytes)).await?;
+    let outcome = apply_from(shared, api, &source, &remote, true, Some(bytes), Some(scanned)).await?;
     rescan_detected_async(shared).await;
     let dest = shared
         .lock()

@@ -32,12 +32,14 @@ const MAX_HASH_CACHE_ENTRIES: usize = 4_096;
 pub(crate) const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
 /// Standard icon file extensions auto-discovered for an addon (in priority order).
 pub(crate) const ICON_EXTENSIONS: &[&str] = &["png", "webp", "jpg", "jpeg"];
-#[derive(Clone)]
 pub(crate) struct CachedListing {
     pub(crate) built_at: Instant,
     pub(crate) dir_stamp: FileStamp,
-    pub(crate) file_stamps: Vec<(PathBuf, FileStamp)>,
+    pub(crate) file_stamps: Arc<Vec<(PathBuf, FileStamp)>>,
     pub(crate) addons: Vec<(AddonInfo, AccessPolicy)>,
+    /// Pre-serialized JSON body and ETag for unauthenticated/public listings
+    /// (`state.auth.is_none()`), avoiding per-request JSON serialization & SHA-256.
+    pub(crate) public_json: Option<(axum::body::Bytes, axum::http::HeaderValue)>,
 }
 
 #[derive(Clone)]
@@ -52,7 +54,7 @@ pub(crate) struct AppState {
     /// Signature warnings already logged, so each is logged only once.
     warned: Arc<Mutex<HashSet<String>>>,
     /// Short-TTL / stamp-validated cache for `GET /api/addons`.
-    pub(crate) listing_cache: Arc<Mutex<Option<CachedListing>>>,
+    pub(crate) listing_cache: Arc<Mutex<Option<Arc<CachedListing>>>>,
     /// Serializes cache-miss directory scans to avoid thundering herds.
     pub(crate) listing_build: Arc<tokio::sync::Mutex<()>>,
 }
@@ -125,35 +127,38 @@ pub(crate) fn policy_of(config: &Config) -> AccessPolicy {
 }
 
 
-pub(crate) async fn try_cached_listing(state: &AppState) -> Option<Vec<(AddonInfo, AccessPolicy)>> {
-    let dir_meta = tokio::fs::metadata(&*state.dir).await.ok()?;
-    let dir_stamp = FileStamp::of(&dir_meta);
+pub(crate) async fn try_cached_listing(state: &AppState) -> Option<Arc<CachedListing>> {
     let entry = state.listing_cache.lock().unwrap().clone()?;
-    if entry.built_at.elapsed() < LIST_CACHE_TTL
-        && entry.dir_stamp == dir_stamp
-        && stamps_still_match(&entry.file_stamps).await
-    {
-        return Some(entry.addons);
+    if entry.built_at.elapsed() >= LIST_CACHE_TTL {
+        return None;
     }
-    None
-}
-
-
-
-async fn stamps_still_match(stamps: &[(PathBuf, FileStamp)]) -> bool {
-    for (path, expected) in stamps {
-        let Ok(meta) = tokio::fs::metadata(path).await else {
+    let dir = state.dir.clone();
+    let expected_dir = entry.dir_stamp.clone();
+    let stamps = entry.file_stamps.clone();
+    let valid = tokio::task::spawn_blocking(move || {
+        let Ok(dir_meta) = std::fs::metadata(&*dir) else {
             return false;
         };
-        if FileStamp::of(&meta) != *expected {
+        if FileStamp::of(&dir_meta) != expected_dir {
             return false;
         }
-    }
-    true
+        for (path, expected) in stamps.iter() {
+            let Ok(meta) = std::fs::metadata(path) else {
+                return false;
+            };
+            if FileStamp::of(&meta) != *expected {
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    valid.then_some(entry)
 }
 
 pub(crate) async fn collect_listing_stamps(state: &AppState, addons: &[AddonInfo]) -> Vec<(PathBuf, FileStamp)> {
-    let mut watched = Vec::new();
+    let mut watched = Vec::with_capacity(1 + addons.len() * 16);
     watched.push(state.dir.join(DATA_KEY_FILE));
     for info in addons {
         watched.push(state.dir.join(format!("{}.zip", info.id)));
@@ -174,13 +179,17 @@ pub(crate) async fn collect_listing_stamps(state: &AppState, addons: &[AddonInfo
             watched.push(sub.join(&s.path));
         }
     }
-    let mut out = Vec::new();
-    for path in watched {
-        if let Ok(meta) = tokio::fs::metadata(&path).await {
-            out.push((path, FileStamp::of(&meta)));
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(watched.len());
+        for path in watched {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                out.push((path, FileStamp::of(&meta)));
+            }
         }
-    }
-    out
+        out
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Reads every `<id>.zip` in the folder, sorted by name then id. Each entry
@@ -320,8 +329,9 @@ pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -
 }
 
 /// Resolves `rel` inside `base` while verifying that neither `base` nor any
-/// intermediate directory or leaf component is a symbolic link.
-pub(crate) async fn check_no_symlinks_under(base: &Path, rel: &str) -> anyhow::Result<PathBuf> {
+/// intermediate directory or leaf component is a symbolic link, returning both
+/// the resolved path and the leaf's metadata (avoiding a second `symlink_metadata`).
+pub(crate) async fn check_no_symlinks_under_meta(base: &Path, rel: &str) -> anyhow::Result<(PathBuf, Metadata)> {
     let clean = clean_rel_path(rel)
         .ok_or_else(|| anyhow::anyhow!("unsafe relative path {rel:?}"))?;
     let base_meta = tokio::fs::symlink_metadata(base)
@@ -335,6 +345,7 @@ pub(crate) async fn check_no_symlinks_under(base: &Path, rel: &str) -> anyhow::R
     }
     let mut cur = base.to_path_buf();
     let parts: Vec<&str> = clean.split('/').collect();
+    let mut leaf_meta = None;
     for (idx, part) in parts.iter().enumerate() {
         cur.push(part);
         let meta = tokio::fs::symlink_metadata(&cur)
@@ -349,9 +360,18 @@ pub(crate) async fn check_no_symlinks_under(base: &Path, rel: &str) -> anyhow::R
             }
         } else if !meta.is_file() {
             anyhow::bail!("{} is not a regular file", cur.display());
+        } else {
+            leaf_meta = Some(meta);
         }
     }
-    Ok(cur)
+    let meta = leaf_meta.ok_or_else(|| anyhow::anyhow!("unsafe relative path {rel:?}"))?;
+    Ok((cur, meta))
+}
+
+/// Resolves `rel` inside `base` while verifying that neither `base` nor any
+/// intermediate directory or leaf component is a symbolic link.
+pub(crate) async fn check_no_symlinks_under(base: &Path, rel: &str) -> anyhow::Result<PathBuf> {
+    Ok(check_no_symlinks_under_meta(base, rel).await?.0)
 }
 
 pub(crate) async fn load_client_release(
@@ -367,7 +387,7 @@ pub(crate) async fn load_client_release(
     let mut targets = Vec::with_capacity(config.targets.len());
     let mut files = Vec::with_capacity(config.targets.len());
     for (target, rel_file) in config.targets {
-        let file_path = check_no_symlinks_under(&client_dir, &rel_file)
+        let (file_path, meta) = check_no_symlinks_under_meta(&client_dir, &rel_file)
             .await
             .with_context(|| {
                 format!(
@@ -375,18 +395,6 @@ pub(crate) async fn load_client_release(
                     client_dir.join(&rel_file).display()
                 )
             })?;
-        let meta = tokio::fs::symlink_metadata(&file_path).await.with_context(|| {
-            format!(
-                "client release lists target {target} ({rel_file}), but {} is missing",
-                file_path.display()
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            anyhow::bail!(
-                "client release lists target {target} ({rel_file}), but {} is not a regular file",
-                file_path.display()
-            );
-        }
         let sha256 = sha256_cached(state, &file_path, &meta).await?;
         targets.push(ClientTarget {
             target: target.clone(),
@@ -415,7 +423,10 @@ pub(crate) async fn load_client_release(
 
 pub(crate) async fn check_client_signature(state: &AppState, release: &ClientRelease) {
     let dedicated = state.dir.join(CLIENT_DIR).join(CLIENT_PUBLISHER_KEY_FILE);
-    let key_path = if dedicated.is_file() {
+    let key_path = if tokio::fs::metadata(&dedicated)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
         dedicated
     } else {
         state.dir.join(PUBLISHER_KEY_FILE)
