@@ -222,6 +222,12 @@ You can also self-update directly from **GitHub Releases** without hosting an `a
 cargo test --workspace
 ```
 
+Dependency resolution uses a 7-day cooldown in [`.cargo/config.toml`](.cargo/config.toml). To pull an urgent security patch immediately:
+
+```sh
+CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p <crate> --precise <version>
+```
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
