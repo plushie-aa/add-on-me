@@ -15,6 +15,7 @@
 
 pub mod config;
 pub mod main_lua;
+pub mod publish;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -173,7 +174,7 @@ pub struct AuthUser {
 }
 
 /// Response from `GET /api/auth/info`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthInfo {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +192,9 @@ pub struct AuthInfo {
     /// Optional detail message for `"unauthorized"`, `"forbidden"`, or `"unavailable"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// True when this server supports per-server addon publishing (requires Discord auth).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub publish_enabled: bool,
 }
 
 /// Request body for `POST /api/auth/discord/start`.

@@ -2396,13 +2396,13 @@ return pack
             Some(addon_shared::AuthInfo {
                 enabled: true,
                 provider: Some("discord".into()),
-                required: false,
                 user: Some(addon_shared::AuthUser {
                     id: "1".into(),
                     username: "alice".into(),
                 }),
                 status: Some("unavailable".into()),
                 message: Some("temporarily unable to verify".into()),
+                ..addon_shared::AuthInfo::default()
             }),
         );
         assert_eq!(app.credentials.get(&url).as_deref(), Some("aom1.valid.tok"));
@@ -2412,13 +2412,13 @@ return pack
             Some(addon_shared::AuthInfo {
                 enabled: true,
                 provider: Some("discord".into()),
-                required: false,
                 user: Some(addon_shared::AuthUser {
                     id: "1".into(),
                     username: "alice".into(),
                 }),
                 status: Some("forbidden".into()),
                 message: Some("missing role".into()),
+                ..addon_shared::AuthInfo::default()
             }),
         );
         assert_eq!(app.credentials.get(&url).as_deref(), Some("aom1.valid.tok"));
@@ -2428,10 +2428,9 @@ return pack
             Some(addon_shared::AuthInfo {
                 enabled: true,
                 provider: Some("discord".into()),
-                required: false,
-                user: None,
                 status: Some("unauthorized".into()),
                 message: Some("expired".into()),
+                ..addon_shared::AuthInfo::default()
             }),
         );
         assert!(app.credentials.get(&url).is_none());

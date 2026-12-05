@@ -37,6 +37,20 @@ pub const ZIP_DIALOG: FileDialogSpec = FileDialogSpec {
     save: false,
 };
 
+pub const ICON_DIALOG: FileDialogSpec = FileDialogSpec {
+    title: "Choose an addon icon",
+    #[cfg(windows)]
+    win_filter: "Images (*.png;*.webp;*.jpg;*.jpeg)\0*.png;*.webp;*.jpg;*.jpeg\0All files (*.*)\0*.*\0\0",
+    #[cfg(windows)]
+    def_ext: Some("png"),
+    #[cfg(not(windows))]
+    zenity_filter: "Images | *.png *.webp *.jpg *.jpeg",
+    #[cfg(not(windows))]
+    kdialog_glob: "*.png *.webp *.jpg *.jpeg",
+    default_name: "",
+    save: false,
+};
+
 pub const OPEN_PROFILE_DIALOG: FileDialogSpec = FileDialogSpec {
     title: "Import addon profile",
     #[cfg(windows)]

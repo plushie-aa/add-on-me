@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     auth::{AccessPolicy, DiscordAuth},
+    publish::PublishService,
     routes::ApiError,
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, CLIENT_SIGNATURE_FILE, DATA_KEY_FILE,
     MAX_KDL_BYTES, MAX_SIG_BYTES, PUBLISHER_KEY_FILE,
@@ -47,6 +48,8 @@ pub(crate) struct AppState {
     pub(crate) dir: Arc<PathBuf>,
     /// Optional Discord-synced auth & granular per-addon role gating.
     pub(crate) auth: Option<Arc<DiscordAuth>>,
+    /// Optional per-server addon publishing & moderator review service.
+    pub(crate) publish: Option<Arc<PublishService>>,
     /// SHA-256 of each served file, remembered until the file changes.
     hashes: Arc<Mutex<HashMap<PathBuf, CachedHash>>>,
     /// Per-path async locks so concurrent cache misses coalesce into one hash.
@@ -61,13 +64,18 @@ pub(crate) struct AppState {
 
 impl AppState {
     pub(crate) fn new(dir: PathBuf) -> Self {
-        Self::with_auth(dir, None)
+        Self::with_options(dir, None, None)
     }
 
-    pub(crate) fn with_auth(dir: PathBuf, auth: Option<Arc<DiscordAuth>>) -> Self {
+    pub(crate) fn with_options(
+        dir: PathBuf,
+        auth: Option<Arc<DiscordAuth>>,
+        publish: Option<Arc<PublishService>>,
+    ) -> Self {
         AppState {
             dir: Arc::new(dir),
             auth,
+            publish,
             hashes: Arc::default(),
             hash_locks: Arc::default(),
             warned: Arc::default(),
@@ -297,6 +305,7 @@ pub async fn read_addon(dir: &Path, id: &str) -> anyhow::Result<Option<AddonInfo
         Ok(None) => Ok(None),
         Err(ApiError::Internal(e)) => Err(e),
         Err(ApiError::Auth(e)) => Err(anyhow::anyhow!("{}", e.message())),
+        Err(ApiError::Publish(e)) => Err(anyhow::anyhow!("{}", e.message)),
         Err(ApiError::NotFound(_)) => Ok(None),
     }
 }

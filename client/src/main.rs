@@ -46,9 +46,12 @@ use crate::{
     app::{App, Shared},
     os_dialogs::{
         choose_file, file_chooser, open_external_url, open_local_folder, validate_dropped_zip_path,
-        FileDialogSpec, OPEN_PROFILE_DIALOG, SAVE_PROFILE_DIALOG, ZIP_DIALOG,
+        FileDialogSpec, ICON_DIALOG, OPEN_PROFILE_DIALOG, SAVE_PROFILE_DIALOG, ZIP_DIALOG,
     },
-    view_model::{apply, grid_columns_for_width, set_status, sync_update_preview_ui, window_grid_columns},
+    view_model::{
+        apply, apply_publish, grid_columns_for_width, set_status, sync_update_preview_ui, window_grid_columns,
+        PublishViewData,
+    },
 };
 
 slint::include_modules!();
@@ -86,6 +89,8 @@ struct Ctx {
     window_size: Arc<Mutex<Option<(u32, u32)>>>,
     /// Dedup keys for desktop notifications already shown in this session.
     notified_updates: Arc<Mutex<HashSet<String>>>,
+    /// Currently selected server URL in the Publish Studio.
+    publish_server: Arc<Mutex<String>>,
 }
 
 /// How this run draws its window (decided once, at start-up).
@@ -226,6 +231,7 @@ fn main() -> Result<()> {
         grid_columns: Arc::new(AtomicUsize::new(2)),
         window_size: Arc::default(),
         notified_updates: Arc::default(),
+        publish_server: Arc::default(),
     };
     *ctx_slot.lock().unwrap() = Some(ctx.clone());
 
@@ -482,6 +488,7 @@ fn open_window(ctx: &Ctx) {
         move |index| {
             let result = ctx.shared.lock().unwrap().remove_source(index.max(0) as usize);
             refresh_view(&ctx);
+            sync_publish_view(&ctx);
             show_result(&ctx, result);
         }
     });
@@ -583,7 +590,9 @@ fn open_window(ctx: &Ctx) {
                             let listed = app::refresh(&c.shared, &c.api)
                                 .await
                                 .unwrap_or_else(|e| format!("{e:#}"));
+                            let _ = app::publish::fetch_publish_status(&c.shared, &c.api, &source_url).await;
                             refresh_view(&c);
+                            sync_publish_view(&c);
                             show_result(&c, Ok(format!("Signed in to Discord as @{}. {listed}", user.username)));
                             return;
                         }
@@ -641,6 +650,7 @@ fn open_window(ctx: &Ctx) {
             ctx.signing_in.lock().unwrap().remove(&source_url);
             let res = ctx.shared.lock().unwrap().sign_out_source(&source_url);
             refresh_view(&ctx);
+            sync_publish_view(&ctx);
             match res {
                 Ok(msg) => {
                     show_result(&ctx, Ok(msg));
@@ -1233,6 +1243,256 @@ fn open_window(ctx: &Ctx) {
         move || ctx.with_ui(|ui| set_status(&ui, "", false))
     });
 
+    // ---- Per-server Addon Publishing Studio & Moderator Review Queue
+    ui.on_open_publish({
+        let ctx = ctx.clone();
+        move || {
+            let url = resolve_publish_server(&ctx);
+            sync_publish_view(&ctx);
+            if !url.is_empty() {
+                spawn_publish_status_refresh(&ctx, url);
+            }
+        }
+    });
+
+    ui.on_publish_select_server({
+        let ctx = ctx.clone();
+        move |url| {
+            let url = url.to_string();
+            *ctx.publish_server.lock().unwrap() = url.clone();
+            sync_publish_view(&ctx);
+            if !url.is_empty() {
+                spawn_publish_status_refresh(&ctx, url);
+            }
+        }
+    });
+
+    ui.on_publish_refresh({
+        let ctx = ctx.clone();
+        move || {
+            let url = resolve_publish_server(&ctx);
+            if !url.is_empty() {
+                spawn_publish_status_refresh(&ctx, url);
+            }
+        }
+    });
+
+    ui.on_publish_link_key({
+        let ctx = ctx.clone();
+        move |replace| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let label = if replace {
+                "Rotating and linking author signing key…".into()
+            } else {
+                "Generating and linking author signing key…".into()
+            };
+            run(&ctx, label, move |c| async move {
+                let msg = app::publish::link_author_key(&c.shared, &c.api, &url, replace).await?;
+                sync_publish_view(&c);
+                Ok(msg)
+            });
+        }
+    });
+
+    ui.on_publish_browse_zip({
+        let ctx = ctx.clone();
+        move || {
+            spawn_file_dialog(&ctx, ZIP_DIALOG, |ctx, picked| {
+                let path = PathBuf::from(&picked);
+                let meta = app::publish::inspect_draft_zip(&path);
+                ctx.with_ui(move |ui| {
+                    ui.set_publish_draft_zip(picked.into());
+                    match meta {
+                        Ok(m) => {
+                            let is_update = ui.get_publish_draft_is_update();
+                            if !is_update || ui.get_publish_draft_id().trim().is_empty() {
+                                ui.set_publish_draft_id(m.suggested_id.into());
+                            }
+                            if !is_update || ui.get_publish_draft_path().trim().is_empty() {
+                                ui.set_publish_draft_path(m.path.into());
+                            }
+                            if !is_update || ui.get_publish_draft_name().trim().is_empty() {
+                                ui.set_publish_draft_name(m.name.into());
+                            }
+                            if !m.version.is_empty() {
+                                ui.set_publish_draft_version(m.version.into());
+                            }
+                            if (!is_update || ui.get_publish_draft_author().trim().is_empty()) && !m.author.is_empty() {
+                                ui.set_publish_draft_author(m.author.into());
+                            }
+                            if (!is_update || ui.get_publish_draft_description().trim().is_empty())
+                                && !m.description.is_empty()
+                            {
+                                ui.set_publish_draft_description(m.description.into());
+                            }
+                            ui.set_publish_draft_warnings(m.warnings.join(" • ").into());
+                            set_status(&ui, "Addon zip validated and metadata filled from main.lua.", false);
+                        }
+                        Err(e) => {
+                            ui.set_publish_draft_warnings("".into());
+                            set_status(&ui, &format!("{e:#}"), true);
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    ui.on_publish_browse_icon({
+        let ctx = ctx.clone();
+        move || {
+            spawn_file_dialog(&ctx, ICON_DIALOG, |ctx, picked| {
+                ctx.with_ui(move |ui| ui.set_publish_draft_icon(picked.into()));
+            });
+        }
+    });
+
+    ui.on_publish_submit({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                set_status(&ui, "Choose a publishing-enabled server first.", true);
+                return;
+            }
+            let tags: Vec<String> = ui
+                .get_publish_draft_tags()
+                .split(',')
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let draft = app::publish::PublishDraft {
+                id: ui.get_publish_draft_id().to_string(),
+                name: ui.get_publish_draft_name().to_string(),
+                version: ui.get_publish_draft_version().to_string(),
+                path: ui.get_publish_draft_path().to_string(),
+                description: ui.get_publish_draft_description().to_string(),
+                author: ui.get_publish_draft_author().to_string(),
+                repo: ui.get_publish_draft_repo().to_string(),
+                branch: ui.get_publish_draft_branch().to_string(),
+                tags,
+                notes: ui.get_publish_draft_notes().to_string(),
+                zip_path: ui.get_publish_draft_zip().to_string(),
+                icon_path: ui.get_publish_draft_icon().to_string(),
+            };
+            let is_update = ui.get_publish_draft_is_update();
+            let label = if is_update {
+                "Signing and pushing addon update…".into()
+            } else {
+                "Signing and submitting addon for review…".into()
+            };
+            run(&ctx, label, move |c| async move {
+                let resp = app::publish::submit_addon(&c.shared, &c.api, &url, draft).await?;
+                c.with_ui(|ui| {
+                    ui.set_publish_draft_zip("".into());
+                    ui.set_publish_draft_icon("".into());
+                    ui.set_publish_draft_notes("".into());
+                    ui.set_publish_draft_warnings("".into());
+                });
+                sync_publish_view(&c);
+                Ok(resp.message)
+            });
+        }
+    });
+
+    ui.on_publish_request_collaborator({
+        let ctx = ctx.clone();
+        move |addon_id, collab_id, collab_name| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (addon_id, collab_id, collab_name) =
+                (addon_id.to_string(), collab_id.to_string(), collab_name.to_string());
+            run(&ctx, "Requesting collaborator…".into(), move |c| async move {
+                let msg = app::publish::request_collaborator(
+                    &c.shared,
+                    &c.api,
+                    &url,
+                    &addon_id,
+                    &collab_id,
+                    &collab_name,
+                )
+                .await?;
+                c.with_ui(|ui| {
+                    ui.set_publish_collab_discord_id("".into());
+                    ui.set_publish_collab_name("".into());
+                    ui.set_publish_collab_addon_id("".into());
+                });
+                sync_publish_view(&c);
+                Ok(msg)
+            });
+        }
+    });
+
+    ui.on_publish_remove_collaborator({
+        let ctx = ctx.clone();
+        move |addon_id, collab_id| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (addon_id, collab_id) = (addon_id.to_string(), collab_id.to_string());
+            run(&ctx, "Removing collaborator…".into(), move |c| async move {
+                let msg =
+                    app::publish::remove_collaborator(&c.shared, &c.api, &url, &addon_id, &collab_id).await?;
+                sync_publish_view(&c);
+                Ok(msg)
+            });
+        }
+    });
+
+    ui.on_publish_review_submission({
+        let ctx = ctx.clone();
+        move |sub_id, approve, note| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (sub_id, note) = (sub_id.to_string(), note.to_string());
+            let label = if approve {
+                "Approving and publishing submission…".into()
+            } else {
+                "Rejecting submission…".into()
+            };
+            run(&ctx, label, move |c| async move {
+                let msg = app::publish::review_submission(&c.shared, &c.api, &url, &sub_id, approve, &note)
+                    .await?;
+                c.with_ui(|ui| ui.set_publish_review_note("".into()));
+                sync_publish_view(&c);
+                Ok(msg)
+            });
+        }
+    });
+
+    ui.on_publish_review_collaborator({
+        let ctx = ctx.clone();
+        move |req_id, approve, note| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (req_id, note) = (req_id.to_string(), note.to_string());
+            let label = if approve {
+                "Approving collaborator request…".into()
+            } else {
+                "Rejecting collaborator request…".into()
+            };
+            run(&ctx, label, move |c| async move {
+                let msg = app::publish::review_collaborator(&c.shared, &c.api, &url, &req_id, approve, &note)
+                    .await?;
+                c.with_ui(|ui| ui.set_publish_review_note("".into()));
+                sync_publish_view(&c);
+                Ok(msg)
+            });
+        }
+    });
+
     ui.on_open_details({
         let ctx = ctx.clone();
         move |source_url, id| {
@@ -1654,4 +1914,100 @@ fn show_result(ctx: &Ctx, result: Result<String>) {
         Err(e) => (format!("{e:#}"), true),
     };
     ctx.with_ui(move |ui| set_status(&ui, &text, is_error));
+}
+
+/// Picks the active server URL for the Publish Studio (remembered selection,
+/// preferring a publishing-enabled signed server, falling back to the first signed server).
+fn resolve_publish_server(ctx: &Ctx) -> String {
+    let current = ctx.publish_server.lock().unwrap().clone();
+    let app = ctx.shared.lock().unwrap();
+    if !current.is_empty()
+        && app
+            .settings
+            .sources
+            .iter()
+            .any(|s| s.kind == settings::SourceKind::Signed && s.url == current)
+    {
+        return current;
+    }
+    let chosen = app
+        .settings
+        .sources
+        .iter()
+        .find(|s| {
+            s.kind == settings::SourceKind::Signed
+                && app.source_auth.get(&s.url).is_some_and(|a| a.publish_enabled)
+        })
+        .or_else(|| {
+            app.settings
+                .sources
+                .iter()
+                .find(|s| s.kind == settings::SourceKind::Signed)
+        })
+        .map(|s| s.url.clone())
+        .unwrap_or_default();
+    drop(app);
+    *ctx.publish_server.lock().unwrap() = chosen.clone();
+    chosen
+}
+
+fn sync_publish_view(ctx: &Ctx) {
+    if ctx.ui.lock().unwrap().is_none() {
+        return;
+    }
+    let url = resolve_publish_server(ctx);
+    let data = {
+        let app = ctx.shared.lock().unwrap();
+        let src = app.source_by_url(&url);
+        let auth = app.source_auth.get(&url);
+        let status = app.publish_status.get(&url).cloned();
+        let auth_user = auth
+            .and_then(|a| a.user.as_ref())
+            .map(|u| u.username.clone())
+            .unwrap_or_default();
+        let signed_in = !auth_user.is_empty() && app.credentials.get(&url).is_some();
+        let local_key = app
+            .credentials
+            .get_author_key(&url)
+            .map(|sk| addon_shared::format_public_key(&sk.verifying_key()))
+            .unwrap_or_default();
+        let registered_key = status
+            .as_ref()
+            .and_then(|s| s.registered_key.clone())
+            .unwrap_or_default();
+        let server_publish_enabled = status
+            .as_ref()
+            .map_or_else(|| auth.is_some_and(|a| a.publish_enabled), |s| s.enabled);
+        let server_review_updates = status.as_ref().is_some_and(|s| s.review_updates);
+        let is_reviewer = status.as_ref().is_some_and(|s| s.is_reviewer);
+        PublishViewData {
+            server_url: url,
+            server_name: src.map(|s| s.name.clone()).unwrap_or_default(),
+            server_publish_enabled,
+            server_review_updates,
+            signed_in,
+            auth_user,
+            is_reviewer,
+            local_key,
+            registered_key,
+            status,
+        }
+    };
+    ctx.with_ui(move |ui| apply_publish(&ui, data));
+}
+
+fn spawn_publish_status_refresh(ctx: &Ctx, url: String) {
+    let ctx = ctx.clone();
+    ctx.runtime.clone().spawn(async move {
+        let signed_in = ctx.shared.lock().unwrap().credentials.get(&url).is_some();
+        if !signed_in {
+            sync_publish_view(&ctx);
+            return;
+        }
+        let res = app::publish::fetch_publish_status(&ctx.shared, &ctx.api, &url).await;
+        sync_publish_view(&ctx);
+        if let Err(e) = res {
+            show_result(&ctx, Err(e));
+        }
+    });
 }

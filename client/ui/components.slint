@@ -415,12 +415,12 @@ export component Card inherits Rectangle {
     VerticalLayout {
         padding: 18px;
         spacing: 12px;
-        HorizontalLayout {
+        if root.title != "" || root.hint != "": HorizontalLayout {
             spacing: 10px;
             Rectangle { width: 4px; border-radius: 2px; background: Theme.accent; }
             VerticalLayout {
                 spacing: 3px;
-                Text { text: root.title; font-size: 15px; font-weight: 700; color: Colors.text; }
+                if root.title != "": Text { text: root.title; font-size: 15px; font-weight: 700; color: Colors.text; }
                 if root.hint != "": Text { text: root.hint; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
             }
         }
@@ -785,8 +785,10 @@ export component SourcesSidebar inherits Rectangle {
     in property <[SidebarSourceItem]> items;
     in property <bool> has-servers;
     in property <bool> has-local-group;
+    in property <int> pending-review-count: 0;
     callback select-source(string);
     callback open-add-source();
+    callback open-publish();
 
     width: 204px;
     background: Colors.bar;
@@ -852,6 +854,11 @@ export component SourcesSidebar inherits Rectangle {
         }
 
         Rectangle { height: 1px; background: Colors.border; }
+        SoftButton {
+            text: root.pending-review-count > 0 ? "Publish (" + root.pending-review-count + ")" : "Publish addon";
+            height: 30px;
+            clicked => { root.open-publish(); }
+        }
         SoftButton {
             text: "+ Add server";
             height: 30px;

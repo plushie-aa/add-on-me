@@ -5,7 +5,8 @@
 import { ComboBox, LineEdit, ListView, Spinner } from "std-widgets.slint";
 import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
-    AddonRow, ListItem, SourceItem, SidebarSourceItem
+    AddonRow, ListItem, SourceItem, SidebarSourceItem,
+    PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem
 } from "theme.slint";
 import {
     AccentButton, SoftButton, ViewToggleButton, Switch, FilterPill,
@@ -13,6 +14,7 @@ import {
 } from "components.slint";
 import { SourceHeading, DiscordSignInCard, TagHeading, AddonCard, SectionPanelRow } from "addon_card.slint";
 import { SettingsPage } from "settings.slint";
+import { PublishPage } from "publish.slint";
 import {
     InstallLocalDialog, ReadmeDialog, UpdatePreviewDialog,
     BundledConfigDialog, ProfileImportDialog, AutostartDialog
@@ -22,7 +24,8 @@ import {
 // the exact same top-level API.
 export {
     Theme, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
-    AddonRow, ListItem, SourceItem, SidebarSourceItem
+    AddonRow, ListItem, SourceItem, SidebarSourceItem,
+    PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem
 }
 
 export component AppWindow inherits Window {
@@ -66,7 +69,7 @@ export component AppWindow inherits Window {
     in property <[SidebarSourceItem]> sidebar-sources;
     in property <bool> sidebar-has-servers;
     in property <bool> sidebar-has-local;
-    property <length> content-width: root.width - ((!root.show-settings && root.sidebar-open) ? 204px : 0px);
+    property <length> content-width: root.width - ((!root.show-settings && !root.show-publish && root.sidebar-open) ? 204px : 0px);
     // Quick filter pills & update badge counts.
     in-out property <int> filter-index: 0;
     in property <int> count-all;
@@ -135,6 +138,42 @@ export component AppWindow inherits Window {
     in property <bool> renderer-forced;
     // Which page is showing.
     in-out property <bool> show-settings: false;
+    in-out property <bool> show-publish: false;
+    in-out property <int> publish-tab: 0;
+    in-out property <string> publish-server-url;
+    in property <string> publish-server-name;
+    in property <bool> publish-server-enabled;
+    in property <bool> publish-server-review-updates;
+    in property <bool> publish-server-signed-in;
+    in property <string> publish-server-auth-user;
+    in property <bool> publish-is-reviewer;
+    in property <string> publish-local-key;
+    in property <string> publish-registered-key;
+    in property <bool> publish-key-linked;
+    in property <bool> publish-key-mismatch;
+    in property <[PublishAddonItem]> publish-my-addons;
+    in property <[PublishSubmissionItem]> publish-my-submissions;
+    in property <[PublishSubmissionItem]> publish-pending-reviews;
+    in property <[PublishCollabRequestItem]> publish-pending-collab-reviews;
+    in property <int> publish-pending-review-total;
+    in-out property <bool> publish-draft-is-update: false;
+    in-out property <string> publish-draft-id;
+    in-out property <string> publish-draft-name;
+    in-out property <string> publish-draft-version;
+    in-out property <string> publish-draft-path;
+    in-out property <string> publish-draft-author;
+    in-out property <string> publish-draft-description;
+    in-out property <string> publish-draft-repo;
+    in-out property <string> publish-draft-branch;
+    in-out property <string> publish-draft-tags;
+    in-out property <string> publish-draft-notes;
+    in-out property <string> publish-draft-zip;
+    in-out property <string> publish-draft-icon;
+    in property <string> publish-draft-warnings;
+    in-out property <string> publish-collab-addon-id;
+    in-out property <string> publish-collab-discord-id;
+    in-out property <string> publish-collab-name;
+    in-out property <string> publish-review-note;
     // Id of the addon whose Remove button was clicked once.
     property <string> confirm-remove-id;
     // The card whose details are open (section + id).
@@ -209,6 +248,18 @@ export component AppWindow inherits Window {
     callback expanded-changed(string);
     callback copied-to-clipboard();
     callback dismiss-status();
+    // Publishing Studio & Review Queue callbacks.
+    callback open-publish();
+    callback publish-select-server(string);
+    callback publish-refresh();
+    callback publish-link-key(bool);
+    callback publish-browse-zip();
+    callback publish-browse-icon();
+    callback publish-submit();
+    callback publish-request-collaborator(string, string, string);
+    callback publish-remove-collaborator(string, string);
+    callback publish-review-submission(string, bool, string);
+    callback publish-review-collaborator(string, bool, string);
 
     // Hidden TextInput used to copy publisher keys / paths to the OS clipboard cleanly.
     copy-helper := TextInput {
@@ -252,6 +303,7 @@ export component AppWindow inherits Window {
             if event.modifiers.control && (event.text == "f" || event.text == "F") {
                 if !root.show-bundled-prompt && !root.show-autostart-prompt {
                     root.show-settings = false;
+                    root.show-publish = false;
                     root.show-local = false;
                     root.show-readme = false;
                     root.show-update-preview = false;
@@ -260,13 +312,13 @@ export component AppWindow inherits Window {
                 }
             }
             if event.modifiers.control && (event.text == "b" || event.text == "B") {
-                if !root.show-settings && !root.show-bundled-prompt && !root.show-autostart-prompt {
+                if !root.show-settings && !root.show-publish && !root.show-bundled-prompt && !root.show-autostart-prompt {
                     root.sidebar-open = !root.sidebar-open;
                     root.set-sidebar-open(root.sidebar-open);
                     return accept;
                 }
             }
-            if event.modifiers.control && !root.show-settings && !root.show-bundled-prompt && !root.show-autostart-prompt {
+            if event.modifiers.control && !root.show-settings && !root.show-publish && !root.show-bundled-prompt && !root.show-autostart-prompt {
                 if event.text == "1" { root.select-source-index(0); return accept; }
                 if event.text == "2" { root.select-source-index(1); return accept; }
                 if event.text == "3" { root.select-source-index(2); return accept; }
@@ -308,6 +360,10 @@ export component AppWindow inherits Window {
                     root.show-settings = false;
                     return accept;
                 }
+                if root.show-publish {
+                    root.show-publish = false;
+                    return accept;
+                }
                 if root.search != "" {
                     root.search = "";
                     root.search-changed("");
@@ -342,13 +398,13 @@ export component AppWindow inherits Window {
                         }
                     }
                     Text {
-                        text: root.show-settings ? "Settings" : "Addons";
+                        text: root.show-settings ? "Settings" : (root.show-publish ? "Publish" : "Addons");
                         font-size: 18px;
                         font-weight: 700;
                         color: Colors.text;
                         vertical-alignment: center;
                     }
-                    if !root.show-settings: VerticalLayout {
+                    if !root.show-settings && !root.show-publish: VerticalLayout {
                         alignment: center;
                         SidebarToggleButton {
                             open: root.sidebar-open;
@@ -360,16 +416,16 @@ export component AppWindow inherits Window {
                     }
                     Rectangle {
                         horizontal-stretch: 1;
-                        min-width: 140px;
+                        min-width: 110px;
                         search-box := LineEdit {
-                            visible: !root.show-settings;
+                            visible: !root.show-settings && !root.show-publish;
                             width: 100%;
                             height: 100%;
                             placeholder-text: "Search name, alias, tag… (Ctrl+F)";
                             text <=> root.search;
                             edited(text) => { root.search-changed(text); }
                         }
-                        if !root.show-settings && root.search != "": Rectangle {
+                        if !root.show-settings && !root.show-publish && root.search != "": Rectangle {
                             x: parent.width - self.width - 6px;
                             y: (parent.height - self.height) / 2;
                             width: 22px;
@@ -393,22 +449,22 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if !root.show-settings: SoftButton {
+                    if !root.show-settings && !root.show-publish: SoftButton {
                         text: "Refresh";
                         enabled: !root.busy;
                         clicked => { root.refresh(); }
                     }
-                    if !root.show-settings && root.pending-update-count > 0: AccentButton {
+                    if !root.show-settings && !root.show-publish && root.pending-update-count > 0: AccentButton {
                         text: "Update all (" + root.pending-update-count + ")";
                         enabled: !root.busy;
                         clicked => { root.update-all(); }
                     }
-                    if !root.show-settings && root.pending-update-count == 0: SoftButton {
+                    if !root.show-settings && !root.show-publish && root.pending-update-count == 0: SoftButton {
                         text: "Update all";
                         enabled: !root.busy;
                         clicked => { root.update-all(); }
                     }
-                    if !root.show-settings: SoftButton {
+                    if !root.show-settings && !root.show-publish: SoftButton {
                         text: "Install zip / URL";
                         clicked => {
                             root.local-error = "";
@@ -416,7 +472,14 @@ export component AppWindow inherits Window {
                             install-local-dialog.focus-path();
                         }
                     }
-                    SoftButton {
+                    if root.show-publish && !root.show-settings: SoftButton {
+                        text: "← Back to addons";
+                        clicked => {
+                            root.confirm-remove-id = "";
+                            root.show-publish = false;
+                        }
+                    }
+                    if !root.show-publish: SoftButton {
                         text: root.show-settings ? "← Back to addons" : "Settings";
                         clicked => {
                             root.confirm-remove-id = "";
@@ -496,13 +559,20 @@ export component AppWindow inherits Window {
 
                 // Addons page: optional left SourcesSidebar + main content column.
                 HorizontalLayout {
-                    visible: !root.show-settings;
+                    visible: !root.show-settings && !root.show-publish;
                     if root.sidebar-open: SourcesSidebar {
                         horizontal-stretch: 0;
                         items: root.sidebar-sources;
                         has-servers: root.sidebar-has-servers;
                         has-local-group: root.sidebar-has-local;
+                        pending-review-count: root.publish-pending-review-total;
                         select-source(key) => { root.select-source(key); }
+                        open-publish => {
+                            root.confirm-remove-id = "";
+                            root.show-settings = false;
+                            root.show-publish = true;
+                            root.open-publish();
+                        }
                         open-add-source => {
                             root.confirm-remove-id = "";
                             root.settings-tab = 0;
@@ -779,6 +849,61 @@ export component AppWindow inherits Window {
                     set-accent(hex) => { root.set-accent(hex); }
                     set-development(http, unsigned) => { root.set-development(http, unsigned); }
                     set-renderer(gpu) => { root.set-renderer(gpu); }
+                    copy-text(val) => { root.copy-to-clipboard(val); }
+                }
+
+                // Publish Studio & Moderator Review Queue page.
+                PublishPage {
+                    visible: root.show-publish;
+                    publish-tab <=> root.publish-tab;
+                    busy: root.busy;
+                    can-browse: root.can-browse;
+                    sources: root.sources;
+                    selected-server-url <=> root.publish-server-url;
+                    selected-server-name: root.publish-server-name;
+                    server-publish-enabled: root.publish-server-enabled;
+                    server-review-updates: root.publish-server-review-updates;
+                    server-signed-in: root.publish-server-signed-in;
+                    server-auth-user: root.publish-server-auth-user;
+                    is-reviewer: root.publish-is-reviewer;
+                    local-author-key: root.publish-local-key;
+                    server-registered-key: root.publish-registered-key;
+                    author-key-linked: root.publish-key-linked;
+                    author-key-mismatch: root.publish-key-mismatch;
+                    my-addons: root.publish-my-addons;
+                    my-submissions: root.publish-my-submissions;
+                    pending-reviews: root.publish-pending-reviews;
+                    pending-collab-reviews: root.publish-pending-collab-reviews;
+                    pending-review-total: root.publish-pending-review-total;
+                    draft-is-update <=> root.publish-draft-is-update;
+                    draft-id <=> root.publish-draft-id;
+                    draft-name <=> root.publish-draft-name;
+                    draft-version <=> root.publish-draft-version;
+                    draft-path <=> root.publish-draft-path;
+                    draft-author <=> root.publish-draft-author;
+                    draft-description <=> root.publish-draft-description;
+                    draft-repo <=> root.publish-draft-repo;
+                    draft-branch <=> root.publish-draft-branch;
+                    draft-tags <=> root.publish-draft-tags;
+                    draft-notes <=> root.publish-draft-notes;
+                    draft-zip <=> root.publish-draft-zip;
+                    draft-icon <=> root.publish-draft-icon;
+                    draft-warnings: root.publish-draft-warnings;
+                    collab-addon-id <=> root.publish-collab-addon-id;
+                    collab-discord-id <=> root.publish-collab-discord-id;
+                    collab-name <=> root.publish-collab-name;
+                    review-note <=> root.publish-review-note;
+                    select-server(url) => { root.publish-select-server(url); }
+                    refresh-publish => { root.publish-refresh(); }
+                    discord-sign-in(url) => { root.discord-sign-in(url); }
+                    link-author-key(replace) => { root.publish-link-key(replace); }
+                    browse-zip => { root.publish-browse-zip(); }
+                    browse-icon => { root.publish-browse-icon(); }
+                    submit-addon => { root.publish-submit(); }
+                    request-collaborator(aid, cid, cname) => { root.publish-request-collaborator(aid, cid, cname); }
+                    remove-collaborator(aid, cid) => { root.publish-remove-collaborator(aid, cid); }
+                    review-submission(sid, ok, note) => { root.publish-review-submission(sid, ok, note); }
+                    review-collaborator(rid, ok, note) => { root.publish-review-collaborator(rid, ok, note); }
                     copy-text(val) => { root.copy-to-clipboard(val); }
                 }
             }

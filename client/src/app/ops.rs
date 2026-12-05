@@ -96,10 +96,8 @@ pub async fn poll_discord_login_once(
                 .or_insert(addon_shared::AuthInfo {
                     enabled: true,
                     provider: Some("discord".into()),
-                    required: false,
-                    user: None,
                     status: Some("ok".into()),
-                    message: None,
+                    ..addon_shared::AuthInfo::default()
                 });
             entry.enabled = true;
             entry.user = Some(user.clone());

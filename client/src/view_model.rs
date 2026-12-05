@@ -11,6 +11,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
     api, app, markdown, settings, AddonRow, AppWindow, Fact, FileEntry, ListItem, MarkdownBlock,
+    PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishSubmissionItem,
     SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
 };
 
@@ -107,6 +108,131 @@ pub fn sync_update_preview_ui(ui: &AppWindow, entries: &[(app::PendingUpdate, bo
 pub fn set_status(ui: &AppWindow, text: &str, is_error: bool) {
     ui.set_status(text.into());
     ui.set_status_is_error(is_error);
+}
+
+/// Snapshot of Publish Studio state for the currently selected server.
+pub struct PublishViewData {
+    pub server_url: String,
+    pub server_name: String,
+    pub server_publish_enabled: bool,
+    pub server_review_updates: bool,
+    pub signed_in: bool,
+    pub auth_user: String,
+    pub is_reviewer: bool,
+    pub local_key: String,
+    pub registered_key: String,
+    pub status: Option<addon_shared::publish::PublishStatus>,
+}
+
+/// Pushes the per-server Publish Studio & Review Queue data into the Slint window.
+pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
+    let key_linked = !data.local_key.is_empty() && data.local_key == data.registered_key;
+    let key_mismatch = !data.registered_key.is_empty() && data.local_key != data.registered_key;
+    ui.set_publish_server_url(data.server_url.into());
+    ui.set_publish_server_name(data.server_name.into());
+    ui.set_publish_server_enabled(data.server_publish_enabled);
+    ui.set_publish_server_review_updates(data.server_review_updates);
+    ui.set_publish_server_signed_in(data.signed_in);
+    ui.set_publish_server_auth_user(data.auth_user.into());
+    ui.set_publish_is_reviewer(data.is_reviewer);
+    ui.set_publish_local_key(data.local_key.into());
+    ui.set_publish_registered_key(data.registered_key.into());
+    ui.set_publish_key_linked(key_linked);
+    ui.set_publish_key_mismatch(key_mismatch);
+
+    let st = data.status.unwrap_or_default();
+    let my_addons: Vec<PublishAddonItem> = st
+        .my_addons
+        .into_iter()
+        .map(|a| {
+            let collaborators: Vec<PublishCollaboratorItem> = a
+                .collaborators
+                .into_iter()
+                .map(|c| PublishCollaboratorItem {
+                    discord_id: c.discord_id.into(),
+                    username: c.username.into(),
+                    approved_at: c.approved_at.into(),
+                })
+                .collect();
+            let pending_collaborators: Vec<PublishCollabRequestItem> = a
+                .pending_collaborators
+                .into_iter()
+                .map(map_collab_req)
+                .collect();
+            PublishAddonItem {
+                id: a.id.into(),
+                name: a.name.into(),
+                version: a.version.into(),
+                release: a.release as i32,
+                path: a.path.into(),
+                description: a.description.into(),
+                repo: a.repo.into(),
+                branch: a.branch.into(),
+                tags_csv: a.tags.join(", ").into(),
+                owner_name: a.owner_name.into(),
+                is_owner: a.is_owner,
+                collaborators: ModelRc::from(Rc::new(VecModel::from(collaborators))),
+                pending_collaborators: ModelRc::from(Rc::new(VecModel::from(pending_collaborators))),
+            }
+        })
+        .collect();
+    let my_submissions: Vec<PublishSubmissionItem> = st
+        .my_submissions
+        .into_iter()
+        .map(map_submission)
+        .collect();
+    let pending_reviews: Vec<PublishSubmissionItem> = st
+        .pending_reviews
+        .into_iter()
+        .map(map_submission)
+        .collect();
+    let pending_collabs: Vec<PublishCollabRequestItem> = st
+        .pending_collaborator_reviews
+        .into_iter()
+        .map(map_collab_req)
+        .collect();
+    let total_reviews = (pending_reviews.len() + pending_collabs.len()) as i32;
+
+    ui.set_publish_my_addons(ModelRc::from(Rc::new(VecModel::from(my_addons))));
+    ui.set_publish_my_submissions(ModelRc::from(Rc::new(VecModel::from(my_submissions))));
+    ui.set_publish_pending_reviews(ModelRc::from(Rc::new(VecModel::from(pending_reviews))));
+    ui.set_publish_pending_collab_reviews(ModelRc::from(Rc::new(VecModel::from(pending_collabs))));
+    ui.set_publish_pending_review_total(total_reviews);
+}
+
+fn map_collab_req(r: addon_shared::publish::CollaboratorRequestInfo) -> PublishCollabRequestItem {
+    PublishCollabRequestItem {
+        request_id: r.request_id.into(),
+        addon_id: r.addon_id.into(),
+        addon_name: r.addon_name.into(),
+        owner_name: r.owner_name.into(),
+        collaborator_id: r.collaborator_id.into(),
+        collaborator_name: r.collaborator_name.into(),
+        status: r.status.into(),
+        created_at: r.created_at.into(),
+        review_note: r.review_note.into(),
+    }
+}
+
+fn map_submission(s: addon_shared::publish::SubmissionSummary) -> PublishSubmissionItem {
+    PublishSubmissionItem {
+        submission_id: s.submission_id.into(),
+        addon_id: s.addon_id.into(),
+        name: s.name.into(),
+        version: s.version.into(),
+        path: s.path.into(),
+        description: s.description.into(),
+        author: s.author.into(),
+        submitter_name: s.submitter_name.into(),
+        submitter_id: s.submitter_id.into(),
+        is_update: s.is_update,
+        status: s.status.into(),
+        size: app::human_size(s.zip_size).into(),
+        warnings: s.lua_warnings.join(" • ").into(),
+        notes: s.notes.into(),
+        created_at: s.created_at.into(),
+        review_note: s.review_note.into(),
+    }
 }
 
 /// Parses `#rrggbb`.
@@ -228,6 +354,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
                     .into(),
                 auth_status: auth_status.into(),
                 signing_in: signing_in.contains(&src.url),
+                publish_enabled: auth.is_some_and(|a| a.publish_enabled),
             }
         })
         .collect();

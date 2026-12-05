@@ -537,14 +537,7 @@ impl Api {
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(AuthInfo {
-                enabled: false,
-                provider: None,
-                required: false,
-                user: None,
-                status: None,
-                message: None,
-            });
+            return Ok(AuthInfo::default());
         }
         if response.status().is_redirection() {
             bail!("{base_url} redirected on auth info; addon servers must not redirect");
@@ -625,6 +618,207 @@ impl Api {
         let poll: DiscordPollResponse = serde_json::from_slice(&body)
             .with_context(|| format!("{base_url} sent invalid Discord poll data"))?;
         Ok(poll)
+    }
+
+    /// Fetches per-server publishing status, owned/collaborated addons, and
+    /// moderator review queues (`GET /api/publish/status`).
+    pub async fn publish_status(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+    ) -> Result<addon_shared::publish::PublishStatus> {
+        let url = parse_base(base_url)?
+            .join(addon_shared::publish::PUBLISH_STATUS_PATH.trim_start_matches('/'))
+            .context("building the publish status address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(auth_token)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on publish status; refusing");
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(addon_shared::publish::PublishStatus::default());
+        }
+        let body = read_publish_response(response, base_url, "publish status", 2 * 1024 * 1024).await?;
+        serde_json::from_slice(&body).with_context(|| format!("{base_url} sent invalid publish status"))
+    }
+
+    /// Requests a single-use challenge nonce to bind an Ed25519 author key
+    /// (`POST /api/publish/key/challenge`).
+    pub async fn publish_key_challenge(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+    ) -> Result<addon_shared::publish::KeyChallengeResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_KEY_CHALLENGE_PATH,
+            auth_token,
+            allow_http,
+            &serde_json::json!({}),
+            "key challenge",
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    /// Registers a signed Ed25519 author public key (`POST /api/publish/key/register`).
+    pub async fn publish_key_register(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::RegisterKeyRequest,
+    ) -> Result<addon_shared::publish::RegisterKeyResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_KEY_REGISTER_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "key registration",
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    /// Uploads a signed addon zip for review or direct update (`POST /api/publish/submit`).
+    pub async fn publish_submit(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::PublishSubmitRequest,
+    ) -> Result<addon_shared::publish::PublishSubmitResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_SUBMIT_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "addon submission",
+            Duration::from_secs(120),
+        )
+        .await
+    }
+
+    /// Requests adding a collaborator to an owned addon (`POST /api/publish/collaborators/request`).
+    pub async fn publish_request_collaborator(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::CollaboratorActionRequest,
+    ) -> Result<addon_shared::publish::CollaboratorActionResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_COLLAB_REQUEST_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "collaborator request",
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    /// Removes a collaborator or cancels a pending request (`POST /api/publish/collaborators/remove`).
+    pub async fn publish_remove_collaborator(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::CollaboratorActionRequest,
+    ) -> Result<addon_shared::publish::CollaboratorActionResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_COLLAB_REMOVE_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "collaborator removal",
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    /// Approves or rejects a pending addon submission (`POST /api/publish/review/submission`).
+    pub async fn publish_review_submission(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::ReviewDecisionRequest,
+    ) -> Result<addon_shared::publish::ReviewDecisionResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_REVIEW_SUBMISSION_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "submission review",
+            Duration::from_secs(60),
+        )
+        .await
+    }
+
+    /// Approves or rejects a pending collaborator request (`POST /api/publish/review/collaborator`).
+    pub async fn publish_review_collaborator(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::ReviewDecisionRequest,
+    ) -> Result<addon_shared::publish::ReviewDecisionResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_REVIEW_COLLAB_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "collaborator review",
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+        &self,
+        base_url: &str,
+        path: &str,
+        auth_token: &str,
+        allow_http: bool,
+        body_req: &Req,
+        what: &str,
+        timeout: Duration,
+    ) -> Result<Resp> {
+        let url = parse_base(base_url)?
+            .join(path.trim_start_matches('/'))
+            .with_context(|| format!("building {what} address"))?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(auth_token)
+            .json(body_req)
+            .timeout(timeout)
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on {what}; refusing");
+        }
+        let bytes = read_publish_response(response, base_url, what, 1024 * 1024).await?;
+        serde_json::from_slice(&bytes).with_context(|| format!("{base_url} sent invalid {what} response"))
     }
 
     /// The publisher key a server offers (`ed25519:…`), checked for shape.
@@ -1640,6 +1834,30 @@ fn validate_discord_auth_url(raw: &str) -> Result<()> {
         return Ok(());
     }
     bail!("refusing untrusted auth URL {raw:?} (expected https://discord.com/oauth2/authorize)");
+}
+
+async fn read_publish_response(
+    mut response: reqwest::Response,
+    base_url: &str,
+    what: &str,
+    limit: u64,
+) -> Result<Vec<u8>> {
+    let status = response.status();
+    if !status.is_success() {
+        let mut err_body = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap_or(None) {
+            if err_body.len() + chunk.len() > 4096 {
+                break;
+            }
+            err_body.extend_from_slice(&chunk);
+        }
+        let detail = String::from_utf8_lossy(&err_body).trim().to_string();
+        if !detail.is_empty() {
+            bail!("{detail}");
+        }
+        bail!("{base_url} rejected {what} (HTTP {})", status.as_u16());
+    }
+    read_bounded_with_progress(response, base_url, what, limit, None, None).await
 }
 
 async fn read_bounded(response: reqwest::Response, base_url: &str, what: &str, limit: u64) -> Result<Vec<u8>> {

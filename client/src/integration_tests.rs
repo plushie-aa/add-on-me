@@ -1002,3 +1002,323 @@ async fn github_releases_signed_self_update_round_trip() {
     let msg = app::check_app_update(&shared, &api).await.unwrap();
     assert!(msg.contains("up to date"), "{msg}");
 }
+
+#[tokio::test]
+async fn per_server_publishing_author_keys_collaborators_and_moderator_review_lifecycle() {
+    use addon_server::{
+        serve_with_options, DiscordAuth, DiscordAuthConfig, Limits, PublishConfig, PublishService, Transport,
+    };
+    use axum::{
+        extract::Path as UrlPath,
+        http::{header, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::{get, post},
+        Json, Router,
+    };
+
+    let guild_id = "111111111111111111";
+    let reviewer_role = "999999999999999999";
+    let alice_id = "222222222222222222";
+    let bob_id = "333333333333333333";
+    let mod_id = "444444444444444444";
+
+    // Mock Discord API supporting three distinct users (alice, bob, moderator).
+    let mock_discord = Router::new()
+        .route(
+            "/oauth2/token",
+            post(|body: String| async move {
+                let tok = if body.contains("code=code-alice") {
+                    "tok-alice"
+                } else if body.contains("code=code-bob") {
+                    "tok-bob"
+                } else if body.contains("code=code-mod") {
+                    "tok-mod"
+                } else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                Json(serde_json::json!({ "access_token": tok, "token_type": "Bearer" })).into_response()
+            }),
+        )
+        .route(
+            "/users/@me",
+            get(move |headers: HeaderMap| async move {
+                match headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+                    Some("Bearer tok-alice") => {
+                        Json(serde_json::json!({ "id": alice_id, "username": "alice" })).into_response()
+                    }
+                    Some("Bearer tok-bob") => {
+                        Json(serde_json::json!({ "id": bob_id, "username": "bob" })).into_response()
+                    }
+                    Some("Bearer tok-mod") => {
+                        Json(serde_json::json!({ "id": mod_id, "username": "moderator" })).into_response()
+                    }
+                    _ => StatusCode::UNAUTHORIZED.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/guilds/{gid}/members/{uid}",
+            get(move |UrlPath((gid, uid)): UrlPath<(String, String)>, headers: HeaderMap| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth != "Bot pub-bot-tok" || gid != guild_id {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let roles: Vec<&str> = match uid.as_str() {
+                    u if u == mod_id => vec![reviewer_role],
+                    u if u == alice_id || u == bob_id => vec![],
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                };
+                Json(serde_json::json!({ "roles": roles })).into_response()
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_discord).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let served = tmp.path().join("served");
+    std::fs::create_dir_all(&served).unwrap();
+    let server_key = SigningKey::from_bytes(&[83u8; 32]);
+    std::fs::write(
+        served.join(addon_server::PUBLISHER_KEY_FILE),
+        format!("{}\n", addon_shared::format_public_key(&server_key.verifying_key())),
+    )
+    .unwrap();
+
+    let server_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_listener.local_addr().unwrap();
+    let server_url = format!("http://{server_addr}");
+
+    let auth = Arc::new(
+        DiscordAuth::new(DiscordAuthConfig {
+            guild_id: guild_id.into(),
+            required_roles: vec![],
+            require_auth_all: false,
+            auth_client_updates: false,
+            client_id: "cid-pub".into(),
+            client_secret: "csec-pub".into(),
+            bot_token: "pub-bot-tok".into(),
+            session_secret: b"abcdef0123456789abcdef0123456789".to_vec(),
+            public_url: server_url.clone(),
+            role_cache_ttl: Duration::from_secs(60),
+            outage_grace_ttl: Duration::from_secs(300),
+            session_ttl: Duration::from_secs(3600),
+            discord_api_base: format!("http://{mock_addr}"),
+            discord_authorize_base: "https://discord.com/oauth2/authorize".into(),
+        })
+        .unwrap(),
+    );
+    let publish = Arc::new(
+        PublishService::new(PublishConfig {
+            signing_key: server_key,
+            reviewer_roles: vec![reviewer_role.into()],
+            allowed_roles: vec![],
+            review_updates: false,
+            state_dir: served.join(".publish"),
+        })
+        .unwrap(),
+    );
+    let handle = axum_server::Handle::new();
+    let stop = handle.clone();
+    tokio::spawn(serve_with_options(
+        server_listener,
+        served.clone(),
+        Transport::DevHttp,
+        Limits::default(),
+        handle,
+        Some(auth),
+        Some(publish),
+    ));
+
+    let api = Api::new().unwrap();
+
+    // Helper: create a signed client and complete PKCE Discord login with `code`.
+    async fn sign_in_client(
+        dir: &std::path::Path,
+        label: &str,
+        server_url: &str,
+        api: &Api,
+        code: &str,
+    ) -> app::Shared {
+        let client_dir = dir.join(label);
+        let addons_dir = client_dir.join("AddOns");
+        std::fs::create_dir_all(&addons_dir).unwrap();
+        let shared = new_signed_client(client_dir.join("settings.kdl"), &addons_dir, true);
+        app::add_source(&shared, api, "Guild", server_url, "").await.unwrap();
+        app::refresh(&shared, api).await.unwrap();
+        let (login_id, verifier, auth_url) = app::begin_discord_login(&shared, api, server_url).await.unwrap();
+        let state = reqwest::Url::parse(&auth_url)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        let cb = reqwest::get(format!(
+            "{server_url}{}?code={code}&state={state}",
+            addon_shared::AUTH_DISCORD_CALLBACK_PATH
+        ))
+        .await
+        .unwrap();
+        assert_eq!(cb.status(), reqwest::StatusCode::OK);
+        let user = app::poll_discord_login_once(&shared, api, server_url, &login_id, &verifier)
+            .await
+            .unwrap()
+            .expect("Discord login must complete");
+        assert!(!user.id.is_empty());
+        shared
+    }
+
+    let alice = sign_in_client(tmp.path(), "alice", &server_url, &api, "code-alice").await;
+    let bob = sign_in_client(tmp.path(), "bob", &server_url, &api, "code-bob").await;
+    let moderator = sign_in_client(tmp.path(), "mod", &server_url, &api, "code-mod").await;
+
+    // 1. Alice submits a new addon (auto-generates & links her local Ed25519 key).
+    let zip_v1 = tmp.path().join("cool-v1.zip");
+    std::fs::write(
+        &zip_v1,
+        make_zip(&[(
+            "CoolAddon/main.lua",
+            "return { name = 'Cool Addon', version = '1.0.0', author = 'alice', OnLoad = function() end }",
+        )]),
+    )
+    .unwrap();
+    let draft_v1 = app::publish::PublishDraft {
+        id: "cool-addon".into(),
+        name: "Cool Addon".into(),
+        version: "1.0.0".into(),
+        path: "CoolAddon".into(),
+        description: "First version".into(),
+        author: "alice".into(),
+        tags: vec!["ui".into()],
+        notes: "Initial release".into(),
+        zip_path: zip_v1.display().to_string(),
+        ..Default::default()
+    };
+    let sub_resp = app::publish::submit_addon(&alice, &api, &server_url, draft_v1)
+        .await
+        .unwrap();
+    assert_eq!(sub_resp.status, "pending_review");
+    let submission_id = sub_resp.submission_id.expect("pending submission id");
+    assert!(
+        alice.lock().unwrap().credentials.get_author_key(&server_url).is_some(),
+        "local author Ed25519 key must be saved in CredentialStore"
+    );
+
+    // Not listed yet before review.
+    app::refresh(&alice, &api).await.unwrap();
+    assert!(alice.lock().unwrap().rows().is_empty());
+
+    // 2. Non-reviewer (Alice) cannot self-approve.
+    assert!(
+        app::publish::review_submission(&alice, &api, &server_url, &submission_id, true, "self")
+            .await
+            .is_err()
+    );
+
+    // 3. Moderator sees the pending submission and approves it -> published & counter-signed!
+    let mod_status = app::publish::fetch_publish_status(&moderator, &api, &server_url)
+        .await
+        .unwrap();
+    assert!(mod_status.is_reviewer);
+    assert_eq!(mod_status.pending_reviews.len(), 1);
+    assert_eq!(mod_status.pending_reviews[0].submission_id, submission_id);
+
+    let approve_msg =
+        app::publish::review_submission(&moderator, &api, &server_url, &submission_id, true, "LGTM")
+            .await
+            .unwrap();
+    assert!(approve_msg.contains("release 1"), "{approve_msg}");
+
+    // Catalog now lists cool-addon v1.0.0 with valid server signature!
+    app::refresh(&bob, &api).await.unwrap();
+    let bob_rows = bob.lock().unwrap().rows();
+    assert_eq!(bob_rows.len(), 1);
+    assert_eq!(bob_rows[0].id, "cool-addon");
+    assert_eq!(bob_rows[0].version, "1.0.0");
+
+    // 4. Bob is NOT a collaborator yet -> pushing v1.1.0 is forbidden.
+    let zip_v2 = tmp.path().join("cool-v2.zip");
+    std::fs::write(
+        &zip_v2,
+        make_zip(&[(
+            "CoolAddon/main.lua",
+            "return { name = 'Cool Addon', version = '1.1.0', author = 'alice', OnLoad = function() end }",
+        )]),
+    )
+    .unwrap();
+    let draft_v2 = app::publish::PublishDraft {
+        id: "cool-addon".into(),
+        name: "Cool Addon".into(),
+        version: "1.1.0".into(),
+        path: "CoolAddon".into(),
+        description: "Updated by Bob".into(),
+        author: "alice".into(),
+        tags: vec!["ui".into()],
+        zip_path: zip_v2.display().to_string(),
+        ..Default::default()
+    };
+    let err = app::publish::submit_addon(&bob, &api, &server_url, draft_v2.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("collaborator"), "{err}");
+
+    // 5. Alice requests adding Bob as a collaborator -> moderator approves!
+    let req_msg = app::publish::request_collaborator(&alice, &api, &server_url, "cool-addon", bob_id, "bob")
+        .await
+        .unwrap();
+    assert!(req_msg.contains("awaiting moderator approval"), "{req_msg}");
+
+    // Still blocked until moderator approves!
+    assert!(
+        app::publish::submit_addon(&bob, &api, &server_url, draft_v2.clone())
+            .await
+            .is_err()
+    );
+
+    let mod_status = app::publish::fetch_publish_status(&moderator, &api, &server_url)
+        .await
+        .unwrap();
+    assert_eq!(mod_status.pending_collaborator_reviews.len(), 1);
+    let req_id = mod_status.pending_collaborator_reviews[0].request_id.clone();
+    app::publish::review_collaborator(&moderator, &api, &server_url, &req_id, true, "trusted")
+        .await
+        .unwrap();
+
+    // 6. Now Bob (approved collaborator) pushes v1.1.0 directly -> published immediately as release 2!
+    let update_resp = app::publish::submit_addon(&bob, &api, &server_url, draft_v2)
+        .await
+        .unwrap();
+    assert_eq!(update_resp.status, "published");
+    assert_eq!(update_resp.release, Some(2));
+
+    // End-user client refreshes and installs the counter-signed v1.1.0 cleanly!
+    app::refresh(&alice, &api).await.unwrap();
+    let install_msg = app::install(&alice, &api, &server_url, "cool-addon").await.unwrap();
+    assert!(install_msg.contains("1.1.0"), "{install_msg}");
+
+    // 7. Alice immediately revokes Bob -> Bob's next push is rejected!
+    app::publish::remove_collaborator(&alice, &api, &server_url, "cool-addon", bob_id)
+        .await
+        .unwrap();
+    let draft_v3 = app::publish::PublishDraft {
+        id: "cool-addon".into(),
+        name: "Cool Addon".into(),
+        version: "1.2.0".into(),
+        path: "CoolAddon".into(),
+        zip_path: zip_v2.display().to_string(),
+        ..Default::default()
+    };
+    assert!(
+        app::publish::submit_addon(&bob, &api, &server_url, draft_v3)
+            .await
+            .is_err()
+    );
+
+    stop.shutdown();
+}

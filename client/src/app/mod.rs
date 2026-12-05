@@ -4,6 +4,7 @@ mod deps;
 mod local;
 mod ops;
 mod profile;
+pub mod publish;
 mod rows;
 mod self_update_ops;
 
@@ -176,6 +177,8 @@ pub struct App {
     pub credentials: crate::credentials::CredentialStore,
     /// Auth capability & signed-in Discord user per source URL.
     pub source_auth: HashMap<String, addon_shared::AuthInfo>,
+    /// Per-server addon publishing status & review queues keyed by source URL.
+    pub publish_status: HashMap<String, addon_shared::publish::PublishStatus>,
     /// What each source (by URL) offered at the last refresh, or why it
     /// couldn't be asked.
     pub remote: HashMap<String, Result<Vec<RemoteAddon>, String>>,
@@ -772,6 +775,7 @@ impl App {
             settings_path,
             credentials,
             source_auth: HashMap::new(),
+            publish_status: HashMap::new(),
             remote: HashMap::new(),
             collapsed: HashSet::new(),
             busy: false,
@@ -1184,6 +1188,7 @@ impl App {
         self.remote.remove(&removed.url);
         self.trust_cache.lock().unwrap().remove(&removed.url);
         self.source_auth.remove(&removed.url);
+        self.publish_status.remove(&removed.url);
         let _ = self.credentials.delete(&removed.url);
         if self.settings.selected_source.as_deref() == Some(removed.url.as_str()) {
             self.settings.selected_source = None;
@@ -1263,6 +1268,7 @@ impl App {
     /// Signs out of Discord for `source_url` by deleting the stored bearer token.
     pub fn sign_out_source(&mut self, source_url: &str) -> Result<String> {
         self.credentials.delete(source_url)?;
+        self.publish_status.remove(source_url);
         if let Some(info) = self.source_auth.get_mut(source_url) {
             info.user = None;
         }

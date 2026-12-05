@@ -19,10 +19,10 @@ use std::{
 };
 
 use addon_server::{
-    has_client_release, load_tls, pack_addon, serve_with_auth, sign_addons_with_options,
+    has_client_release, load_tls, pack_addon, serve_with_options, sign_addons_with_options,
     sign_client_release_with_options, sign_data_addons, snapshot_live_files, verify_dir,
     wait_for_stable_live_files, zeroize_bytes, DiscordAuth, DiscordAuthConfig, Limits, PackOptions,
-    SignOptions, Transport, VerifyStatus,
+    PublishConfig, PublishService, SignOptions, Transport, VerifyStatus,
 };
 use addon_shared::{format_public_key, format_secret_key, parse_secret_key};
 use anyhow::{bail, Context};
@@ -63,6 +63,15 @@ serve (the default): serve the addons in a folder over HTTPS
                               (or set $ADDON_PUBLIC_URL)
   --discord-cache-secs N      how long to cache Discord roles (default: 300)
   --discord-grace-secs N      outage grace window for cached members (default: 3600)
+  --publish-key FILE          enable per-server addon publishing & review (requires Discord
+                              auth; secret key used to counter-sign approved addons, or set
+                              $ADDON_PUBLISH_SIGNING_KEY)
+  --publish-reviewer-role ID  Discord role ID allowed to approve/reject submissions and
+                              collaborators (repeatable, or comma-separated $PUBLISH_REVIEWER_ROLES)
+  --publish-allowed-role ID   optional Discord role ID required to submit addons (repeatable,
+                              or comma-separated $PUBLISH_ALLOWED_ROLES)
+  --publish-review-updates    require moderator review for updates too (default: new addons only)
+  --publish-dir FOLDER        directory for publishing state & pending zips (default: FOLDER/.publish)
 
 healthcheck: probe a running addon-server (for Docker HEALTHCHECK / monitoring)
   --addr ADDRESS              address to probe (default: 127.0.0.1:3000)
@@ -176,6 +185,11 @@ struct ServeArgs {
     public_url: Option<String>,
     discord_cache_secs: u64,
     discord_grace_secs: u64,
+    publish_key: Option<PathBuf>,
+    publish_reviewer_roles: Vec<String>,
+    publish_allowed_roles: Vec<String>,
+    publish_review_updates: bool,
+    publish_dir: Option<PathBuf>,
 }
 
 /// The value after `flag`.
@@ -203,6 +217,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
     let mut public_url: Option<String> = None;
     let mut discord_cache_secs: u64 = 300;
     let mut discord_grace_secs: u64 = 3600;
+    let mut publish_key: Option<PathBuf> = None;
+    let mut publish_reviewer_roles: Vec<String> = Vec::new();
+    let mut publish_allowed_roles: Vec<String> = Vec::new();
+    let mut publish_review_updates = false;
+    let mut publish_dir: Option<PathBuf> = None;
     let mut health_addr: SocketAddr = "127.0.0.1:3000".parse()?;
     let mut health_tcp = false;
     let (mut cert, mut key, mut dev_http) = (None, None, false);
@@ -262,6 +281,27 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                     .ok()
                     .filter(|&n| n <= 86_400)
                     .context("--discord-grace-secs must be between 0 and 86400")?;
+            }
+            ("serve", "--publish-key") => {
+                publish_key = Some(PathBuf::from(value(&mut args, "--publish-key", "a secret key file")?));
+            }
+            ("serve", "--publish-reviewer-role") => {
+                publish_reviewer_roles.push(value(
+                    &mut args,
+                    "--publish-reviewer-role",
+                    "a Discord role snowflake ID",
+                )?);
+            }
+            ("serve", "--publish-allowed-role") => {
+                publish_allowed_roles.push(value(
+                    &mut args,
+                    "--publish-allowed-role",
+                    "a Discord role snowflake ID",
+                )?);
+            }
+            ("serve", "--publish-review-updates") => publish_review_updates = true,
+            ("serve", "--publish-dir") => {
+                publish_dir = Some(PathBuf::from(value(&mut args, "--publish-dir", "a folder")?));
             }
             ("healthcheck", "--addr") => {
                 health_addr = value(&mut args, "--addr", "an address such as 127.0.0.1:3000")?
@@ -353,6 +393,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                 public_url,
                 discord_cache_secs,
                 discord_grace_secs,
+                publish_key,
+                publish_reviewer_roles,
+                publish_allowed_roles,
+                publish_review_updates,
+                publish_dir,
             }))
         }
         "healthcheck" => Ok(Command::Healthcheck {
@@ -765,6 +810,89 @@ async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn build_publish_service(
+    args: &ServeArgs,
+    auth: Option<&Arc<DiscordAuth>>,
+) -> anyhow::Result<Option<Arc<PublishService>>> {
+    let key_path = args.publish_key.clone().or_else(|| {
+        std::env::var_os("ADDON_PUBLISH_SIGNING_KEY")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(key_path) = key_path else {
+        return Ok(None);
+    };
+    if auth.is_none() {
+        bail!("--publish-key / ADDON_PUBLISH_SIGNING_KEY requires Discord auth (--discord-guild)");
+    }
+    if std::fs::symlink_metadata(&key_path)
+        .with_context(|| format!("inspecting publish signing key {}", key_path.display()))?
+        .file_type()
+        .is_symlink()
+    {
+        bail!("refusing to read symlinked publish signing key {}", key_path.display());
+    }
+    let mut key_bytes = std::fs::read(&key_path)
+        .with_context(|| format!("reading publish signing key {}", key_path.display()))?;
+    let parsed_key = std::str::from_utf8(&key_bytes)
+        .ok()
+        .and_then(parse_secret_key);
+    zeroize_bytes(&mut key_bytes);
+    let signing_key = parsed_key.with_context(|| {
+        format!(
+            "{} is not a secret key made by 'addon-server keygen'",
+            key_path.display()
+        )
+    })?;
+    // Fail fast at startup if publisher.pub exists and belongs to a different key.
+    let pub_path = args.dir.join(addon_server::PUBLISHER_KEY_FILE);
+    if let Ok(existing_pub) = std::fs::read_to_string(&pub_path) {
+        if addon_shared::parse_public_key(&existing_pub) != Some(signing_key.verifying_key()) {
+            bail!(
+                "{} does not match --publish-key ({}); refusing to start with mismatched signing key",
+                pub_path.display(),
+                format_public_key(&signing_key.verifying_key())
+            );
+        }
+    }
+    let mut reviewer_roles = args.publish_reviewer_roles.clone();
+    if let Ok(raw) = std::env::var("PUBLISH_REVIEWER_ROLES") {
+        for part in raw.split([',', ' ', '\t']) {
+            let t = part.trim();
+            if !t.is_empty() && !reviewer_roles.iter().any(|r| r == t) {
+                reviewer_roles.push(t.to_string());
+            }
+        }
+    }
+    let mut allowed_roles = args.publish_allowed_roles.clone();
+    if let Ok(raw) = std::env::var("PUBLISH_ALLOWED_ROLES") {
+        for part in raw.split([',', ' ', '\t']) {
+            let t = part.trim();
+            if !t.is_empty() && !allowed_roles.iter().any(|r| r == t) {
+                allowed_roles.push(t.to_string());
+            }
+        }
+    }
+    let review_updates = args.publish_review_updates || env_bool("PUBLISH_REVIEW_UPDATES");
+    let state_dir = args
+        .publish_dir
+        .clone()
+        .or_else(|| {
+            std::env::var_os("PUBLISH_STATE_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| args.dir.join(".publish"));
+    let cfg = PublishConfig {
+        signing_key,
+        reviewer_roles,
+        allowed_roles,
+        review_updates,
+        state_dir,
+    };
+    Ok(Some(Arc::new(PublishService::new(cfg)?)))
+}
+
 async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     // Read the certificate and Discord auth config first so any mistake is reported early.
     let transport = match &args.tls {
@@ -772,6 +900,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         None => Transport::DevHttp,
     };
     let auth = build_discord_auth(&args)?;
+    let publish = build_publish_service(&args, auth.as_ref())?;
     if !args.dir.is_dir() {
         std::fs::create_dir_all(&args.dir)
             .with_context(|| format!("creating addon folder {}", args.dir.display()))?;
@@ -805,6 +934,9 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             cfg.outage_grace_ttl.as_secs(),
         );
     }
+    if publish.is_some() {
+        println!("Per-server addon publishing & review queue enabled");
+    }
     let handle = axum_server::Handle::new();
     let on_signal = handle.clone();
     tokio::spawn(async move {
@@ -817,7 +949,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         max_connections_per_ip: args.max_connections_per_ip,
         ..Limits::default()
     };
-    serve_with_auth(listener, args.dir, transport, limits, handle, auth).await?;
+    serve_with_options(listener, args.dir, transport, limits, handle, auth, publish).await?;
     Ok(())
 }
 
@@ -977,6 +1109,11 @@ mod tests {
             public_url: None,
             discord_cache_secs: 300,
             discord_grace_secs: 3600,
+            publish_key: None,
+            publish_reviewer_roles: Vec::new(),
+            publish_allowed_roles: Vec::new(),
+            publish_review_updates: false,
+            publish_dir: None,
         });
         let args = serve_args(
             parse(&[
@@ -1019,6 +1156,11 @@ mod tests {
             public_url: Some("https://addons.example.com".into()),
             discord_cache_secs: 120,
             discord_grace_secs: 1800,
+            publish_key: None,
+            publish_reviewer_roles: Vec::new(),
+            publish_allowed_roles: Vec::new(),
+            publish_review_updates: false,
+            publish_dir: None,
         });
         assert_eq!(
             parse(&["sign-data", "--key", "data.key", "--dir", "d", "--force", "a"]).unwrap(),

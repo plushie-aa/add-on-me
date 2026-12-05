@@ -3,6 +3,12 @@
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
 use addon_shared::config::parse_client_release_config;
+use addon_shared::publish::{
+    CollaboratorActionRequest, PublishSubmitRequest, RegisterKeyRequest, ReviewDecisionRequest,
+    PUBLISH_COLLAB_REMOVE_PATH, PUBLISH_COLLAB_REQUEST_PATH, PUBLISH_KEY_CHALLENGE_PATH,
+    PUBLISH_KEY_REGISTER_PATH, PUBLISH_REVIEW_COLLAB_PATH, PUBLISH_REVIEW_SUBMISSION_PATH,
+    PUBLISH_STATUS_PATH, PUBLISH_SUBMIT_PATH,
+};
 use addon_shared::{
     clean_rel_path, is_valid_target, AddonInfo, AuthInfo, DiscordPollRequest, DiscordStartRequest,
     AUTH_DISCORD_CALLBACK_PATH, AUTH_DISCORD_POLL_PATH, AUTH_DISCORD_START_PATH, AUTH_INFO_PATH,
@@ -29,17 +35,31 @@ use crate::{
         read_bounded_text, read_config, resolve_addon_icon, scan_with_policies, try_cached_listing, AppState,
         CachedListing, FileStamp, MAX_ICON_BYTES,
     },
+    publish::{PublishError, PublishService},
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
     PUBLISHER_KEY_FILE,
 };
 /// Builds the router serving the addons in `dir`.
 pub fn router(dir: PathBuf) -> Router {
-    router_with_auth(dir, None)
+    router_with_options(dir, None, None)
 }
 
 /// Builds the router serving the addons in `dir` with optional Discord auth.
 pub fn router_with_auth(dir: PathBuf, auth: Option<Arc<DiscordAuth>>) -> Router {
+    router_with_options(dir, auth, None)
+}
+
+/// Builds the router serving the addons in `dir` with optional Discord auth and
+/// optional per-server addon publishing & moderator review.
+pub fn router_with_options(
+    dir: PathBuf,
+    auth: Option<Arc<DiscordAuth>>,
+    publish: Option<Arc<PublishService>>,
+) -> Router {
     const MAX_AUTH_POST_BYTES: usize = 4 * 1024;
+    const MAX_PUBLISH_JSON_BYTES: usize = 32 * 1024;
+    // 16 MiB zip + 2 MiB icon base64-encoded (~24 MiB) + metadata JSON overhead.
+    const MAX_PUBLISH_SUBMIT_BYTES: usize = 28 * 1024 * 1024;
     Router::new()
         .route("/healthz", get(healthz))
         .route(AUTH_INFO_PATH, get(auth_info))
@@ -52,6 +72,35 @@ pub fn router_with_auth(dir: PathBuf, auth: Option<Arc<DiscordAuth>>) -> Router 
             AUTH_DISCORD_POLL_PATH,
             post(auth_discord_poll).layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES)),
         )
+        .route(PUBLISH_STATUS_PATH, get(publish_status))
+        .route(
+            PUBLISH_KEY_CHALLENGE_PATH,
+            post(publish_key_challenge).layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES)),
+        )
+        .route(
+            PUBLISH_KEY_REGISTER_PATH,
+            post(publish_key_register).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+        )
+        .route(
+            PUBLISH_SUBMIT_PATH,
+            post(publish_submit).layer(DefaultBodyLimit::max(MAX_PUBLISH_SUBMIT_BYTES)),
+        )
+        .route(
+            PUBLISH_COLLAB_REQUEST_PATH,
+            post(publish_collab_request).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+        )
+        .route(
+            PUBLISH_COLLAB_REMOVE_PATH,
+            post(publish_collab_remove).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+        )
+        .route(
+            PUBLISH_REVIEW_SUBMISSION_PATH,
+            post(publish_review_submission).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+        )
+        .route(
+            PUBLISH_REVIEW_COLLAB_PATH,
+            post(publish_review_collab).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+        )
         .route("/api/addons", get(list_addons))
         .route("/api/addons/{id}", get(get_addon))
         .route("/api/addons/{id}/download", get(download_addon))
@@ -63,7 +112,7 @@ pub fn router_with_auth(dir: PathBuf, auth: Option<Arc<DiscordAuth>>) -> Router 
         .route(CLIENT_RELEASE_PATH, get(get_client_release))
         .route("/api/client/download/{target}", get(download_client_binary))
         .layer(middleware::from_fn(security_headers))
-        .with_state(AppState::with_auth(dir, auth))
+        .with_state(AppState::with_options(dir, auth, publish))
 }
 
 async fn security_headers(req: Request, next: Next) -> Response {
@@ -105,6 +154,7 @@ async fn healthz() -> impl IntoResponse {
 pub(crate) enum ApiError {
     NotFound(&'static str),
     Auth(AuthFailure),
+    Publish(PublishError),
     Internal(anyhow::Error),
 }
 
@@ -117,6 +167,12 @@ impl From<anyhow::Error> for ApiError {
 impl From<AuthFailure> for ApiError {
     fn from(e: AuthFailure) -> Self {
         ApiError::Auth(e)
+    }
+}
+
+impl From<PublishError> for ApiError {
+    fn from(e: PublishError) -> Self {
+        ApiError::Publish(e)
     }
 }
 
@@ -140,6 +196,7 @@ impl IntoResponse for ApiError {
                     (status, msg).into_response()
                 }
             }
+            ApiError::Publish(err) => (err.status, err.message).into_response(),
             ApiError::Internal(e) => {
                 eprintln!("error: {e:#}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
@@ -155,6 +212,22 @@ async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<O
     Ok(auth.authenticate_optional(headers).await?)
 }
 
+async fn require_publish_member(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(Arc<PublishService>, VerifiedMember), ApiError> {
+    let Some(ref publish) = state.publish else {
+        return Err(ApiError::NotFound("publishing is not enabled on this server"));
+    };
+    if state.auth.is_none() {
+        return Err(ApiError::NotFound("Discord auth is required for publishing"));
+    }
+    let member = authenticate_request(state, headers)
+        .await?
+        .ok_or(AuthFailure::Unauthorized("Discord sign-in required to publish addons"))?;
+    Ok((publish.clone(), member))
+}
+
 fn check_addon_policy(
     state: &AppState,
     member: Option<&VerifiedMember>,
@@ -168,16 +241,83 @@ fn check_addon_policy(
 
 async fn auth_info(State(state): State<AppState>, headers: HeaderMap) -> Json<AuthInfo> {
     match &state.auth {
-        Some(auth) => Json(auth.auth_info(&headers).await),
-        None => Json(AuthInfo {
-            enabled: false,
-            provider: None,
-            required: false,
-            user: None,
-            status: None,
-            message: None,
-        }),
+        Some(auth) => {
+            let mut info = auth.auth_info(&headers).await;
+            info.publish_enabled = state.publish.is_some();
+            Json(info)
+        }
+        None => Json(AuthInfo::default()),
     }
+}
+
+async fn publish_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<addon_shared::publish::PublishStatus>, ApiError> {
+    let (publish, member) = require_publish_member(&state, &headers).await?;
+    Ok(Json(publish.status(&member).await?))
+}
+
+async fn publish_key_challenge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<addon_shared::publish::KeyChallengeResponse>, ApiError> {
+    let (publish, member) = require_publish_member(&state, &headers).await?;
+    Ok(Json(publish.issue_key_challenge(&member)?))
+}
+
+async fn publish_key_register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterKeyRequest>,
+) -> Result<Json<addon_shared::publish::RegisterKeyResponse>, ApiError> {
+    let (publish, member) = require_publish_member(&state, &headers).await?;
+    Ok(Json(publish.register_key(&member, req).await?))
+}
+
+async fn publish_submit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PublishSubmitRequest>,
+) -> Result<Json<addon_shared::publish::PublishSubmitResponse>, ApiError> {
+    let (publish, member) = require_publish_member(&state, &headers).await?;
+    Ok(Json(publish.submit(&state, &member, req).await?))
+}
+
+async fn publish_collab_request(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CollaboratorActionRequest>,
+) -> Result<Json<addon_shared::publish::CollaboratorActionResponse>, ApiError> {
+    let (publish, member) = require_publish_member(&state, &headers).await?;
+    Ok(Json(publish.request_collaborator(&member, req).await?))
+}
+
+async fn publish_collab_remove(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CollaboratorActionRequest>,
+) -> Result<Json<addon_shared::publish::CollaboratorActionResponse>, ApiError> {
+    let (publish, member) = require_publish_member(&state, &headers).await?;
+    Ok(Json(publish.remove_collaborator(&member, req).await?))
+}
+
+async fn publish_review_submission(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReviewDecisionRequest>,
+) -> Result<Json<addon_shared::publish::ReviewDecisionResponse>, ApiError> {
+    let (publish, member) = require_publish_member(&state, &headers).await?;
+    Ok(Json(publish.review_submission(&state, &member, req).await?))
+}
+
+async fn publish_review_collab(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReviewDecisionRequest>,
+) -> Result<Json<addon_shared::publish::ReviewDecisionResponse>, ApiError> {
+    let (publish, member) = require_publish_member(&state, &headers).await?;
+    Ok(Json(publish.review_collaborator(&member, req).await?))
 }
 
 async fn auth_discord_start(
@@ -604,11 +744,11 @@ async fn download_addon_icon(
         return Err(ApiError::NotFound("icon not found"));
     }
     let cache_control = if restricted {
-        "private, max-age=300"
+        "private, no-store"
     } else {
         "public, max-age=300"
     };
-    Ok((
+    let mut res = (
         [
             (header::CONTENT_TYPE, content_type.to_string()),
             (header::CONTENT_LENGTH, len.to_string()),
@@ -616,7 +756,12 @@ async fn download_addon_icon(
         ],
         Body::from_stream(ReaderStream::new(file)),
     )
-        .into_response())
+        .into_response();
+    if restricted {
+        res.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Authorization"));
+    }
+    Ok(res)
 }
 
 async fn download_synced_file(

@@ -23,7 +23,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
-use crate::{auth::DiscordAuth, routes::router_with_auth};
+use crate::{auth::DiscordAuth, publish::PublishService, routes::router_with_options};
 /// How the server talks to clients.
 pub enum Transport {
     /// HTTPS with the given certificate (see [`load_tls`]).
@@ -99,6 +99,20 @@ pub async fn serve_with_auth(
     handle: Handle<SocketAddr>,
     auth: Option<Arc<DiscordAuth>>,
 ) -> std::io::Result<()> {
+    serve_with_options(listener, dir, transport, limits, handle, auth, None).await
+}
+
+/// Serves the addons in `dir` on `listener` with optional Discord auth and
+/// optional per-server addon publishing & review.
+pub async fn serve_with_options(
+    listener: tokio::net::TcpListener,
+    dir: PathBuf,
+    transport: Transport,
+    limits: Limits,
+    handle: Handle<SocketAddr>,
+    auth: Option<Arc<DiscordAuth>>,
+    publish: Option<Arc<PublishService>>,
+) -> std::io::Result<()> {
     let mut server = axum_server::Server::from_listener(listener)
         .handle(handle)
         // Covers a new connection until its first request head has arrived,
@@ -111,7 +125,7 @@ pub async fn serve_with_auth(
         .keep_alive_interval(limits.http2_keep_alive.0)
         .keep_alive_timeout(limits.http2_keep_alive.1)
         .max_concurrent_streams(64);
-    let app = router_with_auth(dir, auth).into_make_service_with_connect_info::<SocketAddr>();
+    let app = router_with_options(dir, auth, publish).into_make_service_with_connect_info::<SocketAddr>();
     let limit = ConnectionLimit {
         permits: Arc::new(Semaphore::new(limits.max_connections)),
         per_ip: Arc::default(),

@@ -80,6 +80,10 @@ impl ScannedArchive {
     pub fn main_lua(&self) -> &MainLuaInfo {
         &self.main_lua
     }
+
+    pub fn root_name(&self) -> &str {
+        &self.root_name
+    }
 }
 
 fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchive> {

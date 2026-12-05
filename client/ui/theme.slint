@@ -144,6 +144,60 @@ export struct SourceItem {
     auth-user: string,
     auth-status: string,
     signing-in: bool,
+    publish-enabled: bool,
+}
+
+export struct PublishCollaboratorItem {
+    discord-id: string,
+    username: string,
+    approved-at: string,
+}
+
+export struct PublishCollabRequestItem {
+    request-id: string,
+    addon-id: string,
+    addon-name: string,
+    owner-name: string,
+    collaborator-id: string,
+    collaborator-name: string,
+    status: string,
+    created-at: string,
+    review-note: string,
+}
+
+export struct PublishAddonItem {
+    id: string,
+    name: string,
+    version: string,
+    release: int,
+    path: string,
+    description: string,
+    repo: string,
+    branch: string,
+    tags-csv: string,
+    owner-name: string,
+    is-owner: bool,
+    collaborators: [PublishCollaboratorItem],
+    pending-collaborators: [PublishCollabRequestItem],
+}
+
+export struct PublishSubmissionItem {
+    submission-id: string,
+    addon-id: string,
+    name: string,
+    version: string,
+    path: string,
+    description: string,
+    author: string,
+    submitter-name: string,
+    submitter-id: string,
+    is-update: bool,
+    status: string,
+    size: string,
+    warnings: string,
+    notes: string,
+    created-at: string,
+    review-note: string,
 }
 
 export struct SidebarSourceItem {

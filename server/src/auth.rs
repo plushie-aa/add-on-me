@@ -310,10 +310,10 @@ impl DiscordAuth {
     fn check_rate_limit_with(&self, bucket: &str, max_hits: usize) -> Result<(), StatusCode> {
         let mut map = self.rate_limits.lock().unwrap();
         let now = Instant::now();
-        if map.len() > MAX_RATE_LIMIT_KEYS {
+        if map.len() >= MAX_RATE_LIMIT_KEYS && !map.contains_key(bucket) {
             map.retain(|_, (started, _)| now.duration_since(*started) < AUTH_RATE_WINDOW);
-            if map.len() > MAX_RATE_LIMIT_KEYS {
-                map.clear();
+            if map.len() >= MAX_RATE_LIMIT_KEYS {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
             }
         }
         let entry = map.entry(bucket.to_string()).or_insert((now, 0));
@@ -464,7 +464,7 @@ impl DiscordAuth {
 
         let token_url = format!("{}/oauth2/token", self.config.discord_api_base.trim_end_matches('/'));
         let redirect_uri = self.config.redirect_uri();
-        let form_body = [
+        let mut form_body = [
             ("client_id", self.config.client_id.as_str()),
             ("client_secret", self.config.client_secret.as_str()),
             ("grant_type", "authorization_code"),
@@ -475,35 +475,41 @@ impl DiscordAuth {
         .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-        let token_res = self
+        let token_req = self
             .http
             .post(&token_url)
             .header(
                 reqwest::header::CONTENT_TYPE,
                 "application/x-www-form-urlencoded",
             )
-            .body(form_body)
+            .body(form_body.as_bytes().to_vec());
+        unsafe {
+            zeroize_bytes(form_body.as_bytes_mut());
+        }
+        drop(form_body);
+        let token_res = token_req
             .send()
             .await
             .map_err(|_| "Could not reach Discord to verify your sign-in.".to_string())?;
         if !token_res.status().is_success() {
             return Err("Discord rejected the authorization code. Please try signing in again.".into());
         }
-        let token_body: TokenResp = token_res
+        let mut token_body: TokenResp = token_res
             .json()
             .await
             .map_err(|_| "Unexpected response from Discord token endpoint.".to_string())?;
 
         let me_url = format!("{}/users/@me", self.config.discord_api_base.trim_end_matches('/'));
-        let me_res = self
-            .http
-            .get(&me_url)
-            .bearer_auth(&token_body.access_token)
+        let me_req = self.http.get(&me_url).bearer_auth(&token_body.access_token);
+        // Discord access token is zeroized and never persisted beyond this single lookup.
+        unsafe {
+            zeroize_bytes(token_body.access_token.as_bytes_mut());
+        }
+        drop(token_body);
+        let me_res = me_req
             .send()
             .await
             .map_err(|_| "Could not fetch your Discord profile.".to_string())?;
-        // Discord access token is never persisted beyond this single lookup.
-        drop(token_body);
 
         if !me_res.status().is_success() {
             return Err("Discord rejected the profile lookup.".into());
@@ -599,9 +605,7 @@ impl DiscordAuth {
                 enabled: true,
                 provider: Some("discord".into()),
                 required: self.config.require_auth_all,
-                user: None,
-                status: None,
-                message: None,
+                ..AuthInfo::default()
             };
         };
         let Some(claims) = raw
@@ -614,9 +618,9 @@ impl DiscordAuth {
                 enabled: true,
                 provider: Some("discord".into()),
                 required: self.config.require_auth_all,
-                user: None,
                 status: Some("unauthorized".into()),
                 message: Some("invalid or expired session token".into()),
+                ..AuthInfo::default()
             };
         };
         let user = AuthUser {
@@ -635,6 +639,7 @@ impl DiscordAuth {
                         user: Some(user),
                         status: Some("forbidden".into()),
                         message: Some("missing required Discord role".into()),
+                        ..AuthInfo::default()
                     }
                 } else {
                     AuthInfo {
@@ -643,7 +648,7 @@ impl DiscordAuth {
                         required: self.config.require_auth_all,
                         user: Some(user),
                         status: Some("ok".into()),
-                        message: None,
+                        ..AuthInfo::default()
                     }
                 }
             }
@@ -654,6 +659,7 @@ impl DiscordAuth {
                 user: Some(user),
                 status: Some("forbidden".into()),
                 message: Some(msg.into()),
+                ..AuthInfo::default()
             },
             Err(AuthFailure::Unavailable(msg)) => AuthInfo {
                 enabled: true,
@@ -662,14 +668,15 @@ impl DiscordAuth {
                 user: Some(user),
                 status: Some("unavailable".into()),
                 message: Some(msg.into()),
+                ..AuthInfo::default()
             },
             Err(AuthFailure::Unauthorized(msg)) => AuthInfo {
                 enabled: true,
                 provider: Some("discord".into()),
                 required: self.config.require_auth_all,
-                user: None,
                 status: Some("unauthorized".into()),
                 message: Some(msg.into()),
+                ..AuthInfo::default()
             },
         }
     }

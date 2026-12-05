@@ -1,0 +1,1150 @@
+// Per-server Addon Publishing Studio & Moderator Review Queue.
+
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import {
+    Theme, Colors, SourceItem, PublishAddonItem, PublishSubmissionItem,
+    PublishCollabRequestItem
+} from "theme.slint";
+import { AccentButton, SoftButton, Badge, SettingsTab, Card } from "components.slint";
+
+component ModeSegment inherits Rectangle {
+    in property <bool> is-update;
+    callback select(bool);
+
+    height: 30px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: Colors.border;
+    background: Colors.inset;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+
+        Rectangle {
+            border-radius: 5px;
+            background: !root.is-update ? Theme.accent.with-alpha(0.22)
+                : new-ta.has-hover ? #ffffff10 : transparent;
+            border-width: !root.is-update ? 1px : 0px;
+            border-color: Theme.accent.with-alpha(0.5);
+            animate background { duration: 90ms; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: "New addon";
+                    font-size: 12px;
+                    font-weight: !root.is-update ? 600 : 500;
+                    color: !root.is-update ? Colors.text : Colors.muted;
+                    vertical-alignment: center;
+                }
+            }
+            new-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.select(false); }
+            }
+        }
+
+        Rectangle {
+            border-radius: 5px;
+            background: root.is-update ? Theme.accent.with-alpha(0.22)
+                : upd-ta.has-hover ? #ffffff10 : transparent;
+            border-width: root.is-update ? 1px : 0px;
+            border-color: Theme.accent.with-alpha(0.5);
+            animate background { duration: 90ms; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: "Push update";
+                    font-size: 12px;
+                    font-weight: root.is-update ? 600 : 500;
+                    color: root.is-update ? Colors.text : Colors.muted;
+                    vertical-alignment: center;
+                }
+            }
+            upd-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.select(true); }
+            }
+        }
+    }
+}
+
+component FieldLabel inherits Text {
+    color: Colors.text-soft;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+export component PublishPage inherits Rectangle {
+    in-out property <int> publish-tab: 0;
+    in property <bool> busy;
+    in property <bool> can-browse;
+    in property <[SourceItem]> sources;
+    in-out property <string> selected-server-url;
+    in property <string> selected-server-name;
+    in property <bool> server-publish-enabled;
+    in property <bool> server-review-updates;
+    in property <bool> server-signed-in;
+    in property <string> server-auth-user;
+    in property <bool> is-reviewer;
+    in property <string> local-author-key;
+    in property <string> server-registered-key;
+    in property <bool> author-key-linked;
+    in property <bool> author-key-mismatch;
+    in property <[PublishAddonItem]> my-addons;
+    in property <[PublishSubmissionItem]> my-submissions;
+    in property <[PublishSubmissionItem]> pending-reviews;
+    in property <[PublishCollabRequestItem]> pending-collab-reviews;
+    in property <int> pending-review-total;
+
+    // Submit / Update draft fields.
+    in-out property <bool> draft-is-update: false;
+    in-out property <string> draft-id;
+    in-out property <string> draft-name;
+    in-out property <string> draft-version;
+    in-out property <string> draft-path;
+    in-out property <string> draft-author;
+    in-out property <string> draft-description;
+    in-out property <string> draft-repo;
+    in-out property <string> draft-branch;
+    in-out property <string> draft-tags;
+    in-out property <string> draft-notes;
+    in-out property <string> draft-zip;
+    in-out property <string> draft-icon;
+    in property <string> draft-warnings;
+
+    // Collaborator request inputs.
+    in-out property <string> collab-addon-id;
+    in-out property <string> collab-discord-id;
+    in-out property <string> collab-name;
+
+    // Reviewer note input (shared across queue actions).
+    in-out property <string> review-note;
+
+    callback select-server(string);
+    callback refresh-publish();
+    callback discord-sign-in(string);
+    callback link-author-key(bool); // replace
+    callback browse-zip();
+    callback browse-icon();
+    callback submit-addon();
+    callback request-collaborator(string, string, string); // addon_id, discord_id, name
+    callback remove-collaborator(string, string);          // addon_id, discord_id
+    callback review-submission(string, bool, string);      // submission_id, approve, note
+    callback review-collaborator(string, bool, string);    // request_id, approve, note
+    callback copy-text(string);
+
+    property <bool> publish-ready: root.selected-server-url != ""
+        && root.server-signed-in
+        && root.server-publish-enabled;
+
+    HorizontalLayout {
+        // ---- Left navigation rail: Server picker + Publish tabs
+        Rectangle {
+            horizontal-stretch: 0;
+            width: 214px;
+            background: Colors.bar;
+            VerticalLayout {
+                padding: 10px;
+                padding-top: 14px;
+                spacing: 6px;
+                alignment: start;
+
+                Text {
+                    text: "SERVERS";
+                    color: Colors.muted;
+                    font-size: 10px;
+                    font-weight: 700;
+                    letter-spacing: 0.8px;
+                }
+                for src in root.sources: Rectangle {
+                    visible: src.kind == "signed";
+                    height: src.kind == "signed" ? 44px : 0px;
+                    border-radius: 8px;
+                    background: src.url == root.selected-server-url
+                        ? Theme.accent.with-alpha(0.16)
+                        : (srv-ta.has-hover ? #ffffff0c : transparent);
+                    border-width: src.url == root.selected-server-url ? 1px : 0px;
+                    border-color: Theme.accent.with-alpha(0.45);
+                    animate background { duration: 90ms; }
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 3px;
+                                height: 22px;
+                                border-radius: 1.5px;
+                                background: src.url == root.selected-server-url ? Theme.accent : transparent;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: src.name;
+                                color: src.url == root.selected-server-url ? Colors.text : Colors.text-soft;
+                                font-size: 12.5px;
+                                font-weight: src.url == root.selected-server-url ? 600 : 500;
+                                overflow: elide;
+                            }
+                            HorizontalLayout {
+                                spacing: 5px;
+                                alignment: start;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle {
+                                        width: 6px;
+                                        height: 6px;
+                                        border-radius: 3px;
+                                        background: !src.auth-enabled ? Colors.muted
+                                            : src.auth-user == "" ? Colors.attention
+                                            : src.publish-enabled ? Colors.ok
+                                            : Colors.muted;
+                                    }
+                                }
+                                Text {
+                                    text: !src.auth-enabled ? "No Discord auth"
+                                        : src.auth-user == "" ? "Sign in required"
+                                        : src.publish-enabled ? "@" + src.auth-user
+                                        : "Publishing off";
+                                    color: src.auth-user != "" && src.publish-enabled ? Colors.ok : Colors.muted;
+                                    font-size: 10.5px;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+                    }
+                    srv-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.select-server(src.url); }
+                    }
+                }
+
+                if root.publish-ready: VerticalLayout {
+                    padding-top: 6px;
+                    spacing: 4px;
+
+                    Rectangle { height: 1px; background: Colors.border; }
+
+                    VerticalLayout {
+                        padding-top: 6px;
+                        padding-bottom: 2px;
+                        Text {
+                            text: "STUDIO";
+                            color: Colors.muted;
+                            font-size: 10px;
+                            font-weight: 700;
+                            letter-spacing: 0.8px;
+                        }
+                    }
+                    SettingsTab {
+                        text: "Submit / Update";
+                        hint: "Upload an addon or release";
+                        active: root.publish-tab == 0;
+                        clicked => { root.publish-tab = 0; }
+                    }
+                    SettingsTab {
+                        text: "My Addons";
+                        hint: "Owned, shared & collaborators";
+                        active: root.publish-tab == 1;
+                        clicked => { root.publish-tab = 1; }
+                    }
+                    SettingsTab {
+                        text: "Author Key";
+                        hint: "Ed25519 key linked to Discord";
+                        active: root.publish-tab == 2;
+                        clicked => { root.publish-tab = 2; }
+                    }
+                    if root.is-reviewer: SettingsTab {
+                        text: root.pending-review-total > 0
+                            ? "Review Queue (" + root.pending-review-total + ")"
+                            : "Review Queue";
+                        hint: "Approve addons & collaborators";
+                        active: root.publish-tab == 3;
+                        clicked => { root.publish-tab = 3; }
+                    }
+                }
+            }
+        }
+        Rectangle { width: 1px; background: Colors.border; }
+
+        // ---- Main content area
+        ScrollView {
+            horizontal-stretch: 1;
+            viewport-width: self.width;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 16px;
+                alignment: start;
+
+                // Header bar for the selected server
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: root.selected-server-name != ""
+                                    ? root.selected-server-name
+                                    : "Publish Addons";
+                                color: Colors.text;
+                                font-size: 19px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            if root.publish-ready: VerticalLayout {
+                                alignment: center;
+                                Badge {
+                                    text: "Publishing enabled";
+                                    tint: Colors.ok;
+                                }
+                            }
+                            if root.selected-server-url != "" && root.server-signed-in && !root.server-publish-enabled: VerticalLayout {
+                                alignment: center;
+                                Badge {
+                                    text: "Publishing disabled";
+                                    tint: Colors.muted;
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.selected-server-url != ""
+                                ? (root.server-auth-user != ""
+                                    ? root.selected-server-url + "  ·  Signed in as @" + root.server-auth-user
+                                    : root.selected-server-url)
+                                : "Add a signed addon server with Discord login in Settings → Sources.";
+                            color: Colors.muted;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                    }
+                    if root.selected-server-url != "" && root.server-signed-in: VerticalLayout {
+                        alignment: center;
+                        SoftButton {
+                            text: "Refresh";
+                            height: 30px;
+                            pad-x: 12px;
+                            enabled: !root.busy;
+                            clicked => { root.refresh-publish(); }
+                        }
+                    }
+                }
+
+                // Gate 1: No signed server selected
+                if root.selected-server-url == "": Card {
+                    title: "No signed server configured";
+                    hint: "Addon publishing is per-server and requires a signed addon server with Discord login.";
+
+                    Text {
+                        text: "Open Settings → Sources to add a signed server first, then return here to link your author key and submit addons.";
+                        color: Colors.text-soft;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Gate 2: Not signed in with Discord
+                if root.selected-server-url != "" && !root.server-signed-in: Card {
+                    title: "Sign in with Discord";
+                    hint: "Required to publish addons, manage collaborators, or review submissions on " + root.selected-server-name + ".";
+
+                    Text {
+                        text: "Once signed in, add on me automatically generates a local Ed25519 signing key in your OS credential store and binds its public half to your Discord account on this server.";
+                        color: Colors.text-soft;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        AccentButton {
+                            text: "Sign in with Discord";
+                            enabled: !root.busy;
+                            clicked => { root.discord-sign-in(root.selected-server-url); }
+                        }
+                    }
+                }
+
+                // Gate 3: Signed in, but server doesn't have publishing enabled
+                if root.selected-server-url != "" && root.server-signed-in && !root.server-publish-enabled: Card {
+                    title: "Publishing isn't enabled on this server";
+                    hint: root.selected-server-name + " isn't accepting in-client addon submissions right now.";
+
+                    Rectangle {
+                        background: Colors.inset;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Colors.border;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text {
+                                text: "For server admins";
+                                color: Colors.text;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "Start addon-server with a signing key and reviewer role to enable author uploads and moderator reviews:";
+                                color: Colors.text-soft;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            Rectangle {
+                                background: Colors.window;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Colors.border;
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: "--publish-key <signing.key> --publish-reviewer-role <role-id>";
+                                        color: Theme.accent;
+                                        font-family: "monospace";
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        SoftButton {
+                            text: "Check again";
+                            height: 30px;
+                            enabled: !root.busy;
+                            clicked => { root.refresh-publish(); }
+                        }
+                    }
+                }
+
+                // ---- Active Publish Tabs (when signed in & server supports publishing)
+                if root.publish-ready: VerticalLayout {
+                    spacing: 14px;
+
+                    // Compact key mismatch alert banner
+                    if root.author-key-mismatch: Rectangle {
+                        background: Colors.attention.with-alpha(0.11);
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Colors.attention.with-alpha(0.45);
+                        HorizontalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+                                Text {
+                                    text: "Different author key linked on this server";
+                                    color: Colors.attention;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                }
+                                Text {
+                                    text: "Your Discord account already has another device's Ed25519 key linked here. Rotate it to use this device.";
+                                    color: Colors.text-soft;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                AccentButton {
+                                    text: "Rotate & replace key";
+                                    height: 30px;
+                                    enabled: !root.busy;
+                                    clicked => { root.link-author-key(true); }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== TAB 0: SUBMIT NEW ADDON / PUSH UPDATE ====
+                    if root.publish-tab == 0: Card {
+                        title: root.draft-is-update ? "Push an Addon Update" : "Submit a New Addon";
+                        hint: root.draft-is-update
+                            ? (root.server-review-updates
+                                ? "Signed with your Ed25519 key and queued for moderator review."
+                                : "Signed with your Ed25519 key and published immediately for owners and approved collaborators.")
+                            : "Validated for LuaJIT syntax & zip safety, signed locally, and sent to server moderators for review.";
+
+                        HorizontalLayout {
+                            spacing: 10px;
+                            ModeSegment {
+                                is-update: root.draft-is-update;
+                                select(upd) => { root.draft-is-update = upd; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            VerticalLayout {
+                                alignment: center;
+                                if root.author-key-linked: Badge {
+                                    text: "Author key linked";
+                                    tint: Colors.ok;
+                                }
+                                if !root.author-key-linked && !root.author-key-mismatch: Badge {
+                                    text: "Key auto-links on submit";
+                                    tint: Colors.muted;
+                                }
+                            }
+                        }
+
+                        // Zip file picker
+                        VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel { text: "Addon .zip archive *"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "Path to addon .zip (contains <Folder>/main.lua)";
+                                    text <=> root.draft-zip;
+                                }
+                                if root.can-browse: SoftButton {
+                                    text: "Browse…";
+                                    enabled: !root.busy;
+                                    clicked => { root.browse-zip(); }
+                                }
+                            }
+                        }
+
+                        if root.draft-warnings != "": Rectangle {
+                            background: Colors.attention.with-alpha(0.11);
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: Colors.attention.with-alpha(0.45);
+                            HorizontalLayout {
+                                padding: 10px;
+                                Text {
+                                    text: "Lua check warnings: " + root.draft-warnings;
+                                    color: Colors.attention;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+
+                        // ID + Folder
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                FieldLabel { text: "Addon ID *"; }
+                                LineEdit {
+                                    placeholder-text: "e.g. my-addon";
+                                    text <=> root.draft-id;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                FieldLabel { text: "In-game folder name *"; }
+                                LineEdit {
+                                    placeholder-text: "e.g. MyAddon";
+                                    text <=> root.draft-path;
+                                }
+                            }
+                        }
+
+                        // Name + Version
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 2;
+                                spacing: 4px;
+                                FieldLabel { text: "Display name *"; }
+                                LineEdit {
+                                    placeholder-text: "My Awesome Addon";
+                                    text <=> root.draft-name;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                FieldLabel { text: "Version *"; }
+                                LineEdit {
+                                    placeholder-text: "1.0.0";
+                                    text <=> root.draft-version;
+                                }
+                            }
+                        }
+
+                        // Description
+                        VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel { text: "Short description"; }
+                            LineEdit {
+                                placeholder-text: "One-line summary shown on the addon card";
+                                text <=> root.draft-description;
+                            }
+                        }
+
+                        // Author + Tags
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                FieldLabel { text: "Author"; }
+                                LineEdit {
+                                    placeholder-text: "Defaults to main.lua or Discord name";
+                                    text <=> root.draft-author;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                FieldLabel { text: "Tags (comma-separated)"; }
+                                LineEdit {
+                                    placeholder-text: "ui, combat, qol";
+                                    text <=> root.draft-tags;
+                                }
+                            }
+                        }
+
+                        // Repo + Icon
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                FieldLabel { text: "GitHub repo (optional)"; }
+                                LineEdit {
+                                    placeholder-text: "owner/repo";
+                                    text <=> root.draft-repo;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 4px;
+                                FieldLabel { text: "Icon image (optional)"; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        placeholder-text: ".png / .webp / .jpg";
+                                        text <=> root.draft-icon;
+                                    }
+                                    if root.can-browse: SoftButton {
+                                        text: "…";
+                                        pad-x: 10px;
+                                        enabled: !root.busy;
+                                        clicked => { root.browse-icon(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Notes
+                        VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel {
+                                text: root.draft-is-update ? "Release notes (optional)" : "Notes for reviewers (optional)";
+                            }
+                            LineEdit {
+                                placeholder-text: "What changed or what reviewers should know";
+                                text <=> root.draft-notes;
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Colors.border; }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            spacing: 8px;
+                            AccentButton {
+                                text: root.draft-is-update
+                                    ? (root.server-review-updates ? "Submit update for review" : "Sign & push update")
+                                    : "Sign & submit for review";
+                                enabled: !root.busy && !root.author-key-mismatch;
+                                clicked => { root.submit-addon(); }
+                            }
+                        }
+                    }
+
+                    // ==== TAB 1: MY ADDONS, COLLABORATORS & SUBMISSIONS ====
+                    if root.publish-tab == 1: VerticalLayout {
+                        spacing: 14px;
+
+                        Card {
+                            title: "My Published Addons";
+                            hint: "Addons you own or collaborate on for " + root.selected-server-name + ".";
+
+                            if root.my-addons.length == 0: Text {
+                                text: "No published addons yet. Submit a new addon from the Submit / Update tab.";
+                                color: Colors.muted;
+                                font-size: 12.5px;
+                            }
+                            for addon in root.my-addons: Rectangle {
+                                background: Colors.inset;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Colors.border;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 3px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: start;
+                                                Text {
+                                                    text: addon.name;
+                                                    color: Colors.text;
+                                                    font-size: 13.5px;
+                                                    font-weight: 600;
+                                                    vertical-alignment: center;
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Badge {
+                                                        text: addon.is-owner ? "Owner" : "Collaborator";
+                                                        tint: addon.is-owner ? Theme.accent : Colors.members;
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Badge {
+                                                        text: "v" + addon.version + " · r" + addon.release;
+                                                        tint: Colors.muted;
+                                                    }
+                                                }
+                                            }
+                                            Text {
+                                                text: "ID: " + addon.id + "  ·  Folder: " + addon.path + "  ·  Owner: " + addon.owner-name;
+                                                color: Colors.muted;
+                                                font-size: 11px;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            SoftButton {
+                                                text: "Push update";
+                                                height: 28px;
+                                                text-size: 12px;
+                                                pad-x: 10px;
+                                                clicked => {
+                                                    root.draft-is-update = true;
+                                                    root.draft-id = addon.id;
+                                                    root.draft-name = addon.name;
+                                                    root.draft-version = addon.version;
+                                                    root.draft-path = addon.path;
+                                                    root.draft-description = addon.description;
+                                                    root.draft-repo = addon.repo;
+                                                    root.draft-branch = addon.branch;
+                                                    root.draft-tags = addon.tags-csv;
+                                                    root.draft-notes = "";
+                                                    root.publish-tab = 0;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Approved collaborators list
+                                    if addon.collaborators.length > 0: VerticalLayout {
+                                        padding-top: 2px;
+                                        spacing: 4px;
+                                        Text { text: "Collaborators (can push updates)"; color: Colors.text-soft; font-size: 11px; font-weight: 600; }
+                                        for c in addon.collaborators: HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: c.username != "" ? c.username + " (" + c.discord-id + ")" : c.discord-id;
+                                                color: Colors.text-soft;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+                                            if addon.is-owner: SoftButton {
+                                                text: "Remove";
+                                                danger: true;
+                                                height: 26px;
+                                                text-size: 11.5px;
+                                                pad-x: 9px;
+                                                enabled: !root.busy;
+                                                clicked => { root.remove-collaborator(addon.id, c.discord-id); }
+                                            }
+                                        }
+                                    }
+
+                                    // Pending collaborator requests
+                                    if addon.pending-collaborators.length > 0: VerticalLayout {
+                                        padding-top: 2px;
+                                        spacing: 4px;
+                                        Text { text: "Pending collaborator requests (awaiting moderator approval)"; color: Colors.attention; font-size: 11px; font-weight: 600; }
+                                        for pc in addon.pending-collaborators: HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: pc.collaborator-name != "" ? pc.collaborator-name + " (" + pc.collaborator-id + ")" : pc.collaborator-id;
+                                                color: Colors.text-soft;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+                                            if addon.is-owner: SoftButton {
+                                                text: "Cancel";
+                                                danger: true;
+                                                height: 26px;
+                                                text-size: 11.5px;
+                                                pad-x: 9px;
+                                                enabled: !root.busy;
+                                                clicked => { root.remove-collaborator(addon.id, pc.collaborator-id); }
+                                            }
+                                        }
+                                    }
+
+                                    // Owner action: request adding a collaborator
+                                    if addon.is-owner: HorizontalLayout {
+                                        alignment: start;
+                                        spacing: 6px;
+                                        SoftButton {
+                                            text: root.collab-addon-id == addon.id ? "Hide collaborator form" : "+ Request collaborator";
+                                            height: 28px;
+                                            text-size: 12px;
+                                            pad-x: 10px;
+                                            clicked => {
+                                                if root.collab-addon-id == addon.id {
+                                                    root.collab-addon-id = "";
+                                                } else {
+                                                    root.collab-addon-id = addon.id;
+                                                    root.collab-discord-id = "";
+                                                    root.collab-name = "";
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if addon.is-owner && root.collab-addon-id == addon.id: HorizontalLayout {
+                                        spacing: 6px;
+                                        LineEdit {
+                                            horizontal-stretch: 2;
+                                            placeholder-text: "Collaborator Discord User ID (18 digits)";
+                                            text <=> root.collab-discord-id;
+                                        }
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "Label / username (optional)";
+                                            text <=> root.collab-name;
+                                        }
+                                        AccentButton {
+                                            text: "Request";
+                                            height: 30px;
+                                            text-size: 12px;
+                                            enabled: !root.busy && !root.author-key-mismatch;
+                                            clicked => {
+                                                root.request-collaborator(addon.id, root.collab-discord-id, root.collab-name);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // My Submissions history
+                        Card {
+                            title: "Submission History";
+                            hint: "Recent new-addon and update submissions on this server.";
+
+                            if root.my-submissions.length == 0: Text {
+                                text: "No submissions yet on this server.";
+                                color: Colors.muted;
+                                font-size: 12.5px;
+                            }
+                            for sub in root.my-submissions: Rectangle {
+                                background: Colors.inset;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Colors.border;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: sub.name + " (" + sub.addon-id + ") v" + sub.version;
+                                            color: Colors.text;
+                                            font-size: 12.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Badge {
+                                                text: sub.status;
+                                                tint: sub.status == "approved"
+                                                    ? Colors.ok
+                                                    : (sub.status == "rejected" ? Colors.error : Colors.attention);
+                                            }
+                                        }
+                                    }
+                                    if sub.review-note != "": Text {
+                                        text: "Moderator note: " + sub.review-note;
+                                        color: Colors.text-soft;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== TAB 2: AUTHOR SIGNING KEY ====
+                    if root.publish-tab == 2: Card {
+                        title: "Author Signing Key";
+                        hint: "Per-server Ed25519 key stored locally in your OS credential store — the private key never leaves this device.";
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            Badge {
+                                text: root.author-key-linked
+                                    ? "Linked to @" + root.server-auth-user
+                                    : (root.author-key-mismatch ? "Key mismatch on server" : "Not linked yet");
+                                tint: root.author-key-linked
+                                    ? Colors.ok
+                                    : (root.author-key-mismatch ? Colors.attention : Colors.muted);
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel { text: "This device's public key"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    background: Colors.inset;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Colors.border;
+                                    Text {
+                                        x: 10px;
+                                        width: parent.width - 20px;
+                                        height: parent.height;
+                                        text: root.local-author-key != "" ? root.local-author-key : "(Generated automatically when you link or submit)";
+                                        color: root.local-author-key != "" ? Colors.text : Colors.muted;
+                                        font-family: "monospace";
+                                        font-size: 11.5px;
+                                        vertical-alignment: center;
+                                        overflow: elide;
+                                    }
+                                }
+                                if root.local-author-key != "": SoftButton {
+                                    text: "Copy";
+                                    clicked => { root.copy-text(root.local-author-key); }
+                                }
+                            }
+                        }
+
+                        if root.server-registered-key != "": VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel { text: "Public key registered on " + root.selected-server-name; }
+                            Rectangle {
+                                height: 30px;
+                                background: Colors.window;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Colors.border;
+                                Text {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    text: root.server-registered-key;
+                                    color: Colors.text-soft;
+                                    font-family: "monospace";
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            if !root.author-key-linked && !root.author-key-mismatch: AccentButton {
+                                text: "Generate & Link Key";
+                                enabled: !root.busy;
+                                clicked => { root.link-author-key(false); }
+                            }
+                            SoftButton {
+                                text: "Rotate / Replace Key";
+                                enabled: !root.busy;
+                                clicked => { root.link-author-key(true); }
+                            }
+                        }
+                    }
+
+                    // ==== TAB 3: MODERATOR REVIEW QUEUE ====
+                    if root.publish-tab == 3 && root.is-reviewer: VerticalLayout {
+                        spacing: 14px;
+
+                        Card {
+                            title: "Reviewer Note";
+                            hint: "Optional note attached to your next Approve or Reject action.";
+
+                            LineEdit {
+                                placeholder-text: "e.g. Verified clean main.lua, or reason for rejection";
+                                text <=> root.review-note;
+                            }
+                        }
+
+                        Card {
+                            title: "Pending Addon Submissions (" + root.pending-reviews.length + ")";
+                            hint: "Approving counter-signs the addon with the server key and publishes it live.";
+
+                            if root.pending-reviews.length == 0: Text {
+                                text: "No addon submissions waiting for review.";
+                                color: Colors.muted;
+                                font-size: 12.5px;
+                            }
+                            for sub in root.pending-reviews: Rectangle {
+                                background: Colors.inset;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Colors.border;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: sub.name + " (" + sub.addon-id + ") v" + sub.version;
+                                            color: Colors.text;
+                                            font-size: 13.5px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Badge {
+                                                text: sub.is-update ? "Update" : "New addon";
+                                                tint: sub.is-update ? Colors.attention : Theme.accent;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Badge {
+                                                text: sub.size;
+                                                tint: Colors.muted;
+                                            }
+                                        }
+                                    }
+                                    Text {
+                                        text: "Submitted by @" + sub.submitter-name + " (" + sub.submitter-id + ")  ·  Folder: " + sub.path;
+                                        color: Colors.muted;
+                                        font-size: 11px;
+                                    }
+                                    if sub.description != "": Text {
+                                        text: sub.description;
+                                        color: Colors.text-soft;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    if sub.notes != "": Text {
+                                        text: "Author notes: " + sub.notes;
+                                        color: Colors.text-soft;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                    if sub.warnings != "": Text {
+                                        text: "Lua warnings: " + sub.warnings;
+                                        color: Colors.attention;
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: end;
+                                        spacing: 8px;
+                                        SoftButton {
+                                            text: "Reject";
+                                            danger: true;
+                                            height: 30px;
+                                            enabled: !root.busy;
+                                            clicked => { root.review-submission(sub.submission-id, false, root.review-note); }
+                                        }
+                                        AccentButton {
+                                            text: "Approve & Publish";
+                                            height: 30px;
+                                            enabled: !root.busy;
+                                            clicked => { root.review-submission(sub.submission-id, true, root.review-note); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            title: "Pending Collaborator Requests (" + root.pending-collab-reviews.length + ")";
+                            hint: "Approved collaborators can push updates to the addon with their own linked key.";
+
+                            if root.pending-collab-reviews.length == 0: Text {
+                                text: "No collaborator requests waiting for review.";
+                                color: Colors.muted;
+                                font-size: 12.5px;
+                            }
+                            for req in root.pending-collab-reviews: Rectangle {
+                                background: Colors.inset;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Colors.border;
+                                VerticalLayout {
+                                    padding: 12px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: req.addon-name + " (" + req.addon-id + ")";
+                                        color: Colors.text;
+                                        font-size: 13.5px;
+                                        font-weight: 600;
+                                    }
+                                    Text {
+                                        text: "Owner @" + req.owner-name + " requests collaborator "
+                                            + (req.collaborator-name != "" ? req.collaborator-name + " (" + req.collaborator-id + ")" : req.collaborator-id);
+                                        color: Colors.text-soft;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        alignment: end;
+                                        spacing: 8px;
+                                        SoftButton {
+                                            text: "Reject";
+                                            danger: true;
+                                            height: 30px;
+                                            enabled: !root.busy;
+                                            clicked => { root.review-collaborator(req.request-id, false, root.review-note); }
+                                        }
+                                        AccentButton {
+                                            text: "Approve collaborator";
+                                            height: 30px;
+                                            enabled: !root.busy;
+                                            clicked => { root.review-collaborator(req.request-id, true, root.review-note); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
