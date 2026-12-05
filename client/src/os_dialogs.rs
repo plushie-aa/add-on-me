@@ -1,0 +1,327 @@
+//! Native OS shell helpers and file dialogs (browser URLs, file manager
+//! folders, Win32/zenity/kdialog file choosers, and dropped-zip validation).
+
+use std::path::Path;
+
+use anyhow::Result;
+
+#[derive(Clone, Copy)]
+pub struct FileDialogSpec {
+    pub title: &'static str,
+    /// Win32 double-NUL-terminated filter string.
+    #[cfg(windows)]
+    pub win_filter: &'static str,
+    #[cfg(windows)]
+    pub def_ext: Option<&'static str>,
+    /// Zenity filter spec (e.g. `"Addon zips | *.zip"`).
+    #[cfg(not(windows))]
+    pub zenity_filter: &'static str,
+    /// kdialog glob pattern (e.g. `"*.zip"`).
+    #[cfg(not(windows))]
+    pub kdialog_glob: &'static str,
+    pub default_name: &'static str,
+    pub save: bool,
+}
+
+pub const ZIP_DIALOG: FileDialogSpec = FileDialogSpec {
+    title: "Choose an addon zip",
+    #[cfg(windows)]
+    win_filter: "Addon zips (*.zip)\0*.zip\0All files (*.*)\0*.*\0\0",
+    #[cfg(windows)]
+    def_ext: Some("zip"),
+    #[cfg(not(windows))]
+    zenity_filter: "Addon zips | *.zip",
+    #[cfg(not(windows))]
+    kdialog_glob: "*.zip",
+    default_name: "",
+    save: false,
+};
+
+pub const OPEN_PROFILE_DIALOG: FileDialogSpec = FileDialogSpec {
+    title: "Import addon profile",
+    #[cfg(windows)]
+    win_filter: "Addon profiles (*.kdl)\0*.kdl\0All files (*.*)\0*.*\0\0",
+    #[cfg(windows)]
+    def_ext: Some("kdl"),
+    #[cfg(not(windows))]
+    zenity_filter: "Addon profiles | *.kdl",
+    #[cfg(not(windows))]
+    kdialog_glob: "*.kdl",
+    default_name: "",
+    save: false,
+};
+
+pub const SAVE_PROFILE_DIALOG: FileDialogSpec = FileDialogSpec {
+    title: "Export addon profile",
+    #[cfg(windows)]
+    win_filter: "Addon profiles (*.kdl)\0*.kdl\0All files (*.*)\0*.*\0\0",
+    #[cfg(windows)]
+    def_ext: Some("kdl"),
+    #[cfg(not(windows))]
+    zenity_filter: "Addon profiles | *.kdl",
+    #[cfg(not(windows))]
+    kdialog_glob: "*.kdl",
+    default_name: "add-on-me-profile.kdl",
+    save: true,
+};
+
+/// Opens a validated `https://` URL (or `http://` only when `allow_http` is enabled)
+/// in the user's default browser.
+pub fn open_external_url(raw: &str, allow_http: bool) -> Result<()> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| anyhow::anyhow!("not a valid URL: {raw:?}"))?;
+    match url.scheme() {
+        "https" => {}
+        "http" if allow_http => {}
+        "http" => anyhow::bail!(
+            "refusing to open plain http:// link (enable Settings → Development → Allow plain http to allow it)"
+        ),
+        other => anyhow::bail!("refusing to open non-web link: {other}"),
+    }
+    let url_str = url.as_str();
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = url_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let com_hr = unsafe {
+            CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        let res = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if com_hr >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        if (res as isize) <= 32 {
+            anyhow::bail!("could not open {url_str} in your browser");
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url_str)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("could not open {url_str}: {e}"))?;
+        Ok(())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url_str)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("could not open {url_str}: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Opens a verified existing local directory (refusing symlinks) in the OS file manager.
+pub fn open_local_folder(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        anyhow::bail!("no folder path is set");
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            anyhow::bail!("The folder {} does not exist yet.", path.display());
+        }
+        Err(e) => anyhow::bail!("could not open folder {}: {e}", path.display()),
+    };
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("refusing to open symlink folder {}", path.display());
+    }
+    if !meta.is_dir() {
+        anyhow::bail!("{} is not a folder", path.display());
+    }
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                target.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            anyhow::bail!("could not open folder {}", path.display());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("could not open folder {}: {e}", path.display()))?;
+        Ok(())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("could not open folder {}: {e}", path.display()))?;
+        Ok(())
+    }
+}
+
+/// The desktop's file chooser capability, if available.
+pub fn file_chooser() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        Some("win32")
+    }
+    #[cfg(not(windows))]
+    {
+        ["zenity", "kdialog"].into_iter().find(|program| {
+            std::env::var_os("PATH")
+                .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+        })
+    }
+}
+
+#[cfg(windows)]
+fn win32_file_dialog(
+    title: &str,
+    filter: &str,
+    def_ext: Option<&str>,
+    default_name: &str,
+    save: bool,
+) -> Option<String> {
+    use windows_sys::Win32::{
+        System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
+        UI::Controls::Dialogs::{
+            GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+            OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        },
+    };
+    let com_hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let filter_w: Vec<u16> = filter.encode_utf16().collect();
+    let def_ext_w: Option<Vec<u16>> = def_ext.map(|e| e.encode_utf16().chain(std::iter::once(0)).collect());
+    let mut file_buf = vec![0u16; 4096];
+    for (i, unit) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+        file_buf[i] = unit;
+    }
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter_w.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.lpstrDefExt = def_ext_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    ofn.Flags = if save {
+        OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR
+    } else {
+        OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR
+    };
+    let ok = unsafe { if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) } };
+    if com_hr >= 0 {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    if ok == 0 {
+        return None;
+    }
+    let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..len]).trim().to_string();
+    (!path.is_empty()).then_some(path)
+}
+
+/// Shows one native open/save file dialog described by `spec`.
+pub fn choose_file(spec: FileDialogSpec) -> Option<String> {
+    #[cfg(windows)]
+    {
+        win32_file_dialog(spec.title, spec.win_filter, spec.def_ext, spec.default_name, spec.save)
+    }
+    #[cfg(not(windows))]
+    {
+        let output = match file_chooser()? {
+            "zenity" => {
+                let mut args = vec!["--file-selection".to_string()];
+                if spec.save {
+                    args.push("--save".into());
+                    args.push("--confirm-overwrite".into());
+                }
+                args.push(format!("--title={}", spec.title));
+                if !spec.default_name.is_empty() {
+                    args.push(format!("--filename={}", spec.default_name));
+                }
+                args.push(format!("--file-filter={}", spec.zenity_filter));
+                args.push("--file-filter=All files | *".into());
+                std::process::Command::new("zenity").args(&args).output()
+            }
+            _ => {
+                let mode = if spec.save { "--getsavefilename" } else { "--getopenfilename" };
+                let start = if spec.default_name.is_empty() { "." } else { spec.default_name };
+                std::process::Command::new("kdialog")
+                    .args(["--title", spec.title, mode, start, spec.kdialog_glob])
+                    .output()
+            }
+        }
+        .ok()?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !path.is_empty()).then_some(path)
+    }
+}
+
+/// Validates a file path dropped onto the window for "Install from file".
+pub fn validate_dropped_zip_path(path: &Path) -> Result<String, String> {
+    if path.is_dir() {
+        return Err("Drop a .zip file, not a folder.".into());
+    }
+    let is_zip = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip {
+        return Err("Only .zip addon files can be dropped here.".into());
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_dropped_zip_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("MyAddon.ZIP");
+        std::fs::write(&zip, b"zip").unwrap();
+        assert_eq!(validate_dropped_zip_path(&zip).unwrap(), zip.to_string_lossy());
+
+        let txt = tmp.path().join("readme.txt");
+        std::fs::write(&txt, b"hi").unwrap();
+        assert!(validate_dropped_zip_path(&txt).unwrap_err().contains(".zip"));
+
+        assert!(validate_dropped_zip_path(tmp.path()).unwrap_err().contains("not a folder"));
+    }
+}
