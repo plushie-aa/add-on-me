@@ -1,8 +1,8 @@
-// Settings page with Sources, Installing, Appearance, Advanced, and Credits tabs.
+// Settings page with Sources, Installing, Appearance, Advanced, Changelog, and Credits tabs.
 
 import { LineEdit, ScrollView, SpinBox, Spinner } from "std-widgets.slint";
-import { Theme, Colors, SourceItem } from "theme.slint";
-import { AccentButton, SoftButton, Switch, Badge, Tag, SettingsTab, Card } from "components.slint";
+import { Theme, Colors, SourceItem, ChangelogItem } from "theme.slint";
+import { AccentButton, SoftButton, Switch, Badge, Tag, SettingsTab, Card, MarkdownView } from "components.slint";
 
 export component SettingsPage inherits Rectangle {
     in-out property <int> settings-tab: 0;
@@ -36,6 +36,10 @@ export component SettingsPage inherits Rectangle {
     in property <string> app-update-status;
     in property <string> app-update-version;
     in property <string> app-update-notes;
+    in property <[ChangelogItem]> changelog-items;
+    in property <bool> changelog-loading;
+    in property <string> changelog-error;
+    in property <string> changelog-repo-url;
 
     callback add-source();
     callback add-classic-catalog();
@@ -62,6 +66,7 @@ export component SettingsPage inherits Rectangle {
     callback set-development(bool, bool);
     callback set-renderer(bool);
     callback copy-text(string);
+    callback load-changelog(bool);
 
     property <int> renaming-index: -1;
     property <string> rename-draft;
@@ -70,6 +75,7 @@ export component SettingsPage inherits Rectangle {
         { label: "Installing", hint: "Folder and updates" },
         { label: "Appearance", hint: "Accent colour" },
         { label: "Advanced", hint: "Drawing, development" },
+        { label: "Changelog", hint: "Release history" },
         { label: "Credits", hint: "Version and authors" },
     ];
     property <[{hex: string, color: color}]> swatches: [
@@ -97,7 +103,12 @@ export component SettingsPage inherits Rectangle {
                     text: tab.label;
                     hint: tab.hint;
                     active: root.settings-tab == i;
-                    clicked => { root.settings-tab = i; }
+                    clicked => {
+                        root.settings-tab = i;
+                        if i == 4 {
+                            root.load-changelog(false);
+                        }
+                    }
                 }
             }
             Rectangle { x: parent.width - 1px; width: 1px; background: Colors.border; }
@@ -653,9 +664,137 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            // Tab 4: Credits
+            // Tab 4: Changelog
             ScrollView {
                 visible: root.settings-tab == 4;
+                viewport-width: self.width;
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 14px;
+                    alignment: start;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                Text {
+                                    text: "Changelog";
+                                    color: Colors.text;
+                                    font-size: 18px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Badge { text: "v" + root.app-version; tint: Theme.accent; }
+                                }
+                            }
+                            Text {
+                                text: "GitHub release history for add on me.";
+                                color: Colors.muted;
+                                font-size: 12px;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                SoftButton {
+                                    text: "Refresh";
+                                    height: 30px;
+                                    enabled: !root.changelog-loading;
+                                    clicked => { root.load-changelog(true); }
+                                }
+                                if root.changelog-repo-url != "": SoftButton {
+                                    text: "GitHub ↗";
+                                    height: 30px;
+                                    clicked => { root.open-url(root.changelog-repo-url + "/releases"); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.changelog-loading && root.changelog-items.length == 0: Card {
+                        title: "Loading releases…";
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Spinner { indeterminate: true; width: 16px; height: 16px; }
+                            Text {
+                                text: "Fetching release notes from GitHub…";
+                                color: Colors.text-soft;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    if root.changelog-error != "": Card {
+                        title: "Could not load changelog";
+                        hint: root.changelog-error;
+                        HorizontalLayout {
+                            alignment: start;
+                            SoftButton {
+                                text: "Retry";
+                                height: 30px;
+                                enabled: !root.changelog-loading;
+                                clicked => { root.load-changelog(true); }
+                            }
+                        }
+                    }
+
+                    if !root.changelog-loading && root.changelog-error == "" && root.changelog-items.length == 0: Card {
+                        title: "No releases found";
+                        hint: "No published GitHub releases were found yet.";
+                    }
+
+                    for rel in root.changelog-items: Card {
+                        title: rel.title;
+                        hint: rel.date != "" ? rel.tag + "  ·  " + rel.date : rel.tag;
+
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            if rel.is-current: Badge { text: "Installed"; tint: Colors.ok; }
+                            if rel.is-latest: Badge { text: "Latest"; tint: Theme.accent; }
+                            if rel.prerelease: Badge { text: "Pre-release"; tint: Colors.attention; }
+                            Rectangle { horizontal-stretch: 1; }
+                            if rel.url != "": Rectangle {
+                                HorizontalLayout {
+                                    alignment: end;
+                                    Text {
+                                        text: "View release ↗";
+                                        color: rel-link.has-hover ? Theme.accent.brighter(0.2) : Theme.accent;
+                                        font-size: 11.5px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                rel-link := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-url(rel.url); }
+                                }
+                            }
+                        }
+
+                        if rel.blocks.length > 0: MarkdownView {
+                            blocks: rel.blocks;
+                        }
+                        if rel.blocks.length == 0: Text {
+                            text: "No release notes provided.";
+                            color: Colors.muted;
+                            font-size: 12px;
+                        }
+                    }
+                }
+            }
+
+            // Tab 5: Credits
+            ScrollView {
+                visible: root.settings-tab == 5;
                 VerticalLayout {
                     padding: 18px;
                     spacing: 14px;

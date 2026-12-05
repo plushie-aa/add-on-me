@@ -414,12 +414,34 @@ export component UpdatePreviewDialog inherits ModalDialog {
                                         color: Colors.muted;
                                         font-size: 11px;
                                     }
-                                    if u.summary != "": Text {
+                                    if u.summary != "" && u.release-notes == "": Text {
                                         text: u.summary;
                                         color: Colors.text-soft;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                         horizontal-stretch: 1;
+                                    }
+                                }
+                                if u.release-notes != "": Rectangle {
+                                    background: Colors.window;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: Colors.border;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 3px;
+                                        Text {
+                                            text: "Release notes";
+                                            color: Theme.accent;
+                                            font-size: 10.5px;
+                                            font-weight: 700;
+                                        }
+                                        Text {
+                                            text: u.release-notes;
+                                            color: Colors.text-soft;
+                                            font-size: 11.5px;
+                                            wrap: word-wrap;
+                                        }
                                     }
                                 }
                             }

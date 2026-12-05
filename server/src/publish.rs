@@ -165,6 +165,8 @@ struct PublishedAddonRecord {
     #[serde(default)]
     long_description: String,
     #[serde(default)]
+    release_notes: String,
+    #[serde(default)]
     author: String,
     #[serde(default)]
     repo: String,
@@ -777,6 +779,7 @@ impl PublishService {
                 path: addon.path,
                 description,
                 long_description,
+                release_notes: sanitize_multiline(&req.notes, 1000),
                 author,
                 repo,
                 branch,
@@ -1178,6 +1181,7 @@ impl PublishService {
             path: effective_path,
             description: sub.description.clone(),
             long_description: sub.long_description.clone(),
+            release_notes: sub.notes.clone(),
             author: sub.author.clone(),
             repo: sub.repo.clone(),
             branch: sub.branch.clone(),
@@ -1495,6 +1499,9 @@ fn build_addon_kdl(r: &PublishedAddonRecord) -> String {
     }
     if !r.long_description.is_empty() {
         out.push_str(&format!("long-description {}\n", kdl_quote(&r.long_description)));
+    }
+    if !r.release_notes.is_empty() {
+        out.push_str(&format!("release-notes {}\n", kdl_quote(&r.release_notes)));
     }
     if !r.repo.is_empty() {
         out.push_str(&format!("repo {}\n", kdl_quote(&r.repo)));

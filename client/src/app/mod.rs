@@ -264,6 +264,7 @@ pub struct PendingUpdate {
     pub new_version: String,
     pub size: u64,
     pub summary: String,
+    pub release_notes: String,
 }
 
 /// One line of the addon list, ready to display.
@@ -332,6 +333,7 @@ impl DetailFile {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Details {
     pub long_description: String,
+    pub release_notes: String,
     pub readme_blocks: Vec<ReadmeBlock>,
     pub readme_images: Vec<ImageSource>,
     pub readme_loading: bool,

@@ -21,6 +21,18 @@ use sha2::{Digest, Sha256};
 pub const CLASSIC_CATALOG_URL: &str = "https://aac.gaijin.dev";
 pub const GITHUB_RAW_URL: &str = "https://raw.githubusercontent.com";
 pub const GITHUB_WEB_URL: &str = "https://github.com";
+pub const GITHUB_API_URL: &str = "https://api.github.com";
+pub const DEFAULT_CHANGELOG_REPO: &str = "plushie-aa/add-on-me";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangelogRelease {
+    pub tag: String,
+    pub title: String,
+    pub date: String,
+    pub body: String,
+    pub url: String,
+    pub prerelease: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitHubRef {
@@ -1202,6 +1214,114 @@ impl Api {
         Ok(Some(release))
     }
 
+    pub async fn github_releases(&self, api_base: &str, repo: &str) -> Result<Vec<ChangelogRelease>> {
+        if !is_valid_github_repo(repo) {
+            bail!("{repo:?} is not a valid GitHub owner/repository");
+        }
+        let base = parse_base(api_base)?;
+        let is_test_loopback = cfg!(test) && base.host_str().is_some_and(is_loopback_host);
+        if base.scheme() != "https" && !(base.scheme() == "http" && is_test_loopback) {
+            bail!("GitHub releases require https://");
+        }
+        if let Some(wait) = self.backoff_remaining(api_base) {
+            bail!("GitHub rate limit active; wait {} before refreshing.", format_backoff(wait));
+        }
+        let mut url = base.clone();
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("{api_base:?} cannot be used as an API base URL"))?;
+            segs.pop_if_empty();
+            segs.push("repos");
+            for part in repo.split('/') {
+                segs.push(part);
+            }
+            segs.push("releases");
+        }
+        url.set_query(Some("per_page=15"));
+
+        let cache_key = url.as_str().to_string();
+        let req = self.apply_conditional_headers(
+            self.http
+                .get(url)
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .timeout(Duration::from_secs(15)),
+            &cache_key,
+        );
+        let response = req.send().await.with_context(|| format!("could not fetch releases for {repo}"))?;
+        let body = if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            match self.cached_body(&cache_key) {
+                Some(bytes) => bytes,
+                None => bail!("GitHub returned 304 without cached release data"),
+            }
+        } else {
+            if response.status().is_redirection() {
+                bail!("GitHub API redirected unexpectedly; refusing");
+            }
+            if let Some(delay) = self.record_backoff_if_rate_limited(&base, &response) {
+                bail!("GitHub rate limit hit; wait {} before checking again.", format_backoff(delay));
+            }
+            let headers = response.headers().clone();
+            let bytes = read_bounded(response, api_base, "the changelog", 512 * 1024).await?;
+            self.store_cached_response(cache_key, &headers, &bytes);
+            bytes
+        };
+
+        #[derive(Deserialize)]
+        struct GhRelease {
+            #[serde(default)]
+            tag_name: String,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            body: Option<String>,
+            #[serde(default)]
+            html_url: String,
+            #[serde(default)]
+            published_at: Option<String>,
+            #[serde(default)]
+            draft: bool,
+            #[serde(default)]
+            prerelease: bool,
+        }
+        let raw: Vec<GhRelease> =
+            serde_json::from_slice(&body).with_context(|| format!("invalid GitHub releases JSON for {repo}"))?;
+        let mut out = Vec::new();
+        for r in raw {
+            if r.draft || r.tag_name.trim().is_empty() {
+                continue;
+            }
+            let tag = r.tag_name.trim().to_string();
+            let title = r
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&tag)
+                .to_string();
+            let date = r
+                .published_at
+                .as_deref()
+                .and_then(|s| s.get(..10))
+                .unwrap_or("")
+                .to_string();
+            let url = if r.html_url.starts_with("https://github.com/") {
+                r.html_url
+            } else {
+                format!("{GITHUB_WEB_URL}/{repo}/releases/tag/{tag}")
+            };
+            out.push(ChangelogRelease {
+                tag,
+                title,
+                date,
+                body: r.body.unwrap_or_default(),
+                url,
+                prerelease: r.prerelease,
+            });
+        }
+        Ok(out)
+    }
+
     /// Downloads a platform binary from tag `v{version}` (falling back to `{version}` on 404) and checks size/SHA-256.
     pub async fn github_download_client_binary(
         &self,
@@ -2144,7 +2264,8 @@ fn classic_to_remote(m: ClassicManifest, release: Option<&ClassicRelease>) -> Re
             version,
             release: None,
             description: m.description,
-            long_description,
+            long_description: long_description.clone(),
+            release_notes: (!long_description.is_empty()).then_some(long_description),
             path: m.name,
             tags,
             author: m.author.trim().to_string(),
@@ -2722,5 +2843,67 @@ mod tests {
         assert!(err.contains("429"), "{err}");
         let rem = api.backoff_remaining(&rate_srv).expect("expected origin backoff");
         assert!(rem.as_secs() >= 80 && rem.as_secs() <= 90, "{rem:?}");
+    }
+
+    #[tokio::test]
+    async fn github_releases_fetches_filters_drafts_and_caches_etag() {
+        use axum::{
+            http::{header, HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::get,
+            Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits_304 = Arc::new(AtomicUsize::new(0));
+        let h304 = hits_304.clone();
+        let srv = start(Router::new().route(
+            "/repos/owner/repo/releases",
+            get(move |headers: HeaderMap| {
+                let h304 = h304.clone();
+                async move {
+                    if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some("\"chg-v1\"") {
+                        h304.fetch_add(1, Ordering::SeqCst);
+                        return (StatusCode::NOT_MODIFIED, [(header::ETAG, "\"chg-v1\"")]).into_response();
+                    }
+                    (
+                        [(header::ETAG, "\"chg-v1\"")],
+                        axum::Json(serde_json::json!([
+                            {
+                                "tag_name": "v0.2.0",
+                                "name": "v0.2.0",
+                                "body": "## Added\n- Changelog tab",
+                                "html_url": "https://github.com/owner/repo/releases/tag/v0.2.0",
+                                "published_at": "2026-12-05T02:00:00Z",
+                                "draft": false,
+                                "prerelease": false
+                            },
+                            {
+                                "tag_name": "v0.3.0-draft",
+                                "name": "Draft",
+                                "body": "secret",
+                                "html_url": "https://github.com/owner/repo/releases/tag/v0.3.0-draft",
+                                "published_at": "2026-12-05T03:00:00Z",
+                                "draft": true,
+                                "prerelease": false
+                            }
+                        ])),
+                    )
+                        .into_response()
+                }
+            }),
+        ))
+        .await;
+
+        let api = Api::new().unwrap();
+        let first = api.github_releases(&srv, "owner/repo").await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].tag, "v0.2.0");
+        assert_eq!(first[0].date, "2026-12-05");
+        assert!(first[0].body.contains("Changelog tab"));
+
+        let second = api.github_releases(&srv, "owner/repo").await.unwrap();
+        assert_eq!(second, first);
+        assert_eq!(hits_304.load(Ordering::SeqCst), 1);
     }
 }

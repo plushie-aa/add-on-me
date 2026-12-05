@@ -1047,6 +1047,9 @@ impl App {
         let long_description = remote
             .map(|r| r.info.long_description.clone())
             .unwrap_or_default();
+        let release_notes = remote
+            .and_then(|r| r.info.release_notes.clone())
+            .unwrap_or_default();
 
         let mut files: Vec<DetailFile> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -1078,6 +1081,7 @@ impl App {
 
         let mut details = Details {
             long_description,
+            release_notes,
             facts,
             files,
             ..Details::default()
@@ -1440,8 +1444,12 @@ impl App {
             .filter(|i| !i.long_description.is_empty())
             .map(|i| i.long_description.clone())
             .unwrap_or_else(|| m.long_description.clone());
+        let release_notes = remote_meta
+            .and_then(|i| i.release_notes.clone())
+            .unwrap_or_default();
         let mut details = Details {
             long_description,
+            release_notes,
             facts,
             files,
             ..Details::default()
@@ -1694,6 +1702,7 @@ impl App {
                         facts.push(FactItem::plain("Id", info.id.clone()));
                         let mut details = Details {
                             long_description: info.long_description.clone(),
+                            release_notes: info.release_notes.clone().unwrap_or_default(),
                             facts,
                             files: info
                                 .sync

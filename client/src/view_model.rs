@@ -10,7 +10,7 @@ use std::{
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
-    api, app, markdown, settings, AddonRow, AppWindow, Fact, FileEntry, ListItem, MarkdownBlock,
+    api, app, markdown, settings, AddonRow, AppWindow, ChangelogItem, Fact, FileEntry, ListItem, MarkdownBlock,
     PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishSubmissionItem,
     SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
 };
@@ -87,6 +87,7 @@ pub fn sync_update_preview_ui(ui: &AppWindow, entries: &[(app::PendingUpdate, bo
                 new_version: u.new_version.clone().into(),
                 size: if u.size > 0 { app::human_size(u.size).into() } else { "".into() },
                 summary: u.summary.clone().into(),
+                release_notes: u.release_notes.clone().into(),
                 selected: *selected,
             }
         })
@@ -195,6 +196,57 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
     ui.set_publish_pending_reviews(ModelRc::from(Rc::new(VecModel::from(pending_reviews))));
     ui.set_publish_pending_collab_reviews(ModelRc::from(Rc::new(VecModel::from(pending_collabs))));
     ui.set_publish_pending_review_total(total_reviews);
+}
+
+pub fn apply_changelog(
+    ui: &AppWindow,
+    repo_url: &str,
+    releases: &[api::ChangelogRelease],
+    current_version: &str,
+) {
+    let mut marked_latest = false;
+    let items: Vec<ChangelogItem> = releases
+        .iter()
+        .map(|r| {
+            let clean_tag = r.tag.trim_start_matches(['v', 'V']);
+            let is_current = clean_tag.eq_ignore_ascii_case(current_version.trim_start_matches(['v', 'V']));
+            let is_latest = if !r.prerelease && !marked_latest {
+                marked_latest = true;
+                true
+            } else {
+                false
+            };
+            let blocks: Vec<MarkdownBlock> = markdown::parse(&r.body)
+                .into_iter()
+                .filter(|b| b.kind != "image")
+                .map(|b| MarkdownBlock {
+                    kind: b.kind.into(),
+                    text: b.text.into(),
+                    prefix: b.prefix.into(),
+                    indent: b.indent,
+                    image: slint::Image::default(),
+                    has_image: false,
+                    image_loading: false,
+                    image_width: 0,
+                    image_height: 0,
+                })
+                .collect();
+            ChangelogItem {
+                tag: r.tag.clone().into(),
+                title: r.title.clone().into(),
+                date: r.date.clone().into(),
+                url: r.url.clone().into(),
+                is_current,
+                is_latest,
+                prerelease: r.prerelease,
+                blocks: ModelRc::from(Rc::new(VecModel::from(blocks))),
+            }
+        })
+        .collect();
+    ui.set_changelog_repo_url(repo_url.into());
+    ui.set_changelog_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    ui.set_changelog_loading(false);
+    ui.set_changelog_error("".into());
 }
 
 fn map_collab_req(r: addon_shared::publish::CollaboratorRequestInfo) -> PublishCollabRequestItem {
@@ -531,6 +583,7 @@ fn addon_row(r: app::Row) -> AddonRow {
         author: r.author.into(),
         description: r.description.into(),
         long_description: r.details.long_description.into(),
+        release_notes: r.details.release_notes.into(),
         readme_blocks: if r.details.readme_blocks.is_empty() {
             ModelRc::default()
         } else {

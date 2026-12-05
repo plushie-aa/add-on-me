@@ -3,7 +3,7 @@
 import { ComboBox, LineEdit, ListView, Spinner } from "std-widgets.slint";
 import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
-    AddonRow, ListItem, SourceItem, SidebarSourceItem,
+    AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem
 } from "theme.slint";
 import {
@@ -20,7 +20,7 @@ import {
 
 export {
     Theme, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
-    AddonRow, ListItem, SourceItem, SidebarSourceItem,
+    AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem
 }
 
@@ -169,6 +169,10 @@ export component AppWindow inherits Window {
     in property <string> app-update-version;
     in property <string> app-update-notes;
     in property <bool> app-update-banner;
+    in property <[ChangelogItem]> changelog-items;
+    in property <bool> changelog-loading;
+    in property <string> changelog-error;
+    in property <string> changelog-repo-url;
 
     callback refresh();
     callback refresh-source(string);
@@ -226,6 +230,7 @@ export component AppWindow inherits Window {
     callback expanded-changed(string);
     callback copied-to-clipboard();
     callback dismiss-status();
+    callback load-changelog(bool);
     callback open-publish();
     callback publish-select-server(string);
     callback publish-refresh();
@@ -461,6 +466,9 @@ export component AppWindow inherits Window {
                         clicked => {
                             root.confirm-remove-id = "";
                             root.show-settings = !root.show-settings;
+                            if root.show-settings && root.settings-tab == 4 {
+                                root.load-changelog(false);
+                            }
                         }
                     }
                 }
@@ -508,6 +516,19 @@ export component AppWindow inherits Window {
                             color: Colors.text-soft;
                             font-size: 12px;
                             wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        SoftButton {
+                            text: "Changelog";
+                            clicked => {
+                                root.confirm-remove-id = "";
+                                root.show-publish = false;
+                                root.settings-tab = 4;
+                                root.show-settings = true;
+                                root.load-changelog(false);
+                            }
                         }
                     }
                     VerticalLayout {
@@ -802,6 +823,10 @@ export component AppWindow inherits Window {
                     app-update-status: root.app-update-status;
                     app-update-version: root.app-update-version;
                     app-update-notes: root.app-update-notes;
+                    changelog-items: root.changelog-items;
+                    changelog-loading: root.changelog-loading;
+                    changelog-error: root.changelog-error;
+                    changelog-repo-url: root.changelog-repo-url;
                     add-source => { root.add-source(); }
                     add-classic-catalog => { root.add-classic-catalog(); }
                     remove-source(i) => { root.remove-source(i); }
@@ -827,6 +852,7 @@ export component AppWindow inherits Window {
                     set-development(http, unsigned) => { root.set-development(http, unsigned); }
                     set-renderer(gpu) => { root.set-renderer(gpu); }
                     copy-text(val) => { root.copy-to-clipboard(val); }
+                    load-changelog(force) => { root.load-changelog(force); }
                 }
 
                 // Publish Studio & Moderator Review Queue page.

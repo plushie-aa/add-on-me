@@ -44,6 +44,7 @@ export struct UpdatePreviewItem {
     new-version: string,
     size: string,
     summary: string,
+    release-notes: string,
     selected: bool,
 }
 
@@ -69,6 +70,7 @@ export struct AddonRow {
     author: string,
     description: string,
     long-description: string,
+    release-notes: string,
     readme-blocks: [MarkdownBlock],
     readme-loading: bool,
     readme-source: string,
@@ -195,6 +197,17 @@ export struct PublishSubmissionItem {
     notes: string,
     created-at: string,
     review-note: string,
+}
+
+export struct ChangelogItem {
+    tag: string,
+    title: string,
+    date: string,
+    url: string,
+    is-current: bool,
+    is-latest: bool,
+    prerelease: bool,
+    blocks: [MarkdownBlock],
 }
 
 export struct SidebarSourceItem {

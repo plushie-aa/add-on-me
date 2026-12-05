@@ -42,12 +42,14 @@ use crate::{
         FileDialogSpec, ICON_DIALOG, OPEN_PROFILE_DIALOG, SAVE_PROFILE_DIALOG, ZIP_DIALOG,
     },
     view_model::{
-        apply, apply_publish, grid_columns_for_width, set_status, sync_update_preview_ui, window_grid_columns,
-        PublishViewData,
+        apply, apply_changelog, apply_publish, grid_columns_for_width, set_status, sync_update_preview_ui,
+        window_grid_columns, PublishViewData,
     },
 };
 
 slint::include_modules!();
+
+type ChangelogCache = Option<(String, Vec<api::ChangelogRelease>)>;
 
 #[derive(Clone)]
 struct Ctx {
@@ -71,6 +73,8 @@ struct Ctx {
     window_size: Arc<Mutex<Option<(u32, u32)>>>,
     notified_updates: Arc<Mutex<HashSet<String>>>,
     publish_server: Arc<Mutex<String>>,
+    changelog_cache: Arc<Mutex<ChangelogCache>>,
+    loading_changelog: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -194,6 +198,8 @@ fn main() -> Result<()> {
         window_size: Arc::default(),
         notified_updates: Arc::default(),
         publish_server: Arc::default(),
+        changelog_cache: Arc::default(),
+        loading_changelog: Arc::new(AtomicBool::new(false)),
     };
     *ctx_slot.lock().unwrap() = Some(ctx.clone());
 
@@ -1194,6 +1200,65 @@ fn open_window(ctx: &Ctx) {
     ui.on_dismiss_status({
         let ctx = ctx.clone();
         move || ctx.with_ui(|ui| set_status(&ui, "", false))
+    });
+
+    ui.on_load_changelog({
+        let ctx = ctx.clone();
+        move |force| {
+            let repo = {
+                let app = ctx.shared.lock().unwrap();
+                app.settings
+                    .self_update
+                    .url
+                    .as_deref()
+                    .and_then(api::parse_github_release_repo)
+                    .unwrap_or_else(|| api::DEFAULT_CHANGELOG_REPO.to_string())
+            };
+            let repo_url = format!("{}/{repo}", api::GITHUB_WEB_URL);
+            if !force {
+                if let Some((cached_repo, cached_releases)) = ctx.changelog_cache.lock().unwrap().clone() {
+                    if cached_repo == repo {
+                        ctx.with_ui(move |ui| {
+                            apply_changelog(&ui, &repo_url, &cached_releases, self_update::CURRENT_VERSION);
+                        });
+                        return;
+                    }
+                }
+            }
+            if ctx
+                .loading_changelog
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let repo_url_ui = repo_url.clone();
+            ctx.with_ui(move |ui| {
+                ui.set_changelog_repo_url(repo_url_ui.into());
+                ui.set_changelog_loading(true);
+                ui.set_changelog_error("".into());
+            });
+            let ctx = ctx.clone();
+            ctx.runtime.clone().spawn(async move {
+                let res = ctx.api.github_releases(api::GITHUB_API_URL, &repo).await;
+                ctx.loading_changelog.store(false, Ordering::SeqCst);
+                match res {
+                    Ok(releases) => {
+                        *ctx.changelog_cache.lock().unwrap() = Some((repo, releases.clone()));
+                        ctx.with_ui(move |ui| {
+                            apply_changelog(&ui, &repo_url, &releases, self_update::CURRENT_VERSION);
+                        });
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        ctx.with_ui(move |ui| {
+                            ui.set_changelog_loading(false);
+                            ui.set_changelog_error(msg.into());
+                        });
+                    }
+                }
+            });
+        }
     });
 
     // ---- Per-server Addon Publishing Studio & Moderator Review Queue

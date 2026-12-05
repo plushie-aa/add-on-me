@@ -622,6 +622,7 @@ pub(crate) async fn load_info_with_policy(
             release: config.release,
             description: config.description.unwrap_or_default(),
             long_description,
+            release_notes: config.release_notes,
             path: config.path,
             tags: config.tags,
             author: config.author.unwrap_or_default(),

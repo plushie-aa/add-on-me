@@ -987,10 +987,21 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                 let zip_needed = !m.sha256.eq_ignore_ascii_case(&remote.info.sha256)
                     || m.path != remote.info.path
                     || (source.kind == SourceKind::Classic && m.version != remote.info.version);
-                let (download_size, summary) = if zip_needed {
-                    let summary = first_changelog_line(&remote.info.long_description)
+                let (download_size, summary, release_notes) = if zip_needed {
+                    let notes_raw = remote
+                        .info
+                        .release_notes
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let summary = notes_raw
+                        .and_then(first_changelog_line)
+                        .or_else(|| first_changelog_line(&remote.info.long_description))
                         .unwrap_or_else(|| "New release".into());
-                    (remote.info.size, summary)
+                    let release_notes = notes_raw
+                        .map(|n| truncate_notes(n, 600))
+                        .unwrap_or_default();
+                    (remote.info.size, summary, release_notes)
                 } else {
                     let changed_sync: Vec<&addon_shared::SyncFile> = remote
                         .info
@@ -1009,7 +1020,7 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                     } else {
                         "Synced files changed".into()
                     };
-                    (sync_bytes, summary)
+                    (sync_bytes, summary, String::new())
                 };
                 pending.push(PendingUpdate {
                     id: m.id.clone(),
@@ -1019,6 +1030,7 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                     new_version: remote.info.version.clone(),
                     size: download_size,
                     summary,
+                    release_notes,
                 });
             }
         }
@@ -1034,12 +1046,27 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                 new_version: info.version.clone(),
                 size: info.size,
                 summary: why.to_string(),
+                release_notes: info
+                    .release_notes
+                    .as_deref()
+                    .map(|n| truncate_notes(n, 600))
+                    .unwrap_or_default(),
             });
         }
     }
     rescan_detected_async(shared).await;
     pending.sort_by_key(|p| p.name.to_lowercase());
     Ok((pending, warnings))
+}
+
+fn truncate_notes(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let cut: String = trimmed.chars().take(max_chars).collect();
+        format!("{}…", cut.trim_end())
+    }
 }
 
 fn first_changelog_line(text: &str) -> Option<String> {

@@ -27,6 +27,8 @@ pub struct AddonInfo {
     pub description: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub long_description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
     #[serde(default)]
     pub path: String,
     #[serde(default)]
@@ -472,6 +474,8 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         data_key: Option<&'a str>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         live_sync: Vec<(&'a str, &'a str)>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        release_notes: Option<&'a str>,
     }
     let mut tags: Vec<&str> = info.tags.iter().map(String::as_str).collect();
     tags.sort_unstable();
@@ -522,6 +526,7 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         votes: info.votes,
         data_key: info.data_key.as_deref().filter(|s| !s.is_empty()),
         live_sync,
+        release_notes: info.release_notes.as_deref().filter(|s| !s.is_empty()),
     };
     let mut out = b"addon-manager release v1\n".to_vec();
     out.extend(serde_json::to_vec(&payload).expect("serialising plain data cannot fail"));

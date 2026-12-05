@@ -186,6 +186,7 @@
                 release: Some(3),
                 description: Some("Makes things cooler.".into()),
                 long_description: None,
+                release_notes: None,
                 path: "Cool/Addon".into(),
                 tags: vec!["combat".into(), "extra".into(), "quest_log-2".into(), "ui".into()],
                 author: Some("Dev Name".into()),
