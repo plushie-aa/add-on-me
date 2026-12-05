@@ -521,50 +521,51 @@ export component MarkdownView inherits VerticalLayout {
     // 0 = show all blocks; > 0 = cap to the first N blocks (preview mode).
     in property <int> max-blocks: 0;
     in property <length> max-image-height: 360px;
-    spacing: 6px;
+    in property <bool> compact: false;
+    spacing: root.compact ? 4px : 6px;
 
     for b[i] in root.blocks: VerticalLayout {
         if root.max-blocks == 0 || i < root.max-blocks: VerticalLayout {
             if b.kind == "h1": VerticalLayout {
-                padding-top: i == 0 ? 0px : 6px;
-                spacing: 4px;
-                Text { text: b.text; color: Colors.text; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+                padding-top: i == 0 ? 0px : (root.compact ? 4px : 6px);
+                spacing: root.compact ? 2px : 4px;
+                Text { text: b.text; color: Colors.text; font-size: root.compact ? 14px : 16px; font-weight: 700; wrap: word-wrap; }
                 Rectangle { height: 1px; background: Colors.border; }
             }
             if b.kind == "h2": VerticalLayout {
-                padding-top: i == 0 ? 0px : 4px;
-                spacing: 3px;
-                Text { text: b.text; color: Colors.text; font-size: 14px; font-weight: 700; wrap: word-wrap; }
+                padding-top: i == 0 ? 0px : (root.compact ? 3px : 4px);
+                spacing: root.compact ? 2px : 3px;
+                Text { text: b.text; color: Colors.text; font-size: root.compact ? 13px : 14px; font-weight: 700; wrap: word-wrap; }
                 Rectangle { height: 1px; background: Colors.border; }
             }
             if b.kind == "h3": Text {
                 text: b.text;
                 color: Theme.accent;
-                font-size: 13px;
+                font-size: root.compact ? 12px : 13px;
                 font-weight: 600;
                 wrap: word-wrap;
             }
             if b.kind == "p": Text {
                 text: b.text;
                 color: Colors.text-soft;
-                font-size: 13px;
+                font-size: root.compact ? 12px : 13px;
                 wrap: word-wrap;
             }
             if b.kind == "bullet": HorizontalLayout {
                 padding-left: b.indent * 14px;
                 spacing: 6px;
-                Text { text: b.prefix; color: Theme.accent; font-size: 13px; }
-                Text { text: b.text; color: Colors.text-soft; font-size: 13px; wrap: word-wrap; horizontal-stretch: 1; }
+                Text { text: b.prefix; color: Theme.accent; font-size: root.compact ? 12px : 13px; }
+                Text { text: b.text; color: Colors.text-soft; font-size: root.compact ? 12px : 13px; wrap: word-wrap; horizontal-stretch: 1; }
             }
             if b.kind == "quote": Rectangle {
                 background: #ffffff08;
                 border-radius: 4px;
                 HorizontalLayout {
-                    padding: 6px;
+                    padding: root.compact ? 5px : 6px;
                     padding-left: 10px;
                     spacing: 8px;
                     Rectangle { width: 3px; border-radius: 1.5px; background: Theme.accent.with-alpha(0.6); }
-                    Text { text: b.text; color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
+                    Text { text: b.text; color: Colors.muted; font-size: root.compact ? 11.5px : 12px; wrap: word-wrap; horizontal-stretch: 1; }
                 }
             }
             if b.kind == "code": Rectangle {
@@ -573,12 +574,12 @@ export component MarkdownView inherits VerticalLayout {
                 border-width: 1px;
                 border-color: Colors.border;
                 HorizontalLayout {
-                    padding: 8px;
+                    padding: root.compact ? 6px : 8px;
                     Text {
                         text: b.text;
                         color: Colors.text;
                         font-family: "monospace";
-                        font-size: 12px;
+                        font-size: root.compact ? 11.5px : 12px;
                         wrap: word-wrap;
                         horizontal-stretch: 1;
                     }

@@ -999,7 +999,7 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                         .or_else(|| first_changelog_line(&remote.info.long_description))
                         .unwrap_or_else(|| "New release".into());
                     let release_notes = notes_raw
-                        .map(|n| truncate_notes(n, 600))
+                        .map(|n| truncate_notes(n, 4000))
                         .unwrap_or_default();
                     (remote.info.size, summary, release_notes)
                 } else {
@@ -1049,7 +1049,7 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                 release_notes: info
                     .release_notes
                     .as_deref()
-                    .map(|n| truncate_notes(n, 600))
+                    .map(|n| truncate_notes(n, 4000))
                     .unwrap_or_default(),
             });
         }

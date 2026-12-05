@@ -36,18 +36,6 @@ export struct Fact {
     link: string,
 }
 
-export struct UpdatePreviewItem {
-    id: string,
-    name: string,
-    source-name: string,
-    old-version: string,
-    new-version: string,
-    size: string,
-    summary: string,
-    release-notes: string,
-    selected: bool,
-}
-
 export struct MarkdownBlock {
     // "h1", "h2", "h3", "p", "bullet", "quote", "code", "rule", or "image"
     kind: string,
@@ -61,6 +49,19 @@ export struct MarkdownBlock {
     image-height: int,
 }
 
+export struct UpdatePreviewItem {
+    id: string,
+    name: string,
+    source-name: string,
+    old-version: string,
+    new-version: string,
+    size: string,
+    summary: string,
+    release-notes: string,
+    release-notes-blocks: [MarkdownBlock],
+    selected: bool,
+}
+
 export struct AddonRow {
     // The server whose section the row is in ("file://…" for a local zip).
     source-url: string,
@@ -71,6 +72,7 @@ export struct AddonRow {
     description: string,
     long-description: string,
     release-notes: string,
+    release-notes-blocks: [MarkdownBlock],
     readme-blocks: [MarkdownBlock],
     readme-loading: bool,
     readme-source: string,

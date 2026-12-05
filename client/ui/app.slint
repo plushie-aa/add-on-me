@@ -1,6 +1,6 @@
 // Main window for add on me.
 
-import { ComboBox, LineEdit, ListView, Spinner } from "std-widgets.slint";
+import { ComboBox, LineEdit, ScrollView, Spinner } from "std-widgets.slint";
 import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
@@ -8,7 +8,7 @@ import {
 } from "theme.slint";
 import {
     AccentButton, SoftButton, ViewToggleButton, Switch, FilterPill,
-    SidebarToggleButton, SourcesSidebar
+    SidebarToggleButton, SourcesSidebar, MarkdownView
 } from "components.slint";
 import { SourceHeading, DiscordSignInCard, TagHeading, AddonCard, SectionPanelRow } from "addon_card.slint";
 import { SettingsPage } from "settings.slint";
@@ -158,6 +158,8 @@ export component AppWindow inherits Window {
     in-out property <string> publish-review-note;
     property <string> confirm-remove-id;
     in-out property <string> expanded-key;
+    in-out property <length> expanded-row-y: -1px;
+    in-out property <length> expanded-base-viewport-h: 0px;
     in property <bool> has-classic-catalog;
     in property <string> app-version;
     in-out property <bool> self-update-enabled;
@@ -168,6 +170,7 @@ export component AppWindow inherits Window {
     in property <string> app-update-status;
     in property <string> app-update-version;
     in property <string> app-update-notes;
+    in property <[MarkdownBlock]> app-update-notes-blocks;
     in property <bool> app-update-banner;
     in property <[ChangelogItem]> changelog-items;
     in property <bool> changelog-loading;
@@ -259,13 +262,40 @@ export component AppWindow inherits Window {
         root.copied-to-clipboard();
     }
 
-    function toggle-card-details(source-url: string, addon-id: string, currently-expanded: bool) {
+    public function reset-list-scroll() {
+        addon-list.viewport-y = 0px;
+        root.expanded-row-y = -1px;
+        root.expanded-base-viewport-h = 0px;
+    }
+
+    function toggle-card-details(source-url: string, addon-id: string, currently-expanded: bool, row-y: length) {
         if !currently-expanded {
+            if root.expanded-key != "" && root.expanded-row-y >= 0px && root.expanded-base-viewport-h > 0px && row-y > root.expanded-row-y {
+                if addon-list.viewport-height > root.expanded-base-viewport-h {
+                    addon-list.viewport-y = min(
+                        0px,
+                        addon-list.viewport-y + min(addon-list.viewport-height - root.expanded-base-viewport-h, row-y - root.expanded-row-y)
+                    );
+                    root.expanded-row-y = max(
+                        0px,
+                        row-y - min(addon-list.viewport-height - root.expanded-base-viewport-h, row-y - root.expanded-row-y)
+                    );
+                } else {
+                    root.expanded-row-y = row-y;
+                }
+            } else if root.expanded-key == "" || root.expanded-base-viewport-h <= 0px {
+                root.expanded-row-y = row-y;
+                root.expanded-base-viewport-h = addon-list.viewport-height;
+            } else if row-y < root.expanded-row-y {
+                root.expanded-row-y = row-y;
+            }
             root.expanded-key = source-url + "|" + addon-id;
             root.expanded-changed(root.expanded-key);
             root.open-details(source-url, addon-id);
         } else {
             root.expanded-key = "";
+            root.expanded-row-y = -1px;
+            root.expanded-base-viewport-h = 0px;
             root.expanded-changed("");
         }
     }
@@ -511,11 +541,10 @@ export component AppWindow inherits Window {
                             font-weight: 600;
                             font-size: 13px;
                         }
-                        if root.app-update-notes != "": Text {
-                            text: root.app-update-notes;
-                            color: Colors.text-soft;
-                            font-size: 12px;
-                            wrap: word-wrap;
+                        if root.app-update-notes-blocks.length > 0: MarkdownView {
+                            blocks: root.app-update-notes-blocks;
+                            compact: true;
+                            max-blocks: 3;
                         }
                     }
                     VerticalLayout {
@@ -704,82 +733,91 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            addon-list := ListView {
+                            addon-list := ScrollView {
                                 visible: root.items.length > 0;
-                                for item in root.items: VerticalLayout {
-                                    if item.kind == "source": SourceHeading {
-                                        item: item;
-                                        busy: root.busy;
-                                        show-chevron: root.selected-source == "__all__";
-                                        clicked => { root.toggle-section(item.key); }
-                                        refresh-source => { root.refresh-source(item.key); }
-                                        sign-in => { root.discord-sign-in(item.key); }
-                                        cancel-sign-in => { root.cancel-discord-sign-in(item.key); }
-                                        sign-out => { root.discord-sign-out(item.key); }
-                                    }
-                                    if item.kind == "discord-signin": DiscordSignInCard {
-                                        item: item;
-                                        busy: root.busy;
-                                        sign-in => { root.discord-sign-in(item.key); }
-                                        cancel-sign-in => { root.cancel-discord-sign-in(item.key); }
-                                    }
-                                    if item.kind == "tag": TagHeading { item: item; }
-                                    if item.kind == "addon": SectionPanelRow {
-                                        section-last: item.section-last;
-                                        show-divider: true;
-                                        fill: Colors.card;
-                                        AddonCard {
-                                            flat: true;
-                                            addon: item.addon;
+                                horizontal-scrollbar-policy: always-off;
+                                viewport-width: self.width;
+                                VerticalLayout {
+                                    alignment: start;
+                                    for item in root.items: row-box := VerticalLayout {
+                                        if item.kind == "source": SourceHeading {
+                                            item: item;
                                             busy: root.busy;
-                                            confirming: root.confirm-remove-id == item.addon.id;
-                                            expanded: root.expanded-key == item.addon.source-url + "|" + item.addon.id;
-                                            install => { root.confirm-remove-id = ""; root.install(item.addon.source-url, item.addon.id); }
-                                            set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(item.addon.id, on); }
-                                            ask-remove => { root.confirm-remove-id = item.addon.id; }
-                                            cancel-remove => { root.confirm-remove-id = ""; }
-                                            remove => { root.confirm-remove-id = ""; root.remove(item.addon.id); }
-                                            open-url(u) => { root.open-url(u); }
-                                            open-folder(p) => { root.open-folder(p); }
-                                            toggle-file-sync(path, on) => { root.toggle-file-sync(item.addon.source-url, item.addon.id, path, on); }
-                                            tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
-                                            toggle-details => { root.toggle-card-details(item.addon.source-url, item.addon.id, self.expanded); }
-                                            open-readme => { root.open-card-readme(item.addon); }
+                                            show-chevron: root.selected-source == "__all__";
+                                            clicked => {
+                                                root.expanded-row-y = -1px;
+                                                root.expanded-base-viewport-h = 0px;
+                                                root.toggle-section(item.key);
+                                            }
+                                            refresh-source => { root.refresh-source(item.key); }
+                                            sign-in => { root.discord-sign-in(item.key); }
+                                            cancel-sign-in => { root.cancel-discord-sign-in(item.key); }
+                                            sign-out => { root.discord-sign-out(item.key); }
                                         }
-                                    }
-                                    if item.kind == "addon-grid-row": SectionPanelRow {
-                                        section-last: item.section-last;
-                                        show-divider: false;
-                                        fill: #1b1b20;
-                                        HorizontalLayout {
-                                            padding-left: 10px;
-                                            padding-right: 10px;
-                                            padding-top: item.section-first ? 10px : 0px;
-                                            padding-bottom: item.section-last ? 10px : 8px;
-                                            spacing: 8px;
-                                            alignment: start;
-                                            for card in item.grid-cards: VerticalLayout {
+                                        if item.kind == "discord-signin": DiscordSignInCard {
+                                            item: item;
+                                            busy: root.busy;
+                                            sign-in => { root.discord-sign-in(item.key); }
+                                            cancel-sign-in => { root.cancel-discord-sign-in(item.key); }
+                                        }
+                                        if item.kind == "tag": TagHeading { item: item; }
+                                        if item.kind == "addon": SectionPanelRow {
+                                            section-last: item.section-last;
+                                            show-divider: true;
+                                            fill: Colors.card;
+                                            AddonCard {
+                                                flat: true;
+                                                addon: item.addon;
+                                                busy: root.busy;
+                                                confirming: root.confirm-remove-id == item.addon.id;
+                                                expanded: root.expanded-key == item.addon.source-url + "|" + item.addon.id;
+                                                install => { root.confirm-remove-id = ""; root.install(item.addon.source-url, item.addon.id); }
+                                                set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(item.addon.id, on); }
+                                                ask-remove => { root.confirm-remove-id = item.addon.id; }
+                                                cancel-remove => { root.confirm-remove-id = ""; }
+                                                remove => { root.confirm-remove-id = ""; root.remove(item.addon.id); }
+                                                open-url(u) => { root.open-url(u); }
+                                                open-folder(p) => { root.open-folder(p); }
+                                                toggle-file-sync(path, on) => { root.toggle-file-sync(item.addon.source-url, item.addon.id, path, on); }
+                                                tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
+                                                toggle-details => { root.toggle-card-details(item.addon.source-url, item.addon.id, self.expanded, row-box.y); }
+                                                open-readme => { root.open-card-readme(item.addon); }
+                                            }
+                                        }
+                                        if item.kind == "addon-grid-row": SectionPanelRow {
+                                            section-last: item.section-last;
+                                            show-divider: false;
+                                            fill: #1b1b20;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                padding-top: item.section-first ? 10px : 0px;
+                                                padding-bottom: item.section-last ? 10px : 8px;
+                                                spacing: 8px;
                                                 alignment: start;
-                                                width: max(160px, ((addon-list.visible-width > 0px ? addon-list.visible-width : root.content-width) - 52px - (max(1, item.grid-cols) - 1) * 8px) / max(1, item.grid-cols));
-                                                AddonCard {
-                                                    min-height: 96px;
-                                                    compact: true;
-                                                    flat: false;
-                                                    addon: card;
-                                                    busy: root.busy;
-                                                    confirming: root.confirm-remove-id == card.id;
-                                                    expanded: root.expanded-key == card.source-url + "|" + card.id;
-                                                    install => { root.confirm-remove-id = ""; root.install(card.source-url, card.id); }
-                                                    set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(card.id, on); }
-                                                    ask-remove => { root.confirm-remove-id = card.id; }
-                                                    cancel-remove => { root.confirm-remove-id = ""; }
-                                                    remove => { root.confirm-remove-id = ""; root.remove(card.id); }
-                                                    open-url(u) => { root.open-url(u); }
-                                                    open-folder(p) => { root.open-folder(p); }
-                                                    toggle-file-sync(path, on) => { root.toggle-file-sync(card.source-url, card.id, path, on); }
-                                                    tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
-                                                    toggle-details => { root.toggle-card-details(card.source-url, card.id, self.expanded); }
-                                                    open-readme => { root.open-card-readme(card); }
+                                                for card in item.grid-cards: VerticalLayout {
+                                                    alignment: start;
+                                                    width: max(160px, ((addon-list.width > 0px ? addon-list.width : root.content-width) - 52px - (max(1, item.grid-cols) - 1) * 8px) / max(1, item.grid-cols));
+                                                    AddonCard {
+                                                        min-height: 96px;
+                                                        compact: true;
+                                                        flat: false;
+                                                        addon: card;
+                                                        busy: root.busy;
+                                                        confirming: root.confirm-remove-id == card.id;
+                                                        expanded: root.expanded-key == card.source-url + "|" + card.id;
+                                                        install => { root.confirm-remove-id = ""; root.install(card.source-url, card.id); }
+                                                        set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(card.id, on); }
+                                                        ask-remove => { root.confirm-remove-id = card.id; }
+                                                        cancel-remove => { root.confirm-remove-id = ""; }
+                                                        remove => { root.confirm-remove-id = ""; root.remove(card.id); }
+                                                        open-url(u) => { root.open-url(u); }
+                                                        open-folder(p) => { root.open-folder(p); }
+                                                        toggle-file-sync(path, on) => { root.toggle-file-sync(card.source-url, card.id, path, on); }
+                                                        tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
+                                                        toggle-details => { root.toggle-card-details(card.source-url, card.id, self.expanded, row-box.y); }
+                                                        open-readme => { root.open-card-readme(card); }
+                                                    }
                                                 }
                                             }
                                         }
@@ -823,6 +861,7 @@ export component AppWindow inherits Window {
                     app-update-status: root.app-update-status;
                     app-update-version: root.app-update-version;
                     app-update-notes: root.app-update-notes;
+                    app-update-notes-blocks: root.app-update-notes-blocks;
                     changelog-items: root.changelog-items;
                     changelog-loading: root.changelog-loading;
                     changelog-error: root.changelog-error;

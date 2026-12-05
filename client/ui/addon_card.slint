@@ -717,7 +717,7 @@ export component AddonCard inherits Rectangle {
                         }
                     }
                 }
-                if addon.release-notes != "": Rectangle {
+                if addon.release-notes-blocks.length > 0: Rectangle {
                     background: Colors.window;
                     border-radius: 6px;
                     border-width: 1px;
@@ -730,18 +730,17 @@ export component AddonCard inherits Rectangle {
                         Rectangle { width: 3px; border-radius: 1.5px; background: Theme.accent.with-alpha(0.75); }
                         VerticalLayout {
                             horizontal-stretch: 1;
-                            spacing: 3px;
+                            spacing: 4px;
                             Text {
                                 text: "Release notes";
                                 color: Theme.accent;
                                 font-size: 11px;
                                 font-weight: 700;
                             }
-                            Text {
-                                text: addon.release-notes;
-                                color: Colors.text-soft;
-                                font-size: 12px;
-                                wrap: word-wrap;
+                            MarkdownView {
+                                blocks: addon.release-notes-blocks;
+                                compact: true;
+                                max-blocks: 16;
                             }
                         }
                     }

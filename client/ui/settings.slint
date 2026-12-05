@@ -1,7 +1,7 @@
 // Settings page with Sources, Installing, Appearance, Advanced, Changelog, and Credits tabs.
 
 import { LineEdit, ScrollView, SpinBox, Spinner } from "std-widgets.slint";
-import { Theme, Colors, SourceItem, ChangelogItem } from "theme.slint";
+import { Theme, Colors, SourceItem, ChangelogItem, MarkdownBlock } from "theme.slint";
 import { AccentButton, SoftButton, Switch, Badge, Tag, SettingsTab, Card, MarkdownView } from "components.slint";
 
 export component SettingsPage inherits Rectangle {
@@ -36,6 +36,7 @@ export component SettingsPage inherits Rectangle {
     in property <string> app-update-status;
     in property <string> app-update-version;
     in property <string> app-update-notes;
+    in property <[MarkdownBlock]> app-update-notes-blocks;
     in property <[ChangelogItem]> changelog-items;
     in property <bool> changelog-loading;
     in property <string> changelog-error;
@@ -507,11 +508,26 @@ export component SettingsPage inherits Rectangle {
                                 }
                             }
                         }
-                        if root.app-update-notes != "": Text {
-                            text: "Release notes (v" + root.app-update-version + "): " + root.app-update-notes;
-                            color: Colors.text-soft;
-                            font-size: 12px;
-                            wrap: word-wrap;
+                        if root.app-update-notes-blocks.length > 0: Rectangle {
+                            background: Colors.inset;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Colors.border;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 4px;
+                                Text {
+                                    text: "Release notes (v" + root.app-update-version + ")";
+                                    color: Theme.accent;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                }
+                                MarkdownView {
+                                    blocks: root.app-update-notes-blocks;
+                                    compact: true;
+                                    max-blocks: 12;
+                                }
+                            }
                         }
                         HorizontalLayout {
                             spacing: 8px;

@@ -380,6 +380,7 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move |key| {
             let result = ctx.shared.lock().unwrap().set_selected_source(&key);
+            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
             refresh_view_and_icons(&ctx);
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
@@ -399,6 +400,7 @@ fn open_window(ctx: &Ctx) {
             });
             if let Some(key) = key {
                 let result = ctx.shared.lock().unwrap().set_selected_source(&key);
+                ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
                 refresh_view(&ctx);
                 if let Err(e) = result {
                     show_result(&ctx, Err(e));
@@ -1107,6 +1109,7 @@ fn open_window(ctx: &Ctx) {
                 let installed_first = app.settings.installed_first;
                 app.set_list_order(sort, descending, installed_first)
             };
+            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
             refresh_view(&ctx);
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
@@ -1122,6 +1125,7 @@ fn open_window(ctx: &Ctx) {
                 let (sort, descending) = (app.settings.sort, app.settings.descending);
                 app.set_list_order(sort, descending, installed_first)
             };
+            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
             refresh_view(&ctx);
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
@@ -1136,9 +1140,15 @@ fn open_window(ctx: &Ctx) {
             if let Some(ui) = weak.upgrade() {
                 let cols = window_grid_columns(&ui, None);
                 ctx.grid_columns.store(cols, Ordering::Relaxed);
+                ui.set_expanded_key("".into());
+                ui.invoke_reset_list_scroll();
             }
             let mode = if grid { settings::ViewMode::Grid } else { settings::ViewMode::List };
-            let result = ctx.shared.lock().unwrap().set_view_mode(mode);
+            let result = {
+                let mut app = ctx.shared.lock().unwrap();
+                app.set_expanded_key(String::new());
+                app.set_view_mode(mode)
+            };
             refresh_view(&ctx);
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
@@ -1150,6 +1160,7 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move |idx| {
             ctx.shared.lock().unwrap().filter = app::FilterBy::from_index(idx);
+            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
             refresh_view_and_icons(&ctx);
         }
     });

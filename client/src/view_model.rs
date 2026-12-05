@@ -69,6 +69,34 @@ pub fn window_grid_columns(ui: &AppWindow, sidebar_override: Option<bool>) -> us
     grid_columns_for_width(logical_w, sidebar)
 }
 
+/// Parses plain Markdown text (excluding remote images) into Slint [`MarkdownBlock`] rows.
+pub fn markdown_text_blocks(raw: &str) -> ModelRc<MarkdownBlock> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ModelRc::default();
+    }
+    let blocks: Vec<MarkdownBlock> = markdown::parse(trimmed)
+        .into_iter()
+        .filter(|b| b.kind != "image")
+        .map(|b| MarkdownBlock {
+            kind: b.kind.into(),
+            text: b.text.into(),
+            prefix: b.prefix.into(),
+            indent: b.indent,
+            image: slint::Image::default(),
+            has_image: false,
+            image_loading: false,
+            image_width: 0,
+            image_height: 0,
+        })
+        .collect();
+    if blocks.is_empty() {
+        ModelRc::default()
+    } else {
+        ModelRc::from(Rc::new(VecModel::from(blocks)))
+    }
+}
+
 pub fn sync_update_preview_ui(ui: &AppWindow, entries: &[(app::PendingUpdate, bool)]) {
     let mut selected_count = 0usize;
     let mut selected_bytes = 0u64;
@@ -88,6 +116,7 @@ pub fn sync_update_preview_ui(ui: &AppWindow, entries: &[(app::PendingUpdate, bo
                 size: if u.size > 0 { app::human_size(u.size).into() } else { "".into() },
                 summary: u.summary.clone().into(),
                 release_notes: u.release_notes.clone().into(),
+                release_notes_blocks: markdown_text_blocks(&u.release_notes),
                 selected: *selected,
             }
         })
@@ -216,21 +245,6 @@ pub fn apply_changelog(
             } else {
                 false
             };
-            let blocks: Vec<MarkdownBlock> = markdown::parse(&r.body)
-                .into_iter()
-                .filter(|b| b.kind != "image")
-                .map(|b| MarkdownBlock {
-                    kind: b.kind.into(),
-                    text: b.text.into(),
-                    prefix: b.prefix.into(),
-                    indent: b.indent,
-                    image: slint::Image::default(),
-                    has_image: false,
-                    image_loading: false,
-                    image_width: 0,
-                    image_height: 0,
-                })
-                .collect();
             ChangelogItem {
                 tag: r.tag.clone().into(),
                 title: r.title.clone().into(),
@@ -239,7 +253,7 @@ pub fn apply_changelog(
                 is_current,
                 is_latest,
                 prerelease: r.prerelease,
-                blocks: ModelRc::from(Rc::new(VecModel::from(blocks))),
+                blocks: markdown_text_blocks(&r.body),
             }
         })
         .collect();
@@ -374,7 +388,13 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
             ui.set_readme_dialog_blocks(blocks);
         }
     }
-    ui.set_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    let expanded = ui.get_expanded_key();
+    if !expanded.is_empty() && !items_contain_expanded(&items, expanded.as_str()) {
+        ui.set_expanded_key("".into());
+        ui.set_expanded_row_y(-1.0);
+        ui.set_expanded_base_viewport_h(0.0);
+    }
+    sync_list_items(ui, items);
     let sources: Vec<SourceItem> = s
         .sources
         .iter()
@@ -420,6 +440,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     ui.set_app_update_key_locked(s.app_update_key_locked);
     ui.set_app_update_status(s.app_update_status.into());
     ui.set_app_update_version(s.app_update_version.into());
+    ui.set_app_update_notes_blocks(markdown_text_blocks(&s.app_update_notes));
     ui.set_app_update_notes(s.app_update_notes.into());
     ui.set_app_update_banner(s.app_update_banner);
     if let Some(prompt) = s.bundled_prompt {
@@ -430,6 +451,132 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         ui.set_show_bundled_prompt(true);
     } else {
         ui.set_show_bundled_prompt(false);
+    }
+}
+
+fn items_contain_expanded(items: &[ListItem], expanded_key: &str) -> bool {
+    use slint::Model;
+    items.iter().any(|it| {
+        if it.kind == "addon" {
+            format!("{}|{}", it.addon.source_url, it.addon.id) == expanded_key
+        } else if it.kind == "addon-grid-row" {
+            (0..it.grid_cards.row_count()).any(|i| {
+                it.grid_cards
+                    .row_data(i)
+                    .is_some_and(|c| format!("{}|{}", c.source_url, c.id) == expanded_key)
+            })
+        } else {
+            false
+        }
+    })
+}
+
+fn model_eq<T, F>(a: &ModelRc<T>, b: &ModelRc<T>, eq: F) -> bool
+where
+    T: 'static,
+    F: Fn(&T, &T) -> bool,
+{
+    use slint::Model;
+    if a.row_count() != b.row_count() {
+        return false;
+    }
+    (0..a.row_count()).all(|i| match (a.row_data(i), b.row_data(i)) {
+        (Some(x), Some(y)) => eq(&x, &y),
+        _ => false,
+    })
+}
+
+fn addon_row_eq(a: &AddonRow, b: &AddonRow) -> bool {
+    a.source_url == b.source_url
+        && a.id == b.id
+        && a.name == b.name
+        && a.alias == b.alias
+        && a.author == b.author
+        && a.description == b.description
+        && a.long_description == b.long_description
+        && a.release_notes == b.release_notes
+        && a.readme_loading == b.readme_loading
+        && a.readme_source == b.readme_source
+        && a.readme_repo == b.readme_repo
+        && a.readme_branch == b.readme_branch
+        && a.warning == b.warning
+        && a.library == b.library
+        && a.initial == b.initial
+        && a.has_icon == b.has_icon
+        && a.icon == b.icon
+        && a.version == b.version
+        && a.status == b.status
+        && a.tone == b.tone
+        && a.unsigned == b.unsigned
+        && a.restricted == b.restricted
+        && a.disabled == b.disabled
+        && a.dependents_warning == b.dependents_warning
+        && a.metrics == b.metrics
+        && a.note == b.note
+        && a.action == b.action
+        && a.installed == b.installed
+        && a.folder_path == b.folder_path
+        && model_eq(&a.tags, &b.tags, |x, y| x == y)
+        && model_eq(&a.facts, &b.facts, |x, y| x == y)
+        && model_eq(&a.files, &b.files, |x, y| x == y)
+        && model_eq(&a.release_notes_blocks, &b.release_notes_blocks, |x, y| x == y)
+        && model_eq(&a.readme_blocks, &b.readme_blocks, |x, y| x == y)
+}
+
+fn list_item_eq(a: &ListItem, b: &ListItem) -> bool {
+    a.kind == b.kind
+        && a.title == b.title
+        && a.detail == b.detail
+        && a.error == b.error
+        && a.collapsed == b.collapsed
+        && a.key == b.key
+        && a.section == b.section
+        && a.address == b.address
+        && a.insecure == b.insecure
+        && a.auth_enabled == b.auth_enabled
+        && a.auth_required == b.auth_required
+        && a.auth_user == b.auth_user
+        && a.auth_status == b.auth_status
+        && a.signing_in == b.signing_in
+        && a.count == b.count
+        && a.installed == b.installed
+        && a.initial == b.initial
+        && a.section_has_body == b.section_has_body
+        && a.section_first == b.section_first
+        && a.section_last == b.section_last
+        && a.grid_cols == b.grid_cols
+        && addon_row_eq(&a.addon, &b.addon)
+        && model_eq(&a.grid_cards, &b.grid_cards, addon_row_eq)
+}
+
+/// Patches the existing `VecModel<ListItem>` in place so unchanged rows are not torn down.
+fn sync_list_items(ui: &AppWindow, items: Vec<ListItem>) {
+    use slint::Model;
+    let existing = ui.get_items();
+    if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<ListItem>>() {
+        let old_len = vec_model.row_count();
+        let new_len = items.len();
+        let common = old_len.min(new_len);
+        let mut iter = items.into_iter();
+        for i in 0..common {
+            if let Some(new_item) = iter.next() {
+                let unchanged = vec_model
+                    .row_data(i)
+                    .is_some_and(|old_item| list_item_eq(&old_item, &new_item));
+                if !unchanged {
+                    vec_model.set_row_data(i, new_item);
+                }
+            }
+        }
+        for new_item in iter {
+            vec_model.push(new_item);
+        }
+        for _ in new_len..old_len {
+            let last = vec_model.row_count() - 1;
+            vec_model.remove(last);
+        }
+    } else {
+        ui.set_items(ModelRc::from(Rc::new(VecModel::from(items))));
     }
 }
 
@@ -583,6 +730,7 @@ fn addon_row(r: app::Row) -> AddonRow {
         author: r.author.into(),
         description: r.description.into(),
         long_description: r.details.long_description.into(),
+        release_notes_blocks: markdown_text_blocks(&r.details.release_notes),
         release_notes: r.details.release_notes.into(),
         readme_blocks: if r.details.readme_blocks.is_empty() {
             ModelRc::default()
@@ -779,5 +927,110 @@ mod tests {
         assert_eq!(addon_monogram(""), "?");
         assert_eq!(addon_monogram("---"), "?");
         assert_eq!(addon_monogram("ß"), "SS");
+    }
+
+    #[test]
+    fn app_window_renders_list_grid_and_expanded_without_recursion() {
+        use slint::platform::{
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel},
+            Platform, WindowAdapter,
+        };
+
+        thread_local! {
+            static LAST_WIN: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+        }
+        struct HeadlessPlatform;
+        impl Platform for HeadlessPlatform {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                let win = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+                LAST_WIN.with(|slot| *slot.borrow_mut() = Some(win.clone()));
+                Ok(win)
+            }
+        }
+        let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+
+        let ui = AppWindow::new().expect("AppWindow::new should not panic");
+        let win = LAST_WIN
+            .with(|slot| slot.borrow().clone())
+            .expect("window adapter should be created");
+        win.set_size(slint::PhysicalSize::new(900, 640));
+
+        let mut buf = vec![Rgb565Pixel(0); 900 * 640];
+        let mut render = || {
+            slint::platform::update_timers_and_animations();
+            win.draw_if_needed(|renderer| {
+                renderer.render(&mut buf, 900);
+            });
+        };
+
+        // 1. Empty initial render.
+        render();
+
+        // 2. List mode with source heading + two addons (and expand one).
+        let sample_addon = |id: &str| AddonRow {
+            source_url: "https://example.test".into(),
+            id: id.into(),
+            name: format!("Addon {id}").into(),
+            description: "Sample addon".into(),
+            release_notes: "## Changes\n- Added feature\n- Fixed bug".into(),
+            release_notes_blocks: markdown_text_blocks("## Changes\n- Added feature\n- Fixed bug"),
+            ..AddonRow::default()
+        };
+        let list_items = vec![
+            ListItem {
+                kind: "source".into(),
+                title: "Test Server".into(),
+                key: "https://example.test".into(),
+                section: "server".into(),
+                section_has_body: true,
+                count: 2,
+                ..empty_list_item()
+            },
+            ListItem {
+                kind: "addon".into(),
+                addon: sample_addon("a1"),
+                section_first: true,
+                ..empty_list_item()
+            },
+            ListItem {
+                kind: "addon".into(),
+                addon: sample_addon("a2"),
+                section_last: true,
+                ..empty_list_item()
+            },
+        ];
+        sync_list_items(&ui, list_items.clone());
+        render();
+
+        ui.set_expanded_key("https://example.test|a1".into());
+        sync_list_items(&ui, list_items);
+        render();
+
+        // 3. Grid mode with expanded card.
+        let grid_items = vec![
+            ListItem {
+                kind: "source".into(),
+                title: "Test Server".into(),
+                key: "https://example.test".into(),
+                section: "server".into(),
+                section_has_body: true,
+                count: 2,
+                ..empty_list_item()
+            },
+            ListItem {
+                kind: "addon-grid-row".into(),
+                grid_cols: 2,
+                section_first: true,
+                section_last: true,
+                grid_cards: ModelRc::from(Rc::new(VecModel::from(vec![
+                    sample_addon("a1"),
+                    sample_addon("a2"),
+                ]))),
+                ..empty_list_item()
+            },
+        ];
+        ui.set_grid_view(true);
+        sync_list_items(&ui, grid_items);
+        render();
     }
 }
