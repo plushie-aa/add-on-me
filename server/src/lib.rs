@@ -1,18 +1,4 @@
-//! addon-server library: the Axum router that hands out the addon .zip files
-//! kept in one folder, and the HTTPS (or development-only HTTP) server around
-//! it. The `addon-server` binary wraps it in a command line.
-//!
-//! Routes:
-//! - `GET /healthz`                       liveness probe
-//! - `GET /api/addons`                    JSON list of addons
-//! - `GET /api/addons/{id}`               JSON for one addon
-//! - `GET /api/addons/{id}/download`      the zip itself
-//! - `GET /api/addons/{id}/files/{path}`  a file listed under `sync`
-//! - `GET /api/publisher-key`             the text of `publisher.pub`
-//! - `GET /api/data-key`                  the text of `data.pub`
-//! - `GET /api/client/release`            signed app self-update manifest
-//! - `GET /api/client/download/{target}`  app self-update binary
-//! - `GET /api/auth/info`                 optional Discord auth discovery
+//! Axum router and HTTPS server for hosting signed addon archives and client updates.
 
 pub mod auth;
 mod catalog;
@@ -37,24 +23,12 @@ pub use signing::{
 };
 pub use tls::{load_tls, serve, serve_with, serve_with_auth, serve_with_options, zeroize_bytes, Limits, Transport};
 
-/// File in the addon folder holding the publisher's public key
-/// (`ed25519:<base64>`), served at [`addon_shared::PUBLISHER_KEY_PATH`].
 pub const PUBLISHER_KEY_FILE: &str = "publisher.pub";
-
-/// File in the addon folder holding the live-data signing public key
-/// (`ed25519:<base64>`), served at [`addon_shared::DATA_KEY_PATH`].
 pub const DATA_KEY_FILE: &str = "data.pub";
-
-/// Subfolder inside the server folder holding self-update client releases.
 pub const CLIENT_DIR: &str = "client";
-/// Manifest inside [`CLIENT_DIR`] describing the latest client release.
 pub const CLIENT_RELEASE_FILE: &str = "release.kdl";
-/// Signature file inside [`CLIENT_DIR`] signed with the publisher key.
 pub const CLIENT_SIGNATURE_FILE: &str = "release.sig";
-/// Optional dedicated public key inside [`CLIENT_DIR`] for client self-updates
-/// (when present, separates app-update trust from addon-signing trust).
+/// Optional dedicated key in [`CLIENT_DIR`] separating app-update trust from addon trust.
 pub const CLIENT_PUBLISHER_KEY_FILE: &str = "client.pub";
-/// Largest KDL config accepted on disk (prevents OOM from malformed files).
 pub const MAX_KDL_BYTES: u64 = 256 * 1024;
-/// Largest `.sig` or `.pub` file accepted on disk.
 pub const MAX_SIG_BYTES: u64 = 4 * 1024;

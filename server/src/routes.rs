@@ -1,4 +1,4 @@
-//! HTTP routes and Axum handlers for ddon-server.
+//! HTTP routes and Axum handlers for `addon-server`.
 
 use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
@@ -49,8 +49,7 @@ pub fn router_with_auth(dir: PathBuf, auth: Option<Arc<DiscordAuth>>) -> Router 
     router_with_options(dir, auth, None)
 }
 
-/// Builds the router serving the addons in `dir` with optional Discord auth and
-/// optional per-server addon publishing & moderator review.
+/// Builds the router with optional Discord auth and addon publishing.
 pub fn router_with_options(
     dir: PathBuf,
     auth: Option<Arc<DiscordAuth>>,
@@ -127,8 +126,7 @@ async fn security_headers(req: Request, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    // Prevent proxies/CDNs from caching mutable manifests, keys, or health checks
-    // (stale manifests could cause mismatched signature/hash pairs during rollout).
+    // Prevent caching mutable manifests/keys so rollouts don't serve mismatched sig/hash pairs.
     let is_download = path.ends_with("/download")
         || path.ends_with("/icon")
         || path.contains("/files/")
@@ -403,9 +401,7 @@ async fn list_addons(
         Err(ApiError::Auth(
             AuthFailure::Unauthorized(_) | AuthFailure::Forbidden(_) | AuthFailure::Unavailable(_),
         )) if !require_all => {
-            // On mixed public+private servers, an expired, revoked, or temporarily
-            // unverifiable token falls back to anonymous visibility so public addons
-            // stay reachable.
+            // Fall back to anonymous on mixed servers so expired/unverifiable tokens still see public addons.
             None
         }
         Err(e) => return Err(e),
@@ -417,7 +413,6 @@ async fn list_addons(
     let cached_hit = if let Some(cached) = try_cached_listing(&state).await {
         Some(cached)
     } else {
-        // Coalesce concurrent cache misses into a single directory scan.
         let _build_guard = state.listing_build.lock().await;
         if let Some(cached) = try_cached_listing(&state).await {
             Some(cached)
@@ -470,8 +465,6 @@ async fn list_addons(
     };
 
     let listing = cached_hit.expect("cached listing built above");
-    // Fast path for public (no-auth) servers: serve pre-serialized JSON & ETag
-    // with zero per-request cloning, serialization, or SHA-256 hashing.
     if state.auth.is_none() {
         if let Some((ref body, ref etag)) = listing.public_json {
             return Ok(cached_json_response(&headers, body, etag, false));
@@ -487,8 +480,6 @@ fn filter_and_respond(
     member: Option<&VerifiedMember>,
     addons: &[(AddonInfo, AccessPolicy)],
 ) -> Result<Response, ApiError> {
-    // Filter the cached catalog per caller's verified Discord roles so
-    // restricted addons are never leaked to unauthorized users.
     let visible: Vec<AddonInfo> = addons
         .iter()
         .filter(|(_, policy)| check_addon_policy(state, member, policy).is_ok())
@@ -770,7 +761,6 @@ async fn download_synced_file(
     UrlPath((id, path)): UrlPath<(String, String)>,
 ) -> Result<Response, ApiError> {
     let (zip_path, _) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
-    // Only files the addon's config lists are served.
     let wanted = clean_rel_path(&path).ok_or(ADDON_NOT_FOUND)?;
     let config = read_config(&zip_path, &id).await?;
     let policy = policy_of(&config);

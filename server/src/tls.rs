@@ -24,37 +24,21 @@ use tokio::{
 };
 
 use crate::{auth::DiscordAuth, publish::PublishService, routes::router_with_options};
-/// How the server talks to clients.
 pub enum Transport {
-    /// HTTPS with the given certificate (see [`load_tls`]).
     Https(RustlsConfig),
-    /// Plain HTTP. For development only: anyone on the network path can read
-    /// and change what clients download.
+    /// Plain HTTP for development or local reverse-proxy use only.
     DevHttp,
 }
 
-/// Limits that keep slow, idle or very many clients from tying the server up.
 #[derive(Clone, Debug)]
 pub struct Limits {
-    /// Most connections open at once. Connections beyond it are closed as
-    /// soon as they are accepted.
     pub max_connections: usize,
-    /// Most connections open at once from one IP address, so one client
-    /// can't take up all of `max_connections`. Set to `0` to disable per-IP
-    /// limiting (recommended when running behind a reverse proxy that already
-    /// enforces per-client limits).
+    /// Per-IP cap (`0` disables per-IP limiting, e.g. behind a reverse proxy).
     pub max_connections_per_ip: usize,
-    /// Time a client gets to finish the TLS handshake.
     pub tls_handshake_timeout: Duration,
-    /// Time a client gets to send a complete request head: after connecting
-    /// (or the TLS handshake), and between requests on a kept-alive HTTP/1
-    /// connection. Idle and trickling connections are closed after it.
     pub header_read_timeout: Duration,
-    /// Maximum time a stalled write (e.g. a client that stops reading during a
-    /// download) may block before the connection is closed.
     pub write_timeout: Duration,
-    /// How often an HTTP/2 connection is pinged, and how long the client has
-    /// to answer before the connection is closed.
+    /// HTTP/2 `(ping_interval, ping_timeout)`.
     pub http2_keep_alive: (Duration, Duration),
 }
 
@@ -71,15 +55,12 @@ impl Default for Limits {
     }
 }
 
-/// Serves the addons in `dir` over plain HTTP on `listener`, with the default
-/// [`Limits`], until the future is dropped. For development and tests; use
-/// [`serve_with`] and [`Transport::Https`] for real use.
+/// Serves `dir` over plain HTTP with default [`Limits`] (dev/tests only).
 pub async fn serve(listener: tokio::net::TcpListener, dir: PathBuf) -> std::io::Result<()> {
     serve_with(listener, dir, Transport::DevHttp, Limits::default(), Handle::new()).await
 }
 
-/// Serves the addons in `dir` on `listener` until `handle` is told to shut
-/// down (or the future is dropped).
+/// Serves `dir` on `listener` until `handle` shuts down.
 pub async fn serve_with(
     listener: tokio::net::TcpListener,
     dir: PathBuf,
@@ -90,7 +71,7 @@ pub async fn serve_with(
     serve_with_auth(listener, dir, transport, limits, handle, None).await
 }
 
-/// Serves the addons in `dir` on `listener` with optional Discord auth.
+/// Serves `dir` on `listener` with optional Discord auth.
 pub async fn serve_with_auth(
     listener: tokio::net::TcpListener,
     dir: PathBuf,
@@ -102,8 +83,7 @@ pub async fn serve_with_auth(
     serve_with_options(listener, dir, transport, limits, handle, auth, None).await
 }
 
-/// Serves the addons in `dir` on `listener` with optional Discord auth and
-/// optional per-server addon publishing & review.
+/// Serves `dir` on `listener` with optional Discord auth and addon publishing.
 pub async fn serve_with_options(
     listener: tokio::net::TcpListener,
     dir: PathBuf,
@@ -115,8 +95,6 @@ pub async fn serve_with_options(
 ) -> std::io::Result<()> {
     let mut server = axum_server::Server::from_listener(listener)
         .handle(handle)
-        // Covers a new connection until its first request head has arrived,
-        // including while HTTP/1 vs HTTP/2 is being detected.
         .first_request_timeout(limits.header_read_timeout);
     server.http_builder().http1().header_read_timeout(limits.header_read_timeout);
     server
@@ -143,8 +121,7 @@ pub async fn serve_with_options(
     }
 }
 
-/// Reads a PEM certificate chain and private key for [`Transport::Https`].
-/// Uses rustls with the aws-lc-rs crypto provider; offers HTTP/2 and HTTP/1.1.
+/// Loads a PEM certificate chain and private key for [`Transport::Https`] (ALPN `h2`, `http/1.1`).
 pub fn load_tls(cert_path: &Path, key_path: &Path) -> anyhow::Result<RustlsConfig> {
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
     let cert_pem = std::fs::read(cert_path).with_context(|| format!("reading {}", cert_path.display()))?;
@@ -170,8 +147,7 @@ pub fn load_tls(cert_path: &Path, key_path: &Path) -> anyhow::Result<RustlsConfi
     Ok(RustlsConfig::from_config(Arc::new(config)))
 }
 
-/// Overwrites `buf` in place using volatile writes so secret key material is
-/// cleared before the buffer is freed.
+/// Clears `buf` in place with volatile writes and a compiler fence.
 pub fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe {
@@ -181,9 +157,6 @@ pub fn zeroize_bytes(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Acceptor that closes a new connection straight away when
-/// [`Limits::max_connections`] are already open, or
-/// [`Limits::max_connections_per_ip`] from the same address.
 #[derive(Clone)]
 struct ConnectionLimit {
     permits: Arc<Semaphore>,
@@ -219,7 +192,6 @@ impl<S> Accept<TcpStream, S> for ConnectionLimit {
     type Future = std::future::Ready<std::io::Result<(Limited<TcpStream>, S)>>;
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
-        // On error the stream is dropped, which closes the connection.
         std::future::ready(self.admit(&stream).map(|(permit, slot)| {
             (
                 Limited {
@@ -235,7 +207,6 @@ impl<S> Accept<TcpStream, S> for ConnectionLimit {
     }
 }
 
-/// One connection counted against its IP address until dropped.
 struct IpSlot {
     counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
     ip: IpAddr,
@@ -253,8 +224,6 @@ impl Drop for IpSlot {
     }
 }
 
-/// A connection that holds a [`ConnectionLimit`] permit while open and enforces
-/// a write-idle timeout so stalled downloads cannot hold slots indefinitely.
 struct Limited<I> {
     io: I,
     _permit: OwnedSemaphorePermit,

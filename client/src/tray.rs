@@ -1,15 +1,4 @@
-//! System tray icon with a small menu (Open, Check for updates now, Quit).
-//!
-//! - **Linux:** prefers the freedesktop/KDE **StatusNotifierItem** protocol
-//!   (`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` over D-Bus via
-//!   `zbus`), which works natively on Wayland desktops (KDE Plasma, GNOME with
-//!   AppIndicator, Waybar/Sway/Hyprland, COSMIC, XFCE, LXQt) as well as modern
-//!   X11 panels. Falls back to the X11 XEmbed tray (`x11rb`) when no
-//!   `StatusNotifierWatcher` is running.
-//! - **Windows:** native Win32 notification area icon (`Shell_NotifyIconW`)
-//!   with a native popup menu.
-//! - **Other platforms:** no-op fallback (`Tray::available()` returns `false`,
-//!   so closing the window quits the app).
+//! System tray icon and menu (Linux StatusNotifierItem with X11 XEmbed fallback, Win32 `Shell_NotifyIconW`, no-op elsewhere).
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -41,15 +30,12 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// True once the icon sits in a system tray. Without one, closing the
-    /// window should quit instead of hiding.
+    /// True once docked in a system tray (otherwise closing the window quits).
     pub fn available(&self) -> bool {
         self.available.load(Ordering::Relaxed)
     }
 
-    /// Shows a best-effort native OS desktop/tray notification (Windows
-    /// notification-area toast via `Shell_NotifyIconW` `NIF_INFO`, Linux
-    /// `org.freedesktop.Notifications.Notify` over session D-Bus).
+    /// Best-effort OS tray/desktop notification (`Shell_NotifyIconW` / `org.freedesktop.Notifications`).
     pub fn notify(&self, title: &str, body: &str) {
         if title.trim().is_empty() && body.trim().is_empty() {
             return;
@@ -71,8 +57,7 @@ impl Tray {
     }
 }
 
-/// Copies `text` as null-terminated UTF-16 into `dst`, truncating cleanly on a
-/// Unicode scalar boundary so surrogate pairs are never split.
+/// Copies `text` as null-terminated UTF-16 into `dst` without splitting surrogate pairs.
 #[cfg(any(windows, test))]
 fn copy_wide_truncated(dst: &mut [u16], text: &str) {
     dst.fill(0);
@@ -102,8 +87,7 @@ impl Drop for Tray {
     }
 }
 
-/// Starts the tray thread. `accent` colours the icon (`0xRRGGBB`). `on_event`
-/// is called from the tray thread for every click or menu choice.
+/// Starts the tray thread with icon `accent` (`0xRRGGBB`).
 pub fn start(accent: u32, on_event: impl Fn(TrayEvent) + Send + Sync + 'static) -> Tray {
     let available = Arc::new(AtomicBool::new(false));
 
@@ -145,9 +129,6 @@ fn app_icon_argb32(size: usize) -> Vec<u8> {
     }
 }
 
-// ============================================================================
-// Linux: StatusNotifierItem (Wayland + modern X11 panels) with X11 XEmbed fallback
-// ============================================================================
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
@@ -933,9 +914,6 @@ mod linux {
     }
 }
 
-// ============================================================================
-// Windows: native Win32 notification area icon (`Shell_NotifyIconW`)
-// ============================================================================
 #[cfg(windows)]
 mod win {
     use std::{
@@ -1286,7 +1264,6 @@ mod tests {
         for size in [24usize, 32, 48] {
             let bytes = app_icon_argb32(size);
             assert_eq!(bytes.len(), size * size * 4);
-            // Outer corner is transparent; centre area is opaque.
             assert_eq!(bytes[0], 0);
             let mid = ((size / 2) * size + (size / 2)) * 4;
             assert!(bytes[mid] > 200, "centre pixel should be opaque for size {size}");
@@ -1306,8 +1283,6 @@ mod tests {
         assert_eq!(String::from_utf16_lossy(&buf[..5]), "hello");
         assert_eq!(buf[5], 0);
 
-        // Emoji '🚀' is 2 UTF-16 code units; with 4 ASCII chars before it (total 6 > 5),
-        // it must not split the surrogate pair.
         copy_wide_truncated(&mut buf, "abcd🚀z");
         assert_eq!(String::from_utf16_lossy(&buf[..4]), "abcd");
         assert_eq!(buf[4], 0);

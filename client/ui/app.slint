@@ -1,6 +1,4 @@
 // Main window for add on me.
-// Shared theme, widgets, addon cards, settings page, and modal dialogs live in
-// separate modules so each concern stays small and easy to maintain.
 
 import { ComboBox, LineEdit, ListView, Spinner } from "std-widgets.slint";
 import {
@@ -20,8 +18,6 @@ import {
     BundledConfigDialog, ProfileImportDialog, AutostartDialog
 } from "dialogs.slint";
 
-// Re-export globals and structs so Rust (`slint::include_modules!()`) keeps
-// the exact same top-level API.
 export {
     Theme, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem,
@@ -47,7 +43,7 @@ export component AppWindow inherits Window {
     in property <bool> busy;
     in property <string> status;
     in property <bool> status-is-error;
-    // -1.0 = hidden, 0.0..=1.0 = determinate download progress bar above status bar.
+    // -1.0 = hidden, 0.0..=1.0 = progress
     in property <float> download-progress: -1.0;
     in property <string> last-refreshed-label;
     in-out property <bool> auto-detect-install-dir;
@@ -58,7 +54,6 @@ export component AppWindow inherits Window {
     in-out property <bool> allow-unsigned;
     in-out property <string> accent-text;
     in-out property <string> search;
-    // Sorting: index into sort-names, and direction.
     in property <[string]> sort-names;
     in-out property <int> sort-index;
     in-out property <bool> sort-descending;
@@ -70,7 +65,6 @@ export component AppWindow inherits Window {
     in property <bool> sidebar-has-servers;
     in property <bool> sidebar-has-local;
     property <length> content-width: root.width - ((!root.show-settings && !root.show-publish && root.sidebar-open) ? 204px : 0px);
-    // Quick filter pills & update badge counts.
     in-out property <int> filter-index: 0;
     in property <int> count-all;
     in property <int> count-installed;
@@ -78,11 +72,9 @@ export component AppWindow inherits Window {
     in property <int> count-disabled;
     in property <int> count-warnings;
     in property <int> pending-update-count;
-    // Start at login (--tray) state + first-run prompt (shown strictly AFTER bundled config prompt).
     in property <bool> autostart-supported;
     in-out property <bool> autostart-enabled;
     in-out property <bool> show-autostart-prompt: false;
-    // Update Preview dialog overlay (shown before applying updates).
     in-out property <bool> show-update-preview: false;
     changed show-update-preview => {
         if root.show-update-preview {
@@ -93,20 +85,16 @@ export component AppWindow inherits Window {
     in property <string> update-preview-note;
     in property <int> update-preview-selected-count;
     in property <string> update-preview-total-size;
-    // Consent gate for an unreviewed bundled `add-on-me.kdl` next to the executable.
     in-out property <bool> show-bundled-prompt: false;
     in property <string> bundled-prompt-path;
     in property <[string]> bundled-prompt-items;
-    // Security confirmation gate for importing a shared .kdl addon profile.
     in-out property <bool> show-profile-import: false;
     in property <string> profile-import-path;
     in property <[string]> profile-import-items;
     in property <bool> profile-import-unpinned: false;
-    // The "add source" boxes; cleared from Rust once a source is added.
     in-out property <string> new-source-name;
     in-out property <string> new-source-url;
     in-out property <string> new-source-key;
-    // "Install from a file / GitHub URL": mode, path/URL fields, drag-and-drop highlight.
     in-out property <int> local-install-mode: 0;
     in-out property <string> local-zip;
     in-out property <string> github-url;
@@ -121,22 +109,16 @@ export component AppWindow inherits Window {
         }
     }
     in-out property <bool> dragging-file: false;
-    // Why the last install from a file failed (shown in the dialog).
     in-out property <string> local-error;
-    // Full README.md dialog overlay.
     in-out property <bool> show-readme: false;
     in-out property <string> readme-dialog-key;
     in-out property <string> readme-dialog-title;
     in-out property <string> readme-dialog-subtitle;
     in-out property <[MarkdownBlock]> readme-dialog-blocks;
-    // Settings page: which tab is open (0 Sources, 1 Installing, 2 Appearance, 3 Advanced, 4 Credits).
     in-out property <int> settings-tab: 0;
-    // How the window is drawn: the saved choice, what this run uses, and
-    // whether the SLINT_BACKEND variable overrides both.
     in-out property <bool> use-gpu;
     in property <bool> running-gpu;
     in property <bool> renderer-forced;
-    // Which page is showing.
     in-out property <bool> show-settings: false;
     in-out property <bool> show-publish: false;
     in-out property <int> publish-tab: 0;
@@ -174,13 +156,9 @@ export component AppWindow inherits Window {
     in-out property <string> publish-collab-discord-id;
     in-out property <string> publish-collab-name;
     in-out property <string> publish-review-note;
-    // Id of the addon whose Remove button was clicked once.
     property <string> confirm-remove-id;
-    // The card whose details are open (section + id).
     in-out property <string> expanded-key;
-    // True once the default ArcheAge Classic catalog is already in Sources.
     in property <bool> has-classic-catalog;
-    // Self-update state for the Addon Manager binary itself.
     in property <string> app-version;
     in-out property <bool> self-update-enabled;
     in-out property <string> self-update-url;
@@ -248,7 +226,6 @@ export component AppWindow inherits Window {
     callback expanded-changed(string);
     callback copied-to-clipboard();
     callback dismiss-status();
-    // Publishing Studio & Review Queue callbacks.
     callback open-publish();
     callback publish-select-server(string);
     callback publish-refresh();
@@ -261,7 +238,7 @@ export component AppWindow inherits Window {
     callback publish-review-submission(string, bool, string);
     callback publish-review-collaborator(string, bool, string);
 
-    // Hidden TextInput used to copy publisher keys / paths to the OS clipboard cleanly.
+    // Off-screen clipboard helper.
     copy-helper := TextInput {
         x: -2000px;
         y: -2000px;
@@ -297,7 +274,7 @@ export component AppWindow inherits Window {
         readme-dialog.focus-dialog();
     }
 
-    // Top-level keyboard shortcuts (Ctrl+F search, F5/Ctrl+R refresh, Esc close/clear).
+    // Shortcuts: Ctrl+F search, Ctrl+B sidebar, Ctrl+1..9 source, F5/Ctrl+R refresh, Esc close.
     main-focus := FocusScope {
         key-pressed(event) => {
             if event.modifiers.control && (event.text == "f" || event.text == "F") {

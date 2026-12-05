@@ -17,9 +17,7 @@ use super::{local_change, Shared};
 /// Maximum size accepted for a sibling `<zip>.kdl` config file (256 KiB).
 const MAX_LOCAL_KDL_BYTES: u64 = 256 * 1024;
 
-/// Reads a local zip (and optional sibling `<zip>.kdl` config; `sync` is ignored)
-/// into what a server would list for it. Without a config, the addon's folder is
-/// the zip's file name without its extension (like `classic-addon-manager`).
+/// Reads a local zip (and optional sibling `<zip>.kdl`; `sync` ignored) into an [`AddonInfo`].
 pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
     let (info, bytes, _) = read_local_zip_scanned(zip_path)?;
     Ok((info, bytes))
@@ -229,9 +227,7 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
     Ok(outcome.describe(&info, &dest))
 }
 
-/// Installs (or updates/reinstalls) an addon directly from a GitHub repository
-/// URL (e.g. `https://github.com/owner/repo`, `.../tree/<branch>`, `.../releases/tag/<tag>`,
-/// or `owner/repo[@branch]` shorthand).
+/// Installs or updates an addon directly from a GitHub URL or `owner/repo[@branch]`.
 pub async fn install_github(
     shared: &Shared,
     api: &Api,
@@ -356,11 +352,7 @@ pub async fn install_github(
     Ok(outcome.describe(&info, &dest))
 }
 
-/// Re-reads the zip of every addon installed from a local file, remembers
-/// what each holds now (for the list), and returns the results.
-///
-/// A zip's bytes are kept only when the addon needs reinstalling from them,
-/// so unchanged zips don't sit in memory.
+/// Re-reads local addon zips, keeping zip bytes in memory only when a reinstall is needed.
 pub(crate) async fn refresh_local(shared: &Shared) -> Vec<(ManagedAddon, Result<(AddonInfo, Option<Vec<u8>>), String>)> {
     let locals: Vec<ManagedAddon> = shared
         .lock()

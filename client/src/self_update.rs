@@ -1,21 +1,4 @@
-//! Signed self-updates for the `add-on-me` binary itself.
-//!
-//! Releases are hosted by a self-hosted `addon-server` at
-//! `GET /api/client/release` and `GET /api/client/download/{target}`.
-//!
-//! Every update must satisfy:
-//! 1. Valid Ed25519 signature over [`addon_shared::client_signing_payload`]
-//!    from a pinned self-update publisher key (locked to compile-time baked
-//!    keys when `ADDON_MANAGER_UPDATE_KEY` / `ADDON_MANAGER_UPDATE_KEYS` are set).
-//! 2. Optional signed `expires-at` UTC timestamp must not be expired
-//!    (prevents freeze attacks replaying stale manifests).
-//! 3. SemVer `version` strictly greater than [`CURRENT_VERSION`] and
-//!    `release` strictly greater than the highest release seen so far
-//!    (`min_release`, preventing rollbacks).
-//! 4. Downloaded executable size and SHA-256 match the signed manifest, and
-//!    its binary header matches the running platform/architecture (PE/ELF/Mach-O).
-//! 5. Symlink-free atomic replacement in the executable's own directory, plus
-//!    on-disk SHA-256 re-verification right before restarting.
+//! Signed self-updates (Ed25519 + expiry + anti-rollback + binary format check + atomic swap).
 
 use std::{
     cmp::Ordering,
@@ -30,23 +13,18 @@ use addon_shared::{
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-/// Running Addon Manager version from `Cargo.toml`.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Largest `/api/client/release` JSON accepted.
 pub const MAX_CLIENT_RELEASE_BYTES: u64 = 1024 * 1024;
 
-/// Largest client binary download accepted (256 MiB).
 pub const MAX_CLIENT_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Optional build-time minimum release number (`ADDON_MANAGER_RELEASE`).
 pub fn baked_release() -> u64 {
     option_env!("ADDON_MANAGER_RELEASE")
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0)
 }
 
-/// Optional build-time default update server URL (`ADDON_MANAGER_UPDATE_URL`).
 pub fn baked_update_url() -> Option<String> {
     option_env!("ADDON_MANAGER_UPDATE_URL")
         .map(|s| s.trim().trim_end_matches('/'))
@@ -54,11 +32,7 @@ pub fn baked_update_url() -> Option<String> {
         .map(str::to_string)
 }
 
-/// Optional build-time pinned update publisher keys (`ADDON_MANAGER_UPDATE_KEYS`
-/// comma/whitespace-separated for rotation, and/or single `ADDON_MANAGER_UPDATE_KEY`).
-///
-/// When non-empty, these keys are locked at runtime and cannot be overridden
-/// by `settings.kdl`.
+/// Build-time pinned update keys (`ADDON_MANAGER_UPDATE_KEYS` / `ADDON_MANAGER_UPDATE_KEY`); locks out settings overrides.
 pub fn baked_update_keys() -> Vec<String> {
     let mut keys = Vec::new();
     for raw in [
@@ -77,14 +51,11 @@ pub fn baked_update_keys() -> Vec<String> {
     keys
 }
 
-/// First compile-time baked update publisher key, if any.
 #[allow(dead_code)]
 pub fn baked_update_key() -> Option<String> {
     baked_update_keys().into_iter().next()
 }
 
-/// Splits comma- or whitespace-separated `ed25519:...` public keys, returning
-/// only syntactically valid ones.
 pub fn parse_key_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in raw.split(|c: char| c == ',' || c.is_whitespace()) {
@@ -123,9 +94,7 @@ fn now_unix_secs() -> i64 {
         .as_secs() as i64
 }
 
-/// Verifies `release`'s Ed25519 signature against `pinned_keys` (one key or a
-/// comma/whitespace-separated list of keys for rotation), checks `expires-at`,
-/// enforces monotonic version & release numbers, and selects the binary for `target`.
+/// Verifies Ed25519 signature, expiry, and monotonic version/release, selecting the target binary.
 pub fn evaluate_release(
     release: &ClientRelease,
     pinned_keys: &str,
@@ -144,8 +113,6 @@ pub fn evaluate_release(
     )
 }
 
-/// Like [`evaluate_release`], accepting an explicit key list and current Unix
-/// timestamp (seconds) for deterministic anti-freeze testing.
 pub fn evaluate_release_at(
     release: &ClientRelease,
     pinned_keys: &[String],
@@ -234,9 +201,7 @@ pub fn evaluate_release_at(
     }))
 }
 
-/// Checks that `bytes` starts with a valid native executable header matching
-/// `target` (PE on Windows, ELF on Linux, Mach-O/Fat on macOS) so a mispackaged
-/// file (like a zip or HTML page) can never overwrite the running binary.
+/// Verifies `bytes` has a valid PE/ELF/Mach-O header matching `target`.
 pub fn verify_executable_format(bytes: &[u8], target: &str) -> Result<()> {
     if target.starts_with("windows-") {
         if bytes.len() < 64 || &bytes[0..2] != b"MZ" {
@@ -312,8 +277,7 @@ pub fn verify_executable_format(bytes: &[u8], target: &str) -> Result<()> {
     Ok(())
 }
 
-/// Re-verifies that `path` on disk is a regular non-symlink file whose SHA-256
-/// matches `expected_sha256` (eliminating TOCTOU tampering before restart).
+/// Re-verifies `path` is a non-symlink regular file matching `expected_sha256` (TOCTOU guard before restart).
 pub fn verify_on_disk_sha256(path: &Path, expected_sha256: &str) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("inspecting updated binary {}", path.display()))?;
@@ -344,13 +308,7 @@ pub fn verify_on_disk_sha256(path: &Path, expected_sha256: &str) -> Result<()> {
     Ok(())
 }
 
-/// Replaces the executable at `exe_path` with `new_bytes` atomically, verifying
-/// native executable headers and refusing symlinks on `exe_path` and its parent.
-///
-/// - On Unix, writes a random temporary file in the same directory, sets mode
-///   `0o755`, syncs it, and renames it directly over `exe_path`.
-/// - On Windows, renames the running executable to `<name>.old` first, then
-///   moves the staged binary into place, rolling back if the second rename fails.
+/// Atomically replaces `exe_path` after format and symlink checks (direct rename on Unix, `.old` swap on Windows).
 #[cfg(test)]
 pub fn replace_executable(exe_path: &Path, new_bytes: &[u8]) -> Result<PathBuf> {
     replace_executable_for_target(exe_path, new_bytes, &addon_shared::current_target())
@@ -362,8 +320,7 @@ pub fn replace_executable_for_target(exe_path: &Path, new_bytes: &[u8], target: 
     }
     verify_executable_format(new_bytes, target)?;
 
-    // Refuse symlinks on the target executable path itself so replacement
-    // cannot be redirected to an unintended file.
+    // Refuse symlinks on the target executable path to prevent redirect attacks.
     let target_meta = std::fs::symlink_metadata(exe_path)
         .with_context(|| format!("inspecting current executable {}", exe_path.display()))?;
     if target_meta.file_type().is_symlink() {
@@ -435,9 +392,7 @@ fn replace_unix(target_exe: &Path, new_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Windows-compatible two-step swap (also unit-tested on Linux): stages the new
-/// binary in the same folder, renames the running executable aside to `.old`,
-/// and moves the new binary into place (rolling back on failure).
+/// Two-step `.old` swap for Windows (cannot overwrite a running exe), rolling back on failure.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn replace_via_backup(target_exe: &Path, new_bytes: &[u8]) -> Result<PathBuf> {
     let dir = target_exe
@@ -495,8 +450,6 @@ fn old_path_for(exe_path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Best-effort cleanup of `.old` / `.old-*` backup executables left behind
-/// after a Windows self-update restart.
 pub fn cleanup_old_binaries() {
     if let Ok(exe) = std::env::current_exe() {
         let resolved = strip_windows_verbatim(exe);
@@ -526,8 +479,6 @@ fn cleanup_old_binaries_for(exe_path: &Path) {
     }
 }
 
-/// Builds a minimal syntactically valid native executable header for `target`
-/// (PE for Windows, ELF for Linux, Mach-O for macOS), used by unit and integration tests.
 #[cfg(test)]
 pub fn minimal_valid_binary(target: &str, tag: &[u8]) -> Vec<u8> {
     let mut out = if target.starts_with("windows-") {
@@ -608,7 +559,6 @@ mod tests {
             evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.1.0", 0, "windows-x86_64", before_exp).unwrap();
         assert!(matches!(outcome, CheckOutcome::Available(u) if u.version == "0.2.0" && u.release == 2));
 
-        // Multi-key rotation: release signed by key2 passes when [pub1, pub2] are pinned.
         let rel_k2 = sample_release("0.2.0", 2, Some("2028-01-01T00:00:00Z"), &key2);
         let rot = evaluate_release_at(
             &rel_k2,
@@ -621,13 +571,11 @@ mod tests {
         .unwrap();
         assert!(matches!(rot, CheckOutcome::Available(_)));
 
-        // Expired manifest is rejected even when version == current_version (anti-freeze!).
         let exp_err =
             evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.2.0", 1, "windows-x86_64", after_exp)
                 .unwrap_err();
         assert!(exp_err.to_string().contains("expired"), "{exp_err}");
 
-        // Same or older version (unexpired) is up to date.
         assert_eq!(
             evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.2.0", 1, "windows-x86_64", before_exp).unwrap(),
             CheckOutcome::UpToDate
@@ -637,13 +585,11 @@ mod tests {
             CheckOutcome::UpToDate
         );
 
-        // Rollback attempt: higher version string, but release <= min_release.
         let err =
             evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.1.0", 2, "windows-x86_64", before_exp)
                 .unwrap_err();
         assert!(err.to_string().contains("rollback"), "{err}");
 
-        // Wrong key or missing signature is refused.
         assert!(
             evaluate_release_at(&rel, std::slice::from_ref(&pub3), "0.1.0", 0, "windows-x86_64", before_exp).is_err()
         );
@@ -654,7 +600,6 @@ mod tests {
                 .is_err()
         );
 
-        // Missing platform binary reports NoTargetForPlatform.
         assert_eq!(
             evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.1.0", 0, "macos-aarch64", before_exp).unwrap(),
             CheckOutcome::NoTargetForPlatform {
@@ -670,7 +615,6 @@ mod tests {
         let lin_bin = minimal_valid_binary("linux-x86_64", b"v1");
         verify_executable_format(&win_bin, "windows-x86_64").unwrap();
         verify_executable_format(&lin_bin, "linux-x86_64").unwrap();
-        // Wrong OS or wrong arch or non-binary payload is rejected.
         assert!(verify_executable_format(&win_bin, "linux-x86_64").is_err());
         assert!(verify_executable_format(&lin_bin, "windows-x86_64").is_err());
         assert!(verify_executable_format(&win_bin, "windows-aarch64").is_err());
@@ -694,12 +638,10 @@ mod tests {
         let v3_bin = minimal_valid_binary(&addon_shared::current_target(), b"v3");
         std::fs::write(&exe, &old_bin).unwrap();
 
-        // Test the Windows two-step backup swap directly.
         let backup = replace_via_backup(&exe, &new_bin).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), new_bin);
         assert_eq!(std::fs::read(&backup).unwrap(), old_bin);
 
-        // Cleanup removes .old and .old-* backups but keeps the live binary.
         let extra = dir.path().join("addon-manager.exe.old-999");
         std::fs::write(&extra, b"older").unwrap();
         cleanup_old_binaries_for(&exe);
@@ -707,12 +649,10 @@ mod tests {
         assert!(!backup.exists());
         assert!(!extra.exists());
 
-        // Platform replace_executable works cleanly for a valid binary and rejects junk.
         assert!(replace_executable(&exe, b"not-a-valid-binary").is_err());
         replace_executable(&exe, &v3_bin).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), v3_bin);
 
-        // Symlinked target executable is refused.
         #[cfg(unix)]
         {
             let link = dir.path().join("link-exe");

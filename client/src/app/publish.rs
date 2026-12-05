@@ -1,5 +1,4 @@
-//! Client-side per-server addon publishing, automatic Ed25519 author key
-//! linking, collaborator requests, and moderator review queue operations.
+//! Client-side addon publishing, Ed25519 author key linking, collaborators, and moderator reviews.
 
 use std::{
     path::{Path, PathBuf},
@@ -66,8 +65,6 @@ pub fn inspect_draft_zip(zip_path: &Path) -> Result<DraftZipMeta> {
     })
 }
 
-/// Fetches the signed-in user's publishing status, owned/collaborated addons,
-/// own submissions, and (for reviewers) pending queues for `source_url`.
 pub async fn fetch_publish_status(shared: &Shared, api: &Api, source_url: &str) -> Result<PublishStatus> {
     let (token, allow_http) = auth_context(shared, source_url)?;
     let status = api.publish_status(source_url, &token, allow_http).await?;
@@ -79,11 +76,7 @@ pub async fn fetch_publish_status(shared: &Shared, api: &Api, source_url: &str) 
     Ok(status)
 }
 
-/// Ensures the user has a local Ed25519 author key in `CredentialStore` and links
-/// its public half to their Discord account on `source_url` via challenge-response.
-/// When `replace` is true, generates a fresh keypair in memory and only persists it
-/// to `CredentialStore` AFTER the server confirms the rotation, so a failed network
-/// call never destroys the user's existing working private key.
+/// Links a local Ed25519 author key via challenge-response; when `replace`, persists only after server confirmation.
 pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, replace: bool) -> Result<String> {
     let (token, allow_http, discord_id, signing_key, public_key, persist_after) = {
         let app = shared.lock().unwrap();
@@ -139,8 +132,7 @@ pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, repla
     Ok(resp.message)
 }
 
-/// Validates, signs, and submits a new addon (for moderator review) or pushes an
-/// update to an existing owned/collaborated addon on `source_url`.
+/// Validates, signs, and submits a new addon or update to `source_url`.
 pub async fn submit_addon(
     shared: &Shared,
     api: &Api,
@@ -378,9 +370,7 @@ fn auth_context(shared: &Shared, source_url: &str) -> Result<(String, bool)> {
     Ok((token, app.settings.allow_http))
 }
 
-/// Ensures the user has a local author key AND that it is linked on `source_url`.
-/// Automatically links on first use; refuses silently overwriting a different
-/// key linked from another PC (prompts user to use Replace Key explicitly).
+/// Links on first use; refuses silently overwriting a different key linked from another PC.
 async fn ensure_ready_signing_key(
     shared: &Shared,
     api: &Api,

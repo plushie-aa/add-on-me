@@ -58,17 +58,12 @@ use local::expand_tilde;
 use ops::{live_sync_out_of_date, static_sync_out_of_date};
 pub type Shared = Arc<Mutex<App>>;
 
-/// Polite minimum interval between automatic background polls of a third-party
-/// Classic catalog (`aac.gaijin.dev`). Startup and manual refreshes still run
-/// immediately.
+/// Min background poll interval for Classic catalogs (startup/manual refreshes bypass).
 pub const CLASSIC_BACKGROUND_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
-/// Polite minimum interval between automatic background GitHub Releases app
-/// self-update checks.
+/// Min background interval for GitHub Releases self-update checks.
 pub const GITHUB_APP_UPDATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
-/// Polite minimum interval between automatic background self-update checks
-/// against a self-hosted `addon-server`.
+/// Min background interval for self-hosted `addon-server` self-update checks.
 pub const SERVER_APP_UPDATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// Maximum per-session random jitter added to background polling (5 minutes).
 const POLL_JITTER_MAX_SECS: u64 = 5 * 60;
 
 fn random_poll_jitter() -> std::time::Duration {
@@ -172,87 +167,47 @@ pub struct FilterCounts {
 pub struct App {
     pub settings: Settings,
     pub settings_path: PathBuf,
-    /// Per-source bearer tokens stored outside `settings.kdl` (OS keychain on
-    /// Windows, mode-0600 `credentials.json` on Unix / test paths).
+    /// Per-source bearer tokens stored outside `settings.kdl`.
     pub credentials: crate::credentials::CredentialStore,
-    /// Auth capability & signed-in Discord user per source URL.
     pub source_auth: HashMap<String, addon_shared::AuthInfo>,
-    /// Per-server addon publishing status & review queues keyed by source URL.
     pub publish_status: HashMap<String, addon_shared::publish::PublishStatus>,
-    /// What each source (by URL) offered at the last refresh, or why it
-    /// couldn't be asked.
     pub remote: HashMap<String, Result<Vec<RemoteAddon>, String>>,
-    /// Sections folded away in the window (source URLs; "" for the section
-    /// of addons whose source was removed).
+    /// Collapsed section keys (source URLs; `""` for removed sources).
     pub collapsed: HashSet<String>,
-    /// True while a download, install or removal is running.
     pub busy: bool,
-    /// Set when the settings file could not be read or backed up; saving would
-    /// then destroy it, so saving is refused with this message.
+    /// Non-empty when settings failed to load/back up; refuses saves to prevent data loss.
     pub save_blocked: Option<String>,
-    /// When the last "update everything" check started.
     pub last_check: Option<std::time::Instant>,
-    /// When each source (by URL) was last fetched from the network.
     pub(crate) source_last_fetched: HashMap<String, std::time::Instant>,
-    /// Per-session random jitter added to background poll intervals so clients
-    /// don't synchronize requests on the same second.
     poll_jitter: std::time::Duration,
-    /// What's typed in the search box.
     pub query: String,
-    /// Active quick filter pill on the Addons page.
     pub filter: FilterBy,
-    /// For addons installed from a zip on this computer (by id): what that
-    /// zip holds now, or why it can't be read. Filled by refresh/update.
     pub local: HashMap<String, Result<AddonInfo, String>>,
-    /// Addon folders found on disk in `default_install_dir` (including manual
-    /// installs and addons tracked in the official Classic Addon Manager's
-    /// `managed_addons.json`).
     pub detected: Vec<DetectedAddon>,
-    /// Path to the official Classic Addon Manager's `managed_addons.json`
-    /// (read-only). Overridable in tests.
+    /// Read-only path to official Classic Addon Manager's `managed_addons.json` (overridable in tests).
     pub cam_managed_path: Option<PathBuf>,
-    /// Verified newer Addon Manager binary offered by the configured self-update server.
     pub available_app_update: Option<AvailableUpdate>,
-    /// User dismissed the top update banner for this session (Settings still shows it).
     pub app_update_dismissed: bool,
-    /// Human-readable status of the last self-update check.
     pub app_update_status: String,
-    /// When the last self-update check ran.
     pub last_app_update_check: Option<std::time::Instant>,
-    /// Cached GitHub `README.md` contents keyed by `(repo, branch)`.
     pub readmes: HashMap<(String, String), ReadmeState>,
-    /// Cached decoded README images keyed by resolved remote URL or local file path.
     pub images: HashMap<ImageSource, ImageState>,
-    /// Raw host used for fetching GitHub READMEs (overridable in tests).
     pub github_raw_url: String,
-    /// Web host used for direct GitHub repository zip installs (overridable in tests).
     pub github_web_url: String,
-    /// Per-file sync opt-outs configured before installing an addon, keyed by addon id.
+    /// Pre-install per-file sync opt-outs, keyed by addon id.
     pub pre_sync_disabled: HashMap<String, Vec<String>>,
-    /// Unreviewed bundled `add-on-me.kdl` waiting for explicit user consent
-    /// before anything in it is applied.
+    /// Unreviewed bundled `add-on-me.kdl` awaiting user consent.
     pub pending_bundled: Option<PendingBundledConfig>,
-    /// Compile-time baked self-update publisher keys (when non-empty, locked
-    /// against `settings.kdl` tampering and UI key changes).
+    /// Compile-time baked self-update keys; when non-empty, locks out settings overrides.
     pub baked_update_keys: Vec<String>,
-    /// When catalogs were last refreshed (for the footer's "Last checked …" indicator).
     pub last_refreshed: Option<std::time::Instant>,
-    /// Cached login-autostart status (queried on startup and updated when toggled,
-    /// avoiding Windows Registry / disk checks on every UI refresh).
     pub(crate) autostart_enabled_cached: bool,
-    /// When `Some(key)`, only parse README Markdown blocks for the card matching
-    /// `key` (`"{source_url}|{id}"`), skipping collapsed cards during search/filter.
-    /// `None` parses all cards (default for headless unit tests).
+    /// When `Some("{source_url}|{id}")`, only parse Markdown for that card (`None` parses all).
     pub expanded_key: Option<String>,
-    /// Parsed Markdown block cache keyed by 64-bit hash of the source text.
     parsed_readmes: Mutex<HashMap<u64, Arc<Vec<markdown::Block>>>>,
-    /// Cached `canonicalize()` results so `same_dir_cached` avoids repeated syscalls.
     canonical_dirs: Mutex<HashMap<PathBuf, PathBuf>>,
-    /// Exact-match cache for Ed25519 signature checks (`source_url -> addon_id -> CachedTrust`)
-    /// so UI redraws, search, and filtering don't re-run crypto on every frame.
+    /// Exact-match Ed25519 cache (`source_url -> addon_id -> CachedTrust`) for UI snapshots.
     trust_cache: Mutex<HashMap<String, HashMap<String, CachedTrust>>>,
-    /// Cached disk scan results keyed by `(install_dir, folder)` so rescans skip
-    /// re-parsing unchanged `.lua` files with `full_moon`.
     pub(crate) detected_cache: Arc<Mutex<detected::ScanCache>>,
 }
 
@@ -314,7 +269,6 @@ pub struct PendingUpdate {
 /// One line of the addon list, ready to display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
-    /// The source whose section the row is in (install from here).
     pub source_url: String,
     pub id: String,
     pub name: String,
@@ -323,38 +277,22 @@ pub struct Row {
     pub description: String,
     pub tags: Vec<String>,
     pub keywords: Vec<String>,
-    /// Optional warning message shown as a badge and a callout in Details.
     pub warning: String,
-    /// True when this addon is a shared library.
     pub library: bool,
-    /// Decoded addon icon (when loaded).
     pub icon: Option<Arc<DecodedImage>>,
-    /// Resolved icon source (for background loading).
     pub icon_source: Option<ImageSource>,
-    /// Installed version, or "old → new" when an update is waiting.
     pub version: String,
-    /// "Up to date", "Update available", …; empty when not installed.
     pub status: String,
     pub tone: Tone,
-    /// Shown as an extra warning badge: the release isn't signed.
     pub unsigned: bool,
-    /// True when the server gates this addon behind Discord auth / roles.
     pub restricted: bool,
-    /// True when installed on disk but disabled (omitted from `addons.txt`).
     pub disabled: bool,
-    /// Display names of other installed addons that list this addon in `dependencies`.
     pub dependents: Vec<String>,
-    /// Short extra facts: size, synced files, folder, or why it isn't trusted.
     pub note: String,
-    /// Label of the main button ("Install", "Update", "Reinstall", "Replace"),
-    /// or empty when there is nothing to install.
     pub action: String,
     pub installed: bool,
-    /// Full path to this addon's installed folder on disk (empty when not installed).
     pub folder_path: String,
-    /// Zip size in bytes (0 when the selected source doesn't list it).
     pub size: u64,
-    /// Sorting metadata (downloads, rating, added_at).
     pub downloads: u64,
     pub like_percentage: Option<u8>,
     pub votes: u64,
@@ -362,15 +300,11 @@ pub struct Row {
     pub details: Details,
 }
 
-/// One file listed in an addon's [`Details`] panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetailFile {
     pub path: String,
-    /// True when this file can be synced from the addon's server config.
     pub syncable: bool,
-    /// True when syncing is currently enabled for this file.
     pub sync_enabled: bool,
-    /// True when this file is a separately-signed `live=#true` data file.
     pub live: bool,
 }
 
@@ -394,69 +328,46 @@ impl DetailFile {
     }
 }
 
-/// What an addon's card shows when opened.
+/// Expanded addon card details.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Details {
     pub long_description: String,
-    /// Parsed Markdown blocks for the README / long description viewer.
     pub readme_blocks: Vec<ReadmeBlock>,
-    /// Resolved image sources referenced by `readme_blocks` (for on-demand loading).
     pub readme_images: Vec<ImageSource>,
-    /// True while a GitHub `README.md` fetch is in progress for this addon.
     pub readme_loading: bool,
-    /// Where the displayed README came from (e.g. `"README.md · owner/name"` or `"Local README.md"`).
     pub readme_source: String,
-    /// GitHub repository (`owner/name`) for on-demand `README.md` loading.
     pub readme_repo: String,
-    /// GitHub branch (empty defaults to `main`).
     pub readme_branch: String,
-    /// "Folder", "Source", "Author", "Repository", "Ko-fi", … with optional links.
     pub facts: Vec<FactItem>,
-    /// For an installed addon: every file it put in the folder plus any
-    /// configurable synced files. For one not installed: the files it offers to
-    /// keep in sync.
     pub files: Vec<DetailFile>,
 }
 
-/// One line of the window's list.
-// Most lines are addons, so boxing the big variant would save nothing.
+// Most items are `Addon`, so boxing would not save memory.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    /// A heading for one server's section.
     Source(SourceHeading),
-    /// When sorting by tag: a heading for the addons with that tag.
     Tag { name: String, count: usize },
     Addon(Row),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceHeading {
-    /// The section's key: the source's URL, [`LOCAL_SECTION`] or [`OTHER_SECTION`].
+    /// Source URL, [`LOCAL_SECTION`], or [`OTHER_SECTION`].
     pub key: String,
     pub name: String,
-    /// The server's address ("" for the other sections).
     pub address: String,
-    /// A line under the name: what went wrong, "not checked yet", or what
-    /// the section holds.
     pub note: String,
     pub error: bool,
-    /// Plain http:// (development mode only).
     pub insecure: bool,
     pub collapsed: bool,
-    /// Addons in the section (after the search filter), and how many of
-    /// them are installed.
     pub count: usize,
     pub installed: usize,
-    /// True when the server advertises Discord authentication.
     pub auth_enabled: bool,
-    /// True when the server requires Discord sign-in even to list addons.
     pub auth_required: bool,
-    /// Signed-in Discord username for this source, or empty when signed out.
     pub auth_user: String,
-    /// Auth verification status: `""`, `"ok"`, `"forbidden"`, or `"unavailable"`.
+    /// `""`, `"ok"`, `"forbidden"`, or `"unavailable"`.
     pub auth_status: String,
-    /// Optional detail message when `auth_status` is `"forbidden"` or `"unavailable"`.
     pub auth_message: String,
 }
 
@@ -481,16 +392,10 @@ impl SourceHeading {
     }
 }
 
-/// Sentinel sidebar key meaning "show all sources".
 pub const ALL_SOURCES_KEY: &str = "__all__";
-/// The section for installed addons whose source is no longer in the settings.
 pub const OTHER_SECTION: &str = "";
-/// The section for addons installed from zip files on this computer.
 pub const LOCAL_SECTION: &str = "local";
-/// The section for addons installed directly from GitHub repository URLs.
 pub const GITHUB_SECTION: &str = "github";
-/// The section for addons detected on disk (manual installs or official
-/// Classic Addon Manager) that aren't already matched by a configured source.
 pub const DETECTED_SECTION: &str = "detected";
 
 /// One entry in the Addons page's left Sources sidebar.
@@ -585,11 +490,7 @@ pub enum Change {
     ChangedWithoutNewRelease,
 }
 
-/// Compares a listed signed release with the installed one. With release numbers on
-/// both sides only a higher number counts as an update; without them
-/// (development), any change of the files does. Live-signed synced data files
-/// (`live=#true`) are tracked independently via `data_release` so frequent data
-/// updates don't require bumping the main addon `release`.
+/// Compares a signed release against the installed copy (`data_release` tracks `live=#true` files independently).
 pub fn compare(m: &ManagedAddon, info: &AddonInfo) -> Change {
     let static_differs = !m.sha256.eq_ignore_ascii_case(&info.sha256) || static_sync_out_of_date(m, info);
     let live_differs = live_sync_out_of_date(m, info);
@@ -646,9 +547,7 @@ pub fn compare_remote(source: &Source, m: &ManagedAddon, remote: &RemoteAddon) -
     compare(m, &remote.info)
 }
 
-/// Why an addon installed from a local zip needs reinstalling: the zip's
-/// contents changed, or what the config beside it says did. `None` when the
-/// installed copy matches. (Local zips have no release numbers.)
+/// Returns why a local-zip addon differs from its installed copy, or `None` if unchanged.
 pub fn local_change(m: &ManagedAddon, info: &AddonInfo) -> Option<&'static str> {
     if !m.sha256.eq_ignore_ascii_case(&info.sha256) {
         Some("the zip file has changed")
@@ -660,29 +559,19 @@ pub fn local_change(m: &ManagedAddon, info: &AddonInfo) -> Option<&'static str> 
 }
 
 impl App {
-    /// Loads the settings file. If it cannot be read, starts from first-run
-    /// settings after copying the unreadable file aside, and says so in the
-    /// returned message.
+    /// Loads settings (backing up unreadable files) and returns any startup warning.
     #[allow(dead_code)]
     pub fn open(settings_path: PathBuf) -> (App, Option<String>) {
         Self::open_with_bundled(settings_path, None)
     }
 
-    /// Loads `settings_path` and checks for an optional bundled config file
-    /// (typically `add-on-me.kdl` shipped beside the executable), then scans
-    /// the addon folder synchronously.
-    ///
-    /// A valid unreviewed bundled config is **not** applied automatically: it
-    /// is queued in [`App::pending_bundled`] so the UI can show a security
-    /// warning and ask for explicit user consent first.
+    /// Loads settings, queues any unreviewed bundled config in `pending_bundled` for consent, and scans disk.
     #[allow(dead_code)]
     pub fn open_with_bundled(settings_path: PathBuf, bundled_path: Option<&Path>) -> (App, Option<String>) {
         Self::open_with_bundled_inner(settings_path, bundled_path, true)
     }
 
-    /// Like [`App::open_with_bundled`], but defers the initial disk/Lua scan so
-    /// the desktop GUI window can open immediately while `rescan_detected_async`
-    /// runs on a background blocking thread.
+    /// Like [`App::open_with_bundled`], deferring the disk/Lua scan so the GUI opens immediately.
     pub fn open_with_bundled_deferred(settings_path: PathBuf, bundled_path: Option<&Path>) -> (App, Option<String>) {
         Self::open_with_bundled_inner(settings_path, bundled_path, false)
     }
@@ -837,8 +726,7 @@ impl App {
         (app, message)
     }
 
-    /// Applies the pending bundled config after explicit user consent and
-    /// records its SHA-256 so the prompt does not repeat for the same file.
+    /// Applies `pending_bundled` and records its SHA-256 so the prompt won't repeat.
     pub fn accept_bundled_config(&mut self) -> Result<String> {
         let Some(pending) = self.pending_bundled.take() else {
             return Ok(String::new());
@@ -853,8 +741,7 @@ impl App {
         ))
     }
 
-    /// Ignores the pending bundled config and records its SHA-256 so the
-    /// prompt does not repeat unless the file changes.
+    /// Ignores `pending_bundled` and records its SHA-256 until the file changes.
     pub fn ignore_bundled_config(&mut self) -> Result<String> {
         let Some(pending) = self.pending_bundled.take() else {
             return Ok(String::new());
@@ -864,7 +751,6 @@ impl App {
         Ok("Ignored bundled config.".into())
     }
 
-    /// Handles the user's choice on the startup "Start at login?" prompt.
     pub fn respond_autostart_prompt(&mut self, enable: bool) -> Result<String> {
         if enable {
             crate::autostart::set_enabled(true)?;
@@ -879,7 +765,6 @@ impl App {
         })
     }
 
-    /// Enables or disables starting at login from Settings.
     pub fn set_autostart(&mut self, enable: bool) -> Result<String> {
         crate::autostart::set_enabled(enable)?;
         self.autostart_enabled_cached = enable;
@@ -892,8 +777,6 @@ impl App {
         })
     }
 
-    /// Saves a shareable KDL profile of sources, installed remote addons,
-    /// disabled states, and per-file sync opt-outs to `path`.
     pub fn export_profile(&self, path: &Path) -> Result<String> {
         let profile = crate::settings::AddonProfile::from_settings(&self.settings);
         profile.save(path)?;
@@ -907,8 +790,7 @@ impl App {
         ))
     }
 
-    /// Extra remote hosts allowed for automatic addon icon and README image
-    /// fetches (the hosts of configured sources plus `github_raw_url`).
+    /// Extra remote hosts allowed for icon and README image fetches.
     pub fn allowed_image_hosts(&self) -> Vec<String> {
         let mut hosts = Vec::new();
         let mut push = |raw: &str| {
@@ -930,8 +812,6 @@ impl App {
         self.settings.allow_http || self.github_raw_url.to_ascii_lowercase().starts_with("http://")
     }
 
-    /// Scans `default_install_dir` for already-installed addons (manual installs
-    /// and official `classic-addon-manager` installs) and their files on disk.
     pub fn is_pre_sync_disabled(&self, id: &str, target: &str) -> bool {
         self.pre_sync_disabled
             .get(id)
@@ -961,15 +841,13 @@ impl App {
         self.settings.sources.iter().find(|s| s.url == url)
     }
 
-    /// Folds or unfolds a section of the list.
     pub fn toggle_section(&mut self, key: &str) {
         if !self.collapsed.remove(key) {
             self.collapsed.insert(key.to_string());
         }
     }
 
-    /// Refuses anything but https:// (and plain http:// when development mode
-    /// allows it).
+    /// Requires `https://`, or `http://` when dev mode allows it.
     pub fn check_url_allowed(&self, url: &str) -> Result<()> {
         let scheme = reqwest::Url::parse(url)
             .with_context(|| format!("{url:?} is not a valid address"))?
@@ -991,8 +869,7 @@ impl App {
         Ok(())
     }
 
-    /// Self-updates always require `https://`, except loopback (`127.0.0.1`,
-    /// `localhost`, `::1`) when development mode enables `allow_http`.
+    /// Requires `https://`, or loopback `http://` when dev mode allows it.
     pub fn check_self_update_url_allowed(&self, url: &str) -> Result<()> {
         let parsed = reqwest::Url::parse(url).with_context(|| format!("{url:?} is not a valid address"))?;
         match parsed.scheme() {
@@ -1015,8 +892,7 @@ impl App {
         !self.baked_update_keys.is_empty()
     }
 
-    /// Effective pinned Ed25519 public key(s) used to verify app self-updates.
-    /// Compiled-in keys always take precedence over `settings.kdl`.
+    /// Effective pinned Ed25519 self-update keys (compiled-in keys override `settings.kdl`).
     pub fn effective_self_update_keys(&self) -> Vec<String> {
         if !self.baked_update_keys.is_empty() {
             return self.baked_update_keys.clone();
@@ -1029,8 +905,7 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// The current settings' copy of a source (its pinned key may have been
-    /// updated since an addon was installed), or the recorded one.
+    /// Returns the live settings entry for `recorded` (reflecting key updates), or `recorded` itself.
     pub fn source_for(&self, recorded: &Source) -> Source {
         self.settings
             .sources
@@ -1040,14 +915,7 @@ impl App {
             .unwrap_or_else(|| recorded.clone())
     }
 
-    /// Whether a release from `source` may be installed. A signed source with a
-    /// pinned key always needs a valid signature; a Classic catalog source is
-    /// verified via HTTPS + published SHA-256; "allow unsigned" only lets in
-    /// addons from signed sources that have no key at all.
-    ///
-    /// Uses an exact-match cache for Ed25519 verification so UI snapshots and
-    /// filtering don't repeat curve math on unchanged manifests. Install/update
-    /// operations call [`App::trust_uncached`] directly for defense-in-depth.
+    /// Cached trust check for UI snapshots; installs/updates call [`App::trust_uncached`] directly.
     pub fn trust(&self, source: &Source, info: &AddonInfo) -> Trust {
         if source.kind == SourceKind::Classic {
             return if info.path.is_empty() {
@@ -1140,10 +1008,7 @@ impl App {
         }
     }
 
-    /// Adds a source. For signed sources its publisher key is the one given, or
-    /// else the one the server offers, pinned from now on. For Classic catalog
-    /// sources no publisher key is used (downloads are verified over HTTPS with
-    /// published SHA-256 checksums).
+    /// Adds a source, pinning the publisher key for signed sources (Classic catalogs use HTTPS + SHA-256).
     pub fn add_source_with_kind(
         &mut self,
         name: &str,
@@ -1178,8 +1043,7 @@ impl App {
         Ok(message)
     }
 
-    /// Forgets a source. Addons installed from it stay installed and still
-    /// record where they came from.
+    /// Removes a source without uninstalling its addons.
     pub fn remove_source(&mut self, index: usize) -> Result<String> {
         if index >= self.settings.sources.len() {
             bail!("no source selected");
@@ -1197,8 +1061,6 @@ impl App {
         Ok(format!("Removed the source {:?}.", removed.name))
     }
 
-    /// Moves a configured source up (`delta < 0`) or down (`delta > 0`) in the
-    /// source order (affecting both the Sources sidebar and All sources view).
     pub fn move_source(&mut self, index: usize, delta: isize) -> Result<String> {
         let len = self.settings.sources.len();
         if index >= len {
@@ -1215,8 +1077,6 @@ impl App {
         Ok(format!("Moved {name} {}.", if delta < 0 { "up" } else { "down" }))
     }
 
-    /// Renames a configured source in place, keeping its URL, pinned publisher
-    /// key, and stored Discord credentials intact.
     pub fn rename_source(&mut self, index: usize, new_name: &str) -> Result<String> {
         if index >= self.settings.sources.len() {
             bail!("no source at index {index}");
@@ -1245,13 +1105,11 @@ impl App {
         Ok(format!("Renamed {old:?} to {trimmed:?}."))
     }
 
-    /// Shows or hides the left Sources sidebar on the Addons page and saves the choice.
     pub fn set_sidebar_open(&mut self, open: bool) -> Result<()> {
         self.settings.sidebar_open = open;
         self.save()
     }
 
-    /// Selects a source in the left Sources sidebar (`ALL_SOURCES_KEY` shows all sources).
     pub fn set_selected_source(&mut self, key: &str) -> Result<()> {
         let next = if key == ALL_SOURCES_KEY {
             None
@@ -1265,7 +1123,6 @@ impl App {
         self.save()
     }
 
-    /// Signs out of Discord for `source_url` by deleting the stored bearer token.
     pub fn sign_out_source(&mut self, source_url: &str) -> Result<String> {
         self.credentials.delete(source_url)?;
         self.publish_status.remove(source_url);
@@ -1344,7 +1201,6 @@ impl App {
         })
     }
 
-    /// Returns the last saved logical window `(width, height)`, falling back to defaults.
     pub fn saved_window_size(&self) -> (u32, u32) {
         use crate::settings::{
             DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
@@ -1363,7 +1219,6 @@ impl App {
         (w, h)
     }
 
-    /// Saves the logical window `(width, height)` when it changed.
     pub fn set_window_size(&mut self, width: u32, height: u32) -> Result<()> {
         use crate::settings::{MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
         let w = width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH);
@@ -1412,9 +1267,6 @@ impl App {
         self.settings.auto_update && self.last_check.is_none_or(|t| t.elapsed() >= interval)
     }
 
-    /// True if the user has at least one addon installed from a Classic catalog
-    /// source (either managed by us from `source_url` or tracked on disk by the
-    /// official Classic Addon Manager).
     pub(crate) fn has_installed_from_classic_source(&self, source_url: &str) -> bool {
         self.settings.addons.iter().any(|m| m.source.url == source_url)
             || self
@@ -1423,13 +1275,7 @@ impl App {
                 .any(|d| matches!(d.origin, DetectedOrigin::ClassicManager(_)))
     }
 
-    /// True when `source` is due to be polled by an automatic background timer.
-    ///
-    /// Respects:
-    /// - active `Retry-After` backoff for the source's origin
-    /// - skipping Classic catalogs when already fetched once and no addons are
-    ///   installed from them
-    /// - a 6-hour minimum background floor for Classic catalogs (+ session jitter)
+    /// True when `source` is due for background polling (honors backoff, 6h Classic floor, and jitter).
     pub fn source_background_poll_due(&self, source: &Source, api: &Api) -> bool {
         if api.backoff_remaining(&source.url).is_some() {
             return false;
@@ -1451,8 +1297,6 @@ impl App {
             .is_none_or(|t| t.elapsed() >= min_interval)
     }
 
-    /// True when an automatic background update pass has at least one source or
-    /// local zip due to be checked.
     pub fn background_update_due(&self, api: &Api) -> bool {
         if !self.settings.auto_update {
             return false;
@@ -1470,9 +1314,7 @@ impl App {
             .any(|s| self.source_background_poll_due(s, api))
     }
 
-    /// True when automatic app self-update checks are enabled, a server+key are
-    /// configured, the origin is not in `Retry-After` backoff, and the polite
-    /// minimum check interval has elapsed.
+    /// True when app self-update checks are enabled, configured, not backed off, and due.
     pub fn app_update_check_due_with(&self, api: &Api) -> bool {
         let su = &self.settings.self_update;
         let Some(ref target) = su.url else {
@@ -1531,8 +1373,6 @@ impl App {
         self.save()
     }
 
-    /// Names of other currently installed addons (managed or detected) that
-    /// list `id` or `folder` in their `dependencies`.
     pub fn installed_dependents(&self, id: &str, folder: &str) -> Vec<String> {
         let matches = |dep: &str| {
             (!folder.is_empty() && dep.eq_ignore_ascii_case(folder))
@@ -1571,7 +1411,6 @@ impl App {
 }
 
 impl App {
-    /// Returns the display string for `default_install_dir` without building a full snapshot.
     pub fn install_dir_display(&self) -> String {
         self.settings
             .default_install_dir
@@ -1580,14 +1419,10 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Records which addon card is currently expanded in the GUI so collapsed
-    /// cards skip Markdown parsing during rapid search/filter refreshes.
     pub fn set_expanded_key(&mut self, key: String) {
         self.expanded_key = Some(key);
     }
 
-    /// Collects `(owned_files, owned_paths)` for all managed addons other than
-    /// `exclude_id` installed in the same directory as `dest`.
     pub(crate) fn other_addon_ownership(
         &self,
         exclude_id: &str,
@@ -1608,8 +1443,6 @@ impl App {
         (owned_by_others, other_paths)
     }
 
-    /// Compares two directory paths using a small in-memory `canonicalize()` cache
-    /// so repeated calls during UI refresh don't hit the filesystem in tight loops.
     pub(crate) fn same_dir_cached(&self, a: &Path, b: &Path) -> bool {
         if a == b {
             return true;
@@ -1629,8 +1462,6 @@ impl App {
         ca == cb
     }
 
-    /// Parses `md` into Markdown blocks, caching by 64-bit content hash so
-    /// re-rendering an expanded card or reopening it never re-parses the same text.
     pub(crate) fn cached_markdown_blocks(&self, md: &str) -> Arc<Vec<markdown::Block>> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1658,9 +1489,7 @@ impl App {
         }
     }
 
-    /// Updates cached Discord auth metadata for `source`, dropping the saved
-    /// bearer token ONLY when the server explicitly rejected it as unauthorized
-    /// (never on a transient `unavailable` outage or `forbidden` role check).
+    /// Updates Discord auth metadata; drops the bearer token only on explicit rejection (not `forbidden`/`unavailable`).
     pub(crate) fn apply_auth_info(&mut self, source: &Source, auth_info: Option<addon_shared::AuthInfo>) {
         if let Some(ai) = auth_info {
             let should_clear_token = ai.enabled

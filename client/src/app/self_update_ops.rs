@@ -84,8 +84,6 @@ pub async fn configure_self_update(shared: &Shared, api: &Api, url: &str, key: &
     ))
 }
 
-/// Checks the configured self-update source (`addon-server` or GitHub Releases)
-/// for a newer signed release.
 pub async fn check_app_update(shared: &Shared, api: &Api) -> Result<String> {
     let (url, github_web_url, keys, min_release, token, allow_http) = {
         let app = shared.lock().unwrap();
@@ -156,12 +154,7 @@ pub async fn check_app_update(shared: &Shared, api: &Api) -> Result<String> {
     }
 }
 
-/// Re-verifies the signed release, downloads the platform binary, checks its
-/// exact size, SHA-256, and native executable header, atomically replaces
-/// `exe_path`, and records the new minimum release number in `settings.kdl`.
-///
-/// Returns `(replaced_path, expected_sha256, status_message)` so the caller can
-/// re-verify the on-disk SHA-256 right before spawning the updated executable.
+/// Downloads, verifies, and atomically swaps `exe_path`; returns `(replaced_path, expected_sha256, status)` for pre-restart re-verification.
 pub async fn apply_app_update(shared: &Shared, api: &Api, exe_path: PathBuf) -> Result<(PathBuf, String, String)> {
     let (url, github_web_url, keys, min_release, token, allow_http) = {
         let app = shared.lock().unwrap();

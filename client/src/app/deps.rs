@@ -14,10 +14,7 @@ use super::rows::same_dir;
 use super::Shared;
 const MAX_DEPENDENCY_DEPTH: usize = 10;
 
-/// Resolves transitive missing dependencies of `root` against `catalog`,
-/// returning them deepest-first (matching `classic-addon-manager`).
-/// Matches dependency names by addon `path` or `id`, and skips addons already
-/// in `installed`.
+/// Resolves missing transitive dependencies of `root` deepest-first, skipping `installed`.
 pub fn resolve_missing_dependencies(
     root: &RemoteAddon,
     catalog: &[RemoteAddon],
@@ -79,7 +76,6 @@ pub fn resolve_missing_dependencies(
     Ok(ordered.into_iter().map(|(a, _)| a).collect())
 }
 
-/// Collects installed addon folder names in `dest` (from both settings and `addons.txt`).
 async fn installed_names_in(shared: &Shared, dest: &Path) -> HashSet<String> {
     let mut set: HashSet<String> = shared
         .lock()
@@ -98,8 +94,7 @@ async fn installed_names_in(shared: &Shared, dest: &Path) -> HashSet<String> {
     set
 }
 
-/// Topologically sorts `dest/addons.txt` so dependencies load before dependents.
-/// Best-effort: a cycle or write error is logged rather than failing an already-completed install/remove.
+/// Best-effort topological sort of `dest/addons.txt` (logs errors without failing installs).
 pub(crate) async fn sort_addons_txt_for(shared: &Shared, dest: &Path) {
     let deps_by_name: HashMap<String, Vec<String>> = shared
         .lock()
@@ -119,9 +114,7 @@ pub(crate) async fn sort_addons_txt_for(shared: &Shared, dest: &Path) {
     }
 }
 
-/// Installs missing dependencies before installing/updating `remote` (for both
-/// Classic catalog and signed `addon-server` sources). Returns the names of any
-/// dependencies that were installed.
+/// Installs missing dependencies before `remote` and returns their display names.
 pub(crate) async fn install_missing_dependencies(
     shared: &Shared,
     api: &Api,

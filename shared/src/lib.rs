@@ -1,17 +1,4 @@
-//! Types shared by the addon server and the addon manager client.
-//!
-//! The server answers `GET /api/addons` with a JSON list of [`AddonInfo`]
-//! and serves each addon's zip at `GET /api/addons/{id}/download`. Files an
-//! addon's config lists for syncing are at `GET /api/addons/{id}/files/{path}`.
-//! The publisher's public key is at `GET /api/publisher-key`.
-//!
-//! ## Signing
-//!
-//! A publisher signs each release with an Ed25519 key that never has to be on
-//! the server. The signature covers every field of [`AddonInfo`] except the
-//! signature itself (see [`signing_payload`]), so the zip's checksum, the
-//! synced files' checksums, the install path and the release number can't be
-//! changed without the publisher's key.
+//! Shared protocol types, Ed25519 signing/verification, and validation helpers.
 
 pub mod config;
 pub mod main_lua;
@@ -25,199 +12,137 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// One addon as advertised by a server.
+/// Addon catalog entry advertised by a server.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddonInfo {
-    /// Unique identifier; the zip's file name without `.zip`.
     pub id: String,
-    /// Human-readable name.
     pub name: String,
-    /// Another name people know it by (a short name, an old name); may be empty.
     #[serde(default)]
     pub alias: String,
-    /// Version string chosen by whoever publishes the addon (display only).
     pub version: String,
-    /// Release number: a whole number the publisher raises with every
-    /// release. Clients never install a lower one (no downgrades). Required
-    /// for signed addons.
+    /// Monotonic release counter (no downgrades); required for signed addons.
     #[serde(default)]
     pub release: Option<u64>,
-    /// Short description; may be empty.
     #[serde(default)]
     pub description: String,
-    /// Optional longer description (several lines are fine), shown in the
-    /// addon's details.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub long_description: String,
-    /// The folder, relative to the user's addon folder, that the addon lives
-    /// in (e.g. `HelloWorld`). All of its files go inside it.
     #[serde(default)]
     pub path: String,
-    /// Labels for searching and grouping, e.g. `ui`, `combat`.
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Author name; may be empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub author: String,
-    /// GitHub repository (`owner/name`); may be empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo: String,
-    /// Git branch for the repository (empty defaults to `main`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub branch: String,
-    /// Optional addon icon URL or relative path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    /// Folder names of addons this addon depends on (for auto-install and load order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<String>,
-    /// Extra search keywords (trimmed, lower-cased, sorted, deduplicated).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
-    /// Optional warning shown prominently on the addon card and details.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
-    /// True when this addon is a shared library used by other addons.
     #[serde(default, skip_serializing_if = "is_false")]
     pub library: bool,
-    /// Optional Ko-fi username or URL for supporting the author.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kofi: Option<String>,
-    /// ISO-8601 timestamp when the addon was added to a catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_at: Option<String>,
-    /// ISO-8601 timestamp when this release was published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
-    /// Git commit SHA associated with this release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    /// Total download count, if reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub downloads: Option<u64>,
-    /// Positive rating percentage (0..=100), if reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub like_percentage: Option<u8>,
-    /// Total number of rating votes, if reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub votes: Option<u64>,
-    /// Size of the zip in bytes.
     pub size: u64,
-    /// Lower-case hex SHA-256 of the zip. The client uses it to verify the
-    /// download and to notice when an addon has changed on the server.
     pub sha256: String,
-    /// Extra files, listed in the addon's config, that the client keeps
-    /// identical to the server's copy.
     #[serde(default)]
     pub sync: Vec<SyncFile>,
-    /// Separate Ed25519 public key (`ed25519:<base64>`) authorized by the main
-    /// publisher signature to sign `live` synced data files for this addon.
+    /// Delegated Ed25519 public key (`ed25519:<base64>`) for `live` synced files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_key: Option<String>,
-    /// Monotonically increasing release counter for `live` synced data files.
+    /// Monotonic release counter for `live` synced data files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_release: Option<u64>,
-    /// Base64 Ed25519 signature of [`data_signing_payload`], made with the
-    /// data-signing key corresponding to `data_key`.
+    /// Base64 Ed25519 signature over [`data_signing_payload`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_signature: Option<String>,
-    /// True when this addon is gated behind Discord auth or specific roles on
-    /// the server. Display-only metadata; not covered by [`signing_payload`].
+    /// Display-only access-control flag; not covered by [`signing_payload`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub restricted: bool,
-    /// Base64 Ed25519 signature of [`signing_payload`], made with the
-    /// publisher's key; `None` for unsigned addons.
+    /// Base64 Ed25519 signature over [`signing_payload`]; `None` if unsigned.
     #[serde(default)]
     pub signature: Option<String>,
 }
 
-/// A file the client keeps in sync with the server.
+/// Synced file kept identical to the server's copy.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncFile {
-    /// Path on the server, relative to the addon's files folder (`/`-separated).
     pub path: String,
-    /// Where it goes, relative to the user's addon folder; always inside the
-    /// addon's own folder (`path`), e.g. `HelloWorld/motd.txt`.
     pub target: String,
     pub size: u64,
-    /// Lower-case hex SHA-256 of the server's copy.
     pub sha256: String,
-    /// True when this file is signed separately under [`AddonInfo::data_signature`]
-    /// using [`AddonInfo::data_key`] instead of the main addon signature.
+    /// Signed separately under [`AddonInfo::data_signature`] via [`AddonInfo::data_key`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub live: bool,
 }
 
-/// Path of the publisher's public key (text: `ed25519:<base64>`).
 pub const PUBLISHER_KEY_PATH: &str = "/api/publisher-key";
-
-/// Path of the server's live-data public key (`data.pub`, text: `ed25519:<base64>`).
 pub const DATA_KEY_PATH: &str = "/api/data-key";
-
-/// Path of the server's auth discovery endpoint.
 pub const AUTH_INFO_PATH: &str = "/api/auth/info";
-
-/// Path to initiate a PKCE Discord OAuth2 sign-in flow.
 pub const AUTH_DISCORD_START_PATH: &str = "/api/auth/discord/start";
-
-/// Discord OAuth2 redirect callback route on the server.
 pub const AUTH_DISCORD_CALLBACK_PATH: &str = "/api/auth/discord/callback";
-
-/// Path polled by the desktop client (with PKCE `code_verifier`) to claim a session token.
 pub const AUTH_DISCORD_POLL_PATH: &str = "/api/auth/discord/poll";
 
-/// Authenticated Discord user identity reported by `/api/auth/info` and `/api/auth/discord/poll`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthUser {
     pub id: String,
     pub username: String,
 }
 
-/// Response from `GET /api/auth/info`.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthInfo {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// True when the server requires authentication even to list addons.
+    /// True when authentication is required even to list addons.
     #[serde(default)]
     pub required: bool,
-    /// Populated when the request carried a valid bearer token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<AuthUser>,
-    /// Verification state when a bearer token was sent:
     /// `"ok"`, `"unauthorized"`, `"forbidden"`, or `"unavailable"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    /// Optional detail message for `"unauthorized"`, `"forbidden"`, or `"unavailable"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// True when this server supports per-server addon publishing (requires Discord auth).
     #[serde(default, skip_serializing_if = "is_false")]
     pub publish_enabled: bool,
 }
 
-/// Request body for `POST /api/auth/discord/start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscordStartRequest {
     pub code_challenge: String,
 }
 
-/// Response body for `POST /api/auth/discord/start`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscordStartResponse {
     pub login_id: String,
     pub auth_url: String,
 }
 
-/// Request body for `POST /api/auth/discord/poll`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscordPollRequest {
     pub login_id: String,
     pub code_verifier: String,
 }
 
-/// Response body for `POST /api/auth/discord/poll`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscordPollResponse {
     /// `"pending"`, `"ok"`, or `"error"`.
@@ -230,26 +155,18 @@ pub struct DiscordPollResponse {
     pub message: Option<String>,
 }
 
-/// Path of the latest Addon Manager client release JSON.
 pub const CLIENT_RELEASE_PATH: &str = "/api/client/release";
 
-/// Path of the optional dedicated client self-update public key (`client/client.pub`),
-/// falling back to `publisher.pub` if no separate client key is configured.
+/// Dedicated client update key (`client/client.pub`); falls back to `publisher.pub`.
 pub const CLIENT_PUBLISHER_KEY_PATH: &str = "/api/client/publisher-key";
 
-/// Path of one platform binary for the latest client release.
 pub fn client_download_path(target: &str) -> String {
     format!("/api/client/download/{target}")
 }
 
-/// Asset filename of the signed [`ClientRelease`] JSON attached to a GitHub Release.
 pub const GITHUB_CLIENT_RELEASE_ASSET: &str = "client-release.json";
-
-/// Asset filename of the Ed25519 public key attached to a GitHub Release.
 pub const GITHUB_CLIENT_KEY_ASSET: &str = "client.pub";
 
-/// Asset filename of one platform binary attached to a GitHub Release
-/// (matches `.github/workflows/release.yml`).
 pub fn github_client_asset_name(target: &str) -> String {
     if target.starts_with("windows-") {
         format!("add-on-me-{target}.exe")
@@ -258,43 +175,33 @@ pub fn github_client_asset_name(target: &str) -> String {
     }
 }
 
-/// Platform identifier for this build, e.g. `linux-x86_64` or `windows-x86_64`.
 pub fn current_target() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-/// One downloadable binary inside a [`ClientRelease`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientTarget {
-    /// Platform identifier, e.g. `linux-x86_64`, `windows-x86_64`.
     pub target: String,
-    /// Size of the executable in bytes.
     pub size: u64,
-    /// Lower-case hex SHA-256 of the executable.
     pub sha256: String,
 }
 
-/// An Addon Manager app release advertised by an `addon-server`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientRelease {
-    /// SemVer version string, e.g. `0.2.0`.
     pub version: String,
-    /// Whole number raised with every app release (must be >= 1; prevents rollbacks).
+    /// Monotonic release counter (>= 1; prevents rollbacks).
     pub release: u64,
-    /// Optional release notes shown in the update banner and Settings.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    /// Optional UTC expiration timestamp (`YYYY-MM-DDTHH:MM:SSZ`) for anti-freeze protection.
+    /// Optional UTC expiration (`YYYY-MM-DDTHH:MM:SSZ`) for anti-freeze protection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
-    /// Platform binaries included in this release.
     pub targets: Vec<ClientTarget>,
-    /// Base64 Ed25519 signature of [`client_signing_payload`].
+    /// Base64 Ed25519 signature over [`client_signing_payload`].
     #[serde(default)]
     pub signature: Option<String>,
 }
 
-/// Platform target names (e.g. `linux-x86_64`, `windows-x86_64`) appear in URLs.
 pub fn is_valid_target(target: &str) -> bool {
     !target.is_empty()
         && target.len() <= 64
@@ -306,8 +213,7 @@ pub fn is_valid_target(target: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
 }
 
-/// The exact bytes signed for a [`ClientRelease`]: a distinct domain prefix,
-/// then the release fields as JSON in a fixed order (targets sorted by target).
+/// Domain-separated canonical JSON bytes signed for a [`ClientRelease`].
 pub fn client_signing_payload(info: &ClientRelease) -> Vec<u8> {
     #[derive(Serialize)]
     struct Payload<'a> {
@@ -337,8 +243,7 @@ pub fn client_signing_payload(info: &ClientRelease) -> Vec<u8> {
     out
 }
 
-/// Parses an RFC 3339 / ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`, with
-/// optional `.fraction` before `Z`) into Unix epoch seconds.
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) into Unix seconds.
 pub fn parse_utc_timestamp_secs(raw: &str) -> Option<i64> {
     let s = raw.trim();
     let without_z = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
@@ -377,7 +282,6 @@ pub fn parse_utc_timestamp_secs(raw: &str) -> Option<i64> {
         .checked_add((hour as i64) * 3600 + (min as i64) * 60 + (sec as i64))
 }
 
-/// Formats Unix epoch seconds as an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
 pub fn format_utc_timestamp_secs(unix_secs: i64) -> String {
     let days = unix_secs.div_euclid(86_400);
     let secs = unix_secs.rem_euclid(86_400);
@@ -407,7 +311,7 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - if month <= 2 { 1 } else { 0 };
     let era = y.div_euclid(400);
-    let yoe = y - era * 400; // [0, 399]
+    let yoe = y - era * 400;
     let m = month as i64;
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
@@ -429,12 +333,10 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-/// Signs a client release; returns the base64 signature for [`ClientRelease::signature`].
 pub fn sign_client_release(info: &ClientRelease, key: &SigningKey) -> String {
     B64.encode(key.sign(&client_signing_payload(info)).to_bytes())
 }
 
-/// Checks a client release's Ed25519 signature against `key`.
 pub fn verify_client_release(info: &ClientRelease, key: &VerifyingKey) -> Result<(), SignatureProblem> {
     let encoded = info.signature.as_deref().ok_or(SignatureProblem::Missing)?;
     let bytes = B64.decode(encoded.trim()).map_err(|_| SignatureProblem::Malformed)?;
@@ -447,8 +349,7 @@ pub fn verify_client_release(info: &ClientRelease, key: &VerifyingKey) -> Result
     Ok(())
 }
 
-/// Compares two SemVer version strings (`MAJOR.MINOR.PATCH[-PRE][+BUILD]`,
-/// with an optional leading `v`). Returns `None` if either is not valid SemVer.
+/// Compares two SemVer 2.0 strings (optional leading `v`); returns `None` if invalid.
 pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     let a = parse_semver(a)?;
     let b = parse_semver(b)?;
@@ -520,10 +421,7 @@ fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
     }
 }
 
-/// The exact bytes a publisher signs for a release: a fixed prefix, then the
-/// release's fields as JSON in a fixed order (tags and keywords sorted,
-/// signature left out). Optional metadata fields added after v1 are omitted
-/// when empty/default so previously signed releases continue to verify.
+/// Domain-separated canonical JSON bytes signed for an [`AddonInfo`] (omits empty post-v1 fields for backwards compatibility).
 pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
     #[derive(Serialize)]
     struct Payload<'a> {
@@ -533,8 +431,6 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         version: &'a str,
         release: Option<u64>,
         description: &'a str,
-        // Left out when empty, so releases signed before this field existed
-        // still verify.
         #[serde(skip_serializing_if = "str::is_empty")]
         long_description: &'a str,
         path: &'a str,
@@ -632,13 +528,11 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
     out
 }
 
-/// Returns true when `info` declares at least one `live=#true` synced data file.
 pub fn has_live_sync(info: &AddonInfo) -> bool {
     info.sync.iter().any(|f| f.live)
 }
 
-/// Returns true when `path` is safe to update under a separate live-data signing
-/// key (rejects Lua scripts and native/script executable extensions).
+/// Rejects Lua and native/script executable extensions for `live` data paths.
 pub fn is_safe_live_data_path(path: &str) -> bool {
     let Some(clean) = clean_rel_path(path) else {
         return false;
@@ -653,13 +547,11 @@ pub fn is_safe_live_data_path(path: &str) -> bool {
     !FORBIDDEN_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
-/// Checks whether `s` is a valid Discord snowflake ID (15 to 22 ASCII digits).
 pub fn is_valid_discord_snowflake(s: &str) -> bool {
     (15..=22).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Exact bytes signed by the separate data-signing key (`data.key`) for an
-/// addon's `live=#true` synced files.
+/// Domain-separated canonical JSON bytes signed by `data.key` for `live` synced files.
 pub fn data_signing_payload(info: &AddonInfo) -> Vec<u8> {
     #[derive(Serialize)]
     struct DataPayload<'a> {
@@ -684,12 +576,10 @@ pub fn data_signing_payload(info: &AddonInfo) -> Vec<u8> {
     out
 }
 
-/// Signs an addon's `live=#true` synced data files with `data_key`.
 pub fn sign_data(info: &AddonInfo, data_key: &SigningKey) -> String {
     B64.encode(data_key.sign(&data_signing_payload(info)).to_bytes())
 }
 
-/// Checks an addon's `live=#true` synced data signature against `data_key`.
 pub fn verify_data(info: &AddonInfo, data_key: &VerifyingKey) -> Result<(), SignatureProblem> {
     if !has_live_sync(info) {
         return Ok(());
@@ -711,19 +601,15 @@ pub fn verify_data(info: &AddonInfo, data_key: &VerifyingKey) -> Result<(), Sign
     Ok(())
 }
 
-/// Signs a release; returns the base64 signature for [`AddonInfo::signature`].
 pub fn sign(info: &AddonInfo, key: &SigningKey) -> String {
     B64.encode(key.sign(&signing_payload(info)).to_bytes())
 }
 
-/// Why a release's signature was not accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignatureProblem {
     Missing,
     Malformed,
-    /// Doesn't match the key: changed after signing, or signed by someone else.
     Invalid,
-    /// Signed addons must carry a release number.
     NoRelease,
 }
 
@@ -738,7 +624,6 @@ impl std::fmt::Display for SignatureProblem {
     }
 }
 
-/// Checks a release's signature against the publisher's key.
 pub fn verify(info: &AddonInfo, key: &VerifyingKey) -> Result<(), SignatureProblem> {
     let encoded = info.signature.as_deref().ok_or(SignatureProblem::Missing)?;
     let bytes = B64.decode(encoded.trim()).map_err(|_| SignatureProblem::Malformed)?;
@@ -758,7 +643,6 @@ pub fn verify(info: &AddonInfo, key: &VerifyingKey) -> Result<(), SignatureProbl
     Ok(())
 }
 
-/// True when `host` is a local loopback address (`localhost`, `127.0.0.0/8`, `::1`).
 pub fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
     if trimmed.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
@@ -769,7 +653,6 @@ pub fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Quotes `s` as a KDL double-quoted string literal.
 pub fn kdl_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -787,7 +670,6 @@ pub fn kdl_quote(s: &str) -> String {
     out
 }
 
-/// Fills any blank `author`, `version`, or `description` from parsed `main.lua` metadata.
 pub fn apply_lua_fallbacks(
     author: &mut String,
     version: &mut String,
@@ -811,19 +693,16 @@ pub fn apply_lua_fallbacks(
     }
 }
 
-/// Reads a public key written as `ed25519:<base64>`.
 pub fn parse_public_key(text: &str) -> Option<VerifyingKey> {
     let b64 = text.trim().strip_prefix("ed25519:")?;
     let bytes: [u8; 32] = B64.decode(b64).ok()?.try_into().ok()?;
     VerifyingKey::from_bytes(&bytes).ok()
 }
 
-/// Writes a public key as `ed25519:<base64>`.
 pub fn format_public_key(key: &VerifyingKey) -> String {
     format!("ed25519:{}", B64.encode(key.as_bytes()))
 }
 
-/// Reads a secret key file as written by [`format_secret_key`].
 pub fn parse_secret_key(text: &str) -> Option<SigningKey> {
     let b64 = text.trim().strip_prefix("ed25519-secret:")?;
     let bytes: [u8; 32] = B64.decode(b64).ok()?.try_into().ok()?;
@@ -834,30 +713,24 @@ pub fn format_secret_key(key: &SigningKey) -> String {
     format!("ed25519-secret:{}", B64.encode(key.to_bytes()))
 }
 
-/// Path of the addon list, relative to a server's base URL.
 pub const LIST_PATH: &str = "/api/addons";
 
-/// Path of one addon's zip, relative to a server's base URL.
 pub fn download_path(id: &str) -> String {
     format!("{LIST_PATH}/{id}/download")
 }
 
-/// Path of one addon's server-hosted icon, relative to a server's base URL.
 pub fn icon_path(id: &str) -> String {
     format!("{LIST_PATH}/{id}/icon")
 }
 
-/// Path of one synced file, relative to a server's base URL, before
-/// percent-encoding (callers encode each segment).
+/// Unencoded URL path segments for a synced file (callers must percent-encode each segment).
 pub fn file_path_segments<'a>(id: &'a str, path: &'a str) -> Vec<&'a str> {
     let mut segs = vec!["api", "addons", id, "files"];
     segs.extend(path.split('/'));
     segs
 }
 
-/// Tidies a relative path written in a config (`a/./b`, `a//b` become `a/b`)
-/// and returns `None` for anything that could point outside the folder it is
-/// relative to: absolute paths, `..`, backslashes, drive letters, control chars.
+/// Normalizes a relative path and rejects traversal, absolute paths, backslashes, colons, and control chars.
 pub fn clean_rel_path(p: &str) -> Option<String> {
     if p.starts_with('/')
         || p.contains('\\')
@@ -873,7 +746,6 @@ pub fn clean_rel_path(p: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Checks whether `repo` has the form `owner/name` with safe ASCII characters.
 pub fn is_valid_github_repo(repo: &str) -> bool {
     let mut parts = repo.split('/');
     let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
@@ -890,8 +762,6 @@ pub fn is_valid_github_repo(repo: &str) -> bool {
     valid_part(owner) && valid_part(name)
 }
 
-/// Checks whether `branch` is a safe git branch name (no `..`, backslashes,
-/// leading/trailing slashes, or control characters/spaces).
 pub fn is_valid_git_branch(branch: &str) -> bool {
     !branch.is_empty()
         && branch.len() <= 128
@@ -902,9 +772,6 @@ pub fn is_valid_git_branch(branch: &str) -> bool {
         && branch.bytes().all(|b| b > 0x20 && b < 0x7f)
 }
 
-/// Addon ids are used in URLs and file names, so they are restricted to
-/// ASCII letters, digits, `-`, `_` and `.`, may not start with `.`,
-/// and are at most 100 characters long.
 pub fn is_valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 100
@@ -979,13 +846,11 @@ mod tests {
         info.signature = Some(sign(&info, &key));
         assert_eq!(verify(&info, &public), Ok(()));
 
-        // Payload without any new metadata fields stays byte-identical to v1.
         let payload_str = std::str::from_utf8(&signing_payload(&info)).unwrap().to_string();
         assert!(!payload_str.contains("\"author\""));
         assert!(!payload_str.contains("\"library\""));
         assert!(!payload_str.contains("\"dependencies\""));
 
-        // Tag order and checksum case don't matter; everything else does.
         let mut same = info.clone();
         same.tags.reverse();
         same.sha256 = same.sha256.to_uppercase();
@@ -1019,7 +884,6 @@ mod tests {
             assert_eq!(verify(&t, &public), Err(SignatureProblem::Invalid));
         }
 
-        // Rich metadata round-trips and keyword order doesn't matter.
         let mut rich = sample();
         rich.author = "Alice".into();
         rich.repo = "alice/hello".into();
@@ -1079,7 +943,6 @@ mod tests {
         rel.signature = Some(sign_client_release(&rel, &key));
         assert_eq!(verify_client_release(&rel, &public), Ok(()));
 
-        // Target order and checksum case don't matter; everything else does.
         let mut reordered = rel.clone();
         reordered.targets.reverse();
         reordered.targets[0].sha256 = reordered.targets[0].sha256.to_uppercase();
@@ -1099,27 +962,23 @@ mod tests {
             assert_eq!(verify_client_release(&t, &public), Err(SignatureProblem::Invalid));
         }
 
-        // UTC timestamp parsing & formatting (including leap day).
         assert_eq!(parse_utc_timestamp_secs("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_utc_timestamp_secs("2024-02-29T12:34:56Z"), Some(1_709_210_096));
         assert_eq!(format_utc_timestamp_secs(1_709_210_096), "2024-02-29T12:34:56Z");
         assert_eq!(parse_utc_timestamp_secs("2025-02-29T00:00:00Z"), None);
         assert_eq!(parse_utc_timestamp_secs("2026-12-02T00:00:00+02:00"), None);
 
-        // Release 0 is rejected even if signed.
         let mut zero = rel.clone();
         zero.release = 0;
         zero.signature = Some(sign_client_release(&zero, &key));
         assert_eq!(verify_client_release(&zero, &public), Err(SignatureProblem::NoRelease));
 
-        // Target validation
         assert!(is_valid_target("linux-x86_64"));
         assert!(is_valid_target("windows-x86_64"));
         assert!(!is_valid_target("linux"));
         assert!(!is_valid_target("../linux-x86_64"));
         assert!(!is_valid_target("Linux-x86_64"));
 
-        // SemVer comparison
         use std::cmp::Ordering;
         assert_eq!(compare_versions("0.2.0", "0.1.0"), Some(Ordering::Greater));
         assert_eq!(compare_versions("v0.2.0", "0.2.0"), Some(Ordering::Equal));
@@ -1128,7 +987,6 @@ mod tests {
         assert_eq!(compare_versions("0.10.0", "0.2.9"), Some(Ordering::Greater));
         assert_eq!(compare_versions("not-a-version", "0.1.0"), None);
 
-        // clean_rel_path rejects ASCII control characters (prevents log/header injection).
         assert_eq!(clean_rel_path("a/b.txt"), Some("a/b.txt".into()));
         assert_eq!(clean_rel_path("a\nb.txt"), None);
         assert_eq!(clean_rel_path("a\rb.txt"), None);
@@ -1157,24 +1015,20 @@ mod tests {
         assert_eq!(verify(&info, &main_key.verifying_key()), Ok(()));
         assert_eq!(verify_data(&info, &data_key.verifying_key()), Ok(()));
 
-        // Updating live data content does NOT break the main publisher signature!
         info.sync[1].size = 42;
         info.sync[1].sha256 = "22".repeat(32);
         assert_eq!(verify(&info, &main_key.verifying_key()), Ok(()));
         assert_eq!(verify_data(&info, &data_key.verifying_key()), Err(SignatureProblem::Invalid));
 
-        // Re-signing live data with data_key + bumped data_release makes both valid again.
         info.data_release = Some(2);
         info.data_signature = Some(sign_data(&info, &data_key));
         assert_eq!(verify(&info, &main_key.verifying_key()), Ok(()));
         assert_eq!(verify_data(&info, &data_key.verifying_key()), Ok(()));
 
-        // Swapping data_key breaks the main publisher signature.
         let mut swapped = info.clone();
         swapped.data_key = Some(format_public_key(&main_key.verifying_key()));
         assert_eq!(verify(&swapped, &main_key.verifying_key()), Err(SignatureProblem::Invalid));
 
-        // Code/executable extensions are forbidden on live=#true synced files.
         assert!(!is_safe_live_data_path("Hello/main.lua"));
         assert!(!is_safe_live_data_path("Hello/payload.DLL"));
         assert!(is_safe_live_data_path("Hello/prices.json"));

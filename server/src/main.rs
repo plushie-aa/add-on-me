@@ -1,15 +1,4 @@
-//! addon-server: serves the addon .zip files in a folder over HTTPS, and
-//! makes and uses the publisher key that signs them. See the library docs
-//! (src/lib.rs) for the folder layout, the config format and the routes.
-//!
-//! Subcommands (see [`USAGE`]):
-//! - `serve` (the default when no subcommand is given): serves a folder over
-//!   HTTPS with `--tls-cert`/`--tls-key`, or plain HTTP with `--dev-http`
-//!   for development. It refuses to start with neither.
-//! - `keygen --out FILE`: makes an Ed25519 publisher key (FILE, mode 0600)
-//!   and its public half (FILE.pub).
-//! - `sign --key FILE`: signs the addons in a folder, writing `<id>.sig` and
-//!   `publisher.pub`.
+//! CLI entrypoint for serving, packing, signing, and verifying addon repositories.
 
 use std::{
     net::SocketAddr,
@@ -174,7 +163,6 @@ enum Command {
 struct ServeArgs {
     dir: PathBuf,
     bind: SocketAddr,
-    /// Certificate and key files, or `None` for plain HTTP (--dev-http).
     tls: Option<(PathBuf, PathBuf)>,
     max_connections: usize,
     max_connections_per_ip: usize,
@@ -192,7 +180,6 @@ struct ServeArgs {
     publish_dir: Option<PathBuf>,
 }
 
-/// The value after `flag`.
 fn value(args: &mut impl Iterator<Item = String>, flag: &str, what: &str) -> anyhow::Result<String> {
     args.next().with_context(|| format!("{flag} needs {what}\n\n{USAGE}"))
 }
@@ -753,7 +740,7 @@ async fn run() -> anyhow::Result<()> {
                             println!("unchanged {id} (skipped)");
                         }
                     }
-                    // A server folder that only holds client/release.kdl is valid too.
+                    // Allow client-only folders with no addon zips.
                     Err(_) if ids.is_empty() && sign_client_too && !has_any_addon_zip(&dir) => {}
                     Err(e) => return Err(e),
                 }
@@ -844,7 +831,6 @@ fn build_publish_service(
             key_path.display()
         )
     })?;
-    // Fail fast at startup if publisher.pub exists and belongs to a different key.
     let pub_path = args.dir.join(addon_server::PUBLISHER_KEY_FILE);
     if let Ok(existing_pub) = std::fs::read_to_string(&pub_path) {
         if addon_shared::parse_public_key(&existing_pub) != Some(signing_key.verifying_key()) {
@@ -894,7 +880,6 @@ fn build_publish_service(
 }
 
 async fn serve(args: ServeArgs) -> anyhow::Result<()> {
-    // Read the certificate and Discord auth config first so any mistake is reported early.
     let transport = match &args.tls {
         Some((cert, key)) => Transport::Https(load_tls(cert, key)?),
         None => Transport::DevHttp,
@@ -941,7 +926,6 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     let on_signal = handle.clone();
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
-        // Let downloads in progress finish, but not forever.
         on_signal.graceful_shutdown(Some(Duration::from_secs(10)));
     });
     let limits = Limits {
@@ -1005,8 +989,6 @@ async fn healthcheck(addr: SocketAddr, tcp_only: bool) -> anyhow::Result<()> {
     }
 }
 
-/// Writes a new publisher key to `out` (mode 0600) and its public half to
-/// `out`.pub, refusing to overwrite either.
 fn keygen(out: &Path) -> anyhow::Result<()> {
     let mut pub_path = out.as_os_str().to_owned();
     pub_path.push(".pub");
@@ -1036,7 +1018,6 @@ fn keygen(out: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Creates `path` (failing if it exists) with the given Unix mode.
 fn write_new(path: &Path, contents: &[u8], mode: u32) -> anyhow::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
@@ -1094,7 +1075,6 @@ mod tests {
     #[test]
     fn serve_arguments() {
         let defaults = Limits::default();
-        // Without a subcommand, the old form still works (plus the new flags).
         let args = serve_args(parse(&["--dir", "example-addons", "--dev-http"]).unwrap());
         assert_eq!(args, ServeArgs {
             dir: "example-addons".into(),
@@ -1265,7 +1245,6 @@ mod tests {
             }
         );
         assert!(parse(&["sign", "--key", "k", "--json-out", "out.json"]).is_err());
-        // --key can be omitted when ADDON_SIGNING_KEY is provided at runtime.
         assert_eq!(
             parse(&["sign", "--bump", "a"]).unwrap(),
             Command::Sign {
@@ -1320,10 +1299,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o600);
         }
-        // Never overwritten.
         assert!(keygen(&out).is_err());
         assert_eq!(parse_secret_key(&std::fs::read_to_string(&out).unwrap()).unwrap().to_bytes(), secret.to_bytes());
-        // Two keys differ (the OS random source is used).
         keygen(&dir.path().join("second.key")).unwrap();
         let second = std::fs::read_to_string(dir.path().join("second.key")).unwrap();
         assert_ne!(parse_secret_key(&second).unwrap().to_bytes(), secret.to_bytes());

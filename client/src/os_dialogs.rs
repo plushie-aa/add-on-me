@@ -1,5 +1,4 @@
-//! Native OS shell helpers and file dialogs (browser URLs, file manager
-//! folders, Win32/zenity/kdialog file choosers, and dropped-zip validation).
+//! Native OS shell helpers, Win32/zenity/kdialog file choosers, and dropped-zip validation.
 
 use std::path::Path;
 
@@ -79,8 +78,7 @@ pub const SAVE_PROFILE_DIALOG: FileDialogSpec = FileDialogSpec {
     save: true,
 };
 
-/// Opens a validated `https://` URL (or `http://` only when `allow_http` is enabled)
-/// in the user's default browser.
+/// Opens a validated `https://` URL (or `http://` when `allow_http`) in the default browser.
 pub fn open_external_url(raw: &str, allow_http: bool) -> Result<()> {
     let url = reqwest::Url::parse(raw.trim()).map_err(|_| anyhow::anyhow!("not a valid URL: {raw:?}"))?;
     match url.scheme() {

@@ -1,14 +1,4 @@
-//! Secure per-source bearer token storage for `add-on-me`.
-//!
-//! Tokens are NEVER stored in `settings.kdl` and NEVER included in exported
-//! profiles (`export_profile`).
-//!
-//! - On Windows (production settings path), tokens are stored in **Windows
-//!   Credential Manager** (`CredWriteW` / `CredReadW` / `CredDeleteW`) under
-//!   target `add-on-me:<source_url>`.
-//! - On Unix (and in isolated custom/test settings paths), tokens are stored in
-//!   a separate `credentials.json` file beside `settings.kdl` with mode `0600`,
-//!   written atomically and refusing symlinks.
+//! Per-source bearer token and author key storage (Windows Credential Manager, or mode-0600 `credentials.json` on Unix/tests; never in `settings.kdl`).
 
 use std::{
     collections::BTreeMap,
@@ -79,23 +69,19 @@ impl CredentialStore {
         Ok(())
     }
 
-    /// Reads the locally generated Ed25519 author signing key for `source_url`, if any.
     pub fn get_author_key(&self, source_url: &str) -> Option<ed25519_dalek::SigningKey> {
         let key = author_storage_key(source_url);
         let raw = self.get(&key)?;
         addon_shared::parse_secret_key(&raw)
     }
 
-    /// Saves an Ed25519 author signing key for `source_url` in the OS credential store.
     pub fn set_author_key(&self, source_url: &str, signing_key: &ed25519_dalek::SigningKey) -> Result<()> {
         let key = author_storage_key(source_url);
         let formatted = addon_shared::format_secret_key(signing_key);
         self.set(&key, &formatted)
     }
 
-    /// Returns the existing local Ed25519 author key for `source_url`, or generates
-    /// and saves a fresh CSPRNG keypair automatically if none exists yet.
-    /// Returns `(signing_key, formatted_public_key, newly_created)`.
+    /// Returns the existing author key or generates and saves one: `(signing_key, pub_key, newly_created)`.
     pub fn ensure_author_key(&self, source_url: &str) -> Result<(ed25519_dalek::SigningKey, String, bool)> {
         if let Some(existing) = self.get_author_key(source_url) {
             let pub_text = addon_shared::format_public_key(&existing.verifying_key());
@@ -105,7 +91,6 @@ impl CredentialStore {
         Ok((sk, pub_text, true))
     }
 
-    /// Generates a brand new CSPRNG Ed25519 author key in memory without saving it yet.
     pub fn generate_author_key() -> Result<(ed25519_dalek::SigningKey, String)> {
         let mut raw = [0u8; 32];
         getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("generating author signing key: {e}"))?;
@@ -115,14 +100,12 @@ impl CredentialStore {
         Ok((sk, pub_text))
     }
 
-    /// Generates and stores a brand new CSPRNG Ed25519 author key for `source_url`.
     pub fn rotate_author_key(&self, source_url: &str) -> Result<(ed25519_dalek::SigningKey, String)> {
         let (sk, pub_text) = Self::generate_author_key()?;
         self.set_author_key(source_url, &sk)?;
         Ok((sk, pub_text))
     }
 
-    /// Deletes the saved author signing key for `source_url`, if any.
     #[allow(dead_code)]
     pub fn delete_author_key(&self, source_url: &str) -> Result<()> {
         let key = author_storage_key(source_url);
@@ -285,7 +268,6 @@ mod tests {
 
         assert!(store.get("https://addons.example.org").is_none());
 
-        // Normalized keys (case + trailing slash) resolve to the same credential.
         store.set("https://Addons.Example.Org/", "tok-1").unwrap();
         assert_eq!(store.get("https://addons.example.org").as_deref(), Some("tok-1"));
         assert!(creds_path.is_file());
@@ -297,18 +279,15 @@ mod tests {
             assert_eq!(mode, 0o600, "credentials.json must be mode 0600");
         }
 
-        // Deleting the last token removes credentials.json cleanly.
         store.delete("https://addons.example.org/").unwrap();
         assert!(store.get("https://addons.example.org").is_none());
         assert!(!creds_path.exists());
 
-        // Corrupted JSON recovers gracefully as empty and can be overwritten.
         std::fs::write(&creds_path, "{not valid json").unwrap();
         assert!(store.get("https://addons.example.org").is_none());
         store.set("https://addons.example.org", "tok-2").unwrap();
         assert_eq!(store.get("https://addons.example.org").as_deref(), Some("tok-2"));
 
-        // Symlinked credentials.json is rejected on both read and write.
         #[cfg(unix)]
         {
             std::fs::remove_file(&creds_path).unwrap();

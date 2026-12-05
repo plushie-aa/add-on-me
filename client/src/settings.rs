@@ -1,72 +1,17 @@
-//! User settings, kept in a KDL file.
-//!
-//! The file looks like this:
-//!
-//! ```kdl
-//! // Folder that new addons are unpacked into.
-//! default-install-dir "/home/me/Games/MyGame/AddOns"
-//!
-//! // Check every 30 minutes (and at start) for new versions and changed
-//! // synced files, and install them.
-//! auto-update #true interval-minutes=30
-//!
-//! // Accent colour of the window.
-//! appearance accent="#60cdff" renderer="software"
-//!
-//! // How the addon list is ordered: sort is name, tag, status or size.
-//! list sort="name" order="ascending" installed-first=#true
-//!
-//! // Development switches: allow plain http:// sources and unsigned addons.
-//! development allow-http=#false allow-unsigned=#false
-//!
-//! // Optional: an extra certificate authority to trust for https, for
-//! // servers with a self-made certificate.
-//! trusted-certificate "/home/me/my-ca.pem"
-//!
-//! // Servers to get addons from, with the publisher key their releases must
-//! // be signed with.
-//! source "Main" url="https://addons.example.org" key="ed25519:…"
-//!
-//! // One node per addon this manager installed.
-//! addon "cool-addon" {
-//!     name "Cool Addon"
-//!     alias "CA"
-//!     description "Makes things cooler."
-//!     version "1.2.0"
-//!     release 7
-//!     path "CoolAddon"
-//!     tags "ui" "combat"
-//!     sha256 "9f86d08…"
-//!     source "Main" url="https://addons.example.org" key="ed25519:…"
-//!     install-dir "/home/me/Games/MyGame/AddOns"
-//!     files {
-//!         file "CoolAddon/init.lua"
-//!         file "CoolAddon/README.txt"
-//!     }
-//!     synced {
-//!         file "CoolAddon/news.txt" sha256="2c26b46…"
-//!     }
-//! }
-//! ```
-//!
-//! `files` lists every file the addon's zip put into `install-dir` (paths
-//! relative to it), and `synced` the extra files its config asked to keep in
-//! sync with the server. That is what lets the manager update and remove the
-//! addon without touching anything else in the folder.
+//! KDL-backed user settings, bundled config, and shareable addon profiles.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use kdl::{KdlDocument, KdlNode};
 
-/// What protocol a remote addon source speaks.
+/// Remote addon source protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceKind {
-    /// Standard `addon-server`: signed releases checked against a pinned Ed25519 key.
+    /// Standard `addon-server` with pinned Ed25519 signatures.
     #[default]
     Signed,
-    /// `classic-addon-manager` catalog API (e.g. `https://aac.gaijin.dev`):
-    /// unsigned catalog verified over HTTPS + published SHA-256/size.
+    /// `classic-addon-manager` catalog API (HTTPS + published SHA-256).
     Classic,
 }
 
@@ -87,23 +32,18 @@ impl SourceKind {
     }
 }
 
-/// A server addons can be downloaded from.
+/// A remote or local addon source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub name: String,
-    /// Base URL, e.g. `https://addons.example.org` (no trailing slash). For
-    /// an addon installed from a zip on this computer: `file://` + its path.
+    /// Base URL without trailing slash (or `file://` + path for local zips).
     pub url: String,
-    /// The publisher's public key (`ed25519:…`) that releases from this
-    /// source must be signed with; `None` for Classic catalog sources or
-    /// development sources.
+    /// Pinned Ed25519 publisher key (`ed25519:…`), or `None` for Classic/dev sources.
     pub key: Option<String>,
-    /// Server protocol (`Signed` by default).
     pub kind: SourceKind,
 }
 
 impl Source {
-    /// The source of an addon installed from the local zip at `path`.
     pub fn local(path: &Path) -> Source {
         Source {
             name: "This computer".into(),
@@ -113,12 +53,10 @@ impl Source {
         }
     }
 
-    /// The zip's path, if this is a local-file source.
     pub fn local_path(&self) -> Option<PathBuf> {
         self.url.strip_prefix("file://").map(PathBuf::from)
     }
 
-    /// The source of an addon installed directly from a GitHub repository URL.
     pub fn github(canonical_url: String) -> Source {
         Source {
             name: "GitHub".into(),
@@ -128,14 +66,12 @@ impl Source {
         }
     }
 
-    /// True when this addon was installed directly from a GitHub repository URL
-    /// (rather than via a configured addon server or catalog).
     pub fn is_github_direct(&self) -> bool {
         self.name == "GitHub" && self.key.is_none() && self.url.starts_with("https://github.com/")
     }
 }
 
-/// An addon this manager installed and is responsible for.
+/// An addon installed and tracked by this manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedAddon {
     pub id: String,
@@ -144,71 +80,47 @@ pub struct ManagedAddon {
     pub description: String,
     pub long_description: String,
     pub version: String,
-    /// The publisher's release number, if the release had one.
     pub release: Option<u64>,
-    /// The live-data release number last installed for `live=#true` synced files.
+    /// Live-data release number for `live=#true` synced files.
     pub data_release: Option<u64>,
-    /// ISO-8601 publish timestamp from a release or config, if any.
     pub published_at: Option<String>,
-    /// ISO-8601 timestamp when the addon was added to a catalog, if any.
     pub added_at: Option<String>,
-    /// Git commit SHA of the installed release, if any.
     pub commit: Option<String>,
-    /// The addon's own folder inside `install_dir` (empty if unknown).
+    /// Addon folder inside `install_dir` (empty if unknown).
     pub path: String,
     pub tags: Vec<String>,
-    /// Extra search keywords.
     pub keywords: Vec<String>,
-    /// Addon folder names this addon depends on (for load-order sorting).
     pub dependencies: Vec<String>,
-    /// Addon author name; may be empty.
     pub author: String,
-    /// GitHub repository (`owner/name`); may be empty.
     pub repo: String,
-    /// Git branch for `repo` (empty defaults to `main`).
     pub branch: String,
-    /// Icon URL or relative path, if any.
     pub icon: Option<String>,
-    /// Optional warning text.
     pub warning: Option<String>,
-    /// True when this addon is a shared library.
     pub library: bool,
-    /// Optional Ko-fi username or URL.
     pub kofi: Option<String>,
-    /// Reported total downloads, if any.
     pub downloads: Option<u64>,
-    /// Reported positive rating percentage (0..=100), if any.
     pub like_percentage: Option<u8>,
-    /// Reported total rating votes, if any.
     pub votes: Option<u64>,
-    /// True when the user disabled this addon (files stay on disk, omitted from `addons.txt`).
+    /// Files remain on disk; omitted from `addons.txt`.
     pub disabled: bool,
-    /// SHA-256 of the zip it was installed from; compared with the server's to
-    /// spot updates.
     pub sha256: String,
-    /// The server it was downloaded from, as it was named at the time.
     pub source: Source,
-    /// Folder it was unpacked into.
     pub install_dir: PathBuf,
-    /// Files it put there, relative to `install_dir`, with `/` separators.
+    /// Installed files relative to `install_dir` (`/`-separated).
     pub files: Vec<String>,
-    /// Files kept in sync with the server (see the addon's config), with the
-    /// SHA-256 they had when last written.
+    /// Synced files with their last-written SHA-256.
     pub synced: Vec<SyncedFile>,
-    /// Synced-file target paths (relative to `install_dir`) the user chose NOT
-    /// to sync from the server.
+    /// Synced-file targets opted out by the user.
     pub sync_disabled: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncedFile {
-    /// Relative to the addon's `install_dir`, `/`-separated.
     pub target: String,
     pub sha256: String,
 }
 
 impl ManagedAddon {
-    /// Every file this addon owns in its folder: unpacked and synced.
     pub fn all_files(&self) -> impl Iterator<Item = &String> {
         self.files.iter().chain(self.synced.iter().map(|s| &s.target))
     }
@@ -228,8 +140,7 @@ impl ManagedAddon {
         }
     }
 
-    /// Copies catalog/config metadata from `info` onto this record (leaving
-    /// version, release, published_at, commit, sha256, source, path and files intact).
+    /// Copies catalog/config metadata from `info` (preserving release, sha256, source, path, files).
     pub fn apply_metadata(&mut self, info: &addon_shared::AddonInfo) {
         self.name = info.name.clone();
         self.alias = info.alias.clone();
@@ -251,8 +162,6 @@ impl ManagedAddon {
         self.votes = info.votes;
     }
 
-    /// True when all display/config metadata fields match `info` (excluding
-    /// `sha256`, `release`, `data_release`, `source`, `files`, and `synced`).
     pub fn metadata_matches(&self, info: &addon_shared::AddonInfo) -> bool {
         self.name == info.name
             && self.alias == info.alias
@@ -279,16 +188,12 @@ impl ManagedAddon {
     }
 }
 
-/// Self-update settings for the Addon Manager binary itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelfUpdateSettings {
-    /// Automatically check the configured `addon-server` for signed app updates.
     pub enabled: bool,
-    /// Base URL of the `addon-server` serving `/api/client/release` (no trailing slash).
     pub url: Option<String>,
-    /// Pinned Ed25519 publisher public key (`ed25519:…`) required to verify app releases.
     pub key: Option<String>,
-    /// Highest client release number installed so far (prevents rollbacks).
+    /// Highest installed client release number (anti-rollback floor).
     pub min_release: u64,
 }
 
@@ -305,53 +210,31 @@ impl Default for SelfUpdateSettings {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// Where newly installed addons are unpacked.
     pub default_install_dir: Option<PathBuf>,
-    /// Auto-detect the ArcheAge Classic addon folder at startup (Windows
-    /// `C:\AAClassic*\Documents\Addon` or Linux Steam/Proton path).
     pub auto_detect_install_dir: bool,
-    /// True once the user has answered the startup "Start at login?" prompt
-    /// (or toggled the setting manually).
     pub autostart_prompted: bool,
-    /// Install new versions and synced files without being asked.
     pub auto_update: bool,
-    /// How often to check when `auto_update` is on.
     pub update_interval_minutes: u32,
-    /// Show OS tray/desktop notifications when background checks find or apply updates.
     pub tray_notifications: bool,
-    /// Signed self-updates for the Addon Manager binary itself.
     pub self_update: SelfUpdateSettings,
-    /// Window accent colour, `#rrggbb`.
     pub accent: String,
-    /// How the window is drawn (read when the app starts).
     pub renderer: Renderer,
-    /// Last saved logical window width in pixels (restored on next launch).
     pub window_width: Option<u32>,
-    /// Last saved logical window height in pixels (restored on next launch).
     pub window_height: Option<u32>,
     pub sort: SortBy,
     pub descending: bool,
-    /// Keep installed addons at the top whatever the sort.
     pub installed_first: bool,
-    /// List or Grid layout on the Addons page.
     pub view_mode: ViewMode,
-    /// Whether the left Sources sidebar is visible on the Addons page.
     pub sidebar_open: bool,
-    /// Active source filter selected in the Sources sidebar (`None` = All sources).
     pub selected_source: Option<String>,
-    /// Development only: allow plain http:// sources.
     pub allow_http: bool,
-    /// Development only: allow addons that aren't signed.
     pub allow_unsigned: bool,
-    /// Extra certificate authority (PEM file) to trust for https.
+    /// Extra PEM CA certificate to trust for HTTPS.
     pub trusted_certificate: Option<PathBuf>,
     pub sources: Vec<Source>,
-    /// URLs of bundled-config sources already imported once (so removing a
-    /// bundled source in Settings keeps it removed on future restarts).
+    /// Bundled source URLs already seeded once (prevents re-adding user-removed sources).
     pub seeded_sources: Vec<String>,
-    /// SHA-256 digests of bundled `add-on-me.kdl` files the user has already
-    /// reviewed (applied or ignored), so the consent prompt does not repeat
-    /// unless the file changes.
+    /// SHA-256 digests of already-reviewed bundled `add-on-me.kdl` files.
     pub reviewed_bundled_configs: Vec<String>,
     pub addons: Vec<ManagedAddon>,
 }
@@ -367,14 +250,10 @@ pub const MIN_WINDOW_HEIGHT: u32 = 420;
 pub const MAX_WINDOW_WIDTH: u32 = 7680;
 pub const MAX_WINDOW_HEIGHT: u32 = 4320;
 
-/// How the window is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Renderer {
-    /// Slint's CPU renderer: light, and the quick one without a graphics card.
     #[default]
     Software,
-    /// Slint's own choice: OpenGL when there is one (falling back to the CPU
-    /// renderer when it can't be set up).
     OpenGl,
 }
 
@@ -516,8 +395,7 @@ impl Default for Settings {
     }
 }
 
-/// Picks the highest numbered `AAClassic<N>` directory name among `names`
-/// (empty suffix counts as 0 but loses ties), matching `classic-addon-manager`.
+/// Picks the highest numbered `AAClassic<N>` name (empty suffix = 0, loses ties).
 #[allow(dead_code)]
 pub fn pick_highest_install(names: &[String]) -> Option<String> {
     fn suffix(m: &str) -> Option<&str> {
@@ -550,16 +428,7 @@ pub fn pick_highest_install(names: &[String]) -> Option<String> {
 pub const LINUX_AAC_DOCS_SUBPATH: &str =
     ".local/share/AAClassic/steam-compatdata/pfx/drive_c/users/steamuser/Documents/AAClassic";
 
-/// Detects a Windows ArcheAge Classic addon folder.
-///
-/// Checks in order:
-/// 1. `<home>\OneDrive\Documents\AAClassic\Addon`
-/// 2. `<home>\Documents\AAClassic\Addon`
-/// 3. `<document_dir>\AAClassic\Addon` (if Windows redirected Documents elsewhere)
-/// 4. Highest-numbered `<install_root>\AAClassic*\Documents\Addon` (normally under `C:\`)
-///
-/// Among the Documents candidates, a folder that already contains an `Addon`
-/// subfolder is preferred over one that only has the parent `AAClassic` folder.
+/// Detects a Windows ArcheAge Classic addon folder (OneDrive, Documents, redirected, or `AAClassic*`).
 #[allow(dead_code)]
 pub fn detect_aac_addon_dir_windows(
     home_dir: Option<&Path>,
@@ -608,10 +477,7 @@ pub fn detect_aac_addon_dir_linux(home_dir: &Path) -> Option<PathBuf> {
     docs.is_dir().then(|| docs.join("Addon"))
 }
 
-/// Auto-detects the ArcheAge Classic `Addon` folder on this OS:
-/// - Windows: `OneDrive\Documents\AAClassic\Addon`, `Documents\AAClassic\Addon`,
-///   redirected Documents `AAClassic\Addon`, or highest-numbered `C:\AAClassic*\Documents\Addon`
-/// - Linux: `~/.local/share/AAClassic/steam-compatdata/pfx/drive_c/users/steamuser/Documents/AAClassic/Addon`
+/// Auto-detects the ArcheAge Classic `Addon` folder on this OS.
 pub fn detect_aac_addon_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -641,16 +507,11 @@ pub fn default_classic_source() -> Source {
     }
 }
 
-/// The addon folder suggested until the user picks one: the auto-detected
-/// ArcheAge Classic `Addon` folder when present, otherwise `~/addons`.
 pub fn suggested_install_dir() -> Option<PathBuf> {
     detect_aac_addon_dir().or_else(|| dirs::home_dir().map(|h| h.join("addons")))
 }
 
 impl Settings {
-    /// Settings for a first run: the auto-detected ArcheAge Classic addon
-    /// folder (or `~/addons`), automatic updates on, and the ArcheAge Classic
-    /// catalog source pre-added.
     pub fn first_run() -> Self {
         Settings {
             default_install_dir: suggested_install_dir(),
@@ -1061,8 +922,7 @@ impl Settings {
         }
     }
 
-    /// Writes the settings to `path` (via a temporary file, so a crash midway
-    /// never leaves a half-written settings file).
+    /// Atomically saves settings to `path` after verifying round-trip parseability.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
@@ -1092,15 +952,11 @@ impl Settings {
     }
 }
 
-/// Optional bundled configuration file name shipped in the same directory as
-/// the `add-on-me` executable.
 pub const BUNDLED_CONFIG_FILE: &str = "add-on-me.kdl";
 
-/// Maximum accepted size of a bundled `add-on-me.kdl` file (64 KiB).
 pub const MAX_BUNDLED_CONFIG_BYTES: u64 = 64 * 1024;
 
-/// Path of the optional bundled config file: `$ADD_ON_ME_BUNDLED_CONFIG` if
-/// set and non-empty, otherwise `<exe_dir>/add-on-me.kdl`.
+/// `$ADD_ON_ME_BUNDLED_CONFIG` if set, else `<exe_dir>/add-on-me.kdl`.
 pub fn bundled_config_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("ADD_ON_ME_BUNDLED_CONFIG").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(p));
@@ -1111,16 +967,10 @@ pub fn bundled_config_path() -> Option<PathBuf> {
         .map(|dir| dir.join(BUNDLED_CONFIG_FILE))
 }
 
-/// Optional defaults shipped alongside the binary in `add-on-me.kdl`.
-///
-/// Restricted to safe, non-privileged fields: signed HTTPS sources with pinned
-/// Ed25519 keys, optional `include-classic-catalog`, and benign first-run UI
-/// preferences. Security-critical settings (`self-update`, `trusted-certificate`,
-/// `development`, `default-install-dir`) are rejected.
+/// Optional `add-on-me.kdl` defaults restricted to signed HTTPS sources and benign UI preferences.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BundledConfig {
     pub sources: Vec<Source>,
-    /// When `Some(false)`, omits the default ArcheAge Classic catalog on first run.
     pub include_classic_catalog: Option<bool>,
     pub auto_update: Option<bool>,
     pub update_interval_minutes: Option<u32>,
@@ -1245,8 +1095,7 @@ impl BundledConfig {
         Ok(cfg)
     }
 
-    /// Reads `path` without following symlinks (capped at [`MAX_BUNDLED_CONFIG_BYTES`]),
-    /// returning `Ok(None)` if it does not exist, or `Ok(Some((config, sha256_hex)))`.
+    /// Reads `path` without following symlinks (capped at `MAX_BUNDLED_CONFIG_BYTES`).
     pub fn load(path: &Path) -> Result<Option<(Self, String)>> {
         use sha2::{Digest, Sha256};
         let meta = match std::fs::symlink_metadata(path) {
@@ -1282,8 +1131,6 @@ impl BundledConfig {
         Ok(Some((parsed, sha256)))
     }
 
-    /// Human-readable summary of the exact changes this bundled config would
-    /// apply to `settings`, shown in the user consent dialog.
     pub fn summary_lines(&self, settings: &Settings, is_first_run: bool) -> Vec<String> {
         let mut lines = Vec::new();
         for src in &self.sources {
@@ -1546,15 +1393,7 @@ impl Settings {
         }
     }
 
-    /// Merges a user-approved bundled `add-on-me.kdl` into `self`.
-    ///
-    /// - On first run (`is_first_run == true`), benign UI defaults and optional
-    ///   `include-classic-catalog #false` are applied in addition to sources.
-    /// - On subsequent runs (`is_first_run == false`), existing user preferences
-    ///   are preserved; only *new* bundled sources (not already present and not
-    ///   previously seeded) are added.
-    ///
-    /// Returns `true` if `self` was modified.
+    /// Merges an approved `BundledConfig`; UI defaults apply only on first run, new sources seed once.
     pub fn apply_bundled(&mut self, bundled: &BundledConfig, is_first_run: bool) -> bool {
         let before = self.clone();
 
@@ -1623,9 +1462,7 @@ impl Settings {
     }
 }
 
-/// Where the settings file lives: `$ADD_ON_ME_SETTINGS` (or legacy
-/// `$ADDON_MANAGER_SETTINGS`) if set, otherwise `~/.config/add-on-me/settings.kdl`
-/// (or the platform's equivalent).
+/// Settings file path (`$ADD_ON_ME_SETTINGS`, legacy `$ADDON_MANAGER_SETTINGS`, or config dir).
 pub fn default_path() -> PathBuf {
     if let Some(p) = std::env::var_os("ADD_ON_ME_SETTINGS").or_else(|| std::env::var_os("ADDON_MANAGER_SETTINGS")) {
         return PathBuf::from(p);
@@ -1909,8 +1746,7 @@ pub(crate) fn kdl_bool(b: bool) -> &'static str {
     }
 }
 
-/// `s` as a quoted KDL string. Anything KDL does not allow literally (control
-/// characters, bidi marks, line separators, BOM) is written as a \u{…} escape.
+/// Escapes `s` as a quoted KDL string (control chars, bidi marks, line separators, BOM as `\u{...}`).
 pub(crate) fn kdl_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -2096,7 +1932,6 @@ mod tests {
         assert_eq!(s.addons[0].name, "x");
         assert_eq!(s.addons[0].files, vec!["x/a.txt"]);
         assert!(s.addons[0].synced.is_empty());
-        // Not mentioned: automatic updates every 30 minutes.
         assert!(s.auto_update);
         assert_eq!(s.update_interval_minutes, 30);
 
@@ -2111,7 +1946,6 @@ mod tests {
         assert_eq!(s.accent, "#aabbcc");
         assert!(s.allow_http && !s.allow_unsigned);
         assert!(Settings::parse("appearance accent=\"blue\"").is_err());
-        // The renderer: software unless the file says otherwise.
         assert_eq!(s.renderer, Renderer::Software);
         let s = Settings::parse("appearance renderer=\"opengl\"").unwrap();
         assert_eq!((s.renderer, s.accent.as_str()), (Renderer::OpenGl, DEFAULT_ACCENT));
@@ -2158,7 +1992,6 @@ mod tests {
 
     #[test]
     fn detects_aac_addon_folders_for_windows_and_linux() {
-        // 1. Drive-root fallback (`C:\AAClassic*\Documents\Addon`).
         let win_root = tempfile::tempdir().unwrap();
         let win_home = tempfile::tempdir().unwrap();
         assert_eq!(detect_aac_addon_dir_windows(Some(win_home.path()), None, win_root.path()), None);
@@ -2170,7 +2003,6 @@ mod tests {
             Some(win_root.path().join("AAClassic10").join("Documents").join("Addon"))
         );
 
-        // 2. Standard `C:\Users\<name>\Documents\AAClassic\Addon`.
         let docs_addon = win_home.path().join("Documents").join("AAClassic").join("Addon");
         std::fs::create_dir_all(&docs_addon).unwrap();
         assert_eq!(
@@ -2178,7 +2010,6 @@ mod tests {
             Some(docs_addon.clone())
         );
 
-        // 3. OneDrive `C:\Users\<name>\OneDrive\Documents\AAClassic\Addon` takes priority when present.
         let onedrive_addon = win_home.path().join("OneDrive").join("Documents").join("AAClassic").join("Addon");
         std::fs::create_dir_all(&onedrive_addon).unwrap();
         assert_eq!(
@@ -2186,7 +2017,6 @@ mod tests {
             Some(onedrive_addon)
         );
 
-        // 4. Linux Steam/Proton path.
         let home = tempfile::tempdir().unwrap();
         assert_eq!(detect_aac_addon_dir_linux(home.path()), None);
         let docs = home.path().join(LINUX_AAC_DOCS_SUBPATH);
@@ -2219,7 +2049,6 @@ mod tests {
         assert_eq!(bundled.sources.len(), 1);
         assert_eq!(bundled.sources[0].url, "https://addons.guild.example");
 
-        // 1. First run: summary lists exact changes; applying prepends bundled source before Classic catalog.
         let mut s = Settings::first_run();
         let summary = bundled.summary_lines(&s, true);
         assert!(summary.iter().any(|l| l.contains("Guild Addons") && l.contains(&pub_key)), "{summary:?}");
@@ -2235,17 +2064,14 @@ mod tests {
         assert_eq!(s.sources[1].url, crate::api::CLASSIC_CATALOG_URL);
         assert_eq!(s.seeded_sources, vec!["https://addons.guild.example"]);
 
-        // 2. Subsequent run with no changes is a no-op.
         assert!(!s.apply_bundled(&bundled, false));
 
-        // 3. User customizes accent and removes the bundled server; restarting respects both!
         s.accent = "#5cc878".into();
         s.sources.retain(|src| src.url != "https://addons.guild.example");
         assert!(!s.apply_bundled(&bundled, false));
         assert_eq!(s.accent, "#5cc878");
         assert!(s.sources.iter().all(|src| src.url != "https://addons.guild.example"));
 
-        // 4. A brand-new second server added to the bundled config IS seeded once.
         let bundled2 = BundledConfig::parse(&format!(
             r#"
             source "Guild Addons" url="https://addons.guild.example" key="{pub_key}"
@@ -2257,7 +2083,6 @@ mod tests {
         assert!(s.sources.iter().any(|src| src.url == "https://mirror.guild.example"));
         assert!(s.sources.iter().all(|src| src.url != "https://addons.guild.example"));
 
-        // 5. `include-classic-catalog #false` omits the default Classic catalog on first run.
         let guild_only = BundledConfig::parse(&format!(
             r#"
             include-classic-catalog #false
@@ -2290,13 +2115,11 @@ mod tests {
             assert!(!err.is_empty(), "{label} should be rejected");
         }
 
-        // Oversized bundled config (> 64 KiB) is rejected.
         let dir = tempfile::tempdir().unwrap();
         let big = dir.path().join(BUNDLED_CONFIG_FILE);
         std::fs::write(&big, vec![b' '; (MAX_BUNDLED_CONFIG_BYTES + 1) as usize]).unwrap();
         assert!(BundledConfig::load(&big).unwrap_err().to_string().contains("larger than"));
 
-        // Symlinked bundled config is rejected.
         #[cfg(unix)]
         {
             let target = dir.path().join("real.kdl");
@@ -2326,7 +2149,6 @@ mod tests {
         assert_eq!(loaded.window_height, Some(820));
         assert!(!loaded.tray_notifications);
 
-        // Out-of-range hand-edited dimensions are clamped safely.
         let clamped = Settings::parse("window width=100 height=99999\n").unwrap();
         assert_eq!(clamped.window_width, Some(MIN_WINDOW_WIDTH));
         assert_eq!(clamped.window_height, Some(MAX_WINDOW_HEIGHT));

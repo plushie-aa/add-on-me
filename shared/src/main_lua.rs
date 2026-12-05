@@ -1,19 +1,4 @@
-//! Lua 5.1 / LuaJIT validator and metadata extractor for ArcheAge Classic
-//! addons, powered by `full_moon`.
-//!
-//! ArcheAge Classic loads each enabled addon by executing `<folder>/main.lua`
-//! and expects it to return a module table (typically with `name`, `author`,
-//! `version`, `desc`, `OnLoad`, `OnUnload`). If `main.lua` is missing, has a
-//! syntax error, or returns `nil` (no top-level `return`), the game's addon
-//! loader crashes and stops loading remaining addons.
-//!
-//! In addition to hard LuaJIT grammar validation across all `.lua` files in an
-//! addon (excluding `.data/`, `.git/`, and `__MACOSX/`), this module computes
-//! non-blocking static warnings for common issues:
-//! - Missing `OnLoad` on a statically constructed returned addon table
-//! - Broken local `require("<addon>/...")` targets that don't exist in the addon
-//! - Calls to standard Lua functions stripped from ArcheAge Classic's sandbox
-//!   (such as `os.execute`, `io.popen`, `io.open`, `dofile`, `loadfile`)
+//! Lua 5.1/LuaJIT validator, metadata extractor, and static linter for ArcheAge Classic addons.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -30,25 +15,17 @@ use full_moon::{
     visitors::Visitor,
 };
 
-/// Maximum single `.lua` file size we read/parse in memory (8 MiB).
 pub const MAX_MAIN_LUA_BYTES: usize = 8 * 1024 * 1024;
-
-/// Maximum number of files walked when inspecting an addon directory.
 const MAX_ADDON_WALK_FILES: usize = 4096;
-
-/// Maximum number of non-blocking warnings stored per addon.
 const MAX_WARNINGS: usize = 10;
 
 const MAX_SHORT_FIELD_LEN: usize = 200;
 const MAX_DESC_FIELD_LEN: usize = 500;
 
-/// Non-blocking warning text used when a statically constructed `main.lua`
-/// addon table does not define `OnLoad`.
 pub const MISSING_ON_LOAD_WARNING: &str =
     "main.lua does not define OnLoad on the returned addon table";
 
-/// Metadata and non-blocking static warnings extracted from an ArcheAge Classic
-/// addon's Lua files.
+/// Metadata and non-blocking lint warnings extracted from an addon's Lua files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MainLuaInfo {
     pub name: Option<String>,
@@ -59,7 +36,6 @@ pub struct MainLuaInfo {
 }
 
 impl MainLuaInfo {
-    /// Returns true if none of the metadata fields were extracted.
     fn has_no_metadata(&self) -> bool {
         self.name.is_none()
             && self.author.is_none()
@@ -67,9 +43,7 @@ impl MainLuaInfo {
             && self.description.is_none()
     }
 
-    /// Returns non-blocking warnings applicable to this addon. Library addons
-    /// suppress the missing-`OnLoad` warning since libraries typically export
-    /// helper functions rather than lifecycle hooks.
+    /// Library addons suppress the missing-`OnLoad` warning.
     pub fn warnings_for(&self, is_library: bool) -> Vec<&str> {
         self.warnings
             .iter()
@@ -79,23 +53,15 @@ impl MainLuaInfo {
     }
 }
 
-/// Returns true if `warning` is the missing-`OnLoad` warning.
 pub fn is_on_load_warning(warning: &str) -> bool {
     warning == MISSING_ON_LOAD_WARNING
 }
 
-/// Validation result for an addon's Lua scripts on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MainLuaStatus {
-    /// `main.lua` (and all scanned `.lua` files in the addon) are syntactically
-    /// valid LuaJIT and `main.lua` returns a module/table.
     Valid(MainLuaInfo),
-    /// `main.lua` is missing from the addon folder.
     Missing,
-    /// `main.lua` exists, but is unreadable or not a valid ArcheAge Classic addon script.
     Invalid(String),
-    /// `main.lua` is valid, but another `.lua` file in the addon failed LuaJIT
-    /// syntax validation.
     InvalidScript {
         path: String,
         reason: String,
@@ -116,8 +82,6 @@ impl MainLuaStatus {
         matches!(self, MainLuaStatus::Valid(_))
     }
 
-    /// Human-readable hard error if `main.lua` is missing/invalid or any other
-    /// `.lua` file in the addon has a syntax error.
     pub fn problem(&self) -> Option<String> {
         match self {
             MainLuaStatus::Valid(_) => None,
@@ -129,7 +93,6 @@ impl MainLuaStatus {
         }
     }
 
-    /// Non-blocking static warnings when validation succeeded.
     pub fn warnings(&self) -> &[String] {
         match self {
             MainLuaStatus::Valid(info) => &info.warnings,
@@ -138,8 +101,7 @@ impl MainLuaStatus {
     }
 }
 
-/// Returns true for non-source subpaths inside an addon folder (user runtime
-/// `.data/`, git metadata `.git/`, macOS `__MACOSX/`).
+/// True for non-source subpaths (`.data/`, `.git/`, `__MACOSX/`).
 pub fn is_skipped_addon_subpath(rel: &str) -> bool {
     rel.split(['/', '\\']).any(|seg| {
         seg.eq_ignore_ascii_case(".data")
@@ -148,14 +110,12 @@ pub fn is_skipped_addon_subpath(rel: &str) -> bool {
     })
 }
 
-/// Returns true if a relative path has a `.lua` extension (case-insensitive).
 pub fn is_lua_rel_path(rel: &str) -> bool {
     rel.rsplit('/')
         .next()
         .is_some_and(|name| name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".lua"))
 }
 
-/// Inspects a single `main.lua` file on disk without following symlinks.
 pub fn inspect_file(path: &Path) -> MainLuaStatus {
     let bytes = match read_lua_file_no_symlink(path, "main.lua") {
         Ok(Some(b)) => b,
@@ -168,12 +128,7 @@ pub fn inspect_file(path: &Path) -> MainLuaStatus {
     }
 }
 
-/// Inspects an entire addon directory on disk without following symlinks:
-/// 1. Validates `main.lua` (must exist, valid LuaJIT, returns a module/table).
-/// 2. Hard-validates LuaJIT grammar on every other `.lua` file under `addon_dir`
-///    (skipping `.data/`, `.git/`, `__MACOSX/`, and symlinks).
-/// 3. Computes non-blocking warnings (missing `OnLoad`, broken local `require`,
-///    and disallowed AAC sandbox calls).
+/// Validates `main.lua` and all addon `.lua` files on disk (without following symlinks) and collects warnings.
 pub fn inspect_addon_dir(addon_dir: &Path) -> MainLuaStatus {
     let mut rel_files: Vec<String> = Vec::new();
     collect_dir_files(addon_dir, "", &mut rel_files);
@@ -181,9 +136,7 @@ pub fn inspect_addon_dir(addon_dir: &Path) -> MainLuaStatus {
     inspect_addon_dir_with_files(addon_dir, &rel_files)
 }
 
-/// Like [`inspect_addon_dir`], but reuses a pre-collected list of relative
-/// paths under `addon_dir` (already excluding `.data/`, `.git/`, `__MACOSX/`,
-/// and symlinks) to avoid walking the directory tree twice.
+/// Same as [`inspect_addon_dir`], reusing a pre-walked relative file list.
 pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> MainLuaStatus {
     let main_lua_path = addon_dir.join("main.lua");
     let main_bytes = match read_lua_file_no_symlink(&main_lua_path, "main.lua") {
@@ -240,10 +193,7 @@ pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> M
     MainLuaStatus::Valid(info)
 }
 
-/// Validates a `main.lua` plus any additional `.lua` scripts extracted from an
-/// archive (e.g. a `.zip` file), returning `MainLuaInfo` with extracted metadata
-/// and non-blocking warnings, or an error string if `main.lua` or any `.lua`
-/// file fails validation.
+/// Validates in-memory `main.lua` and extra `.lua` scripts extracted from an archive.
 pub fn validate_addon_scripts(
     folder_name: &str,
     main_lua_bytes: &[u8],
@@ -270,16 +220,12 @@ pub fn validate_addon_scripts(
     Ok(info)
 }
 
-/// Validates that `bytes` is syntactically valid Lua 5.1 / LuaJIT source
-/// (without requiring a top-level `return`, suitable for helper `.lua` files).
+/// Checks Lua 5.1/LuaJIT syntax without requiring a top-level `return`.
 pub fn validate_lua_syntax(bytes: &[u8]) -> Result<(), String> {
     parse_lua_ast(bytes).map(|_| ())
 }
 
-/// Validates that `bytes` is syntactically valid Lua 5.1 / LuaJIT source that
-/// returns an addon table/module, and extracts optional `name`, `author`,
-/// `version`, `desc`/`description` metadata, and single-file non-blocking
-/// warnings from it.
+/// Validates `main.lua` syntax and module return, extracting metadata and single-file warnings.
 pub fn parse_and_validate(bytes: &[u8]) -> Result<MainLuaInfo, String> {
     let (mut info, lint) = parse_main_lua_with_lint(bytes)?;
     append_sandbox_warnings(&mut info.warnings, &[("main.lua".to_string(), lint)]);
@@ -430,7 +376,6 @@ impl Visitor for ScriptLintVisitor {
         };
         let suffixes: Vec<&Suffix> = call.suffixes().collect();
         match suffixes.as_slice() {
-            // Direct call: `require("...")`, `require "..."`, `dofile(...)`, `loadfile(...)`
             [Suffix::Call(Call::AnonymousCall(args)), ..] => {
                 if root_name == "require" {
                     if let Some(target) = first_string_arg(args) {
@@ -440,7 +385,6 @@ impl Visitor for ScriptLintVisitor {
                     self.record_disallowed(root_name);
                 }
             }
-            // Indexed call: `io.popen(...)`, `os.execute(...)`, `package.loadlib(...)`
             [Suffix::Index(index), Suffix::Call(Call::AnonymousCall(_)), ..] => {
                 let member = match index {
                     Index::Dot { name, .. } => ident_name(name).map(str::to_string),
@@ -475,9 +419,7 @@ fn first_string_arg(args: &FunctionArgs) -> Option<String> {
     }
 }
 
-/// Lua standard library calls that are stripped from ArcheAge Classic's sandbox.
-/// Safe timing/formatting calls like `os.time`, `os.date`, `os.clock`, and
-/// `os.difftime` are deliberately allowed.
+/// Standard library calls stripped from ArcheAge Classic's sandbox (timing calls like `os.time` are allowed).
 fn is_disallowed_sandbox_call(module: &str, member: &str) -> bool {
     match module {
         "io" => matches!(
@@ -543,10 +485,7 @@ fn cap_warnings(warnings: &mut Vec<String>) {
     }
 }
 
-/// If `target` refers to a file inside this addon's own folder (either
-/// `<folder_name>/...`, `<folder_name>.<mod>`, or `./...`), returns the
-/// normalized `/`-separated subpath inside the addon. Returns `None` for
-/// external/built-in requires such as `"api"`, `"bit"`, or other addons.
+/// Resolves addon-local `require` targets (`<folder>/...`, `<folder>.<mod>`, `./...`), returning `None` for external modules.
 fn resolve_local_require_subpath(folder_name: &str, target: &str) -> Option<String> {
     let normalized = target.replace('\\', "/");
     if normalized.is_empty() {
@@ -629,14 +568,12 @@ struct TableFields {
     author: Option<String>,
     version: Option<String>,
     description: Option<String>,
-    /// True once an exact lowercase key set the field (so PascalCase doesn't overwrite it).
+    /// Exact lowercase keys take precedence over PascalCase.
     name_exact: bool,
     author_exact: bool,
     version_exact: bool,
     description_exact: bool,
-    /// True if this table was constructed from an explicit `{ ... }` literal.
     from_literal: bool,
-    /// True if `OnLoad` was defined on this table.
     has_on_load: bool,
 }
 
@@ -714,8 +651,7 @@ struct ChunkAnalyzer {
 }
 
 impl ChunkAnalyzer {
-    /// Walks chunk-level statements and control-flow blocks without descending
-    /// into nested function bodies.
+    /// Walks chunk-level statements without descending into nested function bodies.
     fn visit_block(&mut self, block: &Block) {
         for stmt in block.stmts() {
             match stmt {
@@ -812,7 +748,6 @@ impl ChunkAnalyzer {
             self.scalars.insert(name.to_string(), val);
             self.tables.remove(name);
         } else {
-            // Unknown runtime expression (e.g. `local addon = require(...)`).
             self.scalars.remove(name);
             self.tables.remove(name);
         }
@@ -858,9 +793,7 @@ impl ChunkAnalyzer {
         }
     }
 
-    /// Inspects the first expression in a chunk-level `return`.
-    /// Returns `None` for clearly non-table primitive returns (`nil`, `true`,
-    /// `false`, string, number, scalar variable, or string concatenation).
+    /// Returns `None` for clearly non-table primitive returns.
     fn analyze_return_expr(&self, expr: &Expression) -> Option<ReturnTarget> {
         let expr = unwrap_parens(expr);
         match expr {
@@ -919,8 +852,7 @@ impl ChunkAnalyzer {
             ReturnTarget::Expr => (MainLuaInfo::default(), false),
         };
 
-        // Fallback when `main.lua` returns an indirect expression (e.g. `return build_addon()`)
-        // but defined a clear top-level addon metadata table.
+        // Fallback to the richest top-level table when returning an indirect expression.
         if info.has_no_metadata() {
             if let Some(best) = self
                 .tables
@@ -994,8 +926,6 @@ fn extract_table_fields(
     fields
 }
 
-/// Evaluates a simple scalar expression (string literal, number literal,
-/// `nil`/`true`/`false`, scalar variable reference, or `..` concatenation).
 fn eval_scalar_expr(
     expr: &Expression,
     scalars: &HashMap<String, ScalarVal>,
@@ -1237,29 +1167,22 @@ return addon
 
     #[test]
     fn rejects_invalid_or_non_returning_main_lua() {
-        // Empty / comments only
         assert!(parse_and_validate(b"").is_err());
         assert!(parse_and_validate(b"-- just a comment\n").is_err());
-        // Binary / bytecode
         assert!(parse_and_validate(b"\x1bLua\x51\x00").is_err());
         assert!(parse_and_validate(b"return {}\x00").is_err());
-        // No return (the exact bug that crashed AAC addons.lua:149!)
         assert!(parse_and_validate(b"print(\"Hello from an addon!\")").is_err());
-        // Return only inside a nested function, not at chunk level
         assert!(parse_and_validate(b"local function f() return {} end\nf()").is_err());
-        // Bare return or primitive return
         assert!(parse_and_validate(b"return").is_err());
         assert!(parse_and_validate(b"return nil").is_err());
         assert!(parse_and_validate(b"return true").is_err());
         assert!(parse_and_validate(b"return 123").is_err());
         assert!(parse_and_validate(b"return \"hello\"").is_err());
         assert!(parse_and_validate(b"local x = \"nope\"\nreturn x").is_err());
-        // Lexical & scope errors
         assert!(parse_and_validate(b"local a = \"unclosed\nreturn {}").is_err());
         assert!(parse_and_validate(b"local function f() return {} -- missing end").is_err());
         assert!(parse_and_validate(b"local t = { a = 1 return t").is_err());
         assert!(parse_and_validate(b"end\nreturn {}").is_err());
-        // Full grammar errors (caught by full_moon, missed by simple token balancers)
         assert!(parse_and_validate(b"local x = 1 + * 2\nreturn {}").is_err());
         assert!(parse_and_validate(b"local t = { a = 1 b = 2 }\nreturn t").is_err());
         assert!(parse_and_validate(b"if true print('missing then') end\nreturn {}").is_err());
@@ -1273,7 +1196,6 @@ return addon
         fs::create_dir_all(addon.join("sub")).unwrap();
         fs::create_dir_all(addon.join(".data")).unwrap();
 
-        // `.data/*.lua` holds runtime user data and must NOT fail syntax checks.
         fs::write(addon.join(".data/saved.lua"), "not valid lua !!!").unwrap();
         fs::write(
             addon.join("main.lua"),
@@ -1304,13 +1226,11 @@ return { run = run }
         assert!(status.is_valid(), "warnings should not fail validation: {status:?}");
         let info = status.info().unwrap();
         assert_eq!(info.name.as_deref(), Some("Cool HUD"));
-        // Missing OnLoad warning present for normal addons, suppressed for libraries.
         assert!(info.warnings.iter().any(|w| is_on_load_warning(w)));
         assert!(
             !info.warnings_for(true).iter().any(|w| is_on_load_warning(w)),
             "libraries should suppress OnLoad warning"
         );
-        // Missing local require flagged; valid local require & external requires NOT flagged.
         assert!(
             info.warnings
                 .iter()
@@ -1328,12 +1248,10 @@ return { run = run }
             "valid or external requires must not warn: {:?}",
             info.warnings
         );
-        // Disallowed sandbox calls flagged; safe `os.time()` NOT flagged.
         assert!(info.warnings.iter().any(|w| w.contains("os.execute")));
         assert!(info.warnings.iter().any(|w| w.contains("io.popen")));
         assert!(!info.warnings.iter().any(|w| w.contains("os.time")));
 
-        // Breaking a helper `.lua` file triggers a hard InvalidScript error while preserving main.lua metadata.
         fs::write(addon.join("sub/helper.lua"), "local x = 1 + * 2\n").unwrap();
         let broken = inspect_addon_dir(&addon);
         assert!(!broken.is_valid());

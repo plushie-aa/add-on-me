@@ -1,10 +1,4 @@
-//! Keeps to one running Addon Manager per settings file.
-//!
-//! The first instance holds a lock on `instance.lock` next to the settings
-//! file for as long as it runs (the system releases it if the program dies),
-//! and listens on a local IPC endpoint (`instance.sock` on Unix, or a local
-//! named pipe `\\.\pipe\add-on-me-<hash>` on Windows). A second instance finds
-//! the lock taken, asks the first to show its window, and exits.
+//! Single-instance lock (`instance.lock`) and local wake IPC (Unix socket / Windows named pipe).
 
 #[cfg(unix)]
 use std::{
@@ -52,10 +46,7 @@ impl Drop for Guard {
 }
 
 pub enum Claim {
-    /// We are the only one; keep the guard for the program's lifetime.
     First(Guard),
-    /// Another instance is running (and was asked to show its window if
-    /// `show` was set).
     AlreadyRunning,
 }
 
@@ -86,10 +77,7 @@ fn pipe_name_for(lock_path: &Path) -> String {
     format!("\\\\.\\pipe\\add-on-me-{}", &hex[..24])
 }
 
-/// Claims the single-instance lock for `settings_path`. If another instance
-/// has it, tells that one to show its window (when `show`) and returns
-/// [`Claim::AlreadyRunning`]. `on_show` runs (on a background thread) when a
-/// later instance asks this one to show itself.
+/// Claims the per-settings lock, or signals the running instance to show itself if `show` is true.
 pub fn claim(settings_path: &Path, show: bool, on_show: impl Fn() + Send + 'static) -> Result<Claim> {
     let (lock_path, socket_path) = paths(settings_path);
     if let Some(dir) = lock_path.parent() {
@@ -232,9 +220,7 @@ mod windows_pipe {
         on_show: impl Fn() + Send + 'static,
     ) -> Result<Option<JoinHandle<()>>> {
         let wide_name = wide(&pipe_name);
-        // Create the pipe synchronously before returning so an immediate second
-        // launch can connect right away, and reuse the single handle across
-        // connections so FILE_FLAG_FIRST_PIPE_INSTANCE holds for our full run.
+        // Create synchronously before returning and reuse one handle so `FILE_FLAG_FIRST_PIPE_INSTANCE` holds.
         let handle = unsafe {
             CreateNamedPipeW(
                 wide_name.as_ptr(),
@@ -262,9 +248,7 @@ mod windows_pipe {
                     if ConnectNamedPipe(pipe.raw(), null_mut()) != 0 {
                         true
                     } else {
-                        // A fast client may connect (ERROR_PIPE_CONNECTED) or
-                        // write and close (ERROR_NO_DATA) before ConnectNamedPipe
-                        // runs; any buffered message is still readable.
+                        // Fast clients can connect or write+close before ConnectNamedPipe runs.
                         matches!(GetLastError(), ERROR_PIPE_CONNECTED | ERROR_NO_DATA)
                     }
                 };
@@ -358,10 +342,8 @@ mod tests {
             }
             assert_eq!(shown.load(Ordering::SeqCst), 1, "the first instance was asked to show itself");
         }
-        // --tray style start: refused without waking anyone.
         assert!(matches!(claim(&settings, false, || {}).unwrap(), Claim::AlreadyRunning));
 
-        // Once the first goes away, a new one can start.
         drop(first);
         assert!(matches!(claim(&settings, true, || {}).unwrap(), Claim::First(_)));
     }

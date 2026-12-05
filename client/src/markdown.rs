@@ -1,9 +1,4 @@
-//! Lightweight GitHub-flavored Markdown to block-list converter for rendering
-//! addon `README.md` files inside Slint without a webview or HTML engine.
-//!
-//! Handles ATX & Setext headings, paragraphs, unordered/ordered/nested lists,
-//! blockquotes, fenced code blocks, GFM tables, horizontal rules, HTML comments
-//! and common inline tags, links, images/badges, and emphasis markers.
+//! Lightweight GFM-to-block converter and safe image loader for rendering addon READMEs in Slint.
 
 use std::{
     collections::HashMap,
@@ -13,8 +8,7 @@ use std::{
 
 use addon_shared::clean_rel_path;
 
-/// Known safe remote hosts from which addon icons and README images may be
-/// auto-fetched without exposing the user's IP to arbitrary third-party hosts.
+/// Allowlisted remote hosts for automatic icon and README image fetches.
 const SAFE_IMAGE_HOSTS: &[&str] = &[
     "raw.githubusercontent.com",
     "github.com",
@@ -31,20 +25,13 @@ const SAFE_IMAGE_HOSTS: &[&str] = &[
     "i.imgur.com",
 ];
 
-/// Extracts a normalized lowercase host name from a URL string, if present.
 pub fn host_from_url(raw: &str) -> Option<String> {
     reqwest::Url::parse(raw.trim())
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
-/// Returns true if `url` is allowed for automatic image/icon fetching.
-///
-/// Enforces:
-/// - No embedded credentials (`user:pass@host`)
-/// - `https://` scheme (or `http://` ONLY when `allow_http` is true)
-/// - Host is in [`SAFE_IMAGE_HOSTS`] or in `extra_hosts` (e.g. a configured
-///   addon source's host or local test mock host).
+/// Returns true when `url` has no credentials, uses HTTPS (or HTTP if `allow_http`), and matches `SAFE_IMAGE_HOSTS` or `extra_hosts`.
 pub fn is_safe_image_url(url: &reqwest::Url, extra_hosts: &[String], allow_http: bool) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
@@ -62,24 +49,13 @@ pub fn is_safe_image_url(url: &reqwest::Url, extra_hosts: &[String], allow_http:
         || extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host_lower))
 }
 
-/// Maximum README size accepted from disk or network (512 KiB).
 pub const MAX_README_BYTES: usize = 512 * 1024;
-
-/// Maximum raw image size accepted from disk or network (10 MiB).
 pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-
-/// Maximum images rendered per README.
 const MAX_IMAGES_PER_README: usize = 24;
-
-/// Maximum rendered blocks kept per README so pathological files stay fast.
 const MAX_BLOCKS: usize = 400;
-
-/// Maximum decoded dimensions before downscaling (guards against image bombs).
 const MAX_DECODE_DIM: u32 = 4096;
-/// Maximum display width/height after downscaling for crisp, low-memory README rendering.
 const MAX_DISPLAY_WIDTH: u32 = 680;
 const MAX_DISPLAY_HEIGHT: u32 = 480;
-/// Maximum display width/height for addon icons (shown at 36–40px logical, up to 2–3× HiDPI).
 pub const MAX_ICON_DIM: u32 = 128;
 
 /// Decoded RGBA8 image ready to convert into a Slint `Image` on the UI thread.
@@ -97,17 +73,14 @@ pub enum ImageSource {
     Local { base_dir: PathBuf, rel: String },
 }
 
-/// One block rendered in the Slint README view.
+/// One rendered README block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// `"h1"`, `"h2"`, `"h3"`, `"p"`, `"bullet"`, `"quote"`, `"code"`, `"rule"`, or `"image"`.
     pub kind: &'static str,
     pub text: String,
-    /// Bullet marker (`"•"` or `"1."`) for `"bullet"` blocks.
     pub prefix: String,
-    /// Nesting level (`0..=3`) for `"bullet"` blocks.
     pub indent: i32,
-    /// Raw image URL or relative path for `"image"` blocks.
     pub image_url: String,
 }
 
@@ -150,7 +123,6 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // Fenced code block (``` or ~~~).
         if let Some(fence_char) = fence_marker(trimmed) {
             let fence_len = trimmed.bytes().take_while(|&b| b == fence_char).count();
             i += 1;
@@ -173,14 +145,12 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // Horizontal rule (---, ***, ___, or <hr>).
         if is_horizontal_rule(trimmed) {
             blocks.push(Block::simple("rule", String::new()));
             i += 1;
             continue;
         }
 
-        // ATX heading (# .. ######).
         if let Some((level, heading)) = parse_atx_heading(trimmed) {
             let text = clean_inline(heading);
             if !text.is_empty() {
@@ -195,7 +165,6 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // Blockquote (> ...).
         if trimmed.starts_with('>') {
             let mut quote_lines = Vec::new();
             while i < lines.len() {
@@ -214,7 +183,6 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // GFM table (header row followed by separator row like | --- | --- |).
         if i + 1 < lines.len() && is_table_separator(lines[i + 1].trim()) && trimmed.contains('|') {
             let mut table_rows = Vec::new();
             table_rows.push(parse_table_row(trimmed));
@@ -234,7 +202,6 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // Unordered or ordered list item.
         if let Some((indent, prefix, first_text)) = parse_list_item(line) {
             let mut item_parts = vec![first_text.to_string()];
             i += 1;
@@ -271,7 +238,6 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // HTML heading tags on their own line (e.g. `<h1>Title</h1>`).
         if let Some((kind, inner)) = parse_html_heading(trimmed) {
             let text = clean_inline(&inner);
             if !text.is_empty() {
@@ -281,7 +247,6 @@ pub fn parse(input: &str) -> Vec<Block> {
             continue;
         }
 
-        // Setext heading: single line followed by === or ---.
         if i + 1 < lines.len() {
             let next_trimmed = lines[i + 1].trim();
             if is_setext_underline(next_trimmed, '=') {
@@ -302,7 +267,6 @@ pub fn parse(input: &str) -> Vec<Block> {
             }
         }
 
-        // Paragraph: collect contiguous non-block lines.
         let mut para = Vec::new();
         while i < lines.len() {
             let cur = lines[i];
@@ -531,11 +495,7 @@ fn format_table(rows: &[Vec<String>]) -> String {
     out.trim_end().to_string()
 }
 
-/// Converts inline Markdown & HTML into clean display text:
-/// - strips `<img>` tags and Markdown image syntax (dropping noisy badge images)
-/// - simplifies `[label](url)` to `label`
-/// - removes `**`, `__`, `*`, `_`, `~~`, and `` ` `` emphasis delimiters
-/// - turns `<br>` into newlines, strips other HTML tags, and decodes basic HTML entities
+/// Strips inline Markdown/HTML formatting, images, links, and decodes basic entities.
 fn clean_inline(input: &str) -> String {
     let s = replace_br_and_strip_html(input);
     let s = strip_md_images_and_links(&s);
@@ -590,9 +550,7 @@ fn replace_br_and_strip_html(input: &str) -> String {
 }
 
 fn strip_md_images_and_links(input: &str) -> String {
-    // Pass 1: remove Markdown images `![alt](url)` (keep alt only if it's meaningful and not a badge URL).
     let no_imgs = replace_bracket_paren(input, true);
-    // Pass 2: convert links `[label](url)` -> `label`.
     replace_bracket_paren(&no_imgs, false)
 }
 
@@ -627,8 +585,7 @@ fn replace_bracket_paren(input: &str, images_only: bool) -> String {
     out
 }
 
-/// Precomputes matching delimiter byte indices in a single O(n) pass so
-/// inputs full of unclosed `![` or `(` never trigger quadratic rescans.
+/// Precomputes matching delimiter indices in O(n) to avoid quadratic rescans on unclosed delimiters.
 fn match_pairs(s: &str, open: u8, close: u8, respect_backslash: bool) -> HashMap<usize, usize> {
     let bytes = s.as_bytes();
     let mut stack: Vec<usize> = Vec::new();
@@ -709,8 +666,6 @@ fn decode_html_entities(input: &str) -> String {
         .replace("&nbsp;", " ")
 }
 
-/// Extracts `(alt, url)` pairs from Markdown images (`![alt](url)`, including
-/// linked images `[![alt](url)](href)`) and HTML `<img ...>` tags in source order.
 fn extract_images(input: &str) -> Vec<(String, String)> {
     let brackets = match_pairs(input, b'[', b']', true);
     let parens = match_pairs(input, b'(', b')', false);
@@ -762,8 +717,6 @@ fn extract_images(input: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Extracts the URL destination from a Markdown image target (stripping
-/// optional `<...>` angle brackets and trailing `"title"`).
 fn clean_image_dest(raw: &str) -> String {
     let s = raw.trim();
     if let Some(inner) = s.strip_prefix('<').and_then(|t| t.split_once('>')).map(|(a, _)| a) {
@@ -773,7 +726,6 @@ fn clean_image_dest(raw: &str) -> String {
     decode_html_entities(url)
 }
 
-/// Reads an HTML attribute value (`name="value"`, `name='value'`, or `name=value`).
 fn parse_html_attr(tag: &str, name: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
     let mut pos = 0;
@@ -813,15 +765,7 @@ fn parse_html_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
-/// Resolves a Markdown/HTML image `src` into either a remote HTTPS URL on an
-/// allowed host or a safe local file path inside `local_dir`.
-///
-/// - `https://...` URLs are rewritten for GitHub `/blob/` links and accepted
-///   only when [`is_safe_image_url`] allows the host.
-/// - `http://...` URLs are allowed only when `allow_http` is true (or
-///   `raw_base` itself is `http://` in tests) AND the host is allowed.
-/// - Relative paths resolve against `{raw_base}/{repo}/refs/heads/{branch}/{path}`
-///   when `repo` is non-empty, or against `local_dir` (refusing `..` / escapes).
+/// Resolves an image `src` to an allowlisted remote URL or a safe path inside `local_dir`.
 #[cfg(test)]
 pub fn resolve_image_source(
     raw: &str,
@@ -842,8 +786,7 @@ pub fn resolve_image_source(
     resolve_image_source_with_hosts(raw, raw_base, repo, branch, local_dir, &allowed, allow_http_eff)
 }
 
-/// Fast path for [`resolve_image_source`] when the caller has already computed
-/// `allowed_hosts` (including `raw_base`'s host) and `allow_http_eff` once per batch.
+/// Batch fast path for [`resolve_image_source`] with precomputed `allowed_hosts`.
 pub fn resolve_image_source_with_hosts(
     raw: &str,
     raw_base: &str,
@@ -924,14 +867,12 @@ fn rewrite_github_blob(url: &str, raw_base: &str) -> String {
     url.to_string()
 }
 
-/// Decodes PNG/JPEG/GIF/WebP bytes safely with strict dimension/memory limits
-/// and downscales oversized images to fit within [`MAX_DISPLAY_WIDTH`] × [`MAX_DISPLAY_HEIGHT`].
+/// Decodes PNG/JPEG/GIF/WebP with dimension/memory limits, downscaling to display bounds.
 pub fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
     decode_image_with_max(bytes, MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT)
 }
 
-/// Decodes an addon icon image, downscaling to [`MAX_ICON_DIM`] × [`MAX_ICON_DIM`]
-/// so the software renderer blits tiny thumbnails with minimal RAM and CPU.
+/// Decodes and downscales an addon icon to [`MAX_ICON_DIM`].
 pub fn decode_icon(bytes: &[u8]) -> Option<DecodedImage> {
     decode_image_with_max(bytes, MAX_ICON_DIM, MAX_ICON_DIM)
 }
@@ -971,13 +912,11 @@ pub fn decode_image_with_max(bytes: &[u8], max_width: u32, max_height: u32) -> O
     })
 }
 
-/// Reads and decodes a local image file safely (never following symlinks on
-/// any intermediate directory or leaf inside `base_dir`, capped at [`MAX_IMAGE_BYTES`]).
+/// Reads and decodes a local image without following symlinks (capped at `MAX_IMAGE_BYTES`).
 pub fn load_local_image(base_dir: &Path, rel: &str) -> Option<DecodedImage> {
     load_local_image_with_max(base_dir, rel, MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT)
 }
 
-/// Reads and decodes a local addon icon file safely, downscaling to [`MAX_ICON_DIM`].
 pub fn load_local_icon(base_dir: &Path, rel: &str) -> Option<DecodedImage> {
     load_local_image_with_max(base_dir, rel, MAX_ICON_DIM, MAX_ICON_DIM)
 }
@@ -1128,7 +1067,6 @@ print(x)
                 "https://raw.githubusercontent.com/alice/addon/main/img/pic.png".into()
             ))
         );
-        // Rejects traversal, arbitrary unknown hosts, and plain http in production mode.
         assert_eq!(
             resolve_image_source("../secret.png", raw_base, "", "", Some(Path::new("/tmp/addon")), &[], false),
             None
@@ -1141,7 +1079,6 @@ print(x)
             resolve_image_source("https://tracker.evil.example/pixel.png", raw_base, "", "", None, &[], false),
             None
         );
-        // Allows Classic Addon Manager CDN icons on assets.gaijin.dev.
         assert_eq!(
             resolve_image_source(
                 "https://assets.gaijin.dev/icons/23f289ab-6aaf-495a-8bf4-0ed953bcb6c7.png",
@@ -1156,7 +1093,6 @@ print(x)
                 "https://assets.gaijin.dev/icons/23f289ab-6aaf-495a-8bf4-0ed953bcb6c7.png".into()
             ))
         );
-        // Allows extra configured source hosts.
         assert_eq!(
             resolve_image_source(
                 "https://addons.myguild.example/icons/foo.png",
@@ -1177,12 +1113,10 @@ print(x)
             })
         );
 
-        // Decodes a real PNG (our embedded icon.png) cleanly.
         let decoded = decode_image(include_bytes!("../assets/icon.png")).unwrap();
         assert_eq!((decoded.width, decoded.height), (155, 155));
         assert_eq!(decoded.rgba.len(), 155 * 155 * 4);
 
-        // Icon decoding downscales thumbnails to MAX_ICON_DIM (128x128) for low-RAM blitting.
         let icon = decode_icon(include_bytes!("../assets/icon.png")).unwrap();
         assert_eq!((icon.width, icon.height), (MAX_ICON_DIM, MAX_ICON_DIM));
         assert_eq!(icon.rgba.len(), (MAX_ICON_DIM * MAX_ICON_DIM * 4) as usize);
@@ -1209,14 +1143,11 @@ print(x)
         std::fs::write(outside.join("secret.png"), png).unwrap();
         std::fs::write(addon.join("good.png"), png).unwrap();
 
-        // Legitimate file inside addon dir succeeds.
         assert!(load_local_image(&addon, "good.png").is_some());
 
-        // Leaf symlink is rejected.
         std::os::unix::fs::symlink(outside.join("secret.png"), addon.join("leaf.png")).unwrap();
         assert!(load_local_image(&addon, "leaf.png").is_none());
 
-        // Intermediate directory symlink is rejected.
         std::os::unix::fs::symlink(&outside, addon.join("docs")).unwrap();
         assert!(load_local_image(&addon, "docs/secret.png").is_none());
     }

@@ -1,6 +1,4 @@
-//! Shared DTOs, route constants, and domain-separated Ed25519 signing helpers
-//! for per-server addon publishing, author key linking, collaborators, and the
-//! moderator review queue.
+//! DTOs, route constants, and Ed25519 signing helpers for per-server addon publishing.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -17,14 +15,11 @@ pub const PUBLISH_COLLAB_REMOVE_PATH: &str = "/api/publish/collaborators/remove"
 pub const PUBLISH_REVIEW_SUBMISSION_PATH: &str = "/api/publish/review/submission";
 pub const PUBLISH_REVIEW_COLLAB_PATH: &str = "/api/publish/review/collaborator";
 
-/// Maximum accepted raw zip size for a published addon upload (16 MiB).
 pub const MAX_PUBLISH_ZIP_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum accepted raw icon size for a published addon upload (2 MiB).
 pub const MAX_PUBLISH_ICON_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum replay window for signed publishing requests (±5 minutes).
+/// Replay window for signed publishing requests (±5 minutes).
 pub const PUBLISH_TIMESTAMP_WINDOW_SECS: i64 = 300;
 
-/// One approved collaborator on a published addon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollaboratorInfo {
     pub discord_id: String,
@@ -34,7 +29,6 @@ pub struct CollaboratorInfo {
     pub approved_at: String,
 }
 
-/// One pending/reviewed request by an addon owner to add a collaborator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollaboratorRequestInfo {
     pub request_id: String,
@@ -53,7 +47,6 @@ pub struct CollaboratorRequestInfo {
     pub review_note: String,
 }
 
-/// Summary of one published addon owned by or shared with the signed-in user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedAddonSummary {
     pub id: String,
@@ -78,7 +71,6 @@ pub struct PublishedAddonSummary {
     pub pending_collaborators: Vec<CollaboratorRequestInfo>,
 }
 
-/// Summary of one addon submission (new addon or reviewed update).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionSummary {
     pub submission_id: String,
@@ -110,7 +102,6 @@ pub struct SubmissionSummary {
     pub review_note: String,
 }
 
-/// Response from `GET /api/publish/status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishStatus {
     pub enabled: bool,
@@ -130,7 +121,6 @@ pub struct PublishStatus {
     pub pending_collaborator_reviews: Vec<CollaboratorRequestInfo>,
 }
 
-/// Response from `POST /api/publish/key/challenge`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyChallengeResponse {
     pub challenge_id: String,
@@ -138,27 +128,22 @@ pub struct KeyChallengeResponse {
     pub expires_in_secs: u64,
 }
 
-/// Request body for `POST /api/publish/key/register`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterKeyRequest {
     pub challenge_id: String,
-    /// `ed25519:<base64>`
     pub public_key: String,
-    /// Base64 Ed25519 signature over [`key_registration_payload`].
     pub signature: String,
-    /// Must be `true` to replace an already-linked key for this Discord user.
+    /// Must be `true` to replace an already-linked key.
     #[serde(default)]
     pub replace: bool,
 }
 
-/// Response from `POST /api/publish/key/register`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterKeyResponse {
     pub public_key: String,
     pub message: String,
 }
 
-/// Request body for `POST /api/publish/submit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishSubmitRequest {
     pub id: String,
@@ -193,13 +178,10 @@ pub struct PublishSubmitRequest {
     /// `"png"`, `"webp"`, `"jpg"`, or `"jpeg"` when `icon_base64` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_ext: Option<String>,
-    /// UTC Unix seconds when the author signed this upload.
     pub timestamp: i64,
-    /// Base64 Ed25519 signature over [`submit_payload`].
     pub signature: String,
 }
 
-/// Response from `POST /api/publish/submit`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishSubmitResponse {
     /// `"pending_review"` or `"published"`.
@@ -211,20 +193,16 @@ pub struct PublishSubmitResponse {
     pub message: String,
 }
 
-/// Request body for `POST /api/publish/collaborators/request` and `.../remove`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollaboratorActionRequest {
     pub addon_id: String,
     pub collaborator_id: String,
     #[serde(default)]
     pub collaborator_name: String,
-    /// UTC Unix seconds when the owner signed this request.
     pub timestamp: i64,
-    /// Base64 Ed25519 signature over [`collaborator_action_payload`].
     pub signature: String,
 }
 
-/// Response from collaborator request/remove endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollaboratorActionResponse {
     /// `"pending_review"` or `"removed"`.
@@ -234,7 +212,6 @@ pub struct CollaboratorActionResponse {
     pub message: String,
 }
 
-/// Request body for reviewer approval/rejection endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDecisionRequest {
     pub id: String,
@@ -243,7 +220,6 @@ pub struct ReviewDecisionRequest {
     pub note: String,
 }
 
-/// Response from reviewer approval/rejection endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewDecisionResponse {
     pub status: String,
@@ -252,8 +228,7 @@ pub struct ReviewDecisionResponse {
     pub message: String,
 }
 
-/// Domain-separated payload signed to prove ownership of an author key when
-/// linking it to a Discord user account.
+/// Domain-separated payload signed to link an author key to a Discord user.
 pub fn key_registration_payload(discord_user_id: &str, nonce: &str, public_key: &str) -> Vec<u8> {
     #[derive(Serialize)]
     struct Payload<'a> {
@@ -294,7 +269,7 @@ pub fn verify_key_registration(
     key.verify(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
 }
 
-/// Domain-separated payload signed by an author or collaborator for a zip upload.
+/// Domain-separated payload signed for a zip upload.
 pub fn submit_payload(
     discord_user_id: &str,
     addon_id: &str,
@@ -359,8 +334,7 @@ pub fn verify_submit(
     key.verify(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
 }
 
-/// Domain-separated payload signed by an addon owner when requesting or removing
-/// a collaborator (`action` is `"request"` or `"remove"`).
+/// Domain-separated payload signed for collaborator `"request"` or `"remove"`.
 pub fn collaborator_action_payload(
     action: &str,
     discord_user_id: &str,

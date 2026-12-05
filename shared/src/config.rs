@@ -1,62 +1,25 @@
-//! The addon config file (`<id>.kdl`): the same format whether it sits next
-//! to a zip on a server or next to a zip installed from a local file.
-//!
-//! ```kdl
-//! id "cool-addon"          // if given, must equal the zip's name (cool-addon.zip)
-//! name "Cool Addon"        // default: the id
-//! alias "CA"               // another name people know it by; default: none
-//! version "1.2.0"          // shown to users
-//! release 3                // whole number raised with every release; needed to sign
-//! description "Makes things cooler."
-//! long-description "A longer text for the details view.\nIt can have several lines."
-//! path "CoolAddon"         // folder in the user's addon folder it lives in; default: the id
-//! tags "ui" "combat"       // letters, digits, '-' and '_', at most 32 characters each
-//! author "DevName"         // addon author
-//! repo "owner/CoolAddon"   // GitHub repository (used for README.md and links)
-//! branch "main"            // Git branch for the repository; default: main
-//! icon "https://example.org/icon.png" // icon URL or relative path
-//! dependencies "CoreLib"   // folder names of required addons (auto-installed & load-ordered)
-//! keywords "dps" "raid"    // extra search keywords
-//! warning "Requires CoreLib v2+" // optional warning shown prominently
-//! library #false           // marks a shared library addon
-//! kofi "devname"           // Ko-fi username or URL
-//! added-at "2026-09-21T10:00:00Z"
-//! published-at "2026-10-01T12:00:00Z"
-//! commit "a1b2c3d4"        // git commit SHA
-//! downloads 1234           // total download count
-//! like-percentage 95       // positive rating percentage (0..=100)
-//! votes 42                 // total rating votes
-//! sync {
-//!     file "CoolAddon/news.txt"
-//!     file "prices.json" to="CoolAddon/data/prices.json"
-//! }
-//! ```
+//! KDL parsers for `<id>.kdl`, `<id>.data.sig`, and `client/release.kdl`.
 
 use anyhow::Context;
 use kdl::{KdlDocument, KdlValue};
 
 use crate::{clean_rel_path, is_safe_live_data_path, is_valid_discord_snowflake, is_valid_git_branch, is_valid_github_repo, parse_public_key};
 
-/// One entry inside an addon's `sync { ... }` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncConfigEntry {
-    /// Path relative to the server's `<dir>/<id>/` folder.
     pub path: String,
-    /// Target path inside the user's addon folder (always under `Config::path`).
     pub target: String,
-    /// True when this file is signed separately by `data.key` (`data-key`) so
-    /// frequently-changing data can update without re-signing the main addon.
+    /// Signed separately by `data.key` so data updates don't require re-signing the addon.
     pub live: bool,
 }
 
-/// Parsed `<id>.data.sig` file holding the live-data release counter and Ed25519 signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataSignatureFile {
     pub release: u64,
     pub signature: String,
 }
 
-/// An addon's `<id>.kdl`, checked and with defaults filled in.
+/// Parsed and validated `<id>.kdl` configuration.
 #[derive(Debug, Default, PartialEq)]
 pub struct Config {
     pub name: Option<String>,
@@ -64,19 +27,14 @@ pub struct Config {
     pub version: Option<String>,
     pub release: Option<u64>,
     pub description: Option<String>,
-    /// Optional longer text for the addon's details (may span lines).
     pub long_description: Option<String>,
-    /// Folder in the user's addon folder the addon lives in (cleaned).
     pub path: String,
-    /// Trimmed, lower-cased, sorted, without duplicates.
     pub tags: Vec<String>,
     pub author: Option<String>,
     pub repo: Option<String>,
     pub branch: Option<String>,
     pub icon: Option<String>,
-    /// Folder names of required addons (deduplicated, order preserved).
     pub dependencies: Vec<String>,
-    /// Extra search keywords (trimmed, lower-cased, sorted, deduplicated).
     pub keywords: Vec<String>,
     pub warning: Option<String>,
     pub library: bool,
@@ -87,23 +45,18 @@ pub struct Config {
     pub downloads: Option<u64>,
     pub like_percentage: Option<u8>,
     pub votes: Option<u64>,
-    /// Optional Ed25519 public key (`ed25519:<base64>`) authorized to sign
-    /// `live=#true` synced data files (defaults to `dir/data.pub` when signing).
+    /// Authorized Ed25519 key for `live=#true` files (defaults to `dir/data.pub` when signing).
     pub data_key: Option<String>,
-    /// Server-side access control: require Discord authentication for this addon.
     pub require_auth: bool,
-    /// Server-side access control: require at least one of these Discord role IDs
-    /// (implies `require_auth = true`).
+    /// Allowed Discord role IDs (implies `require_auth = true`).
     pub require_roles: Vec<String>,
-    /// Synced file entries (`live=#false` signed by main key, `live=#true` signed by data key).
     pub sync: Vec<SyncConfigEntry>,
 }
 
 const MAX_TAG_LEN: usize = 32;
 const MAX_KEYWORD_LEN: usize = 64;
 
-/// Parses the config of the addon `id` (the zip's file stem). An empty text
-/// gives the defaults.
+/// Parses `<id>.kdl` (empty text yields defaults).
 pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
     let doc: KdlDocument = text.parse().map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let field = |key: &str| -> anyhow::Result<Option<String>> {
@@ -445,7 +398,6 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
     })
 }
 
-/// Parses `<id>.data.sig` (`release <N>` and `signature "<base64>"`).
 pub fn parse_data_signature_file(text: &str) -> anyhow::Result<DataSignatureFile> {
     let doc: KdlDocument = text.parse().map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let release = doc
@@ -466,7 +418,6 @@ pub fn parse_data_signature_file(text: &str) -> anyhow::Result<DataSignatureFile
     Ok(DataSignatureFile { release, signature })
 }
 
-/// Formats `<id>.data.sig`.
 pub fn format_data_signature_file(release: u64, signature: &str) -> String {
     format!("release {release}\nsignature \"{signature}\"\n")
 }
@@ -480,26 +431,16 @@ fn value_to_string(v: &KdlValue) -> Option<String> {
     }
 }
 
-/// A client self-update config (`client/release.kdl`), checked and sorted.
-///
-/// ```kdl
-/// version "0.2.0"
-/// release 2
-/// notes "Added self-updating."
-/// target "linux-x86_64" "addon-manager-linux-x86_64"
-/// target "windows-x86_64" "addon-manager-windows-x86_64.exe"
-/// ```
+/// Parsed `client/release.kdl` with targets sorted by platform.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClientReleaseConfig {
     pub version: String,
     pub release: u64,
     pub notes: String,
     pub expires_at: Option<String>,
-    /// `(target, rel_path)` pairs sorted by `target`.
     pub targets: Vec<(String, String)>,
 }
 
-/// Parses `client/release.kdl`.
 pub fn parse_client_release_config(text: &str) -> anyhow::Result<ClientReleaseConfig> {
     let doc: KdlDocument = text.parse().map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let field = |key: &str| -> anyhow::Result<Option<String>> {

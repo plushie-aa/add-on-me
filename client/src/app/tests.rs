@@ -5,8 +5,6 @@
     use crate::{addons_txt, api::Api, installer::tests::make_zip};
     use ed25519_dalek::SigningKey;
 
-    /// Runs the real addon server (plain http, as in development) on a free
-    /// port, serving `dir`.
     async fn start_server(dir: PathBuf) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -14,8 +12,6 @@
         format!("http://{addr}")
     }
 
-    /// An app in development mode (plain http and unsigned addons allowed),
-    /// for testing the install mechanics.
     fn app_with(settings_path: PathBuf, url: &str, install_dir: &Path) -> Shared {
         let (mut app, msg) = App::open(settings_path);
         assert!(msg.is_none(), "{msg:?}");
@@ -33,8 +29,6 @@
         Arc::new(Mutex::new(app))
     }
 
-    /// An app that requires signatures (plain http still allowed, as the test
-    /// server has no certificate), with `key` pinned for the source.
     fn signed_app(settings_path: PathBuf, url: &str, install_dir: &Path, key: &SigningKey) -> Shared {
         let shared = app_with(settings_path, url, install_dir);
         {
@@ -76,10 +70,8 @@
         assert_eq!(std::fs::read_to_string(addons.join("addons.txt")).unwrap(), "Cool");
         assert_eq!(shared.lock().unwrap().rows()[0].status, "Up to date");
 
-        // Runtime `.data/` survives updates.
         write(addons.join("Cool/.data/state.lua"), "keep me");
 
-        // The settings file records the addon, its folder and its source.
         let saved = Settings::load(&settings_path).unwrap();
         let m = saved.addon("cool").unwrap();
         assert_eq!(m.install_dir, addons);
@@ -87,7 +79,6 @@
         assert_eq!(m.source.url, url);
         assert_eq!(m.files, vec!["Cool/main.lua", "Cool/old.lua"]);
 
-        // Publish version 2 on the server (with a different top-level folder name).
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool-v2/main.lua", "return { v = 2 }")])).unwrap();
         write(served.join("cool.kdl"), "name \"Cool Addon\"\nversion \"2.0\"\npath \"Cool\"\n");
         refresh(&shared, &api).await.unwrap();
@@ -134,7 +125,6 @@
         assert_eq!(read("Cool/news.txt"), "news 1");
         assert_eq!(Settings::load(&settings_path).unwrap().addon("cool").unwrap().release, Some(1));
 
-        // Someone swaps the zip on the server without the publisher's key.
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool/main.lua", "return { evil = true }")])).unwrap();
         refresh(&shared, &api).await.unwrap();
         let row = shared.lock().unwrap().rows()[0].clone();
@@ -143,7 +133,6 @@
         assert!(err.contains("not trusted"), "{err}");
         assert_eq!(read("Cool/main.lua"), "return { v = 1 }");
 
-        // A properly signed release 2, with a changed synced file.
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool/main.lua", "return { v = 2 }")])).unwrap();
         write(served.join("cool/Cool/news.txt"), "news 2");
         write(served.join("cool.kdl"), &config(2, "2.0"));
@@ -154,7 +143,6 @@
         assert_eq!(read("Cool/main.lua"), "return { v = 2 }");
         assert_eq!(read("Cool/news.txt"), "news 2");
 
-        // Re-publishing the (validly signed) release 1: no downgrade.
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool/main.lua", "return { v = 1 }")])).unwrap();
         write(served.join("cool/Cool/news.txt"), "news 1");
         write(served.join("cool.kdl"), &config(1, "1.0"));
@@ -168,7 +156,6 @@
         assert!(err.contains("downgrades"), "{err}");
         assert_eq!(read("Cool/main.lua"), "return { v = 2 }");
 
-        // New files signed under the same release number: refused too.
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool/main.lua", "return { v = 20 }")])).unwrap();
         write(served.join("cool/Cool/news.txt"), "news 2");
         write(served.join("cool.kdl"), &config(2, "2.0"));
@@ -178,7 +165,6 @@
         assert!(update_all(&shared, &api).await.is_err());
         assert_eq!(read("Cool/main.lua"), "return { v = 2 }");
 
-        // A different publisher key is not trusted.
         let other = SigningKey::from_bytes(&[4; 32]);
         std::fs::remove_file(served.join("publisher.pub")).unwrap();
         write(served.join("cool.kdl"), &config(3, "3.0"));
@@ -203,7 +189,6 @@
         refresh(&shared, &api).await.unwrap();
         install(&shared, &api, &url, "cool").await.unwrap();
 
-        // The signature disappears and the zip is swapped; "allow unsigned" is on.
         std::fs::remove_file(served.join("cool.sig")).unwrap();
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool/main.lua", "return { evil = true }")])).unwrap();
         shared.lock().unwrap().settings.allow_unsigned = true;
@@ -236,7 +221,6 @@
             app.settings.sources.push(other);
         }
         refresh(&shared, &api).await.unwrap();
-        // The mirror's section, below the first source's.
         let row = shared.lock().unwrap().rows().into_iter().find(|r| r.source_url == old_url).unwrap();
         assert_eq!((row.status.as_str(), row.action.as_str()), ("Server has an older release", ""));
         let err = install(&shared, &api, &old_url, "cool").await.unwrap_err().to_string();
@@ -263,7 +247,6 @@
         refresh(&shared, &api).await.unwrap();
         install(&shared, &api, &url, "cool").await.unwrap();
 
-        // Release 2 is signed, then its synced file changes before the client fetches it.
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool/main.lua", "return { v = 2 }")])).unwrap();
         write(served.join("cool/Cool/news.txt"), "n2");
         write(served.join("cool.kdl"), &config(2));
@@ -273,7 +256,6 @@
         assert!(install(&shared, &api, &url, "cool").await.is_err());
         assert_eq!(Settings::load(&settings_path).unwrap().addon("cool").unwrap().release, Some(1));
 
-        // Once the server is fixed, the next update finishes the job.
         write(served.join("cool/Cool/news.txt"), "n2");
         assert_eq!(update_all(&shared, &api).await.unwrap(), "Cool: synced 1 file.");
         assert_eq!(Settings::load(&settings_path).unwrap().addon("cool").unwrap().release, Some(2));
@@ -325,7 +307,6 @@
         let err = add_source(&shared, &api, "", "http://example.org", "").await.unwrap_err().to_string();
         assert!(err.contains("plain http"), "{err}");
 
-        // With http allowed but signatures required, the unsigned addon is listed but not installable.
         {
             let mut app = shared.lock().unwrap();
             app.settings.allow_http = true;
@@ -337,7 +318,6 @@
         assert_eq!((row.status.as_str(), row.action.as_str()), ("Not trusted", ""));
         assert!(install(&shared, &api, &url, "x").await.is_err());
 
-        // Development mode: installable, marked unsigned.
         shared.lock().unwrap().settings.allow_unsigned = true;
         refresh(&shared, &api).await.unwrap();
         let row = shared.lock().unwrap().rows()[0].clone();
@@ -366,7 +346,6 @@
         let msg = add_source(&shared, &api, "Mine", &url, "").await.unwrap();
         assert!(msg.contains(&expected), "{msg}");
         assert_eq!(shared.lock().unwrap().settings.sources[0].key.as_deref(), Some(expected.as_str()));
-        // A typed key wins; a malformed one is refused.
         let err = add_source(&shared, &api, "Other", "http://127.0.0.1:9", "ed25519:bad").await.unwrap_err().to_string();
         assert!(err.contains("not a publisher key"), "{err}");
     }
@@ -445,11 +424,9 @@
         app.query = "nothing".into();
         assert!(names(&app).is_empty());
 
-        // Other orders.
         app.query.clear();
         app.settings.installed_first = false;
         app.settings.sort = SortBy::Tag;
-        // A heading per tag, with every addon that has it under it.
         let outline = |app: &App| {
             app.items()
                 .into_iter()
@@ -483,7 +460,6 @@
         app.settings.descending = false;
         assert_eq!(names(&app), vec!["Bravo", "Zülü", "Zülü", "Alpha"], "installed first within each tag");
 
-        // A second source gets its own section; a removed source's addons get one too.
         app.settings.sort = SortBy::Name;
         app.settings.sources.push(Source {
             name: "Second".into(),
@@ -536,7 +512,6 @@
         assert_eq!(read("Cool/data/prices.json"), "{}");
         let saved = Settings::load(&settings_path).unwrap();
         assert_eq!(saved.addon("cool").unwrap().synced.len(), 2);
-        // The details list every file, marking the synced ones.
         let details = shared.lock().unwrap().rows()[0].details.clone();
         assert_eq!(
             details.files,
@@ -551,7 +526,6 @@
             .iter()
             .any(|f| f.label == "Folder" && std::path::Path::new(&f.value) == addons.join("Cool")));
 
-        // The server's copy changes: the row says so, and "update all" fetches it.
         std::fs::write(served.join("cool/Cool/news.txt"), "news 2").unwrap();
         refresh(&shared, &api).await.unwrap();
         assert_eq!(shared.lock().unwrap().rows()[0].action, "Update");
@@ -560,19 +534,16 @@
         assert_eq!(read("Cool/news.txt"), "news 2");
         assert_eq!(read("Cool/main.lua"), "return { code = 1 }", "zip untouched");
 
-        // A local edit is put back.
         std::fs::write(addons.join("Cool/news.txt"), "edited").unwrap();
         update_all(&shared, &api).await.unwrap();
         assert_eq!(read("Cool/news.txt"), "news 2");
         assert_eq!(update_all(&shared, &api).await.unwrap(), "Everything is up to date.");
 
-        // The config stops syncing prices.json: it is deleted.
         write(served.join("cool.kdl"), &config(""));
         let msg = update_all(&shared, &api).await.unwrap();
         assert!(msg.contains("removed 1 file no longer synced"), "{msg}");
         assert!(!addons.join("Cool/data").exists());
 
-        // A new zip version keeps synced files.
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool/main.lua", "return { code = 2 }")])).unwrap();
         write(served.join("cool.kdl"), &config("").replace("version \"1\"", "version \"2\""));
         let msg = update_all(&shared, &api).await.unwrap();
@@ -580,7 +551,6 @@
         assert_eq!(read("Cool/main.lua"), "return { code = 2 }");
         assert_eq!(read("Cool/news.txt"), "news 2");
 
-        // Removing deletes synced files too.
         remove(&shared, "cool").await.unwrap();
         assert!(!addons.join("Cool").exists());
     }
@@ -604,14 +574,12 @@
         let api = Api::new().unwrap();
         refresh(&shared, &api).await.unwrap();
 
-        // Installing replaces the unmanaged folder, preserves `.data/`, and appends to `addons.txt`.
         install(&shared, &api, &url, "cool").await.unwrap();
         assert_eq!(std::fs::read_to_string(addons.join("Cool/main.lua")).unwrap(), "return { code = 1 }");
         assert!(!addons.join("Cool/extra.lua").exists());
         assert_eq!(std::fs::read_to_string(addons.join("Cool/.data/prefs.lua")).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(addons.join("addons.txt")).unwrap(), "OtherManual\nCool");
 
-        // On a sync-only update (zip unchanged), a new synced file still refuses to overwrite a user's file.
         std::fs::write(addons.join("Cool/notes.txt"), "user notes").unwrap();
         std::fs::write(served.join("cool/Cool/notes.txt"), "server").unwrap();
         write(served.join("cool.kdl"), "path \"Cool\"\nsync {\n  file \"Cool/notes.txt\"\n}\n");
@@ -629,7 +597,6 @@
         std::fs::create_dir_all(&served).unwrap();
         std::fs::create_dir_all(addons.join("Cool")).unwrap();
         std::fs::write(addons.join("Cool/main.lua"), "keep").unwrap();
-        // Make addons.txt a directory so reading it fails.
         std::fs::create_dir_all(addons.join("addons.txt")).unwrap();
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool/main.lua", "return {}")])).unwrap();
         write(served.join("cool.kdl"), "path \"Cool\"\n");
@@ -680,12 +647,10 @@
         let api = Api::new().unwrap();
         refresh(&shared, &api).await.unwrap();
         install(&shared, &api, &url, "trusted").await.unwrap();
-        // Evil's zip has a top-level folder named Trusted, but it is renamed into Evil/.
         install(&shared, &api, &url, "evil").await.unwrap();
         assert_eq!(std::fs::read_to_string(addons.join("Trusted/main.lua")).unwrap(), "return { ok = true }");
         assert!(!addons.join("Trusted/patch.lua").exists());
         assert!(addons.join("Evil/patch.lua").exists());
-        // An addon claiming the same folder is refused.
         let err = format!("{:#}", install(&shared, &api, &url, "squat").await.unwrap_err());
         assert!(err.contains("overlaps"), "{err}");
     }
@@ -700,7 +665,6 @@
         let settings_path = tmp.path().join("s.kdl");
         let shared = app_with(settings_path.clone(), "http://127.0.0.1:9", &addons);
         {
-            // No servers, no development switches: local zips need neither.
             let mut app = shared.lock().unwrap();
             app.settings.sources.clear();
             app.settings.allow_http = false;
@@ -735,10 +699,8 @@
         };
         assert_eq!(outline(&shared), vec!["[This computer]", "My Addon: Up to date / Reinstall"]);
 
-        // Runtime `.data/` survives local updates and folder path changes.
         write(addons.join("My Addon/.data/local.txt"), "saved");
 
-        // The zip changes: shown as an update, and "update all" installs it.
         std::fs::write(&zip, make_zip(&[("MyAddon-v2/main.lua", "return { v = 2 }")])).unwrap();
         assert_eq!(refresh(&shared, &api).await.unwrap(), "Checked 1 local addon.");
         assert_eq!(outline(&shared)[1], "My Addon: Update available / Update");
@@ -749,7 +711,6 @@
         assert!(!addons.join("My Addon/old.lua").exists());
         assert_eq!(update_all(&shared, &api).await.unwrap(), "Everything is up to date.");
 
-        // A config beside the zip gives it a name, tags, a folder and a description.
         write(
             zip.with_extension("kdl"),
             "name \"Mine\"\nalias \"MA\"\nversion \"3.0\"\ntags \"ui\"\npath \"Custom\"\nlong-description \"Line one.\\nLine two.\"\n",
@@ -770,8 +731,6 @@
             vec![DetailFile::plain("Custom/.data/local.txt"), DetailFile::plain("Custom/main.lua")]
         );
 
-        // Only the config changes: that is an update too. A "release" line
-        // in it is ignored: local zips have no release rules.
         write(zip.with_extension("kdl"), "name \"Über Mine\"\nversion \"3.1\"\nrelease 1\npath \"Custom\"\n");
         refresh(&shared, &api).await.unwrap();
         assert_eq!(outline(&shared)[1], "Mine: Update available / Update");
@@ -783,21 +742,18 @@
         update_all(&shared, &api).await.unwrap();
         assert_eq!(read("Custom/main.lua"), "return { v = 4 }");
         assert_eq!(update_all(&shared, &api).await.unwrap(), "Everything is up to date.");
-        // A message that starts with a non-English letter.
         let (info, _) = read_local_zip(&zip).unwrap();
         let synced_only = Outcome { zip: None, synced_written: 1, synced_removed: 0 };
         assert_eq!(synced_only.describe(&info, &addons), "Über Mine: synced 1 file.");
         let installed = Outcome { zip: Some(None), ..Default::default() };
         assert!(installed.describe(&info, &addons).starts_with("Installed Über Mine 3.1 into "));
 
-        // A second zip claiming the same id is refused.
         let other = tmp.path().join("elsewhere/My Addon.zip");
         std::fs::create_dir_all(other.parent().unwrap()).unwrap();
         std::fs::write(&other, make_zip(&[("Other/main.lua", "return { other = true }")])).unwrap();
         let err = install_local(&shared, &api, other.to_str().unwrap()).await.unwrap_err().to_string();
         assert!(err.contains("already installed"), "{err}");
 
-        // The zip disappears: the addon stays, and says so.
         std::fs::remove_file(&zip).unwrap();
         refresh(&shared, &api).await.unwrap();
         assert!(outline(&shared)[1].starts_with("Über Mine: Zip not readable"), "{:?}", outline(&shared));
@@ -809,7 +765,6 @@
         assert_eq!(read("addons.txt"), "");
         assert!(outline(&shared).is_empty());
 
-        // Unsafe zips are refused like any other.
         let bad = tmp.path().join("downloads/bad.zip");
         std::fs::write(&bad, make_zip(&[("../escape.txt", "x")])).unwrap();
         assert!(install_local(&shared, &api, bad.to_str().unwrap()).await.is_err());
@@ -844,7 +799,6 @@
         let url = start_server(served).await;
         let shared = app_with(tmp.path().join("s2.kdl"), &url, tmp.path());
         shared.lock().unwrap().settings.default_install_dir = None;
-        // (The window always preselects a folder; this checks the message anyway.)
         refresh(&shared, &api).await.unwrap();
         let err = install(&shared, &api, &url, "x").await.unwrap_err().to_string();
         assert!(err.contains("Choose an addon folder"), "{err}");
@@ -1057,14 +1011,12 @@
         let settings_path = tmp.path().join("s.kdl");
         let shared = app_with(settings_path.clone(), &api_url, &addons);
         {
-            // Clear sources and disable allow_unsigned: Classic catalog should still add cleanly!
             let mut app = shared.lock().unwrap();
             app.settings.sources.clear();
             app.settings.allow_unsigned = false;
         }
         let api = Api::new().unwrap();
 
-        // Auto-detects Classic catalog via add_source without a publisher key.
         let msg = add_source(&shared, &api, "ArcheAge Classic", &api_url, "").await.unwrap();
         assert!(msg.contains("Classic Addon Manager catalog"), "{msg}");
         assert_eq!(shared.lock().unwrap().settings.sources[0].kind, SourceKind::Classic);
@@ -1072,8 +1024,6 @@
         refresh(&shared, &api).await.unwrap();
         assert_eq!(shared.lock().unwrap().rows().len(), 3);
 
-        // Installing AppAddon auto-installs CoreLib then MidLib, then AppAddon,
-        // and sorts addons.txt in load order (dependencies before dependents).
         let msg = install(&shared, &api, &api_url, "AppAddon").await.unwrap();
         assert!(msg.contains("also installed 2 dependencies"), "{msg}");
         assert_eq!(std::fs::read_to_string(addons.join("CoreLib/main.lua")).unwrap(), "return { core = true }");
@@ -1081,7 +1031,6 @@
         assert_eq!(std::fs::read_to_string(addons.join("AppAddon/main.lua")).unwrap(), "return { app = 1 }");
         assert_eq!(std::fs::read_to_string(addons.join("addons.txt")).unwrap(), "CoreLib\nMidLib\nAppAddon");
 
-        // Save user `.data/` and publish v2.0 on the catalog.
         write(addons.join("AppAddon/.data/prefs.txt"), "keep");
         state.lock().unwrap().insert(
             "AppAddon".into(),
@@ -1093,7 +1042,6 @@
         assert_eq!(std::fs::read_to_string(addons.join("AppAddon/.data/prefs.txt")).unwrap(), "keep");
         assert_eq!(std::fs::read_to_string(addons.join("addons.txt")).unwrap(), "CoreLib\nMidLib\nAppAddon");
 
-        // Removing AppAddon deletes its folder & addons.txt entry, leaving dependencies intact.
         remove(&shared, "AppAddon").await.unwrap();
         assert!(!addons.join("AppAddon").exists());
         assert_eq!(std::fs::read_to_string(addons.join("addons.txt")).unwrap(), "CoreLib\nMidLib");
@@ -1174,14 +1122,10 @@
 
         let tmp = tempfile::tempdir().unwrap();
         let addons = tmp.path().join("Addon");
-        // 1. Addon previously installed by official Classic Addon Manager (outdated v1.0).
         write(addons.join("CamAddon/main.lua"), "cam v1");
         write(addons.join("CamAddon/.data/prefs.lua"), "keep me");
-        // 2. Addon previously installed by official Classic Addon Manager (already v1.0).
         write(addons.join("UpToDate/main.lua"), "v1");
-        // 3. Manually installed addon matching a catalog entry.
         write(addons.join("MatchedManual/main.lua"), "manual");
-        // 4. Custom manual addon not in any catalog.
         write(addons.join("Private_Addon/main.lua"), "private");
         write(addons.join("Private_Addon/lib.lua"), "helper");
         write(addons.join("addons.txt"), "CamAddon\nUpToDate\nMatchedManual\nPrivate_Addon\n");
@@ -1213,7 +1157,6 @@
         refresh(&shared, &api).await.unwrap();
 
         let rows = shared.lock().unwrap().rows();
-        // Private_Addon shows up in "Installed in addon folder" with its actual files on disk.
         let private = rows.iter().find(|r| r.id == "Private_Addon").unwrap();
         assert!(private.installed);
         assert_eq!(private.status, "Installed manually");
@@ -1225,7 +1168,6 @@
             ]
         );
 
-        // CamAddon is matched into the catalog row with Update available and actual on-disk files.
         let cam_row = rows.iter().find(|r| r.id == "CamAddon").unwrap();
         assert!(cam_row.installed);
         assert_eq!((cam_row.status.as_str(), cam_row.action.as_str()), ("Update available", "Update"));
@@ -1238,23 +1180,19 @@
             ]
         );
 
-        // UpToDate is detected as up to date via official CAM metadata.
         let current = rows.iter().find(|r| r.id == "UpToDate").unwrap();
         assert!(current.installed);
         assert_eq!((current.status.as_str(), current.action.as_str()), ("Up to date", "Reinstall"));
 
-        // MatchedManual shows Installed manually with Replace action.
         let manual = rows.iter().find(|r| r.id == "MatchedManual").unwrap();
         assert!(manual.installed);
         assert_eq!((manual.status.as_str(), manual.action.as_str()), ("Installed manually", "Replace"));
 
-        // Updating CamAddon adopts it into settings.kdl and preserves `.data/`.
         install(&shared, &api, &api_url, "CamAddon").await.unwrap();
         assert_eq!(std::fs::read_to_string(addons.join("CamAddon/main.lua")).unwrap(), "return { cam = 2 }");
         assert_eq!(std::fs::read_to_string(addons.join("CamAddon/.data/prefs.lua")).unwrap(), "keep me");
         assert!(shared.lock().unwrap().settings.addon("CamAddon").is_some());
 
-        // Removing the detected manual addon deletes its folder and removes it from addons.txt.
         assert_eq!(remove(&shared, "Private_Addon").await.unwrap(), "Removed Private Addon.");
         assert!(!addons.join("Private_Addon").exists());
         assert!(!std::fs::read_to_string(addons.join("addons.txt")).unwrap().contains("Private_Addon"));
@@ -1288,12 +1226,10 @@
         let shared = app_with(tmp.path().join("settings.kdl"), &url, &addons);
         let api = Api::new().unwrap();
 
-        // Configure self-update leaving key empty -> pins /api/client/publisher-key (or /api/publisher-key).
         let msg = configure_self_update(&shared, &api, &url, "").await.unwrap();
         assert!(msg.contains("ed25519:"), "{msg}");
         assert!(shared.lock().unwrap().app_update_check_due_with(&api));
 
-        // Check detects v9.9.9 with release notes and sets the banner flag.
         let msg = check_app_update(&shared, &api).await.unwrap();
         assert!(msg.contains("9.9.9"), "{msg}");
         let snap = shared.lock().unwrap().snapshot();
@@ -1301,7 +1237,6 @@
         assert_eq!(snap.app_update_version, "9.9.9");
         assert_eq!(snap.app_update_notes, "Self-update works!");
 
-        // Apply downloads, verifies SHA-256 + Ed25519 + PE/ELF header, atomically replaces the exe, and records min_release.
         let fake_exe = tmp.path().join("addon-manager-live");
         std::fs::write(&fake_exe, b"OLD-BINARY").unwrap();
         let (replaced, expected_sha, apply_msg) = apply_app_update(&shared, &api, fake_exe.clone()).await.unwrap();
@@ -1310,11 +1245,9 @@
         self_update::verify_on_disk_sha256(&replaced, &expected_sha).unwrap();
         assert_eq!(shared.lock().unwrap().settings.self_update.min_release, 5);
 
-        // Replaying the same release (release 5 <= min_release 5) is rejected as a rollback!
         let err = check_app_update(&shared, &api).await.unwrap_err().to_string();
         assert!(err.contains("rollback"), "{err}");
 
-        // Tampering with the binary without re-signing is rejected on check or download.
         std::fs::write(client_dir.join("addon-manager-new"), b"TAMPERED-BINARY").unwrap();
         let err = check_app_update(&shared, &api).await.unwrap_err().to_string();
         assert!(err.contains("signature"), "{err}");
@@ -1333,7 +1266,6 @@
         let client_pub = addon_shared::format_public_key(&client_key.verifying_key());
         let attacker_pub = addon_shared::format_public_key(&attacker_key.verifying_key());
 
-        // 1. Non-executable payload (even validly signed!) is rejected before replacing disk binary.
         std::fs::write(client_dir.join("bad-bin"), b"PK\x03\x04not-an-exe").unwrap();
         std::fs::write(
             client_dir.join(addon_server::CLIENT_RELEASE_FILE),
@@ -1358,14 +1290,12 @@
         let shared = app_with(tmp.path().join("settings.kdl"), &url, &addons);
         let api = Api::new().unwrap();
 
-        // Non-loopback http:// self-update server is refused even when allow_http is enabled!
         let http_err = configure_self_update(&shared, &api, "http://updates.evil.example", &client_pub)
             .await
             .unwrap_err()
             .to_string();
         assert!(http_err.contains("https://"), "{http_err}");
 
-        // Lock baked update key on the App instance -> cannot be overridden via configure_self_update!
         shared.lock().unwrap().baked_update_keys = vec![client_pub.clone()];
         assert!(shared.lock().unwrap().snapshot().app_update_key_locked);
         let lock_err = configure_self_update(&shared, &api, &url, &attacker_pub)
@@ -1374,11 +1304,9 @@
             .to_string();
         assert!(lock_err.contains("compiled into this binary"), "{lock_err}");
 
-        // Configuring the loopback dev URL keeps the locked baked key.
         configure_self_update(&shared, &api, &url, "").await.unwrap();
         assert_eq!(shared.lock().unwrap().effective_self_update_keys(), vec![client_pub.clone()]);
 
-        // Applying a signed non-executable file fails format check before touching live binary.
         let fake_exe = tmp.path().join("live-bin");
         std::fs::write(&fake_exe, b"ORIGINAL-LIVE").unwrap();
         let fmt_err = apply_app_update(&shared, &api, fake_exe.clone())
@@ -1388,7 +1316,6 @@
         assert!(fmt_err.contains("not a valid"), "{fmt_err}");
         assert_eq!(std::fs::read(&fake_exe).unwrap(), b"ORIGINAL-LIVE");
 
-        // 2. Expired manifest is rejected (anti-freeze protection).
         addon_server::sign_client_release_with_options(
             &server_dir,
             &client_key,
@@ -1412,7 +1339,6 @@
         let addons = tmp.path().join("addons");
         std::fs::create_dir_all(&addons).unwrap();
 
-        // A manual addon with a local README.md and local image on disk.
         std::fs::create_dir_all(addons.join("LocalReadme")).unwrap();
         std::fs::write(addons.join("LocalReadme/main.lua"), "-- local").unwrap();
         std::fs::write(addons.join("LocalReadme/shot.png"), include_bytes!("../../assets/icon.png")).unwrap();
@@ -1422,7 +1348,6 @@
         )
         .unwrap();
 
-        // Mock Classic catalog + GitHub raw README + image server.
         let router = Router::new()
             .route(
                 "/addons",
@@ -1472,7 +1397,6 @@
 
         refresh(&shared, &api).await.unwrap();
 
-        // Local manual addon immediately shows its parsed on-disk README.md and resolves its local image.
         let rows = shared.lock().unwrap().rows();
         let local = rows.iter().find(|r| r.id == "LocalReadme").unwrap();
         assert_eq!(local.details.readme_source, "Local README.md");
@@ -1485,7 +1409,6 @@
         let local_img = local.details.readme_blocks[1].image.as_ref().unwrap();
         assert_eq!((local_img.width, local_img.height), (155, 155));
 
-        // Remote Classic addon carries repo/branch and fetches README.md + relative images on demand.
         let remote = rows.iter().find(|r| r.id == "RemoteAddon").unwrap();
         assert_eq!(remote.details.readme_repo, "author/remote-addon");
         assert_eq!(remote.details.readme_branch, "develop");
@@ -1493,7 +1416,6 @@
         let (raw, repo, branch) =
             begin_readme_fetch(&shared, &remote.details.readme_repo, &remote.details.readme_branch).unwrap();
         assert!(shared.lock().unwrap().rows().iter().find(|r| r.id == "RemoteAddon").unwrap().details.readme_loading);
-        // Duplicate fetch while in flight is suppressed.
         assert!(begin_readme_fetch(&shared, &repo, &branch).is_none());
 
         finish_readme_fetch(&shared, &api, &raw, &repo, &branch).await;
@@ -1535,17 +1457,14 @@
         let api = Api::new().unwrap();
         refresh(&shared, &api).await.unwrap();
 
-        // Card is listed under catalog id "hello-world" while folder is "HelloWorld".
         let row = shared.lock().unwrap().rows().into_iter().find(|r| r.id == "hello-world").unwrap();
         assert!(row.installed);
         assert_eq!(row.status, "Installed manually");
 
-        // Clicking Remove passes the card's id ("hello-world") and must remove "HelloWorld".
         remove(&shared, "hello-world").await.unwrap();
         assert!(!addons.join("HelloWorld").exists());
         assert!(!std::fs::read_to_string(addons.join("addons.txt")).unwrap().contains("HelloWorld"));
 
-        // Windows-style tilde expansion works alongside Unix-style.
         assert!(expand_tilde("~/Downloads/a.zip").unwrap().is_absolute());
         assert!(expand_tilde(r"~\Downloads\a.zip").unwrap().is_absolute());
     }
@@ -1558,7 +1477,6 @@
         let addons = tmp.path().join("addons");
         std::fs::create_dir_all(&served).unwrap();
 
-        // Host a tiny icon PNG over HTTP to test addon icon resolution + loading.
         let icon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let icon_addr = icon_listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1568,7 +1486,6 @@
         });
         let icon_url = format!("http://{icon_addr}/icon.png");
 
-        // Signed library dependency + dependent addon with every AAC metadata field in KDL.
         std::fs::write(served.join("core-lib.zip"), make_zip(&[("CoreLib/main.lua", "return { name = 'Core Lib' }")])).unwrap();
         write(
             served.join("core-lib.kdl"),
@@ -1616,7 +1533,6 @@
 
         refresh(&shared, &api).await.unwrap();
 
-        // Check row metadata, details facts, and search by author & keyword.
         {
             let mut app = shared.lock().unwrap();
             let hud = app.rows().into_iter().find(|r| r.id == "hud-pro").unwrap();
@@ -1656,7 +1572,6 @@
             app.query.clear();
         }
 
-        // Icon resolves & decodes via background image loader.
         let targets = icon_targets(&shared);
         assert_eq!(targets.len(), 1);
         let jobs = begin_image_fetches(&shared, targets);
@@ -1664,7 +1579,6 @@
         let hud = shared.lock().unwrap().rows().into_iter().find(|r| r.id == "hud-pro").unwrap();
         assert_eq!(hud.icon.as_ref().map(|i| (i.width, i.height)), Some((155, 155)));
 
-        // Installing hud-pro auto-installs CoreLib and orders CoreLib before HudPro in addons.txt!
         let msg = install(&shared, &api, &url, "hud-pro").await.unwrap();
         assert!(msg.contains("Core Lib"), "{msg}");
         assert!(addons.join("CoreLib/main.lua").is_file());
@@ -1672,7 +1586,6 @@
         let order = addons_txt::list(&addons).unwrap();
         assert_eq!(order, vec!["CoreLib", "HudPro"]);
 
-        // Reopening settings.kdl preserves every metadata field.
         let (reopened, err) = App::open(settings_path);
         assert!(err.is_none(), "{err:?}");
         let saved = reopened.settings.addon("hud-pro").unwrap();
@@ -1721,7 +1634,6 @@
 
         refresh(&shared, &api).await.unwrap();
 
-        // Extra sort modes: Downloads, Rating, Recently added.
         {
             let mut app = shared.lock().unwrap();
             app.settings.installed_first = false;
@@ -1738,20 +1650,17 @@
             app.settings.descending = false;
         }
 
-        // Install hud-pro (auto-installs CoreLib) and verify dependents check.
         install(&shared, &api, &url, "hud-pro").await.unwrap();
         let lib_row = shared.lock().unwrap().rows().into_iter().find(|r| r.id == "core-lib").unwrap();
         assert!(!lib_row.disabled);
         assert_eq!(lib_row.dependents, vec!["HUD Pro"]);
 
-        // Disable CoreLib: files remain on disk, omitted from addons.txt, warns about dependent.
         let msg = set_enabled(&shared, "core-lib", false).await.unwrap();
         assert!(msg.contains("HUD Pro"), "{msg}");
         assert!(addons.join("CoreLib/main.lua").is_file());
         assert_eq!(addons_txt::list(&addons).unwrap(), vec!["HudPro"]);
         assert!(shared.lock().unwrap().rows().into_iter().find(|r| r.id == "core-lib").unwrap().disabled);
 
-        // Publish CoreLib 1.1.0 with changelog; preview_updates reports it without installing yet.
         std::fs::write(served.join("core-lib.zip"), make_zip(&[("CoreLib/main.lua", "return { v = 2 }")])).unwrap();
         write(
             served.join("core-lib.kdl"),
@@ -1766,16 +1675,13 @@
         assert_eq!(pending[0].old_version, "1.0.0");
         assert_eq!(pending[0].new_version, "1.1.0");
         assert_eq!(pending[0].summary, "Fixes");
-        // Files were not modified by preview.
         assert_eq!(std::fs::read_to_string(addons.join("CoreLib/main.lua")).unwrap(), "return { v = 1 }");
 
-        // Updating keeps disabled addons disabled in addons.txt.
         update_all(&shared, &api).await.unwrap();
         assert_eq!(std::fs::read_to_string(addons.join("CoreLib/main.lua")).unwrap(), "return { v = 2 }");
         assert_eq!(addons_txt::list(&addons).unwrap(), vec!["HudPro"]);
         assert!(shared.lock().unwrap().settings.addon("core-lib").unwrap().disabled);
 
-        // Re-enabling CoreLib restores it to addons.txt in dependency order (before HudPro).
         set_enabled(&shared, "core-lib", true).await.unwrap();
         assert_eq!(addons_txt::list(&addons).unwrap(), vec!["CoreLib", "HudPro"]);
         assert!(!shared.lock().unwrap().rows().into_iter().find(|r| r.id == "core-lib").unwrap().disabled);
@@ -1787,7 +1693,6 @@
         let addons = tmp.path().join("AddOns");
         std::fs::create_dir_all(&addons).unwrap();
 
-        // 1. Hand-installed manual addon on disk with full AAC metadata in main.lua.
         write(
             addons.join("HandCrafted/main.lua"),
             r#"
@@ -1801,15 +1706,10 @@ local addon = {
 return addon
 "#,
         );
-        // 2. Broken manual addon on disk (missing return, disabled initially).
         write(addons.join("BrokenManual/main.lua"), "print('oops no return')");
-        // 3. Enabled folder in addons.txt missing main.lua completely.
         write(addons.join("NoMain/helper.lua"), "return {}");
-        // 4. Valid main.lua with a broken helper `.lua` file (hard error, blocks enabling).
         write(addons.join("BrokenHelper/main.lua"), "return { name = 'Broken Helper', OnLoad = function() end }");
         write(addons.join("BrokenHelper/sub/util.lua"), "local x = 1 + * 2");
-        // 5. Valid Lua with non-blocking warnings (missing OnLoad + missing local require),
-        //    must still be enable-able and NOT turn into Tone::Error.
         write(
             addons.join("WarnOnly/main.lua"),
             "local m = require('WarnOnly/missing_mod')\nreturn { name = 'Warn Only' }",
@@ -1837,17 +1737,14 @@ return addon
         let broken = rows.iter().find(|r| r.id == "BrokenManual").unwrap();
         assert!(broken.warning.contains("Invalid main.lua"), "{}", broken.warning);
         assert!(broken.disabled);
-        // Refuses to enable an addon whose main.lua is invalid.
         let err = set_enabled(&shared, "BrokenManual", true).await.unwrap_err().to_string();
         assert!(err.contains("Invalid main.lua"), "{err}");
 
-        // Refuses to enable an addon whose helper `.lua` has a syntax error.
         let broken_helper = rows.iter().find(|r| r.id == "BrokenHelper").unwrap();
         assert!(broken_helper.warning.contains("sub/util.lua"), "{}", broken_helper.warning);
         let err = set_enabled(&shared, "BrokenHelper", true).await.unwrap_err().to_string();
         assert!(err.contains("sub/util.lua"), "{err}");
 
-        // Non-blocking warnings surface in `row.warning` without blocking enabling.
         let warn_only = rows.iter().find(|r| r.id == "WarnOnly").unwrap();
         assert!(warn_only.warning.contains("OnLoad"), "{}", warn_only.warning);
         assert!(warn_only.warning.contains("WarnOnly/missing_mod"), "{}", warn_only.warning);
@@ -1858,11 +1755,9 @@ return addon
         let no_main = rows.iter().find(|r| r.id == "NoMain").unwrap();
         assert_eq!(no_main.warning, "Missing main.lua");
         assert_eq!(no_main.tone, Tone::Error);
-        // Disabling a broken addon is always allowed so the user can recover.
         set_enabled(&shared, "NoMain", false).await.unwrap();
         assert!(!addons_txt::list(&addons).unwrap().iter().any(|i| i == "NoMain"));
 
-        // 4. Local zip install WITHOUT a .kdl pulls name, author, version, description from main.lua.
         let good_zip = tmp.path().join("downloads/custom_pack.zip");
         std::fs::create_dir_all(good_zip.parent().unwrap()).unwrap();
         std::fs::write(
@@ -1889,7 +1784,6 @@ return pack
         assert_eq!(m.version, "2.4.0");
         assert_eq!(m.description, "Installed from a local zip without KDL.");
 
-        // 5. Local zip with invalid main.lua is refused before writing anything.
         let bad_zip = tmp.path().join("downloads/bad_pack.zip");
         std::fs::write(&bad_zip, make_zip(&[("BadPack/main.lua", "print('no return')")])).unwrap();
         let err = format!("{:#}", install_local(&shared, &api, bad_zip.to_str().unwrap()).await.unwrap_err());
@@ -1918,7 +1812,6 @@ return pack
 
         refresh(&shared, &api).await.unwrap();
 
-        // 1. Pre-install toggle: opt out of `Cool/data/prices.json` before installing.
         let msg = set_file_sync(&shared, &api, &url, "cool", "Cool/data/prices.json", false)
             .await
             .unwrap();
@@ -1933,7 +1826,6 @@ return pack
             ]
         );
 
-        // Installing only writes the enabled synced file, and persists sync-disabled in settings.kdl.
         let msg = install(&shared, &api, &url, "cool").await.unwrap();
         assert!(msg.contains("synced 1 file"), "{msg}");
         assert_eq!(read("Cool/news.txt"), "news 1");
@@ -1941,14 +1833,12 @@ return pack
         let saved = Settings::load(&settings_path).unwrap();
         assert_eq!(saved.addon("cool").unwrap().sync_disabled, vec!["Cool/data/prices.json"]);
 
-        // 2. Server updates the disabled file: addon stays Up to date and update_all leaves it alone.
         std::fs::write(served.join("cool/prices.json"), "{\"v\":2}").unwrap();
         refresh(&shared, &api).await.unwrap();
         assert_eq!(shared.lock().unwrap().rows()[0].status, "Up to date");
         assert_eq!(update_all(&shared, &api).await.unwrap(), "Everything is up to date.");
         assert!(!addons.join("Cool/data/prices.json").exists());
 
-        // 3. Disable sync on an already-synced file (`Cool/news.txt`): local copy stays on disk and can be edited.
         let msg = set_file_sync(&shared, &api, &url, "cool", "Cool/news.txt", false)
             .await
             .unwrap();
@@ -1960,7 +1850,6 @@ return pack
         assert_eq!(update_all(&shared, &api).await.unwrap(), "Everything is up to date.");
         assert_eq!(read("Cool/news.txt"), "my custom news", "disabled synced file is never overwritten");
 
-        // Even across a full zip update, the opted-out local file is preserved.
         std::fs::write(served.join("cool.zip"), make_zip(&[("Cool/main.lua", "return { v = 2 }")])).unwrap();
         write(
             served.join("cool.kdl"),
@@ -1971,7 +1860,6 @@ return pack
         assert_eq!(read("Cool/news.txt"), "my custom news");
         assert!(!addons.join("Cool/data/prices.json").exists());
 
-        // 4. Re-enabling sync immediately downloads the server's latest copy for both files.
         let msg = set_file_sync(&shared, &api, &url, "cool", "Cool/news.txt", true)
             .await
             .unwrap();
@@ -2008,7 +1896,6 @@ return pack
 
         let settings_path = tmp.path().join("settings.kdl");
 
-        // 1. On startup, nothing from add-on-me.kdl is applied automatically — it waits for consent.
         let (mut app, msg) = App::open_with_bundled(settings_path.clone(), Some(&bundled));
         assert!(msg.is_none(), "{msg:?}");
         assert!(
@@ -2018,7 +1905,6 @@ return pack
         let prompt = app.snapshot().bundled_prompt.expect("consent prompt queued");
         assert!(prompt.items.iter().any(|l| l.contains("Guild Server") && l.contains(&pub_key)));
 
-        // 2. Ignoring records the file hash so reopening does not prompt again.
         let ignored = app.ignore_bundled_config().unwrap();
         assert!(ignored.contains("Ignored"), "{ignored}");
         assert!(app.snapshot().bundled_prompt.is_none());
@@ -2027,7 +1913,6 @@ return pack
         assert!(reopened_ignored.snapshot().bundled_prompt.is_none());
         assert!(reopened_ignored.settings.sources.iter().all(|s| s.url != "https://addons.guild.example"));
 
-        // 3. When the bundled config changes, the consent gate prompts again; clicking Apply adds it.
         write(
             bundled.clone(),
             &format!(
@@ -2045,7 +1930,6 @@ return pack
         assert!(app2.settings.sources.iter().any(|s| s.url == "https://addons.guild.example"));
         assert!(app2.settings.sources.iter().any(|s| s.url == "https://mirror.guild.example"));
 
-        // 4. Removing a bundled source in Settings keeps it removed on subsequent launches.
         let idx = app2
             .settings
             .sources
@@ -2058,7 +1942,6 @@ return pack
         assert!(reopened.snapshot().bundled_prompt.is_none());
         assert!(reopened.settings.sources.iter().all(|s| s.url != "https://addons.guild.example"));
 
-        // 5. Forbidden / unsafe bundled directives report a startup warning without crashing or prompting.
         write(
             bundled.clone(),
             &format!("self-update enabled=#true url=\"https://evil.example\" key=\"{pub_key}\"\n"),
@@ -2088,7 +1971,6 @@ return pack
             "autostart prompt must wait until bundled config warning is answered"
         );
 
-        // Once the bundled prompt is answered, the autostart prompt becomes visible.
         app.ignore_bundled_config().unwrap();
         let snap2 = app.snapshot();
         assert!(snap2.bundled_prompt.is_none());
@@ -2096,7 +1978,6 @@ return pack
             assert!(snap2.show_autostart_prompt);
         }
 
-        // Answering "Not now" persists `autostart_prompted` so it does not reappear.
         app.respond_autostart_prompt(false).unwrap();
         assert!(!app.snapshot().show_autostart_prompt);
         let (reopened, _) = App::open_with_bundled(settings_path, Some(&bundled));
@@ -2114,7 +1995,6 @@ return pack
             safe_kofi_url("https://www.ko-fi.com/bob"),
             Some("https://ko-fi.com/bob".into())
         );
-        // Rejects phishing domains, plain http, extra path segments, and invalid chars.
         assert_eq!(safe_kofi_url("https://evil.example/alice"), None);
         assert_eq!(safe_kofi_url("http://ko-fi.com/alice"), None);
         assert_eq!(safe_kofi_url("https://ko-fi.com/alice/extra"), None);
@@ -2173,7 +2053,6 @@ return pack
         install(&shared1, &api, &url, "alpha").await.unwrap();
         set_enabled(&shared1, "alpha", false).await.unwrap();
 
-        // Check quick filter pill counts & filtering.
         {
             let mut app = shared1.lock().unwrap();
             let snap = app.snapshot();
@@ -2194,7 +2073,6 @@ return pack
             app.filter = FilterBy::All;
         }
 
-        // Export profile from PC 1 and import on a fresh PC 2.
         let profile_path = tmp.path().join("my-profile.kdl");
         let exp = shared1.lock().unwrap().export_profile(&profile_path).unwrap();
         assert!(exp.contains("1 source, 1 addon"), "{exp}");
@@ -2213,8 +2091,6 @@ return pack
         assert_eq!(m2.sync_disabled, vec!["Alpha/cfg.txt"], "per-file sync opt-out restored");
         assert!(!addons2.join("Alpha/cfg.txt").exists(), "opted-out sync file was not written");
 
-        // Update alpha on server so there is 1 pending update, then verify `pending_update_count`
-        // stays accurate even while typing a search query that hides `alpha`.
         std::fs::write(served.join("alpha.zip"), make_zip(&[("Alpha/main.lua", "return { v = 2 }")])).unwrap();
         write(
             served.join("alpha.kdl"),
@@ -2236,8 +2112,6 @@ return pack
             app.query.clear();
         }
 
-        // Importing a profile whose source URL differs in ASCII case from an already-configured
-        // source must reuse that source and still install the addon.
         let addons3 = tmp.path().join("pc3/AddOns");
         let shared3 = app_with(tmp.path().join("pc3/settings.kdl"), &url, &addons3);
         let upper_profile = tmp.path().join("upper-profile.kdl");
@@ -2297,19 +2171,15 @@ return pack
         let shared = Arc::new(Mutex::new(app));
         let api = Api::new().unwrap();
 
-        // Install v1 (release 1, data_release 1).
         refresh(&shared, &api).await.unwrap();
         install(&shared, &api, &url, "prices").await.unwrap();
         assert_eq!(std::fs::read_to_string(addons_dir.join("Prices/rates.json")).unwrap(), r#"{"a":1}"#);
         assert_eq!(shared.lock().unwrap().settings.addon("prices").unwrap().data_release, Some(1));
 
-        // Update ONLY rates.json and re-sign ONLY with data_key (never touching main_key!).
         std::fs::write(served.join("prices/rates.json"), r#"{"a":999}"#).unwrap();
         addon_server::sign_data_addons(&served, &data_key, &[], false, false)
             .await
             .unwrap();
-        // preview_updates must report ONLY the synced file size (9 bytes), NOT the zip size,
-        // and label it as a live data update.
         let (pending, warnings) = preview_updates(&shared, &api).await.unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(pending.len(), 1);
@@ -2325,8 +2195,6 @@ return pack
         assert_eq!(std::fs::read_to_string(addons_dir.join("Prices/rates.json")).unwrap(), r#"{"a":999}"#);
         assert_eq!(shared.lock().unwrap().settings.addon("prices").unwrap().data_release, Some(2));
 
-        // Opting out of the live synced file means further data updates must NOT cause a
-        // phantom "Update available" prompt.
         set_file_sync(&shared, &api, &url, "prices", "Prices/rates.json", false)
             .await
             .unwrap();
@@ -2340,13 +2208,11 @@ return pack
             let row = app.rows().into_iter().find(|r| r.id == "prices").unwrap();
             assert_eq!(row.status, "Up to date", "opted-out live data must not trigger phantom update");
         }
-        // Re-enabling sync must advance data_release to 3.
         set_file_sync(&shared, &api, &url, "prices", "Prices/rates.json", true)
             .await
             .unwrap();
         assert_eq!(shared.lock().unwrap().settings.addon("prices").unwrap().data_release, Some(3));
 
-        // CredentialStore stores bearer tokens outside settings.kdl and never leaks them to export_profile.
         {
             let app = shared.lock().unwrap();
             app.credentials.set(&url, "aom1.secret.token").unwrap();
@@ -2387,8 +2253,6 @@ return pack
         app.settings.allow_http = true;
         app.settings.allow_unsigned = true;
 
-        // 1. Transient Discord outage ("unavailable") and "forbidden" must keep the saved token;
-        //    only explicit "unauthorized" deletes it.
         let src = app.settings.sources[0].clone();
         app.credentials.set(&url, "aom1.valid.tok").unwrap();
         app.apply_auth_info(
@@ -2435,16 +2299,13 @@ return pack
         );
         assert!(app.credentials.get(&url).is_none());
 
-        // 2. Pre-install sync opt-out must survive a failed install attempt.
         let shared = Arc::new(Mutex::new(app));
         let api = Api::new().unwrap();
         refresh(&shared, &api).await.unwrap();
         set_file_sync(&shared, &api, &url, "demo", "Demo/opt.txt", false)
             .await
             .unwrap();
-        // First install fails (no addon folder set).
         assert!(install(&shared, &api, &url, "demo").await.is_err());
-        // Retry after setting the folder: opt-out must still be honored!
         shared.lock().unwrap().settings.default_install_dir = Some(addons_dir.clone());
         install(&shared, &api, &url, "demo").await.unwrap();
         assert!(
@@ -2484,8 +2345,6 @@ return pack
         install(&shared, &api, &url, "alpha").await.unwrap();
         install(&shared, &api, &url, "beta").await.unwrap();
 
-        // Lazy Markdown parsing: when expanded_key is active and empty, collapsed cards
-        // skip parsing readme_blocks; expanding one card populates only that card.
         {
             let mut app = shared.lock().unwrap();
             app.set_expanded_key(String::new());
@@ -2500,7 +2359,6 @@ return pack
             assert!(b.details.readme_blocks.is_empty());
         }
 
-        // Publish v2 for both addons, then selectively update ONLY alpha.
         write_addon("alpha", "Alpha", "Alpha", "2.0", 2, "v2");
         write_addon("beta", "Beta", "Beta", "2.0", 2, "v2");
 
@@ -2613,7 +2471,6 @@ return pack
         let api = Api::new().unwrap();
         refresh(&shared, &api).await.unwrap();
 
-        // First install: f4.txt returns 404, so install reports an error, while f1..f3 still commit.
         assert!(install(&shared, &api, &url, "multi").await.is_err());
         for i in 1..=3 {
             assert_eq!(
@@ -2624,7 +2481,6 @@ return pack
         assert!(!addons.join("Multi/f4.txt").exists());
         assert_eq!(shared.lock().unwrap().settings.addon("multi").unwrap().synced.len(), 3);
 
-        // Once f4.txt is available, update_all retries only the missing file and succeeds.
         fail_fourth.store(false, std::sync::atomic::Ordering::SeqCst);
         let msg = update_all(&shared, &api).await.unwrap();
         assert_eq!(msg, "Multi: synced 1 file.");
@@ -2689,7 +2545,6 @@ return pack
         let shared = Arc::new(Mutex::new(app));
         let api = Api::new().unwrap();
 
-        // Install directly from GitHub URL; shipped `.data` installs on first install.
         let msg = install_github(&shared, &api, "https://github.com/Plushie/CoolRepo", "", "")
             .await
             .unwrap();
@@ -2700,7 +2555,6 @@ return pack
             "migrated = false"
         );
 
-        // Appears under the GitHub section with Reinstall action and repo metadata.
         {
             let app = shared.lock().unwrap();
             let items = app.items();
@@ -2712,7 +2566,6 @@ return pack
             assert_eq!(row.details.readme_repo, "Plushie/CoolRepo");
         }
 
-        // User modifies `.data/defaults.lua`, then pulls v2 via Reinstall (`app::install`).
         std::fs::write(addons.join("CoolRepo/.data/defaults.lua"), "migrated = true").unwrap();
         *current_zip.lock().unwrap() = v2_zip;
         install(&shared, &api, "https://github.com/Plushie/CoolRepo", "coolrepo")
@@ -2728,7 +2581,6 @@ return pack
         );
         assert_eq!(shared.lock().unwrap().settings.addon("coolrepo").unwrap().version, "1.1.0");
 
-        // Clean removal.
         remove(&shared, "coolrepo").await.unwrap();
         assert!(!addons.join("CoolRepo").exists());
         assert!(addons_txt::list(&addons).unwrap().is_empty());
@@ -2768,7 +2620,6 @@ return pack
         refresh(&shared, &api).await.unwrap();
         install(&shared, &api, &url_b, "b1").await.unwrap();
 
-        // Sidebar starts open with All sources + Server A + Server B.
         {
             let snap = shared.lock().unwrap().snapshot();
             assert!(snap.sidebar_open);
@@ -2778,7 +2629,6 @@ return pack
             assert_eq!(snap.filter_counts.all, 2);
         }
 
-        // Reorder Server B above Server A, and rename Server B -> "Guild Hub".
         {
             let mut app = shared.lock().unwrap();
             app.move_source(1, -1).unwrap();
@@ -2791,13 +2641,11 @@ return pack
             assert_eq!(app.settings.sources[0].name, "Guild Hub");
             assert_eq!(app.settings.addon("b1").unwrap().source.name, "Guild Hub");
 
-            // Select "Guild Hub" even if its section was collapsed in All sources view.
             app.toggle_section(&url_b);
             app.set_selected_source(&url_b).unwrap();
             app.set_sidebar_open(false).unwrap();
         }
 
-        // Snapshot scopes items & filter_counts to Guild Hub and forces it expanded.
         {
             let snap = shared.lock().unwrap().snapshot();
             assert!(!snap.sidebar_open);
@@ -2815,20 +2663,17 @@ return pack
             assert_eq!(row_ids, vec!["b1"]);
         }
 
-        // Settings persistence preserves sidebar_open, selected_source, source order, and rename.
         let reloaded = Settings::load(&settings_path).unwrap();
         assert!(!reloaded.sidebar_open);
         assert_eq!(reloaded.selected_source.as_deref(), Some(url_b.as_str()));
         assert_eq!(reloaded.sources[0].name, "Guild Hub");
         assert_eq!(reloaded.sources[1].name, "Server A");
 
-        // Per-source refresh picks up a newly published addon on Server A without touching Guild Hub.
         std::fs::write(served_a.join("a2.zip"), make_zip(&[("A2/main.lua", "return { v = 1 }")])).unwrap();
         write(served_a.join("a2.kdl"), "name \"Addon A2\"\nversion \"1.0\"\npath \"A2\"\n");
         let msg = refresh_source(&shared, &api, &url_a).await.unwrap();
         assert!(msg.contains("Server A offers 2 addons"), "{msg}");
 
-        // Removing the currently selected source falls back to All sources cleanly.
         {
             let mut app = shared.lock().unwrap();
             app.remove_source(0).unwrap();
@@ -2868,7 +2713,6 @@ return pack
         app.settings.sources = vec![signed_source.clone(), classic_source.clone()];
         app.last_check = Some(std::time::Instant::now() - std::time::Duration::from_secs(10 * 60));
 
-        // 1. Classic source fetched 10 minutes ago with NO installed addons -> skipped on background polls.
         app.source_last_fetched.insert(
             classic_url.into(),
             std::time::Instant::now() - std::time::Duration::from_secs(10 * 60),
@@ -2880,14 +2724,12 @@ return pack
         assert!(!app.source_background_poll_due(&classic_source, &api));
         assert!(app.source_background_poll_due(&signed_source, &api));
 
-        // Even after 8 hours, an unsubscribed Classic catalog stays quiet in the background.
         app.source_last_fetched.insert(
             classic_url.into(),
             std::time::Instant::now() - std::time::Duration::from_secs(8 * 60 * 60),
         );
         assert!(!app.source_background_poll_due(&classic_source, &api));
 
-        // 2. Once the user has an addon installed from the Classic catalog, it polls only after the 6h floor.
         app.settings.addons.push(ManagedAddon {
             id: "OpenAddon".into(),
             name: "OpenAddon".into(),
@@ -2933,7 +2775,6 @@ return pack
         );
         assert!(app.source_background_poll_due(&classic_source, &api));
 
-        // 3. GitHub Releases app self-update also enforces the 6h floor even when interval-minutes=5.
         app.settings.self_update.enabled = true;
         app.settings.self_update.url = Some("plushie-aa/add-on-me".into());
         app.settings.self_update.key = Some(addon_shared::format_public_key(

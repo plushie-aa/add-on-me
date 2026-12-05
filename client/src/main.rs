@@ -1,13 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Addon Manager: downloads addon .zip files from addon servers and unpacks
-//! them into an addon folder, keeping track of what it installed in a KDL
-//! settings file (see settings.rs).
-//!
-//! The window can be closed to the system tray: the window is then dropped
-//! entirely (no rendering, no widgets in memory) while the automatic update
-//! checks keep running on the timer below. The tray icon (tray.rs) brings it
-//! back. Start with `--tray` to begin that way.
+//! Desktop GUI entrypoint (`add-on-me`), event loop, and system-tray lifecycle (`--tray`).
 
 mod addons_txt;
 mod api;
@@ -56,59 +49,41 @@ use crate::{
 
 slint::include_modules!();
 
-/// What every callback needs.
 #[derive(Clone)]
 struct Ctx {
     shared: Shared,
     api: Api,
     runtime: tokio::runtime::Handle,
-    /// The open window, if there is one (None while closed to the tray).
+    /// `None` while closed to the tray.
     ui: Arc<Mutex<Option<slint::Weak<AppWindow>>>>,
     tray: Arc<tray::Tray>,
     drawing: Drawing,
-    /// Set by self-update right before quitting the event loop so `main` can
-    /// release the single-instance lock, re-verify the on-disk SHA-256, and
-    /// spawn the updated binary.
+    /// `(exe_path, expected_sha256)` set right before quitting to relaunch a self-update.
     restart_exe: Arc<Mutex<Option<(PathBuf, String)>>>,
-    /// Prevents overlapping background self-update checks.
     checking_app_update: Arc<AtomicBool>,
-    /// Prevents spawning overlapping native file dialogs on double-click.
     file_dialog_open: Arc<AtomicBool>,
-    /// Generation counter per source URL so starting a new Discord login (or
-    /// signing out / cancelling) immediately supersedes any earlier polling task.
+    /// Per-source generation counter so new Discord logins/sign-outs cancel older polls.
     discord_logins: Arc<Mutex<HashMap<String, u64>>>,
-    /// Source URLs currently waiting for the user to finish Discord OAuth in the browser.
     signing_in: Arc<Mutex<HashSet<String>>>,
-    /// Pending updates shown in the Update Preview dialog alongside each item's checkbox state.
     pending_updates: Arc<Mutex<Vec<(app::PendingUpdate, bool)>>>,
-    /// Parsed profile preview awaiting user confirmation in the Profile Import dialog.
     pending_profile_import: Arc<Mutex<Option<app::ProfileImportPreview>>>,
-    /// Current responsive grid column count (1..=4), updated from window width.
     grid_columns: Arc<AtomicUsize>,
-    /// Latest logical window `(width, height)` captured from resize events (flushed to settings).
     window_size: Arc<Mutex<Option<(u32, u32)>>>,
-    /// Dedup keys for desktop notifications already shown in this session.
     notified_updates: Arc<Mutex<HashSet<String>>>,
-    /// Currently selected server URL in the Publish Studio.
     publish_server: Arc<Mutex<String>>,
 }
 
-/// How this run draws its window (decided once, at start-up).
 #[derive(Clone, Copy)]
 struct Drawing {
-    /// With the graphics card, as far as the settings go.
     gpu: bool,
-    /// SLINT_BACKEND is set, so the setting was not used.
     forced: bool,
 }
 
 thread_local! {
-    /// The window itself lives on the main thread only.
     static WINDOW: RefCell<Option<AppWindow>> = const { RefCell::new(None) };
 }
 
 impl Ctx {
-    /// Runs `f` on the window in the UI thread, if the window exists.
     fn with_ui(&self, f: impl FnOnce(AppWindow) + Send + 'static) {
         if let Some(weak) = self.ui.lock().unwrap().clone() {
             let _ = weak.upgrade_in_event_loop(f);
@@ -122,11 +97,9 @@ fn harden_windows_dll_search_order() {
         SetDefaultDllDirectories, SetDllDirectoryW, LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
     unsafe {
-        // Remove the current working directory from the legacy DLL search path.
+        // Guard against DLL sideloading from cwd or the executable's directory (e.g. Downloads).
         let empty: [u16; 1] = [0];
         SetDllDirectoryW(empty.as_ptr());
-        // Restrict system DLL resolution to System32 so a planted DLL next to
-        // add-on-me.exe (e.g. in Downloads) cannot side-load into this process.
         SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
 }
@@ -135,14 +108,11 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     harden_windows_dll_search_order();
 
-    // Clean up any `.old` executable left over from a previous Windows self-update.
     self_update::cleanup_old_binaries();
 
     let start_in_tray = std::env::args().any(|a| a == "--tray");
     let settings_path = settings::default_path();
 
-    // Only one Addon Manager at a time: a second start shows the first one's
-    // window instead (or, with --tray, just leaves).
     let ctx_slot: Arc<Mutex<Option<Ctx>>> = Arc::default();
     let instance_guard = match instance::claim(&settings_path, !start_in_tray, {
         let ctx_slot = ctx_slot.clone();
@@ -168,13 +138,7 @@ fn main() -> Result<()> {
     let bundled_path = settings::bundled_config_path();
     let (app, startup_message) = App::open_with_bundled_deferred(settings_path, bundled_path.as_deref());
 
-    // How the window is drawn (Settings → Advanced → Drawing), unless the
-    // SLINT_BACKEND variable overrides it:
-    // - CPU (the default): Slint's software renderer. Without a graphics card
-    //   it opens pages and dialogs about twice as fast as OpenGL, and uses
-    //   far less memory (measured: about 30 MB instead of 150 MB).
-    // - Graphics card: Slint's own default, which is OpenGL and falls back to
-    //   the software renderer by itself when OpenGL can't be set up.
+    // Default to Slint's CPU renderer unless OpenGL is chosen or `SLINT_BACKEND` overrides it.
     let drawing = Drawing {
         gpu: app.settings.renderer == settings::Renderer::OpenGl,
         forced: std::env::var_os("SLINT_BACKEND").is_some(),
@@ -184,8 +148,6 @@ fn main() -> Result<()> {
             eprintln!("could not choose the software renderer, using the default: {e}");
         }
     }
-    // An extra certificate authority from the settings, if any; a broken one
-    // is reported, and https then uses the system's authorities only.
     let mut startup_message = startup_message;
     let api = match Api::with_certificate(app.settings.trusted_certificate.as_deref()) {
         Ok(api) => api,
@@ -245,8 +207,6 @@ fn main() -> Result<()> {
         }
     }
 
-    // Run the initial addon-folder scan asynchronously so the window opens immediately
-    // without blocking on disk I/O and Lua AST parsing.
     {
         let scan_ctx = ctx.clone();
         ctx.runtime.clone().spawn(async move {
@@ -255,8 +215,6 @@ fn main() -> Result<()> {
         });
     }
 
-    // At start: with automatic updates on, check everything (which also shows
-    // the selected source's list); otherwise just show the list.
     let (due, anything_to_list, app_update_due) = {
         let app = ctx.shared.lock().unwrap();
         let local = app.settings.addons.iter().any(|m| m.source.local_path().is_some());
@@ -275,8 +233,6 @@ fn main() -> Result<()> {
         spawn_background_app_update_check(&ctx);
     }
 
-    // Then check again whenever the interval has passed. (Checked every 20
-    // seconds; a check that comes due during another operation waits for it.)
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(20), {
         let ctx = ctx.clone();
@@ -304,11 +260,8 @@ fn main() -> Result<()> {
         }
     });
 
-    // The loop keeps running with no window while the app sits in the tray.
     slint::run_event_loop_until_quit()?;
 
-    // Cleanly tear down window, tray, runtime, and single-instance lock before
-    // spawning a newly self-updated executable.
     flush_window_size(&ctx);
     let relaunch_in_tray = ctx.ui.lock().unwrap().is_none() && start_in_tray;
     let restart = ctx.restart_exe.lock().unwrap().take();
@@ -1649,7 +1602,6 @@ fn open_window(ctx: &Ctx) {
     WINDOW.with(|w| *w.borrow_mut() = Some(ui));
 }
 
-/// Updates `ctx.grid_columns` for the current window size and reflows the Grid if needed.
 fn sync_grid_columns(ctx: &Ctx, ui: &AppWindow, sidebar_override: Option<bool>) {
     let cols = window_grid_columns(ui, sidebar_override);
     let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
@@ -1658,8 +1610,6 @@ fn sync_grid_columns(ctx: &Ctx, ui: &AppWindow, sidebar_override: Option<bool>) 
     }
 }
 
-/// Opens a native file dialog on a background thread (guarded so double-clicks
-/// cannot stack multiple dialogs) and passes any chosen path to `on_picked`.
 fn spawn_file_dialog(ctx: &Ctx, spec: FileDialogSpec, on_picked: impl FnOnce(Ctx, String) + Send + 'static) {
     if ctx
         .file_dialog_open
@@ -1713,7 +1663,6 @@ fn update_selected(ctx: &Ctx, only_ids: Option<HashSet<String>>) {
     });
 }
 
-/// Persists the latest captured logical window size to `settings.kdl`.
 fn flush_window_size(ctx: &Ctx) {
     let Some((w, h)) = *ctx.window_size.lock().unwrap() else {
         return;
@@ -1721,8 +1670,6 @@ fn flush_window_size(ctx: &Ctx) {
     let _ = ctx.shared.lock().unwrap().set_window_size(w, h);
 }
 
-/// Sends a desktop/tray notification once per `dedup_key` when notifications
-/// are enabled in Settings.
 fn notify_once(ctx: &Ctx, dedup_key: &str, title: &str, body: &str) {
     if !ctx.shared.lock().unwrap().settings.tray_notifications {
         return;
@@ -1733,9 +1680,6 @@ fn notify_once(ctx: &Ctx, dedup_key: &str, title: &str, body: &str) {
     ctx.tray.notify(title, body);
 }
 
-/// Checks for an app self-update in the background without blocking addon
-/// operations; updates the window banner and emits a desktop notification when
-/// a newer signed release is found.
 fn spawn_background_app_update_check(ctx: &Ctx) {
     if ctx
         .checking_app_update
@@ -1767,8 +1711,7 @@ fn spawn_background_app_update_check(ctx: &Ctx) {
     });
 }
 
-/// Runs one operation in the background, showing `busy_message` meanwhile
-/// and the result when it ends. Only one operation runs at a time.
+/// Runs one serialized background task, updating busy/status state on start and finish.
 fn run<F, Fut>(ctx: &Ctx, busy_message: String, op: F)
 where
     F: FnOnce(Ctx) -> Fut,
@@ -1847,9 +1790,6 @@ where
     });
 }
 
-/// Fetches any uncached addon icons referenced by the current list in the
-/// background (up to 8 concurrent downloads), decoding them as compact
-/// thumbnails and refreshing the window in small batches. Skipped while closed to tray.
 fn spawn_icon_fetches_for(ctx: &Ctx, targets: Vec<markdown::ImageSource>) {
     if targets.is_empty() || ctx.ui.lock().unwrap().is_none() {
         return;
@@ -1882,16 +1822,13 @@ fn spawn_icon_fetches_for(ctx: &Ctx, targets: Vec<markdown::ImageSource>) {
     });
 }
 
-/// Pushes the current state to the window and kicks off background fetches for
-/// any uncached addon icons already collected by that snapshot (no second catalog pass).
 fn refresh_view_and_icons(ctx: &Ctx) {
     if let Some(targets) = refresh_view_returning_icons(ctx) {
         spawn_icon_fetches_for(ctx, targets);
     }
 }
 
-/// Pushes the current state to the window (all but the addon folder box, which
-/// is left alone so unsaved typing isn't lost). Safe to call from any thread.
+/// Pushes app state to the UI (leaves `install_dir` untouched so unsaved edits persist).
 fn refresh_view(ctx: &Ctx) {
     let _ = refresh_view_returning_icons(ctx);
 }
@@ -1916,8 +1853,6 @@ fn show_result(ctx: &Ctx, result: Result<String>) {
     ctx.with_ui(move |ui| set_status(&ui, &text, is_error));
 }
 
-/// Picks the active server URL for the Publish Studio (remembered selection,
-/// preferring a publishing-enabled signed server, falling back to the first signed server).
 fn resolve_publish_server(ctx: &Ctx) -> String {
     let current = ctx.publish_server.lock().unwrap().clone();
     let app = ctx.shared.lock().unwrap();

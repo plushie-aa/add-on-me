@@ -25,40 +25,28 @@ use crate::{
     MAX_KDL_BYTES, MAX_SIG_BYTES, PUBLISHER_KEY_FILE,
 };
 
-/// How long a cached listing is reused without re-scanning (still validated by directory/file stamps).
 pub(crate) const LIST_CACHE_TTL: Duration = Duration::from_secs(2);
-/// Upper bound on cached file SHA-256 entries so memory stays bounded.
 const MAX_HASH_CACHE_ENTRIES: usize = 4_096;
-/// Maximum size accepted for a server-hosted addon icon (2 MiB).
 pub(crate) const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
-/// Standard icon file extensions auto-discovered for an addon (in priority order).
 pub(crate) const ICON_EXTENSIONS: &[&str] = &["png", "webp", "jpg", "jpeg"];
 pub(crate) struct CachedListing {
     pub(crate) built_at: Instant,
     pub(crate) dir_stamp: FileStamp,
     pub(crate) file_stamps: Arc<Vec<(PathBuf, FileStamp)>>,
     pub(crate) addons: Vec<(AddonInfo, AccessPolicy)>,
-    /// Pre-serialized JSON body and ETag for unauthenticated/public listings
-    /// (`state.auth.is_none()`), avoiding per-request JSON serialization & SHA-256.
+    /// Pre-serialized JSON + ETag when auth is disabled.
     pub(crate) public_json: Option<(axum::body::Bytes, axum::http::HeaderValue)>,
 }
 
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) dir: Arc<PathBuf>,
-    /// Optional Discord-synced auth & granular per-addon role gating.
     pub(crate) auth: Option<Arc<DiscordAuth>>,
-    /// Optional per-server addon publishing & moderator review service.
     pub(crate) publish: Option<Arc<PublishService>>,
-    /// SHA-256 of each served file, remembered until the file changes.
     hashes: Arc<Mutex<HashMap<PathBuf, CachedHash>>>,
-    /// Per-path async locks so concurrent cache misses coalesce into one hash.
     hash_locks: Arc<tokio::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
-    /// Signature warnings already logged, so each is logged only once.
     warned: Arc<Mutex<HashSet<String>>>,
-    /// Short-TTL / stamp-validated cache for `GET /api/addons`.
     pub(crate) listing_cache: Arc<Mutex<Option<Arc<CachedListing>>>>,
-    /// Serializes cache-miss directory scans to avoid thundering herds.
     pub(crate) listing_build: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -84,7 +72,6 @@ impl AppState {
         }
     }
 
-    /// Logs `message` unless a message with the same `key` was logged before.
     fn warn_once(&self, key: String, message: impl FnOnce() -> String) {
         let mut warned = self.warned.lock().unwrap();
         if warned.len() > 10_000 {
@@ -102,9 +89,7 @@ struct CachedHash {
     sha256: String,
 }
 
-/// What has to stay the same for a cached hash to still be valid. On Unix the
-/// inode and change time are included, so a zip replaced by one of the same
-/// size and modification time (`cp -p`, `touch -r`) is still noticed.
+/// Includes Unix inode/ctime so same-size, same-mtime replacements still invalidate caches.
 #[derive(Clone, PartialEq)]
 pub(crate) struct FileStamp {
     modified: Option<SystemTime>,
@@ -200,8 +185,6 @@ pub(crate) async fn collect_listing_stamps(state: &AppState, addons: &[AddonInfo
     .unwrap_or_default()
 }
 
-/// Reads every `<id>.zip` in the folder, sorted by name then id. Each entry
-/// is the zip's path and its listing, or why it can't be listed.
 async fn scan(state: &AppState) -> anyhow::Result<Vec<(PathBuf, anyhow::Result<AddonInfo>)>> {
     Ok(scan_with_policies(state)
         .await?
@@ -234,8 +217,6 @@ pub(crate) async fn scan_with_policies(
             ));
             continue;
         }
-        // Reject symlinks consistently with .kdl/.sig/synced files so links
-        // cannot expose files outside the addon folder.
         let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
             continue;
         };
@@ -252,7 +233,6 @@ pub(crate) async fn scan_with_policies(
         live_paths.insert(path.clone());
         to_load.push((id, path, meta));
     }
-    // Load addon configs, signatures, and file hashes with bounded concurrency.
     let sem = Arc::new(tokio::sync::Semaphore::new(8));
     let mut tasks = tokio::task::JoinSet::new();
     for (id, path, meta) in to_load {
@@ -274,14 +254,13 @@ pub(crate) async fn scan_with_policies(
         }
         found.push((path, info_and_policy));
     }
-    // Prune stale addon hashes without blocking I/O (keep client/ hashes intact).
+    // Prune stale addon hashes while keeping client/ hashes intact.
     let client_dir = state.dir.join(CLIENT_DIR);
     state
         .hashes
         .lock()
         .unwrap()
         .retain(|path, _| path.starts_with(&client_dir) || live_paths.contains(path));
-    // Listed addons by name then id; the ones that can't be listed after them.
     found.sort_by_cached_key(|(path, result)| match result {
         Ok((info, _)) => (false, info.name.to_lowercase(), info.id.clone()),
         Err(_) => (true, path.display().to_string(), String::new()),
@@ -289,15 +268,12 @@ pub(crate) async fn scan_with_policies(
     Ok(found)
 }
 
-/// Every addon in `dir` exactly as `GET /api/addons` would list it
-/// (including any signature read from `<id>.sig`), plus the zips that can't be
-/// listed and why. Each entry is the zip's path and the result.
+/// Scans `dir` for all `<id>.zip` addons and returns each path with its metadata or error.
 pub async fn read_addons(dir: &Path) -> anyhow::Result<Vec<(PathBuf, anyhow::Result<AddonInfo>)>> {
     scan(&AppState::new(dir.to_path_buf())).await
 }
 
-/// One addon exactly as `GET /api/addons/{id}` would return it, or `None` if
-/// there is no `<id>.zip` in `dir`.
+/// Loads metadata for a single `<id>.zip` in `dir`, or `None` if absent.
 pub async fn read_addon(dir: &Path, id: &str) -> anyhow::Result<Option<AddonInfo>> {
     let state = AppState::new(dir.to_path_buf());
     match find(&state, id).await {
@@ -310,8 +286,6 @@ pub async fn read_addon(dir: &Path, id: &str) -> anyhow::Result<Option<AddonInfo
     }
 }
 
-/// Rejects symlinks and files exceeding `max_bytes`, returning `Ok(None)` when
-/// the file does not exist.
 pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -> anyhow::Result<Option<String>> {
     let meta = match tokio::fs::symlink_metadata(path).await {
         Ok(m) => m,
@@ -337,9 +311,7 @@ pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -
     Ok(Some(text))
 }
 
-/// Resolves `rel` inside `base` while verifying that neither `base` nor any
-/// intermediate directory or leaf component is a symbolic link, returning both
-/// the resolved path and the leaf's metadata (avoiding a second `symlink_metadata`).
+/// Resolves `rel` under `base`, rejecting symlinks along the path, and returns leaf metadata.
 pub(crate) async fn check_no_symlinks_under_meta(base: &Path, rel: &str) -> anyhow::Result<(PathBuf, Metadata)> {
     let clean = clean_rel_path(rel)
         .ok_or_else(|| anyhow::anyhow!("unsafe relative path {rel:?}"))?;
@@ -377,8 +349,6 @@ pub(crate) async fn check_no_symlinks_under_meta(base: &Path, rel: &str) -> anyh
     Ok((cur, meta))
 }
 
-/// Resolves `rel` inside `base` while verifying that neither `base` nor any
-/// intermediate directory or leaf component is a symbolic link.
 pub(crate) async fn check_no_symlinks_under(base: &Path, rel: &str) -> anyhow::Result<PathBuf> {
     Ok(check_no_symlinks_under_meta(base, rel).await?.0)
 }
@@ -462,8 +432,6 @@ pub(crate) async fn check_client_signature(state: &AppState, release: &ClientRel
     }
 }
 
-/// If the folder has a `publisher.pub`, checks the addons' signatures and logs
-/// a warning for each missing or invalid one (the addons are still listed).
 pub(crate) async fn check_signatures(state: &AppState, addons: &[AddonInfo]) {
     let key_path = state.dir.join(PUBLISHER_KEY_FILE);
     let text = match read_bounded_text(&key_path, MAX_SIG_BYTES, "publisher key").await {
@@ -488,8 +456,7 @@ pub(crate) async fn check_signatures(state: &AppState, addons: &[AddonInfo]) {
     };
     for info in addons {
         if let Err(problem) = verify(info, &key) {
-            // The payload and signature identify this exact release, so a
-            // later change that breaks the signature again is reported again.
+            // Keyed by payload hash + sig so new breakages warn again.
             let release = hex::encode(Sha256::digest(addon_shared::signing_payload(info)));
             state.warn_once(format!("{release} {:?} {problem:?}", info.signature), || {
                 format!(
@@ -524,7 +491,6 @@ pub(crate) async fn check_signatures(state: &AppState, addons: &[AddonInfo]) {
     }
 }
 
-/// Finds the zip for `id`, or `None` if there is no such regular addon file.
 pub(crate) async fn find(state: &AppState, id: &str) -> Result<Option<(PathBuf, Metadata)>, ApiError> {
     if !is_valid_id(id) {
         return Ok(None);
@@ -545,7 +511,6 @@ pub(crate) fn addon_requires_auth(state: &AppState, policy: &AccessPolicy) -> bo
 }
 
 
-/// Folder holding the files an addon's config lists under `sync`.
 pub(crate) fn files_dir(state: &AppState, id: &str) -> PathBuf {
     state.dir.join(id)
 }
@@ -558,7 +523,6 @@ pub(crate) async fn read_config(zip_path: &Path, id: &str) -> anyhow::Result<Con
     parse_config(&text, id).with_context(|| format!("in {}", config_path.display()))
 }
 
-/// The signature in `<id>.sig` next to the zip, if there is one.
 async fn read_signature(zip_path: &Path) -> anyhow::Result<Option<String>> {
     let sig_path = zip_path.with_extension("sig");
     Ok(read_bounded_text(&sig_path, MAX_SIG_BYTES, "addon signature")
@@ -567,7 +531,6 @@ async fn read_signature(zip_path: &Path) -> anyhow::Result<Option<String>> {
         .filter(|t| !t.is_empty()))
 }
 
-/// The live-data signature in `<id>.data.sig` next to the zip, if there is one.
 async fn read_data_signature(zip_path: &Path) -> anyhow::Result<Option<(u64, String)>> {
     let sig_path = zip_path.with_extension("data.sig");
     let Some(text) = read_bounded_text(&sig_path, MAX_SIG_BYTES, "addon data signature").await? else {
@@ -655,7 +618,6 @@ pub(crate) async fn load_info_with_policy(
             id: id.to_string(),
             name: config.name.unwrap_or_else(|| id.to_string()),
             alias: config.alias.unwrap_or_default(),
-            // Without a version, show the start of the hash so changes are visible.
             version: config.version.unwrap_or_else(|| sha256[..8].to_string()),
             release: config.release,
             description: config.description.unwrap_or_default(),
@@ -690,8 +652,6 @@ pub(crate) async fn load_info_with_policy(
     ))
 }
 
-/// Optional `README.md` for a signed addon (`<dir>/<id>/README.md` or `<dir>/<id>.md`),
-/// read into `long_description` when `<id>.kdl` does not set `long-description`.
 async fn read_addon_readme(state: &AppState, id: &str) -> anyhow::Result<Option<String>> {
     const MAX_README_BYTES: u64 = 512 * 1024;
     if let Ok(path) = check_no_symlinks_under(&files_dir(state, id), "README.md").await {
@@ -710,7 +670,6 @@ async fn read_addon_readme(state: &AppState, id: &str) -> anyhow::Result<Option<
     Ok(None)
 }
 
-/// MIME type for a supported server-hosted icon extension.
 fn icon_content_type(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => Some("image/png"),
@@ -730,15 +689,7 @@ async fn validate_icon_file(path: &Path) -> Option<&'static str> {
     Some(mime)
 }
 
-/// Resolves a server-hosted icon file for `id` (rejecting symlinks and files
-/// larger than [`MAX_ICON_BYTES`]).
-///
-/// Lookup order:
-/// 1. Explicit relative path in `<id>.kdl` (e.g. `icon "assets/logo.png"`),
-///    resolved inside `<dir>/<id>/`. External `https://` URLs are left for the
-///    client to fetch directly.
-/// 2. Standard drop-in icon inside `<dir>/<id>/icon.{png,webp,jpg,jpeg}`.
-/// 3. Flat drop-in icon next to the zip: `<dir>/<id>.{png,webp,jpg,jpeg}`.
+/// Resolves local icon: KDL relative path, `<id>/icon.<ext>`, then `<id>.<ext>` (external URLs return `None`).
 pub(crate) async fn resolve_addon_icon(
     state: &AppState,
     id: &str,
@@ -779,8 +730,7 @@ async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow
             return Ok(c.sha256.clone());
         }
     }
-    // Coalesce concurrent cache misses for the same path so a large file is only
-    // hashed once even under a burst of simultaneous requests.
+    // Coalesce concurrent cache misses so large files are hashed once.
     let path_lock = {
         let mut locks = state.hash_locks.lock().await;
         if locks.len() > MAX_HASH_CACHE_ENTRIES {

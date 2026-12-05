@@ -19,8 +19,7 @@ use crate::{
 use super::ops::readme_cache_key;
 use super::*;
 
-/// Precomputed lookup maps built once per [`App::items_with_counts`] pass so
-/// rendering large catalogs stays O(N + D + M) instead of O(N × D × M).
+/// Precomputed lookup maps per snapshot pass to keep rendering O(N + D + M).
 struct RowIndex<'a> {
     managed_by_id: HashMap<&'a str, &'a ManagedAddon>,
     detected_by_folder_lower: HashMap<String, Vec<&'a DetectedAddon>>,
@@ -205,10 +204,7 @@ impl<'a> RowIndex<'a> {
 }
 
 impl App {
-    /// True when details (`facts`, `files`, README Markdown blocks) should be
-    /// populated for the card `(source_url, id)`. In headless unit tests
-    /// (`expanded_key == None`) all cards are populated; in the GUI only the
-    /// single expanded card pays for details construction.
+    /// `None` in headless tests populates all cards; `Some` populates only the expanded GUI card.
     fn is_card_expanded(&self, source_url: &str, id: &str) -> bool {
         match self.expanded_key.as_deref() {
             None => true,
@@ -221,13 +217,6 @@ impl App {
         }
     }
 
-    /// The list as the window shows it: a section for addons installed from
-    /// zip files on this computer, a section per source (in the order of
-    /// Settings → Sources), then one for installed addons whose source was
-    /// removed. Within a section, rows are filtered by the search box and
-    /// ordered by the sort settings; when sorting by tag, each tag gets a
-    /// heading with the addons that have it (an addon with two tags appears
-    /// under both), then "untagged".
     #[cfg(test)]
     pub fn items(&self) -> Vec<Item> {
         self.items_with_counts().0
@@ -250,8 +239,6 @@ impl App {
             .collect();
         let filtering = !query_tokens.is_empty() || self.filter != FilterBy::All;
 
-        // Collect all sections first so we can build complete sidebar summaries
-        // and resolve the active source selection cleanly before emitting items.
         struct SectionEntry {
             heading: SourceHeading,
             rows: Vec<Row>,
@@ -498,8 +485,7 @@ impl App {
         )
     }
 
-    /// Lightweight list of `"id@version"` update keys for tray notifications
-    /// when the window is closed, without building full UI rows, details, or icons.
+    /// Lightweight `"id@version"` update keys for tray notifications without building UI rows.
     pub fn pending_update_keys(&self) -> Vec<String> {
         let mut pending = Vec::new();
         for m in &self.settings.addons {
@@ -558,8 +544,6 @@ impl App {
         pending
     }
 
-    /// Resolves `(readme_repo, readme_branch, images)` (including the addon's
-    /// icon) for a single card without building the entire catalog list.
     pub(crate) fn single_card_readme_targets(
         &self,
         source_url: &str,
@@ -1120,9 +1104,6 @@ impl App {
         details
     }
 
-    /// Populates parsed Markdown blocks, resolved images, and GitHub README metadata on `details`.
-    /// When `card_key` is `Some` and `self.expanded_key` is `Some` (GUI mode), skips parsing
-    /// Markdown blocks and resolving images for collapsed cards so typing/filtering stays instant.
     #[allow(clippy::too_many_arguments)]
     fn populate_readme_with(
         &self,
@@ -1992,8 +1973,7 @@ impl App {
         }
         let autostart_supported = crate::autostart::is_supported();
         let autostart_enabled = autostart_supported && self.autostart_enabled_cached;
-        // The startup autostart prompt MUST appear strictly AFTER any bundled
-        // config consent warning modal has been reviewed.
+        // Autostart prompt must appear only after any bundled config consent modal.
         let show_autostart_prompt =
             autostart_supported && !self.settings.autostart_prompted && self.pending_bundled.is_none();
         let last_refreshed_label = self.last_refreshed_label();
@@ -2073,9 +2053,7 @@ fn same_version_label(a: &str, b: &str) -> bool {
     norm(a).eq_ignore_ascii_case(norm(b))
 }
 
-/// Sorts rows by `sort` (ties by name), reversed when `descending`, and
-/// with installed addons kept at the top when `installed_first`.
-/// Precomputes lowercase names once (`O(N)`) instead of per comparison (`O(N log N)`).
+/// Sorts rows by `sort` (ties by name), precomputing lowercase sort keys in O(N).
 pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_first: bool) {
     let mut keys: Vec<(usize, String)> = rows
         .iter()
@@ -2443,6 +2421,4 @@ pub fn human_size(bytes: u64) -> String {
 pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
-
-// ---- Operations that talk to a server. Each returns a message for the status line.
 

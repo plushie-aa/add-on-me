@@ -1,5 +1,4 @@
-//! Per-server addon publishing, author Ed25519 key registration, moderator-approved
-//! collaborators, and in-client review queue backed by atomic JSON state files.
+//! Per-server addon publishing, Ed25519 author key registration, and moderator review queue.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -51,23 +50,15 @@ const MAX_LONG_DESCRIPTION_BYTES: usize = 16 * 1024;
 const MAX_AUTHOR_CHARS: usize = 100;
 const MAX_RATE_BUCKETS: usize = 4_096;
 
-/// Configuration for per-server addon publishing on `addon-server`.
+/// Configuration for per-server addon publishing.
 #[derive(Clone)]
 pub struct PublishConfig {
-    /// Server's Ed25519 publisher signing key used to counter-sign approved
-    /// addons and authorized updates into `<id>.sig`.
     pub signing_key: SigningKey,
-    /// Discord role snowflakes allowed to review & approve/reject pending
-    /// addon submissions and collaborator requests.
     pub reviewer_roles: Vec<String>,
-    /// Optional Discord role snowflakes required to submit addons or link keys.
-    /// When empty, any authenticated member of the server's Discord guild can submit.
+    /// Role IDs allowed to submit (empty = any guild member).
     pub allowed_roles: Vec<String>,
-    /// When true, updates to already-approved addons also enter the review queue
-    /// instead of publishing immediately.
+    /// Require moderator review for updates as well as new addons.
     pub review_updates: bool,
-    /// Writable directory for `state.json` and staged pending `.zip` uploads
-    /// (defaults to `<addon_dir>/.publish`).
     pub state_dir: PathBuf,
 }
 
@@ -99,7 +90,6 @@ impl PublishConfig {
     }
 }
 
-/// Typed HTTP error returned by publish handlers.
 pub struct PublishError {
     pub status: StatusCode,
     pub message: String,
@@ -278,7 +268,6 @@ struct PersistedState {
     collaborator_requests: Vec<CollaboratorRequestInfo>,
 }
 
-/// Stateful publishing & review service attached to `AppState`.
 pub struct PublishService {
     config: PublishConfig,
     /// Serializes state mutations, file writes, and counter-signing.
@@ -425,8 +414,6 @@ impl PublishService {
         recent.insert(key, Instant::now());
     }
 
-    /// Returns the authenticated user's publishing status, owned/collaborated addons,
-    /// own submissions, and (for reviewers) the pending review queues.
     pub async fn status(&self, member: &VerifiedMember) -> Result<PublishStatus, PublishError> {
         let _guard = self.write_lock.lock().await;
         let st = self.load_state().map_err(PublishError::internal)?;
@@ -508,8 +495,6 @@ impl PublishService {
         })
     }
 
-    /// Issues a single-use random challenge nonce for linking a client-generated
-    /// Ed25519 author public key to the signed-in Discord user.
     pub fn issue_key_challenge(&self, member: &VerifiedMember) -> Result<KeyChallengeResponse, PublishError> {
         self.check_can_submit(member)?;
         self.check_user_rate_limit("challenge", &member.user.id, 10, Duration::from_secs(300))?;
@@ -543,8 +528,6 @@ impl PublishService {
         })
     }
 
-    /// Verifies a signed key-registration challenge and binds the public key to
-    /// the authenticated Discord account.
     pub async fn register_key(
         &self,
         member: &VerifiedMember,
@@ -594,9 +577,7 @@ impl PublishService {
         })
     }
 
-    /// Accepts a signed addon zip upload: queues new addons for moderator review,
-    /// and publishes updates from the owner or an approved collaborator directly
-    /// (unless `review_updates` is enabled).
+    /// Validates and queues a signed upload, or publishes updates directly unless `review_updates` is set.
     pub(crate) async fn submit(
         &self,
         app_state: &AppState,
@@ -611,8 +592,7 @@ impl PublishService {
                 "Addon ID must be 1–64 safe characters (letters, digits, hyphens, underscores) and not a reserved name.",
             ));
         }
-        // Fail fast on stale timestamps or malformed/replayed signatures BEFORE
-        // decoding up to 28 MiB of base64 or spawning blocking LuaJIT validation.
+        // Reject stale/replayed requests before decoding base64 or running Lua validation.
         self.check_timestamp_and_not_replayed(&member.user.id, req.timestamp, &req.signature)?;
         let path = clean_rel_path(req.path.trim())
             .filter(|p| !p.is_empty() && !p.contains('/') && zip_segment_problem(p).is_none())
@@ -648,7 +628,6 @@ impl PublishService {
             .filter(|d| is_valid_id(d))
             .collect();
 
-        // Decode zip & optional icon before acquiring write_lock.
         let zip_bytes = B64
             .decode(req.zip_base64.trim())
             .map_err(|_| PublishError::bad_request("zip_base64 is not valid base64."))?;
@@ -684,7 +663,6 @@ impl PublishService {
             _ => None,
         };
 
-        // Validate zip & Lua scripts on a blocking thread.
         let zip_for_validate = zip_bytes.clone();
         let validated = tokio::task::spawn_blocking(move || validate_publish_zip(&zip_for_validate))
             .await
@@ -701,7 +679,6 @@ impl PublishService {
         let _guard = self.write_lock.lock().await;
         let mut st = self.load_state().map_err(PublishError::internal)?;
 
-        // Verify caller's registered Ed25519 author key & signature.
         let reg = st.keys.get(&member.user.id).ok_or_else(|| {
             PublishError::forbidden(
                 "No author signing key is linked to your Discord account on this server. Link a key first.",
@@ -743,8 +720,6 @@ impl PublishService {
                 )));
             }
         } else {
-            // New addon: block case-insensitive ID or folder collisions with any
-            // managed addon, pending submission, or unmanaged catalog file on disk.
             if st.addons.keys().any(|k| k.eq_ignore_ascii_case(&id)) {
                 return Err(PublishError::conflict(format!(
                     "Addon ID {id:?} is already taken on this server."
@@ -791,7 +766,6 @@ impl PublishService {
             .map(str::to_string)
             .collect();
 
-        // Direct publish path for authorized updates when review_updates == false.
         if is_update && !self.config.review_updates {
             let addon = existing_addon.expect("checked above");
             let next_release = addon.release.saturating_add(1).max(1);
@@ -829,8 +803,7 @@ impl PublishService {
             });
         }
 
-        // Enforce pending-queue quotas (excluding any older pending submission for the
-        // same addon by the same submitter that this request will supersede).
+        // Exclude the submitter's own pending submission for this addon since it will be superseded.
         let total_pending = st
             .submissions
             .iter()
@@ -852,7 +825,6 @@ impl PublishService {
             )));
         }
 
-        // Queue submission for moderator review (new addons, or updates when review_updates == true).
         let submission_id = random_hex(12).map_err(PublishError::internal)?;
         write_atomic_file(&self.staged_zip_path(&submission_id), &zip_bytes, true)
             .map_err(PublishError::internal)?;
@@ -864,7 +836,6 @@ impl PublishService {
             None
         };
 
-        // Supersede any older pending submission for the same addon by the same submitter.
         for prev in &mut st.submissions {
             if prev.addon_id == id && prev.submitter_id == member.user.id && prev.status == "pending" {
                 prev.status = "superseded".into();
@@ -915,8 +886,6 @@ impl PublishService {
         })
     }
 
-    /// Requests adding a collaborator to an addon (owner-only, signed, enters
-    /// moderator review queue).
     pub async fn request_collaborator(
         &self,
         member: &VerifiedMember,
@@ -1013,8 +982,6 @@ impl PublishService {
         })
     }
 
-    /// Immediately revokes an approved collaborator or cancels a pending request
-    /// (owner-only, signed).
     pub async fn remove_collaborator(
         &self,
         member: &VerifiedMember,
@@ -1055,8 +1022,7 @@ impl PublishService {
                 cancelled_pending = true;
             }
         }
-        // Also cancel any pending update submissions from the revoked collaborator
-        // so a moderator cannot later approve an update from a removed user.
+        // Cancel revoked collaborator's pending updates so they cannot be approved later.
         if removed_active {
             for s in &mut st.submissions {
                 if s.addon_id == addon_id
@@ -1088,7 +1054,6 @@ impl PublishService {
         })
     }
 
-    /// Approves or rejects a pending addon submission (reviewer-only).
     pub(crate) async fn review_submission(
         &self,
         app_state: &AppState,
@@ -1249,7 +1214,6 @@ impl PublishService {
         })
     }
 
-    /// Approves or rejects a pending collaborator request (reviewer-only).
     pub async fn review_collaborator(
         &self,
         member: &VerifiedMember,
@@ -1343,8 +1307,6 @@ impl PublishService {
         self.check_timestamp_and_not_replayed(&member.user.id, timestamp, signature)
     }
 
-    /// Writes `<id>.zip`, `<id>.kdl`, optional `<id>.<ext>` icon, counter-signs
-    /// `<id>.sig` with the server's `signing_key`, and invalidates `listing_cache`.
     async fn publish_into_catalog(
         &self,
         app_state: &AppState,
@@ -1357,7 +1319,7 @@ impl PublishService {
         let kdl_path = dir.join(format!("{}.kdl", record.id));
 
         let kdl_text = build_addon_kdl(record);
-        // Validate KDL and publisher.pub compatibility BEFORE mutating any live catalog files.
+        // Validate KDL and publisher.pub match before mutating live catalog files.
         addon_shared::config::parse_config(&kdl_text, &record.id)
             .with_context(|| format!("generated invalid KDL for {}", record.id))?;
         let pub_path = dir.join(crate::PUBLISHER_KEY_FILE);
@@ -1399,7 +1361,6 @@ impl PublishService {
         .await
         .with_context(|| format!("counter-signing published addon {}", record.id))?;
 
-        // Invalidate the listing cache so `GET /api/addons` serves the new release immediately.
         *app_state.listing_cache.lock().unwrap() = None;
         Ok(())
     }
@@ -1651,8 +1612,6 @@ fn is_reserved_addon_id(id: &str) -> bool {
     matches!(low.as_str(), "client" | "publisher" | "data") || zip_segment_problem(id).is_some()
 }
 
-/// Checks whether any existing `.zip` or `.kdl` file in `dir` collides
-/// case-insensitively with `id` or declares a `path` matching `folder`.
 fn catalog_has_id_or_path_collision(dir: &Path, id: &str, folder: &str) -> anyhow::Result<Option<String>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd,

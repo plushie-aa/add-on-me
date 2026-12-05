@@ -1,17 +1,4 @@
-//! Optional Discord-synced authentication and granular per-addon role gating
-//! for `addon-server`.
-//!
-//! Security model:
-//! - Server-brokered OAuth2 (`scope=identify`) + PKCE polling: the client never
-//!   holds Discord secrets, never opens a localhost callback port, and never
-//!   receives raw Discord OAuth tokens.
-//! - Live guild membership and role checks use a zero-permission Discord Bot
-//!   token on the server (`GET /guilds/{guild_id}/members/{user_id}`) with a
-//!   short TTL cache (default 5 min) and a bounded Discord-outage grace window
-//!   (default 1 hour) for previously verified members. Kicked members (`404`)
-//!   are revoked immediately on the next cache refresh.
-//! - Sessions are stateless HMAC-SHA256 signed bearer tokens (`aom1.<payload>.<mac>`)
-//!   so `addon-server` stays compatible with `read_only: true` containers.
+//! Optional Discord OAuth2 (PKCE) authentication and Bot-backed role gating with stateless HMAC sessions.
 
 use std::{
     collections::HashMap,
@@ -45,46 +32,27 @@ const POLL_RATE_MAX_HITS_PER_LOGIN: usize = 45;
 const POLL_PER_IP_RATE_MAX_HITS: usize = 60;
 const SESSION_TOKEN_PREFIX: &str = "aom1.";
 
-/// Configuration for Discord-synced authentication on `addon-server`.
+/// Configuration for Discord OAuth2 and Bot role checks.
 #[derive(Clone)]
 pub struct DiscordAuthConfig {
-    /// Required Discord guild (server) snowflake ID.
     pub guild_id: String,
-    /// Optional server-wide role IDs; when non-empty, authenticated users must
-    /// hold at least one of these roles in `guild_id`.
+    /// Server-wide role IDs (user must hold at least one when non-empty).
     pub required_roles: Vec<String>,
-    /// When true, even addons without `require-auth` / `require-roles` in their
-    /// `<id>.kdl` require Discord authentication.
     pub require_auth_all: bool,
-    /// When true, `/api/client/release` and `/api/client/download/{target}` also
-    /// require Discord authentication (default: false so signed-out clients can
-    /// still receive security updates).
+    /// Also gate `/api/client/*` (default false so signed-out clients get updates).
     pub auth_client_updates: bool,
-    /// Discord OAuth2 Application Client ID.
     pub client_id: String,
-    /// Discord OAuth2 Application Client Secret (server-only).
     pub client_secret: String,
-    /// Zero-permission Discord Bot Token used to read guild member roles.
     pub bot_token: String,
-    /// Secret key (>= 32 bytes) used to sign stateless bearer session tokens.
+    /// HMAC key (>= 32 bytes) for stateless bearer tokens.
     pub session_secret: Vec<u8>,
-    /// Canonical external HTTPS base URL of this `addon-server` (e.g.
-    /// `https://addons.example.com`) used to construct the exact OAuth2
-    /// `redirect_uri`. Never derived from untrusted `Host` headers.
+    /// Canonical external HTTPS base URL for OAuth2 `redirect_uri` (never trust `Host`).
     pub public_url: String,
-    /// How long a verified guild membership + role list is cached before
-    /// re-checking Discord (default: 5 minutes).
     pub role_cache_ttl: Duration,
-    /// Maximum stale-cache grace window when Discord's API is temporarily
-    /// unreachable for an already-verified member (default: 1 hour).
+    /// Stale-cache grace window when Discord's API is unreachable.
     pub outage_grace_ttl: Duration,
-    /// Lifetime of signed bearer session tokens (default: 30 days).
     pub session_ttl: Duration,
-    /// Discord REST API base URL (defaults to `https://discord.com/api/v10`;
-    /// overridable for tests).
     pub discord_api_base: String,
-    /// Discord OAuth2 authorize URL (defaults to
-    /// `https://discord.com/oauth2/authorize`; overridable for tests).
     pub discord_authorize_base: String,
 }
 
@@ -161,28 +129,22 @@ impl DiscordAuthConfig {
     }
 }
 
-/// Per-addon access policy parsed from `<id>.kdl`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AccessPolicy {
     pub require_auth: bool,
     pub require_roles: Vec<String>,
 }
 
-/// Verified caller identity and current Discord guild roles.
 #[derive(Debug, Clone)]
 pub struct VerifiedMember {
     pub user: AuthUser,
     pub roles: Vec<String>,
 }
 
-/// Why an authenticated request was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthFailure {
-    /// Missing, malformed, or expired bearer token.
     Unauthorized(&'static str),
-    /// Authenticated user is not in the guild or lacks required roles.
     Forbidden(&'static str),
-    /// Discord API unreachable and no valid grace cache entry exists.
     Unavailable(&'static str),
 }
 
@@ -232,16 +194,13 @@ struct PendingLogin {
     outcome: LoginOutcome,
 }
 
-/// Runtime state for Discord OAuth2 + Bot role syncing.
 pub struct DiscordAuth {
     config: DiscordAuthConfig,
     http: reqwest::Client,
     members: Mutex<HashMap<String, CachedMember>>,
-    /// Per-user coalescing locks so a burst of concurrent requests for the same
-    /// user after TTL expiry triggers only one Discord Bot API lookup.
+    /// Coalesces concurrent Bot API lookups per user after TTL expiry.
     member_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// If Discord responds with `429 Too Many Requests`, skip live Bot API calls
-    /// until this deadline (falling back to grace cache / `Unavailable`).
+    /// Honors Discord 429 Retry-After backoff before falling back to grace cache.
     discord_backoff_until: Mutex<Option<Instant>>,
     pending: Mutex<HashMap<String, PendingLogin>>,
     rate_limits: Mutex<HashMap<String, (Instant, usize)>>,
@@ -275,9 +234,6 @@ impl DiscordAuth {
         self.check_rate_limit_with(bucket, AUTH_RATE_MAX_HITS)
     }
 
-    /// Per-IP rate limit for unauthenticated OAuth endpoints so one abusive IP
-    /// cannot exhaust the rate limit for legitimate users, backed by a higher
-    /// global ceiling.
     pub fn check_ip_rate_limit(&self, scope: &str, ip: Option<IpAddr>) -> Result<(), StatusCode> {
         if let Some(ip) = ip {
             self.check_rate_limit_with(&format!("{scope}:{ip}"), AUTH_PER_IP_RATE_MAX_HITS)?;
@@ -297,8 +253,6 @@ impl DiscordAuth {
         self.check_rate_limit_with(&key, POLL_RATE_MAX_HITS_PER_LOGIN)
     }
 
-    /// Per-IP + per-login rate limit for `/api/auth/discord/poll` so cycling
-    /// random `login_id`s from one IP cannot churn the rate-limit table.
     pub fn check_poll_rate_limit_for_ip(&self, login_id: &str, ip: Option<IpAddr>) -> Result<(), StatusCode> {
         if let Some(ip) = ip {
             self.check_rate_limit_with(&format!("poll-ip:{ip}"), POLL_PER_IP_RATE_MAX_HITS)?;
@@ -328,13 +282,10 @@ impl DiscordAuth {
         Ok(())
     }
 
-    /// Starts a PKCE Discord login flow and returns `(login_id, auth_url)`.
     pub fn start_login(&self, req: DiscordStartRequest) -> Result<DiscordStartResponse, (StatusCode, &'static str)> {
         self.start_login_for_ip(req, None)
     }
 
-    /// Starts a PKCE Discord login flow, enforcing a per-IP cap on pending logins
-    /// so one IP cannot exhaust the global pending login table.
     pub fn start_login_for_ip(
         &self,
         req: DiscordStartRequest,
@@ -380,7 +331,6 @@ impl DiscordAuth {
         Ok(DiscordStartResponse { login_id, auth_url })
     }
 
-    /// Handles Discord's OAuth2 redirect callback (`?code=...&state=...`).
     pub async fn handle_callback(
         &self,
         code: Option<&str>,
@@ -501,7 +451,7 @@ impl DiscordAuth {
 
         let me_url = format!("{}/users/@me", self.config.discord_api_base.trim_end_matches('/'));
         let me_req = self.http.get(&me_url).bearer_auth(&token_body.access_token);
-        // Discord access token is zeroized and never persisted beyond this single lookup.
+        // Zeroize Discord access token immediately; never persist it.
         unsafe {
             zeroize_bytes(token_body.access_token.as_bytes_mut());
         }
@@ -530,7 +480,6 @@ impl DiscordAuth {
             username: sanitize_username(&display),
         };
 
-        // Immediately verify live guild membership + roles via the Bot token.
         let roles = match self.fetch_guild_member_live(&user.id).await {
             Ok(Some(roles)) => roles,
             Ok(None) => return Err("Your Discord account is not a member of the required server.".into()),
@@ -546,7 +495,6 @@ impl DiscordAuth {
         Ok((token, user))
     }
 
-    /// Polls a pending PKCE login; requires the original `code_verifier`.
     pub fn poll_login(&self, req: DiscordPollRequest) -> Result<DiscordPollResponse, (StatusCode, &'static str)> {
         if req.login_id.len() != 64 || !req.login_id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err((StatusCode::BAD_REQUEST, "invalid login_id"));
@@ -595,10 +543,7 @@ impl DiscordAuth {
         }
     }
 
-    /// Builds `GET /api/auth/info` response for an optional caller.
-    /// Distinguishes invalid/expired tokens (`"unauthorized"`) from valid tokens
-    /// that lack guild membership/roles (`"forbidden"`) or could not be checked
-    /// because Discord is temporarily unreachable (`"unavailable"`).
+    /// Returns auth discovery status, distinguishing unauthorized, forbidden, and unavailable.
     pub async fn auth_info(&self, headers: &HeaderMap) -> AuthInfo {
         let Some(raw) = headers.get(axum::http::header::AUTHORIZATION) else {
             return AuthInfo {
@@ -681,8 +626,6 @@ impl DiscordAuth {
         }
     }
 
-    /// Authenticates an optional `Authorization: Bearer <token>` header.
-    /// Returns `Ok(None)` when no `Authorization` header is present.
     pub async fn authenticate_optional(&self, headers: &HeaderMap) -> Result<Option<VerifiedMember>, AuthFailure> {
         let Some(raw) = headers.get(axum::http::header::AUTHORIZATION) else {
             return Ok(None);
@@ -712,7 +655,6 @@ impl DiscordAuth {
         }))
     }
 
-    /// Evaluates whether `member` may access an addon with `policy`.
     pub fn check_addon_access(
         &self,
         member: Option<&VerifiedMember>,
@@ -742,7 +684,6 @@ impl DiscordAuth {
             }
         }
 
-        // Coalesce concurrent cache misses for the same user into a single Discord Bot API call.
         let user_lock = {
             let mut locks = self.member_locks.lock().await;
             if locks.len() > MAX_MEMBER_CACHE {
@@ -766,8 +707,6 @@ impl DiscordAuth {
             }
         }
 
-        // If Discord recently returned 429 Too Many Requests, honor Retry-After
-        // instead of hammering the Bot API; fall back to grace cache / Unavailable.
         let in_backoff = self
             .discord_backoff_until
             .lock()
@@ -783,8 +722,7 @@ impl DiscordAuth {
             Ok(Some(roles)) => Ok(roles),
             Ok(None) => Err(AuthFailure::Forbidden("not a member of the required Discord server")),
             Err(()) => {
-                // Discord API unreachable or rate-limited: allow bounded grace window
-                // for previously verified members; fail closed otherwise.
+                // On API outage, serve grace cache only for verified members; fail closed otherwise.
                 if let Some(c) = cached {
                     if c.in_guild && c.fetched_at.elapsed() < self.config.outage_grace_ttl {
                         return Ok(c.roles);
@@ -797,9 +735,6 @@ impl DiscordAuth {
         }
     }
 
-    /// Queries Discord's Bot API for `user_id`'s membership & roles in `guild_id`.
-    /// Returns `Ok(Some(roles))` if in guild, `Ok(None)` if 404 (not in guild),
-    /// or `Err(())` on transient API/network errors (recording Retry-After on 429).
     async fn fetch_guild_member_live(&self, user_id: &str) -> Result<Option<Vec<String>>, ()> {
         #[derive(Deserialize)]
         struct GuildMember {

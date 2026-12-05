@@ -16,14 +16,11 @@ use crate::{
 };
 
 thread_local! {
-    /// UI-thread cache mapping live `Arc<DecodedImage>` pointers to `slint::Image`
-    /// handles so repeated `refresh_view` / search / filter redraws skip RGBA copies.
+    /// UI-thread cache mapping live `Arc<DecodedImage>` pointers to `slint::Image` handles.
     static IMAGE_CACHE: RefCell<HashMap<usize, (Weak<markdown::DecodedImage>, slint::Image)>> =
         RefCell::new(HashMap::new());
 }
 
-/// Converts a decoded RGBA image to a Slint image, reusing a cached texture on
-/// the UI thread while the underlying `Arc<DecodedImage>` remains alive.
 pub fn cached_slint_image(img: &Arc<markdown::DecodedImage>) -> slint::Image {
     let key = Arc::as_ptr(img) as usize;
     IMAGE_CACHE.with(|cell| {
@@ -412,10 +409,6 @@ fn empty_list_item() -> ListItem {
     }
 }
 
-/// Converts [`app::Item`]s into Slint [`ListItem`]s, grouping consecutive addons
-/// into `grid_columns`-wide rows when `view_mode == ViewMode::Grid`, and inserting
-/// a friendly `discord-signin` empty-state card under private Discord-gated servers
-/// before sign-in.
 fn build_list_items(
     items: Vec<app::Item>,
     view_mode: settings::ViewMode,
@@ -492,11 +485,7 @@ fn compact_count(n: u64) -> String {
     }
 }
 
-/// Builds a 1–2 character fallback icon monogram from an addon's name:
-/// - First two alphabetic letters (uppercased), e.g. `"Local Marks"` → `"LO"`.
-/// - If fewer than two letters exist, falls back to the first 1–2 alphanumeric
-///   characters (e.g. `"X"` → `"X"`, `"A1"` → `"A1"`, `"42"` → `"42"`).
-/// - If no alphanumeric characters exist (e.g. `""` or `"---"`), returns `"?"`.
+/// 1–2 char fallback icon monogram (first 2 letters, else 1–2 alphanumerics, else `"?"`).
 fn addon_monogram(name: &str) -> String {
     let letters: Vec<char> = name.chars().filter(|c| c.is_alphabetic()).take(2).collect();
     let chosen: Vec<char> = if letters.len() >= 2 {
@@ -712,13 +701,10 @@ mod tests {
 
     #[test]
     fn computes_responsive_grid_columns() {
-        // Default 860px window fits 2 columns even with the 204px sidebar open (656px content).
         assert_eq!(grid_columns_for_width(860.0, true), 2);
         assert_eq!(grid_columns_for_width(860.0, false), 2);
-        // Narrow min-width window drops to 1 column with sidebar, 2 columns when sidebar is hidden.
         assert_eq!(grid_columns_for_width(640.0, true), 1);
         assert_eq!(grid_columns_for_width(640.0, false), 2);
-        // Wider windows scale up cleanly to 3 and 4 columns.
         assert_eq!(grid_columns_for_width(1100.0, true), 3);
         assert_eq!(grid_columns_for_width(900.0, false), 3);
         assert_eq!(grid_columns_for_width(1420.0, true), 4);
@@ -732,7 +718,6 @@ mod tests {
         assert_eq!(addon_monogram("<TnT> Raid Tools"), "TN");
         assert_eq!(addon_monogram("X-Up"), "XU");
         assert_eq!(addon_monogram("3D Map"), "DM");
-        // Special cases when fewer than 2 letters exist:
         assert_eq!(addon_monogram("X"), "X");
         assert_eq!(addon_monogram("a!"), "A");
         assert_eq!(addon_monogram("A1"), "A1");

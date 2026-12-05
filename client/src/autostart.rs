@@ -1,19 +1,13 @@
-//! Optional "Start at login (in the system tray)" registration.
-//!
-//! - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value
-//!   `"AddOnMe"` = `"\"<exe>\" --tray"`.
-//! - Linux: `~/.config/autostart/add-on-me.desktop` (XDG Autostart).
+//! Optional login autostart (`HKCU\...\Run` on Windows, XDG autostart `.desktop` on Linux).
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
-/// True on platforms where automatic login startup is supported.
 pub fn is_supported() -> bool {
     cfg!(any(windows, target_os = "linux"))
 }
 
-/// True when `add on me` is currently configured to start at login.
 pub fn is_enabled() -> bool {
     #[cfg(windows)]
     {
@@ -29,7 +23,6 @@ pub fn is_enabled() -> bool {
     }
 }
 
-/// Enables or disables starting the running executable at login with `--tray`.
 pub fn set_enabled(enable: bool) -> Result<()> {
     let exe = std::env::current_exe().context("locating the running executable")?;
     set_enabled_for_exe(&exe, enable)

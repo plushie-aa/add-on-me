@@ -1,18 +1,4 @@
-//! Unpacking addon zips into an addon folder, and removing them again.
-//!
-//! Installs follow `classic-addon-manager`'s model:
-//! - The archive must contain exactly one top-level folder holding `main.lua`;
-//!   that folder is extracted into a hidden staging directory next to the
-//!   addon's target folder and renamed to the addon's folder name (`addon_path`).
-//! - Any existing `.data/` directory inside the target folder is preserved
-//!   across updates and reinstalls (replacing any `.data/` from the archive).
-//! - Any existing folder at the target path is backed up aside, the staged
-//!   folder is atomically swapped into place, and a `commit` step runs; if the
-//!   swap or commit fails, the previous folder is restored.
-//!
-//! Safety checks still run before anything is written: zip-bomb caps, unsafe
-//! paths, symlinks, Windows-reserved/invisible names, case collisions, and
-//! overlap with other managed addons' folders.
+//! Atomic addon zip extraction, `.data/` preservation, synced files, and removal.
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -25,45 +11,18 @@ use addon_shared::main_lua::{self, MainLuaInfo};
 use anyhow::{bail, Context, Result};
 use zip::ZipArchive;
 
-/// Most files one addon zip may hold.
 pub const MAX_ENTRIES: usize = 20_000;
-/// Most bytes one addon zip may unpack to (guards against "zip bombs" that
-/// expand a small download into enough data to fill the disk).
 pub const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Installs `zip_bytes` into `dest/addon_path` via a staging directory next to
-/// it, preserving an existing `.data/` folder (and any still-synced files in
-/// `keep_synced`), and atomically swapping the new folder into place.
-///
-/// - `addon_path`: the addon's folder relative to `dest` (must be non-empty).
-///   The zip must have exactly one top-level folder containing `main.lua`; its
-///   contents become `dest/addon_path`.
-/// - `previous_path`: the addon's previous folder if its `path` changed on
-///   update; used as a fallback source for `.data/` if `dest/addon_path/.data`
-///   doesn't exist yet.
-/// - `keep_synced`: previously synced file paths (relative to `dest`) that are
-///   still synced by this addon and should be carried over into the staged
-///   folder so updates don't temporarily remove or re-download them.
-/// - `other_paths`: other managed addons' folders (folder -> addon name).
-///   Installing fails if `addon_path` overlaps any of them.
-/// - `reserved`: paths (relative to `dest`) that the zip must not contain
-///   (this addon's synced files).
-/// - `commit`: runs after the directory swap succeeds, receiving the sorted
-///   list of unpacked files (relative to `dest`). If `commit` fails, the
-///   previous folder is restored (or the new folder removed on a fresh install).
-///
-/// Returns the unpacked files (relative to `dest`, `/`-separated, sorted).
+/// Callback run after the atomic directory swap; returning `Err` rolls back the swap.
 pub type CommitFn<'a> = &'a dyn Fn(&[String]) -> Result<()>;
 
-/// Inspects a zip archive, verifying safety rules and that it contains exactly
-/// one top-level folder with a valid ArcheAge Classic `main.lua`, returning the
-/// scanned structure so [`install_scanned`] can extract it without re-scanning.
+/// Validates a zip archive (safety rules + single top-level folder with valid `main.lua`) for [`install_scanned`].
 pub fn inspect_zip(zip_bytes: &[u8]) -> Result<ScannedArchive> {
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("not a valid zip file")?;
     scan_archive(&mut archive)
 }
 
-/// Inspects a zip archive and returns just the parsed `main.lua` metadata.
 #[allow(dead_code)]
 pub fn inspect_zip_main_lua(zip_bytes: &[u8]) -> Result<MainLuaInfo> {
     Ok(inspect_zip(zip_bytes)?.main_lua)
@@ -121,8 +80,7 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
                 all_dirs.push(rel);
             }
             EntryKind::File => {
-                // Names that differ only in case would overwrite each other on
-                // Windows and macOS.
+                // Guard against case-insensitive collisions on Windows/macOS.
                 if seen.insert(rel.to_lowercase()) {
                     if let Some((top, "main.lua")) = rel.split_once('/') {
                         roots.insert(top.to_string(), i);
@@ -150,8 +108,6 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
         );
     }
 
-    // Validate the contents of `<root_name>/main.lua` and every other `.lua`
-    // script inside `<root_name>/` (excluding `.data/`, `.git/`, `__MACOSX/`).
     let read_zip_lua = |archive: &mut ZipArchive<Cursor<&[u8]>>, idx: usize, label: &str| -> Result<Vec<u8>> {
         let mut entry = archive
             .by_index(idx)
@@ -240,8 +196,7 @@ pub fn install(
     )
 }
 
-/// Installs an already-validated [`ScannedArchive`] without scanning or
-/// re-parsing its `.lua` scripts a second time.
+/// Extracts a pre-validated [`ScannedArchive`] into `dest/addon_path`, preserving `.data/` and swapping atomically.
 #[allow(clippy::too_many_arguments)]
 pub fn install_scanned(
     zip_bytes: &[u8],
@@ -291,7 +246,6 @@ fn install_scanned_archive(
 ) -> Result<Vec<String>> {
     let dest_addon = dest.join(addon_path);
 
-    // 1. Reuse the validated archive structure from `inspect_zip`.
     let ScannedArchive {
         root_name,
         all_files,
@@ -299,7 +253,6 @@ fn install_scanned_archive(
         ..
     } = scanned;
 
-    // 2. Plan what inside `root_name/` will be extracted into `dest/addon_path`.
     let root_prefix = format!("{root_name}/");
     let mut dir_plan: Vec<String> = Vec::new();
     for dir in all_dirs {
@@ -325,7 +278,7 @@ fn install_scanned_archive(
         bail!("the zip contains no files");
     }
 
-    // 3. Stage the new addon folder next to `dest_addon` (same filesystem for atomic rename).
+    // Stage next to `dest_addon` (same filesystem for atomic rename).
     let parent = dest_addon.parent().unwrap_or(dest);
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     check_no_symlinks(dest, addon_path)?;
@@ -351,7 +304,6 @@ fn install_scanned_archive(
             .with_context(|| format!("extracting {sub}"))?;
     }
 
-    // 4. Preserve existing `.data/` (and any still-synced files) into the staged folder.
     let data_source = if fs::symlink_metadata(dest_addon.join(".data")).is_ok() {
         Some(dest_addon.clone())
     } else if let Some(prev) = previous_path.filter(|p| !p.is_empty() && *p != addon_path) {
@@ -376,8 +328,6 @@ fn install_scanned_archive(
     let mut files: Vec<String> = file_plan.into_iter().map(|(_, _, r)| r).collect();
     files.sort();
 
-    // 5. Atomically swap `stage_root` into `dest_addon`, backing up any existing folder
-    //    and rolling back if the swap or `commit` fails.
     let commit_wrapper;
     let commit_ref: Option<&dyn Fn() -> Result<()>> = match commit {
         Some(c) => {
@@ -391,8 +341,7 @@ fn install_scanned_archive(
     Ok(files)
 }
 
-/// Checks an addon's folder: a safe relative path that doesn't overlap
-/// (equal, contain or sit inside) another managed addon's folder.
+/// Ensures `addon_path` is a safe relative path not overlapping another managed addon's folder.
 pub fn check_addon_path(addon_path: &str, other_paths: &HashMap<String, String>) -> Result<()> {
     if addon_path.is_empty() {
         return Ok(());
@@ -415,9 +364,6 @@ pub fn check_addon_path(addon_path: &str, other_paths: &HashMap<String, String>)
     Ok(())
 }
 
-/// Appends an actionable hint when a filesystem operation fails because the
-/// game or another process holds a file lock (common on Windows when ArcheAge
-/// Classic is running).
 fn io_lock_hint(err: &io::Error) -> &'static str {
     let locked = err.kind() == io::ErrorKind::PermissionDenied
         || matches!(err.raw_os_error(), Some(5 | 32 | 33));
@@ -428,9 +374,7 @@ fn io_lock_hint(err: &io::Error) -> &'static str {
     }
 }
 
-/// Removes an addon's folder (`dest/addon_path`) wholesale, refusing unsafe
-/// paths or symlinks along the path, then cleans up empty parent folders inside
-/// `dest` (never removing `dest` itself).
+/// Removes `dest/addon_path` (refusing unsafe paths/symlinks) and prunes empty parents inside `dest`.
 pub fn uninstall_dir(dest: &Path, addon_path: &str) -> Result<()> {
     if to_rel_string(Path::new(addon_path)).as_deref() != Some(addon_path) {
         bail!("the addon's folder {addon_path:?} is not a safe relative path");
@@ -441,7 +385,6 @@ pub fn uninstall_dir(dest: &Path, addon_path: &str) -> Result<()> {
         let hint = io_lock_hint(&err);
         return Err(anyhow::Error::new(err).context(format!("removing {}{hint}", target.display())));
     }
-    // Clean up any empty parent directories inside `dest` (for nested paths).
     let mut parent = Path::new(addon_path).parent();
     while let Some(p) = parent.filter(|p| !p.as_os_str().is_empty()) {
         if fs::remove_dir(dest.join(p)).is_err() {
@@ -452,19 +395,11 @@ pub fn uninstall_dir(dest: &Path, addon_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Deletes `files` from `dest`, then folders left empty; returns failures.
-/// Used for removing dropped synced files and legacy empty-path records.
 pub fn uninstall(dest: &Path, files: &[String]) -> Vec<(String, io::Error)> {
     remove_files(dest, files)
 }
 
-// ---- Synced files: extra files an addon's config keeps identical to the server's copy.
-
-/// Checks that the synced files `targets` can be written into `dest`: each is
-/// a safe relative path, inside `addon_path`, not one of the addon's unpacked
-/// `zip_files`, not another addon's, and not an existing unmanaged file (unless
-/// `replacing_folder` is true and the file sits outside `.data/`, which will
-/// be replaced by the upcoming folder swap).
+/// Validates synced targets are safe, inside `addon_path`, and don't collide with zip/other/unmanaged files.
 #[allow(clippy::too_many_arguments)]
 pub fn check_sync_targets(
     dest: &Path,
@@ -536,8 +471,6 @@ pub fn needs_sync(dest: &Path, target: &str, sha256: &str) -> bool {
     }
 }
 
-/// Writes a synced file (via a temporary file and rename, so a reader never
-/// sees half a file).
 pub fn write_synced(dest: &Path, target: &str, bytes: &[u8]) -> Result<()> {
     check_no_symlinks(dest, target)?;
     write_atomically(dest, target, false, |out| {
@@ -563,9 +496,7 @@ enum EntryKind {
     Other,
 }
 
-/// The unix file type decides first, so a symlink stays one even when its name
-/// ends in a separator. An entry with no type or a regular type is a folder
-/// when its name ends in a separator, and a file otherwise.
+/// Check Unix mode first so symlinks with trailing slashes stay `Other`.
 fn entry_kind<R: io::Read>(entry: &zip::read::ZipFile<'_, R>) -> EntryKind {
     match entry.unix_mode().map(|m| m & 0o170000) {
         Some(0o040000) => EntryKind::Dir,
@@ -631,8 +562,6 @@ fn carry_over_addon_data(existing_addon_dir: &Path, stage_root: &Path) -> Result
     Ok(())
 }
 
-/// Copies still-synced files from the existing install into the staged folder
-/// so updating the zip doesn't drop or force re-downloading unchanged synced files.
 fn carry_over_synced_files(
     dest: &Path,
     addon_path: &str,
@@ -858,9 +787,7 @@ fn remove_all(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Writes `dest/rel` through a freshly created temporary file with a random
-/// name in the same folder (never an existing file or link), then renames it
-/// into place. Files get mode 644, or 755 when `executable`.
+/// Writes `dest/rel` via a fresh temp file + atomic rename (mode 644, or 755 if `executable`).
 fn write_atomically(
     dest: &Path,
     rel: &str,
@@ -936,9 +863,7 @@ fn entry_name<R: io::Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
     entry.name().map(|n| n.into_owned()).unwrap_or_else(|_| "(unreadable name)".into())
 }
 
-/// Refuses a path below `dest` that passes through a symbolic link (a
-/// planted link could otherwise send a write or delete outside the folder).
-/// `dest` itself may be a link; the leaf itself may be checked separately.
+/// Refuses any symlink component under `dest` along `rel` (`dest` itself may be a symlink).
 fn check_no_symlinks(dest: &Path, rel: &str) -> Result<()> {
     let mut path = dest.to_path_buf();
     let parts: Vec<&str> = rel.split('/').collect();
@@ -955,8 +880,6 @@ fn check_no_symlinks(dest: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
-/// The addon whose folder `rel` is inside, if any (compared ignoring case,
-/// as Windows and macOS do).
 fn dir_owner<'a>(other_paths: &'a HashMap<String, String>, rel: &str) -> Option<&'a String> {
     let rel = rel.to_lowercase();
     other_paths
@@ -965,8 +888,7 @@ fn dir_owner<'a>(other_paths: &'a HashMap<String, String>, rel: &str) -> Option<
         .map(|(_, owner)| owner)
 }
 
-/// Why a file name can't be used, if it can't: names Windows reserves or
-/// mangles, and characters used to disguise names.
+/// Checks for Windows-reserved names, mangled trailing dots/spaces, and invisible/bidi chars.
 fn name_problem(rel: &str) -> Option<&'static str> {
     const RESERVED: [&str; 26] = [
         "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4",
@@ -995,8 +917,7 @@ fn name_problem(rel: &str) -> Option<&'static str> {
         if part.chars().any(|c| {
             c.is_control()
                 || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
-                // Direction overrides, zero-width characters and variation
-                // selectors, which can make one name look like another.
+                // Bidi overrides, zero-width chars, and variation selectors.
                 || matches!(c, '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{180E}'
                     | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}'
                     | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}'
@@ -1056,8 +977,6 @@ pub(crate) mod tests {
         let dest = dir.path();
         fs::write(dest.join("users-own-file.txt"), "mine").unwrap();
 
-        // First install (no existing `.data`): top-level folder (`Cool-v1`) is renamed to `Cool`
-        // and any shipped `.data/` from the release zip is installed as-is.
         let v1 = make_zip(&[
             ("Cool-v1/", ""),
             ("Cool-v1/main.lua", "return { version = 'v1' }"),
@@ -1071,8 +990,6 @@ pub(crate) mod tests {
         assert_eq!(read(dest, "Cool/.data/settings"), "migrated = false");
         assert!(!dest.join("__MACOSX").exists());
 
-        // Once `.data/` exists on disk, updates keep the installed `.data/` WHOLE and
-        // discard the release zip's `.data/` (no file-by-file merge).
         fs::create_dir_all(dest.join("Cool/.data/sub")).unwrap();
         fs::write(dest.join("Cool/.data/settings"), "migrated = true").unwrap();
         fs::write(dest.join("Cool/.data/sub/cache.bin"), "cached").unwrap();
@@ -1134,7 +1051,6 @@ pub(crate) mod tests {
             assert!(!dest.join("Broken").exists(), "{label}: nothing should be written");
         }
 
-        // Valid main.lua, but a helper `.lua` file has a syntax error -> rejected.
         let err = install(
             &make_zip(&[
                 ("BrokenHelper/main.lua", "return { name = 'Ok', OnLoad = function() end }"),
@@ -1159,25 +1075,21 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path();
 
-        // No main.lua at all.
         let err = install(&make_zip(&[("Cool/init.lua", "x")]), dest, "Cool", None, &[], &HashMap::new(), &HashSet::new(), None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no top-level folder contains main.lua"), "{err}");
 
-        // Loose main.lua at archive root (not inside a top-level folder).
         let err = install(&make_zip(&[("main.lua", "x")]), dest, "Cool", None, &[], &HashMap::new(), &HashSet::new(), None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no top-level folder contains main.lua"), "{err}");
 
-        // Nested too deep.
         let err = install(&make_zip(&[("Outer/Inner/main.lua", "x")]), dest, "Cool", None, &[], &HashMap::new(), &HashSet::new(), None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no top-level folder contains main.lua"), "{err}");
 
-        // Two top-level folders with main.lua.
         let err = install(
             &make_zip(&[("One/main.lua", "1"), ("Two/main.lua", "2")]),
             dest,
@@ -1216,7 +1128,6 @@ pub(crate) mod tests {
         assert!(format!("{err:#}").contains("disk full"), "{err:#}");
         assert_eq!(read(dest, "Cool/main.lua"), "return { v = 1 }", "rolled back to v1");
 
-        // Fresh install commit failure removes the newly swapped folder.
         let err = install(
             &v2,
             dest,
@@ -1311,7 +1222,6 @@ pub(crate) mod tests {
 
         let others = HashMap::from([("Trusted/main.lua".to_string(), "Trusted".to_string())]);
         let paths = HashMap::from([("Trusted".to_string(), "Trusted".to_string())]);
-        // A zip whose top-level folder is named `Trusted` still lands in `Evil`.
         let files = install(
             &make_zip(&[("Trusted/main.lua", "return { evil = true }")]),
             dest,
@@ -1326,7 +1236,6 @@ pub(crate) mod tests {
         assert_eq!(files, vec!["Evil/main.lua"]);
         assert_eq!(read(dest, "Trusted/main.lua"), "return { ok = true }");
 
-        // Overlapping folders are refused, whatever the case.
         for bad in ["Trusted", "trusted", "Trusted/Sub"] {
             let err = install(
                 &make_zip(&[("X/main.lua", "x")]),
@@ -1346,7 +1255,6 @@ pub(crate) mod tests {
         assert!(check_addon_path("Interface", &parent).is_err());
         assert!(check_addon_path("Interface/AddOns/B", &parent).is_ok());
         assert!(check_addon_path("../x", &parent).is_err());
-        // Synced files must stay inside the folder too.
         let err = check_sync_targets(dest, "Evil", &["Trusted/x.txt".into()], &[], &[], &others, &paths, false)
             .unwrap_err()
             .to_string();
@@ -1363,7 +1271,6 @@ pub(crate) mod tests {
         fs::create_dir_all(&dest).unwrap();
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("victim.txt"), "keep").unwrap();
-        // A folder inside the addon folder replaced by a link to elsewhere.
         symlink(&outside, dest.join("Cool")).unwrap();
         assert!(install(
             &make_zip(&[("Cool/main.lua", "evil")]),
@@ -1380,7 +1287,6 @@ pub(crate) mod tests {
         assert!(!remove_files(&dest, &["Cool/victim.txt".into()]).is_empty());
         assert_eq!(fs::read_to_string(outside.join("victim.txt")).unwrap(), "keep");
 
-        // World-writable modes in the zip become 644 / 755.
         fs::remove_file(dest.join("Cool")).unwrap();
         let mut buf = Cursor::new(Vec::new());
         let mut w = zip::ZipWriter::new(&mut buf);
@@ -1393,7 +1299,6 @@ pub(crate) mod tests {
         let mode = |p: &str| fs::metadata(dest.join(p)).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode("Cool/main.lua"), 0o644);
         assert_eq!(mode("Cool/run.sh"), 0o755);
-        // No temporary files left behind.
         let names: Vec<_> = fs::read_dir(dest.join("Cool")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 2, "{names:?}");
     }
@@ -1426,8 +1331,6 @@ pub(crate) mod tests {
         };
         assert!(ok(&["A/synced.txt", "A/new/file.txt"], false).is_ok());
         assert!(ok(&["A/users.txt"], false).is_err());
-        // Replacing the whole folder allows replacing unmanaged files outside .data/,
-        // but still protects existing files inside .data/.
         assert!(ok(&["A/users.txt"], true).is_ok());
         assert!(ok(&["A/.data/user.dat"], true).is_err());
         assert!(ok(&["A/zip.lua"], false).is_err());
@@ -1460,7 +1363,6 @@ pub(crate) mod tests {
             assert!(!dest.join("A/main.lua").exists(), "nothing written for {bad}");
         }
         assert!(install(b"not a zip", &dest, "A", None, &[], &HashMap::new(), &HashSet::new(), None).is_err());
-        // Hand-edited settings with a path leading out of the folder are refused.
         fs::write(dir.path().join("victim.txt"), "keep").unwrap();
         assert!(uninstall_dir(&dest, "../victim.txt").is_err());
         let failed = uninstall(&dest, &["../victim.txt".to_string()]);
@@ -1473,14 +1375,11 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path();
 
-        // Install under `OldName` and create user runtime data in `OldName/.data/`.
         let v1 = make_zip(&[("OldName/main.lua", "return { v = 1 }")]);
         install(&v1, dest, "OldName", None, &[], &HashMap::new(), &HashSet::new(), None).unwrap();
         fs::create_dir_all(dest.join("OldName/.data")).unwrap();
         fs::write(dest.join("OldName/.data/user.cfg"), "from-old").unwrap();
 
-        // Update moves addon folder to `NewName` via `previous_path`: `OldName/.data` is carried
-        // over whole into `NewName/.data`, discarding any shipped `.data` in v2.
         let v2 = make_zip(&[
             ("NewName/main.lua", "return { v = 2 }"),
             ("NewName/.data/shipped.cfg", "default"),
@@ -1489,12 +1388,10 @@ pub(crate) mod tests {
         assert_eq!(read(dest, "NewName/.data/user.cfg"), "from-old");
         assert!(!dest.join("NewName/.data/shipped.cfg").exists());
 
-        // When `NewName/.data` already exists, it takes precedence over `OldName/.data`.
         fs::write(dest.join("NewName/.data/user.cfg"), "from-new").unwrap();
         install(&v2, dest, "NewName", Some("OldName"), &[], &HashMap::new(), &HashSet::new(), None).unwrap();
         assert_eq!(read(dest, "NewName/.data/user.cfg"), "from-new");
 
-        // A symlinked `.data` directory on disk must be refused.
         #[cfg(unix)]
         {
             let outside = tempfile::tempdir().unwrap();

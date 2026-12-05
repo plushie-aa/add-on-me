@@ -52,8 +52,6 @@ pub fn generate_pkce_pair() -> Result<(String, String)> {
     Ok((verifier, challenge))
 }
 
-/// Starts a server-brokered PKCE Discord login for `source_url`, returning
-/// `(login_id, code_verifier, discord_authorize_url)`.
 pub async fn begin_discord_login(
     shared: &Shared,
     api: &Api,
@@ -69,9 +67,7 @@ pub async fn begin_discord_login(
     Ok((start.login_id, verifier, start.auth_url))
 }
 
-/// Polls a pending PKCE Discord login once.
-/// Returns `Ok(None)` while still pending, `Ok(Some(user))` when signed in
-/// (saving the session token to the credential store), or `Err` on failure.
+/// Polls a pending PKCE Discord login once (`Ok(None)` pending, `Ok(Some(user))` signed in).
 pub async fn poll_discord_login_once(
     shared: &Shared,
     api: &Api,
@@ -114,8 +110,6 @@ pub async fn poll_discord_login_once(
     }
 }
 
-/// Collects configured sources plus (when `include_orphans` is true) any extra
-/// remote sources referenced by installed addons whose source was removed from Settings.
 pub(super) fn collect_sources(app: &App, include_orphans: bool) -> Vec<Source> {
     let mut sources: Vec<Source> = app.settings.sources.clone();
     if include_orphans {
@@ -164,8 +158,6 @@ async fn fetch_all_sources(
     Ok(results)
 }
 
-/// Re-scans the default addon folder on a blocking thread (reusing the per-folder
-/// file-stamp cache so unchanged `.lua` scripts aren't re-parsed) and stores the result.
 pub async fn rescan_detected_async(shared: &Shared) {
     let (dir, cam_path, cache) = {
         let app = shared.lock().unwrap();
@@ -211,8 +203,7 @@ pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
     let mut app = shared.lock().unwrap();
     app.last_refreshed = Some(std::time::Instant::now());
     app.readmes.clear();
-    // Retain already-decoded icons/images across refreshes (evict only failed/None
-    // entries so transient fetch errors get retried without re-downloading 100+ icons).
+    // Keep decoded icons across refreshes; evict only failed entries for retry.
     app.images
         .retain(|_, state| matches!(state, ImageState::Loading | ImageState::Loaded(Some(_))));
     let mut found = 0;
@@ -250,8 +241,6 @@ pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
     Ok(message)
 }
 
-/// Refreshes a single source by key (a server URL, `LOCAL_SECTION`, or `DETECTED_SECTION`)
-/// without re-fetching every other configured server.
 pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<String> {
     if key == LOCAL_SECTION || key == DETECTED_SECTION {
         rescan_detected_async(shared).await;
@@ -311,9 +300,7 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
     Ok(msg)
 }
 
-/// Adds a source: with the key typed in, or else the key the server offers
-/// (pinned from then on). When no key is typed and the URL serves a Classic
-/// Addon Manager catalog (`GET /addons`), it is added as a Classic catalog source.
+/// Adds a source, pinning its publisher key (or auto-detecting Classic catalogs when key is empty).
 pub async fn add_source(shared: &Shared, api: &Api, name: &str, url: &str, key: &str) -> Result<String> {
     let (url, allow_unsigned) = {
         let app = shared.lock().unwrap();
@@ -432,15 +419,7 @@ impl Outcome {
     }
 }
 
-/// Brings addon `remote` from `source` up to date: unpacks its zip if it isn't
-/// installed, has changed, comes from another source, or `force_zip` is set;
-/// then makes every file its config syncs match the server's copy (local
-/// edits are overwritten), and deletes synced files the config dropped.
-/// Progress is saved as it goes, so a failure partway leaves an accurate record.
-///
-/// Refuses releases that aren't trusted (see [`App::trust`]), older signed
-/// releases than the installed one, and changed files under an unchanged
-/// release number.
+/// Installs or updates `remote` from `source`, syncing files and saving progress incrementally; refuses untrusted or downgraded releases.
 pub async fn apply_remote(
     shared: &Shared,
     api: &Api,
@@ -451,10 +430,7 @@ pub async fn apply_remote(
     apply_from(shared, api, source, remote, force_zip, None, None).await
 }
 
-/// [`apply_remote`], with the zip either downloaded from `source` (`local_zip`
-/// is `None`) or given directly: the bytes of a zip file on this computer that
-/// the user chose, which needs no server, https or signature. When
-/// `pre_scanned` is provided, skips re-scanning and re-parsing the zip's Lua files.
+/// Shared install/update core for remote downloads and local zips (`pre_scanned` skips re-scanning Lua).
 pub(crate) async fn apply_from(
     shared: &Shared,
     api: &Api,
@@ -483,9 +459,7 @@ pub(crate) async fn apply_from(
         } else {
             Vec::new()
         };
-        // The same publisher (same source, or another source with the same
-        // pinned key): no downgrades, no changed files under an old number.
-        // (Classic catalog sources and local zips have no release numbers.)
+        // Enforce anti-rollback for signed sources with the same publisher key.
         if let Some(m) = existing.as_ref().filter(|m| {
             local_zip.is_none()
                 && source.kind == SourceKind::Signed
@@ -583,8 +557,7 @@ pub(crate) async fn apply_from(
         || record.path != info.path
         || (source.kind == SourceKind::Classic && compare_remote(source, &record, remote) == Change::Newer);
 
-    // Checked before any folder is replaced so an unreadable addons.txt fails
-    // with the addon's files untouched.
+    // Validate addons.txt before touching disk.
     {
         let d = dest.clone();
         tokio::task::spawn_blocking(move || addons_txt::check_readable(&d))
@@ -592,8 +565,6 @@ pub(crate) async fn apply_from(
             .context("the addons.txt check failed")??;
     }
 
-    // 0. Check the synced files can be written before changing anything. (The
-    // new zip's own file list is checked against them once it is inspected.)
     {
         let (d, t, o, od) = (dest.clone(), targets.clone(), owned_by_others.clone(), other_paths.clone());
         let addon_path = info.path.clone();
@@ -609,8 +580,6 @@ pub(crate) async fn apply_from(
         .context("the sync task failed")??;
     }
 
-    // 1. The zip: staged extraction, `.data/` carry-over, atomic folder swap,
-    //    and atomic commit of `addons.txt` + settings (rolling back on error).
     let mut effective_version = info.version.clone();
     let mut effective_sha256 = info.sha256.to_ascii_lowercase();
     let mut effective_published_at = info.published_at.clone();
@@ -620,8 +589,6 @@ pub(crate) async fn apply_from(
     if zip_needed {
         let was_installed = (!record.files.is_empty()).then(|| record.version.clone());
         let old_path = (!record.path.is_empty() && record.path != info.path).then(|| record.path.clone());
-        // Still-synced files (and user-kept copies of opted-out sync files) are
-        // carried over into the staged folder so updates don't drop them.
         let mut keep_synced: Vec<String> = record
             .synced
             .iter()
@@ -638,8 +605,7 @@ pub(crate) async fn apply_from(
         let bytes = match local_zip {
             Some(bytes) => bytes,
             None if source.kind == SourceKind::Classic => {
-                // Ask for the exact latest release tag before downloading, just like
-                // classic-addon-manager, so "latest" can't change mid-download.
+                // Pin the resolved tag before downloading so "latest" can't shift mid-download.
                 let rel = api.classic_release(&source.url, &info.id, "latest").await?;
                 effective_version = rel.tag_name.clone();
                 effective_sha256 = rel.sha256.clone();
@@ -661,8 +627,7 @@ pub(crate) async fn apply_from(
         pending.version = effective_version.clone();
         pending.published_at = effective_published_at.clone();
         pending.commit = effective_commit.clone();
-        // The release number is recorded only once the synced files are done
-        // too (below), so a failed sync is retried as an update next time.
+        // Record `release` only after synced files succeed so failed syncs retry.
         pending.sha256 = effective_sha256.clone();
         pending.source = source.clone();
 
@@ -727,8 +692,6 @@ pub(crate) async fn apply_from(
         .await
         .context("the install task failed")??;
 
-        // If the addon moved to a new folder, remove the old folder now that
-        // the new one and its metadata are committed.
         if let Some(old) = old_path {
             let d = dest.clone();
             let _ = tokio::task::spawn_blocking(move || installer::uninstall_dir(&d, &old)).await;
@@ -751,7 +714,6 @@ pub(crate) async fn apply_from(
         outcome.zip = Some(was_installed);
     }
 
-    // 2. Synced files.
     let result = sync_files(
         api,
         source,
@@ -826,8 +788,6 @@ async fn sync_files(
         .await
         .context("the sync task failed")??;
     }
-    // Check which active synced files are stale, download up to 4 concurrently,
-    // then commit each to disk and update `record.synced`.
     let mut stale_files: Vec<addon_shared::SyncFile> = Vec::new();
     for file in &active {
         let (d, t, s) = (dest.clone(), file.target.clone(), file.sha256.clone());
@@ -930,11 +890,9 @@ fn save_record(shared: &Shared, record: &ManagedAddon) -> Result<()> {
 
 
 pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> Result<String> {
-    // An addon from a zip on this computer: install that zip again.
     if let Some(zip) = source_url.strip_prefix("file://") {
         return install_local(shared, api, zip).await;
     }
-    // An addon installed directly from a GitHub repository URL: re-download and reinstall it.
     if source_url.starts_with("https://github.com/")
         && shared.lock().unwrap().source_by_url(source_url).is_none()
     {
@@ -989,9 +947,7 @@ pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> 
     Ok(msg)
 }
 
-/// Checks every source (those in Settings, and any that installed addons
-/// came from) and every local zip, refreshes the cached catalog state, and
-/// returns the list of pending updates without installing them yet.
+/// Refreshes all sources and local zips and returns pending updates without installing.
 pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingUpdate>, Vec<String>)> {
     let (sources, addons) = {
         let mut app = shared.lock().unwrap();
@@ -1099,16 +1055,12 @@ fn first_changelog_line(text: &str) -> Option<String> {
     Some(if clean.chars().count() > 140 { format!("{truncated}…") } else { truncated })
 }
 
-/// Checks every source (those in Settings, and any that installed addons
-/// came from), and brings every installed addon up to date:
-/// new versions, changed synced files, and synced files edited locally.
 #[cfg(test)]
 pub async fn update_all(shared: &Shared, api: &Api) -> Result<String> {
     update_selected(shared, api, None).await
 }
 
-/// Like [`update_all`], optionally restricting updates to the addon IDs in
-/// `selected_ids` (used when the user unchecks items in the Update Preview dialog).
+/// Updates all installed addons, or only those in `selected_ids`.
 pub async fn update_selected(
     shared: &Shared,
     api: &Api,
@@ -1117,10 +1069,7 @@ pub async fn update_selected(
     update_selected_inner(shared, api, selected_ids, false).await
 }
 
-/// Polite background update check called by the periodic tray timer. Only polls
-/// sources whose polite background interval has elapsed (e.g. 6 hours minimum
-/// for Classic catalogs, skipping unsubscribed Classic catalogs and any origins
-/// in `Retry-After` backoff).
+/// Background update pass that respects per-source poll floors and `Retry-After` backoff.
 pub async fn background_update_check(shared: &Shared, api: &Api) -> Result<String> {
     update_selected_inner(shared, api, None, true).await
 }
@@ -1231,9 +1180,7 @@ async fn update_selected_inner(
     }
 }
 
-/// Enables or disables an installed addon (managed or detected on disk) by
-/// adding or removing its folder in `addons.txt`, keeping all installed files
-/// and `.data/` intact.
+/// Toggles an installed addon in `addons.txt` while keeping its files and `.data/` intact.
 pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<String> {
     let (managed, detected_opt, dependents) = {
         let app = shared.lock().unwrap();
@@ -1336,14 +1283,7 @@ pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<Str
     }
 }
 
-/// Enables or disables per-file syncing for `target` on addon `id`.
-///
-/// - For an uninstalled addon, remembers the choice for when it is installed.
-/// - Disabling sync on an installed addon stops updating that file and leaves
-///   any existing local copy untouched on disk.
-/// - Re-enabling sync on an installed addon immediately syncs that file when
-///   a trusted listing for its source is loaded (or schedules it for the next
-///   update otherwise).
+/// Toggles per-file syncing for `target` (pre-install preference, opt-out keeping local copy, or immediate re-sync).
 pub async fn set_file_sync(
     shared: &Shared,
     api: &Api,
@@ -1503,8 +1443,7 @@ pub async fn set_file_sync(
     })
 }
 
-/// Removes addon `id` from `addons.txt`, deletes its folder, and stops managing it.
-/// Also removes manually installed or Classic Addon Manager-detected addons on disk.
+/// Removes a managed or detected addon from `addons.txt` and disk.
 pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
     let (managed, detected_opt) = {
         let app = shared.lock().unwrap();
@@ -1628,8 +1567,6 @@ pub(crate) fn readme_cache_key(repo: &str, branch: &str) -> (String, String) {
     (repo, branch)
 }
 
-/// Marks `(repo, branch)` as loading and returns `(raw_base, repo, branch)` if
-/// a fetch should be started; returns `None` when already cached or in flight.
 pub fn begin_readme_fetch(shared: &Shared, repo: &str, branch: &str) -> Option<(String, String, String)> {
     let repo = repo.trim().trim_matches('/');
     if !is_valid_github_repo(repo) {
@@ -1644,17 +1581,12 @@ pub fn begin_readme_fetch(shared: &Shared, repo: &str, branch: &str) -> Option<(
     Some((app.github_raw_url.clone(), key.0, key.1))
 }
 
-/// Fetches a GitHub `README.md` for `(repo, branch)` (matching `classic-addon-manager`)
-/// and stores the result in `app.readmes`. Safe to call concurrently with other tasks.
 pub async fn finish_readme_fetch(shared: &Shared, api: &Api, raw_base: &str, repo: &str, branch: &str) {
     let key = readme_cache_key(repo, branch);
     let fetched = api.github_readme_from(raw_base, &key.0, &key.1).await.ok().flatten();
     shared.lock().unwrap().readmes.insert(key, ReadmeState::Loaded(fetched));
 }
 
-/// Returns `(readme_repo, readme_branch, images)` (including the addon's icon,
-/// if any) for the addon card identified by `(source_url, id)` without rebuilding
-/// the entire catalog.
 pub fn readme_targets_for(shared: &Shared, source_url: &str, id: &str) -> (String, String, Vec<ImageSource>) {
     shared
         .lock()
@@ -1662,8 +1594,6 @@ pub fn readme_targets_for(shared: &Shared, source_url: &str, id: &str) -> (Strin
         .single_card_readme_targets(source_url, id)
 }
 
-/// Returns all unique addon icon sources currently visible in the list that
-/// haven't been loaded or started yet.
 #[cfg(test)]
 pub fn icon_targets(shared: &Shared) -> Vec<ImageSource> {
     let app = shared.lock().unwrap();
@@ -1681,8 +1611,6 @@ pub fn icon_targets(shared: &Shared) -> Vec<ImageSource> {
     out
 }
 
-/// Marks any uncached `sources` as loading in `app.images` (respecting the cache
-/// cap) and returns the ones that need to be fetched/decoded.
 pub fn begin_image_fetches(shared: &Shared, sources: Vec<ImageSource>) -> Vec<ImageSource> {
     let mut app = shared.lock().unwrap();
     let mut to_fetch = Vec::new();
@@ -1703,13 +1631,10 @@ pub fn begin_image_fetches(shared: &Shared, sources: Vec<ImageSource>) -> Vec<Im
     to_fetch
 }
 
-/// Loads (from disk or HTTPS) and decodes one README image and stores it in `app.images`.
 pub async fn finish_image_fetch(shared: &Shared, api: &Api, source: ImageSource) {
     finish_image_fetch_inner(shared, api, source, false).await;
 }
 
-/// Loads (from disk or HTTPS) and decodes one addon icon as a compact 128×128
-/// thumbnail and stores it in `app.images`.
 pub async fn finish_icon_fetch(shared: &Shared, api: &Api, source: ImageSource) {
     finish_image_fetch_inner(shared, api, source, true).await;
 }

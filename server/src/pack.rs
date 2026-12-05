@@ -13,27 +13,17 @@ use crate::catalog::{ICON_EXTENSIONS, MAX_ICON_BYTES};
 use crate::signing::{
     brace_delta, set_top_level_kdl_node, sign_addons_with_options, write_replacing, SignOptions,
 };
-/// Options for [`pack_addon`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackOptions {
-    /// Source addon folder containing `main.lua`.
     pub addon_dir: PathBuf,
-    /// Server output folder where `<id>.zip` and `<id>.kdl` are written.
     pub out_dir: PathBuf,
-    /// Override addon id (defaults to folder name).
     pub id: Option<String>,
-    /// Override in-game folder name inside the zip and `path` in `<id>.kdl`
-    /// (defaults to folder name).
     pub path: Option<String>,
-    /// Override `version` in `<id>.kdl` (otherwise pulled from `main.lua`).
     pub version: Option<String>,
-    /// Increment `release` in `<id>.kdl` when signing (or set `release 1` if missing).
     pub bump: bool,
-    /// Allow replacing a different key in `publisher.pub` when signing.
     pub replace_key: bool,
 }
 
-/// Summary returned by [`pack_addon`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackReport {
     pub id: String,
@@ -47,10 +37,7 @@ pub struct PackReport {
     pub warnings: Vec<String>,
 }
 
-/// Validates `<addon_dir>/main.lua`, zips `<addon_dir>` cleanly (excluding
-/// `.data/`, `.git/`, and symlinks) into `<out_dir>/<id>.zip`, creates or
-/// updates `<out_dir>/<id>.kdl` preserving existing fields, and optionally
-/// signs the release when `sign_key` is provided.
+/// Validates `main.lua`, zips `addon_dir`, updates `<id>.kdl`, and optionally signs the release.
 pub async fn pack_addon(
     opts: &PackOptions,
     sign_key: Option<&ed25519_dalek::SigningKey>,
@@ -114,7 +101,6 @@ pub async fn pack_addon(
         );
     }
 
-    // Collect regular files recursively (skipping .data/, .git/, OS junk, and symlinks).
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut skipped_symlinks = 0usize;
     collect_pack_files(&opts.addon_dir, "", &mut files, &mut skipped_symlinks)?;
@@ -147,7 +133,6 @@ pub async fn pack_addon(
         .map_err(|e| e.error)
         .with_context(|| format!("replacing {}", zip_path.display()))?;
 
-    // Create or update <out_dir>/<id>.kdl, preserving existing fields.
     let kdl_path = opts.out_dir.join(format!("{id}.kdl"));
     let existing_text = match std::fs::read_to_string(&kdl_path) {
         Ok(text) => text,
@@ -196,9 +181,6 @@ pub async fn pack_addon(
     parse_config(&updated, &id).with_context(|| format!("validating {}", kdl_path.display()))?;
     write_replacing(&kdl_path, updated.as_bytes())?;
 
-    // If the addon folder ships a root icon.{png,webp,jpg,jpeg} and <id>.kdl
-    // does not specify a custom icon, publish it next to <id>.zip so addon-server
-    // serves it automatically at GET /api/addons/{id}/icon.
     if existing_cfg.icon.is_none() {
         if let Some((ext, src_icon)) = find_root_icon(&files) {
             if let Ok(meta) = std::fs::symlink_metadata(&src_icon) {
@@ -330,8 +312,6 @@ fn collect_pack_files(
     Ok(())
 }
 
-/// Finds a root-level `icon.{png,webp,jpg,jpeg}` (case-insensitive) among
-/// collected pack files, returning `(lowercase_ext, full_path)`.
 fn find_root_icon(files: &[(String, PathBuf)]) -> Option<(&'static str, PathBuf)> {
     for ext in ICON_EXTENSIONS {
         let wanted = format!("icon.{ext}");

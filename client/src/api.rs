@@ -18,32 +18,22 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 
-/// Default public catalog for ArcheAge Classic (`classic-addon-manager`).
 pub const CLASSIC_CATALOG_URL: &str = "https://aac.gaijin.dev";
-/// GitHub's raw file host, which serves addon `README.md` files for the Classic catalog.
 pub const GITHUB_RAW_URL: &str = "https://raw.githubusercontent.com";
-/// GitHub's web host, used for direct repository URL installs.
 pub const GITHUB_WEB_URL: &str = "https://github.com";
 
-/// Which git ref to download when installing directly from a GitHub repository URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitHubRef {
-    /// Repository default branch (`archive/HEAD.zip`).
     Head,
-    /// Named branch (`archive/refs/heads/{branch}.zip`).
     Branch(String),
-    /// Named tag (`archive/refs/tags/{tag}.zip`).
     Tag(String),
 }
 
-/// Parsed and validated GitHub repository target for direct URL installation.
+/// Validated GitHub repository target for direct archive installation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitHubTarget {
-    /// Canonical `owner/repo` string (`.git` stripped).
     pub repo: String,
-    /// Repository name (`repo` segment), used as the default addon folder name.
     pub repo_name: String,
-    /// Git ref to download.
     pub git_ref: GitHubRef,
 }
 
@@ -75,9 +65,7 @@ impl GitHubTarget {
     }
 }
 
-/// Parses a GitHub repository URL (or `owner/repo[@branch]` shorthand) into a
-/// strictly validated [`GitHubTarget`]. Rejects non-GitHub hosts, plain `http://`,
-/// credentials, and unsafe repo/branch names.
+/// Parses a GitHub URL or `owner/repo[@branch]` shorthand; rejects non-GitHub hosts, HTTP, credentials, and unsafe names.
 pub fn parse_github_url(input: &str, branch_override: &str) -> Result<GitHubTarget> {
     let raw = input.trim();
     if raw.is_empty() {
@@ -183,10 +171,7 @@ fn is_allowed_github_download_host(host: &str) -> bool {
     )
 }
 
-/// If `raw` is an `https://github.com/<owner>/<repo>` URL (optionally ending in
-/// `.git`, `/releases`, or `/releases/latest`), returns the canonical
-/// `"<owner>/<repo>"` string so app self-updates can fetch signed GitHub
-/// Release assets instead of `addon-server` API endpoints.
+/// Extracts canonical `"owner/repo"` from a GitHub releases URL for app self-updates.
 pub fn parse_github_release_repo(raw: &str) -> Option<String> {
     let url = reqwest::Url::parse(raw.trim()).ok()?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
@@ -213,16 +198,10 @@ pub fn parse_github_release_repo(raw: &str) -> Option<String> {
     is_valid_github_repo(&repo).then_some(repo)
 }
 
-/// Largest addon list accepted from a server.
 pub const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
-/// Largest addon zip accepted.
 pub const MAX_ZIP_BYTES: u64 = 512 * 1024 * 1024;
-/// Largest synced file accepted.
 pub const MAX_SYNC_BYTES: u64 = 256 * 1024 * 1024;
-/// Largest custom CA certificate PEM accepted.
 pub const MAX_CA_CERT_BYTES: u64 = 256 * 1024;
-/// Redirects allowed when downloading from a Classic catalog server (which
-/// redirects to its asset host).
 const MAX_CLASSIC_REDIRECTS: usize = 10;
 
 /// One addon offered by a remote source (`Signed` or `Classic`).
@@ -252,16 +231,12 @@ pub struct ClassicReleaseInfo {
     pub commit: Option<String>,
 }
 
-/// Function signature notified during streaming binary downloads:
-/// `(label, bytes_downloaded, total_bytes)`.
+/// Streaming download progress callback: `(label, bytes_downloaded, total_bytes)`.
 pub type ProgressFn = dyn Fn(&str, u64, Option<u64>) + Send + Sync;
 
-/// Shared callback notified during streaming binary downloads.
 pub type ProgressCallback = Arc<ProgressFn>;
 
-/// Maximum cached conditional-GET responses kept in memory per `Api`.
 const MAX_HTTP_CACHE_ENTRIES: usize = 64;
-/// Minimum/maximum backoff honoured from HTTP 429 / 503 `Retry-After`.
 const MIN_RETRY_AFTER: Duration = Duration::from_secs(15);
 const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -299,8 +274,7 @@ impl Api {
         }
     }
 
-    /// If the origin for `base_url` recently asked us to slow down (`429` or
-    /// `503` with `Retry-After`), returns the remaining backoff duration.
+    /// Returns remaining `Retry-After` backoff for `base_url`'s origin, if active.
     pub fn backoff_remaining(&self, base_url: &str) -> Option<Duration> {
         let origin = origin_key_from_str(base_url)?;
         let now = Instant::now();
@@ -379,9 +353,7 @@ impl Api {
         );
     }
 
-    /// Records a polite per-origin backoff when a server replies `429 Too Many
-    /// Requests` or `503 Service Unavailable` with `Retry-After`. Returns the
-    /// recorded delay if backoff was triggered.
+    /// Records per-origin backoff on HTTP 429/503 with `Retry-After`.
     fn record_backoff_if_rate_limited(
         &self,
         url: &reqwest::Url,
@@ -406,8 +378,7 @@ impl Api {
         Some(delay)
     }
 
-    /// Like [`Api::new`], also trusting the certificate authority in the PEM
-    /// file `ca` (for servers with a self-made certificate).
+    /// Like [`Api::new`], additionally trusting an optional PEM CA file.
     pub fn with_certificate(ca: Option<&std::path::Path>) -> Result<Self> {
         let mut builder = reqwest::Client::builder();
         if let Some(ca) = ca {
@@ -433,11 +404,8 @@ impl Api {
         }
         let http = builder
             .connect_timeout(Duration::from_secs(10))
-            // Give up if a server stops sending for this long (so a stalled
-            // download can't leave the window busy for good).
             .read_timeout(Duration::from_secs(60))
-            // Signed addon servers never redirect; Classic catalog downloads
-            // handle redirects manually so each hop is checked.
+            // Disable automatic redirects so Classic/GitHub hops can be validated manually.
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("add-on-me/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -449,10 +417,7 @@ impl Api {
         })
     }
 
-    /// GETs `url` and returns the body, refusing redirects, bodies larger than
-    /// `limit`, and requests that take longer than `deadline` in total.
-    /// When `token` is provided, sends `Authorization: Bearer <token>` ONLY over
-    /// HTTPS (or loopback HTTP when `allow_http` is set).
+    /// GETs `url` (no redirects, capped at `limit`/`deadline`); sends Bearer token only over HTTPS or loopback HTTP.
     #[allow(clippy::too_many_arguments)]
     async fn fetch_authed(
         &self,
@@ -522,8 +487,7 @@ impl Api {
         self.fetch_authed(url, base_url, what, limit, deadline, None, false, false, None).await
     }
 
-    /// Queries `GET /api/auth/info`. Returns `enabled: false` if an older server
-    /// answers 404.
+    /// `GET /api/auth/info` (returns `enabled: false` on 404 for legacy servers).
     pub async fn auth_info(&self, base_url: &str, token: Option<&str>, allow_http: bool) -> Result<AuthInfo> {
         let url = parse_base(base_url)?
             .join(AUTH_INFO_PATH.trim_start_matches('/'))
@@ -548,8 +512,7 @@ impl Api {
         Ok(info)
     }
 
-    /// Starts a server-brokered PKCE Discord login (`POST /api/auth/discord/start`).
-    /// Strictly validates that the returned `auth_url` points to Discord OAuth2.
+    /// Starts PKCE Discord login (`POST /api/auth/discord/start`) and validates the returned Discord OAuth2 URL.
     pub async fn start_discord_login(
         &self,
         base_url: &str,
@@ -620,8 +583,6 @@ impl Api {
         Ok(poll)
     }
 
-    /// Fetches per-server publishing status, owned/collaborated addons, and
-    /// moderator review queues (`GET /api/publish/status`).
     pub async fn publish_status(
         &self,
         base_url: &str,
@@ -650,8 +611,6 @@ impl Api {
         serde_json::from_slice(&body).with_context(|| format!("{base_url} sent invalid publish status"))
     }
 
-    /// Requests a single-use challenge nonce to bind an Ed25519 author key
-    /// (`POST /api/publish/key/challenge`).
     pub async fn publish_key_challenge(
         &self,
         base_url: &str,
@@ -836,8 +795,7 @@ impl Api {
         Ok(text)
     }
 
-    /// The dedicated client-update publisher key (`/api/client/publisher-key`)
-    /// if the server offers one, falling back to `/api/publisher-key`.
+    /// Dedicated `/api/client/publisher-key`, falling back to `/api/publisher-key`.
     pub async fn client_publisher_key(&self, base_url: &str) -> Result<String> {
         let url = parse_base(base_url)?
             .join(CLIENT_PUBLISHER_KEY_PATH.trim_start_matches('/'))
@@ -963,8 +921,7 @@ impl Api {
         Ok(bytes)
     }
 
-    /// Fetches the latest client self-update manifest (`GET /api/client/release`).
-    /// Returns `Ok(None)` when the server does not host client releases (HTTP 404).
+    /// `GET /api/client/release` (`Ok(None)` on 404).
     #[allow(dead_code)]
     pub async fn client_release(&self, base_url: &str) -> Result<Option<ClientRelease>> {
         self.client_release_authed(base_url, None, false).await
@@ -1081,10 +1038,7 @@ impl Api {
         Ok(bytes)
     }
 
-    /// Fetches one asset from a GitHub Releases download path (normally under
-    /// [`GITHUB_WEB_URL`]), following redirects strictly over HTTPS within
-    /// GitHub's own release download hosts (or staying same-origin on loopback
-    /// test servers). Returns `Ok(None)` on HTTP 404.
+    /// Fetches a GitHub Releases asset, restricting redirects to GitHub's HTTPS hosts (or loopback in tests).
     #[allow(clippy::too_many_arguments)]
     async fn fetch_github_release_asset(
         &self,
@@ -1200,8 +1154,6 @@ impl Api {
         bail!("too many redirects while downloading {what} from GitHub")
     }
 
-    /// Fetches the Ed25519 app-update public key (`client.pub`) attached to the
-    /// latest GitHub Release of `repo`.
     pub async fn github_client_publisher_key(&self, github_base: &str, repo: &str) -> Result<String> {
         let Some(body) = self
             .fetch_github_release_asset(
@@ -1229,8 +1181,6 @@ impl Api {
         Ok(trimmed)
     }
 
-    /// Fetches the signed `client-release.json` manifest attached to the latest
-    /// GitHub Release of `repo`. Returns `Ok(None)` if no manifest is published.
     pub async fn github_client_release(&self, github_base: &str, repo: &str) -> Result<Option<ClientRelease>> {
         let Some(body) = self
             .fetch_github_release_asset(
@@ -1252,8 +1202,7 @@ impl Api {
         Ok(Some(release))
     }
 
-    /// Downloads one signed platform binary from a GitHub Release tag (`v{version}`,
-    /// falling back to `{version}` on 404) and checks its exact size and SHA-256.
+    /// Downloads a platform binary from tag `v{version}` (falling back to `{version}` on 404) and checks size/SHA-256.
     pub async fn github_download_client_binary(
         &self,
         github_base: &str,
@@ -1354,8 +1303,6 @@ impl Api {
         Ok(parsed.is_some_and(|list| list.is_empty() || list.iter().any(|m| is_valid_classic_name(&m.name))))
     }
 
-    /// Fetches the addon catalog (`GET /addons`) and latest releases (`POST /latest_releases`)
-    /// from a `classic-addon-manager` server.
     pub async fn list_classic(&self, base_url: &str) -> Result<Vec<RemoteAddon>> {
         let catalog_url = parse_base(base_url)?.join("addons").context("building the catalog address")?;
         let cache_key = conditional_cache_key(&catalog_url, None);
@@ -1479,10 +1426,7 @@ impl Api {
         })
     }
 
-    /// Downloads one exact release tag (`GET /addon/{name}/download?version={tag}`)
-    /// from a Classic catalog server, following redirects safely (never downgrading
-    /// to plain `http://` unless `allow_http`, and stripping app headers on
-    /// cross-host redirects), and verifying exact size and SHA-256.
+    /// Downloads a Classic release tag, checking redirect schemes/headers and exact size + SHA-256.
     pub async fn download_classic(
         &self,
         base_url: &str,
@@ -1561,10 +1505,7 @@ impl Api {
         bail!("too many redirects while downloading {name}")
     }
 
-    /// Downloads a repository `.zip` archive directly from GitHub (normally
-    /// [`GITHUB_WEB_URL`]), following redirects strictly within GitHub's own
-    /// download hosts over HTTPS (loopback HTTP allowed only when `github_base`
-    /// itself is a loopback test server).
+    /// Downloads a GitHub archive zip, restricting redirects to GitHub's HTTPS hosts (or loopback in tests).
     pub async fn download_github_archive(&self, github_base: &str, target: &GitHubTarget) -> Result<Vec<u8>> {
         let base = parse_base(github_base)?;
         let is_test_loopback =
@@ -1668,10 +1609,7 @@ impl Api {
         bail!("too many redirects while downloading {what} from GitHub")
     }
 
-    /// Fetches an addon's `README.md` from a GitHub raw host (normally
-    /// [`GITHUB_RAW_URL`]), matching `classic-addon-manager`:
-    /// `{raw_base}/{repo}/refs/heads/{branch}/README.md` (with empty `branch`
-    /// defaulting to `main`). Returns `Ok(None)` on HTTP 404.
+    /// Fetches `{raw_base}/{repo}/refs/heads/{branch}/README.md` (`Ok(None)` on 404).
     pub async fn github_readme_from(&self, raw_base: &str, repo: &str, branch: &str) -> Result<Option<String>> {
         let repo = repo.trim().trim_matches('/');
         if !is_valid_github_repo(repo) {
@@ -1738,14 +1676,7 @@ impl Api {
         bail!("too many redirects while fetching README.md for {repo}")
     }
 
-    /// Downloads an addon icon or README image from a safe host over HTTPS (or
-    /// plain HTTP only when `allow_http` is set), following up to 5 redirects
-    /// while validating every hop against [`crate::markdown::is_safe_image_url`]
-    /// and capping size at [`crate::markdown::MAX_IMAGE_BYTES`].
-    ///
-    /// When `auth_token` is provided (for a server-hosted icon on a Discord-gated
-    /// `addon-server`), it is attached ONLY on requests matching the initial
-    /// origin and never forwarded across cross-origin redirects.
+    /// Fetches an image from an allowed host (validating every redirect hop); attaches `auth_token` only on the initial origin.
     pub async fn fetch_image(
         &self,
         url: &str,
@@ -2010,8 +1941,7 @@ where
     Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
-/// Deserializes a list of strings from `null`, a JSON array of strings, or a
-/// comma-separated JSON string (as `https://aac.gaijin.dev/addons` sends for `keywords`).
+/// Deserializes `null`, a JSON string array, or a comma-separated string (`aac.gaijin.dev` `keywords`).
 fn string_or_vec<'de, D>(d: D) -> std::result::Result<Vec<String>, D::Error>
 where
     D: Deserializer<'de>,
@@ -2288,7 +2218,6 @@ mod tests {
         assert!(normalize_url("").is_err());
     }
 
-    /// A tiny misbehaving server for the test below.
     async fn start(router: axum::Router) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2332,7 +2261,6 @@ mod tests {
         let err = format!("{:#}", api.list(&format!("{base}/moved")).await.unwrap_err());
         assert!(err.contains("redirect"), "{err}");
 
-        // The server listed 5 bytes but sends 100,000.
         let err = format!("{:#}", api.download(&base, &addon(5)).await.unwrap_err());
         assert!(err.contains("larger than"), "{err}");
         let err = format!("{:#}", api.download(&base, &addon(MAX_ZIP_BYTES + 1)).await.unwrap_err());
@@ -2350,7 +2278,6 @@ mod tests {
         let sha = hex::encode(Sha256::digest(&payload));
         let size = payload.len() as u64;
 
-        // Separate asset host to verify redirects work and strip X-Client headers.
         let asset_body = payload.clone();
         let asset_base = start(axum::Router::new().route(
             "/assets/OpenAddon.zip",
@@ -2492,9 +2419,7 @@ mod tests {
 
         let rel = api.classic_release(&base, "OpenAddon", "latest").await.unwrap();
         assert_eq!(rel.tag_name, "v1.2.0");
-        // Plain http redirect is refused when allow_http is false...
         assert!(api.download_classic(&base, "OpenAddon", &rel, false).await.is_err());
-        // ...and succeeds when allowed (e.g. local test server).
         let got = api.download_classic(&base, "OpenAddon", &rel, true).await.unwrap();
         assert_eq!(got, payload);
     }
@@ -2502,7 +2427,6 @@ mod tests {
     #[tokio::test]
     async fn certificate_size_symlink_and_image_host_restrictions() {
         let tmp = tempfile::tempdir().unwrap();
-        // Oversized CA file is rejected.
         let huge = tmp.path().join("huge.pem");
         std::fs::write(&huge, vec![b'a'; (MAX_CA_CERT_BYTES + 1) as usize]).unwrap();
         assert!(Api::with_certificate(Some(&huge)).is_err());
@@ -2517,7 +2441,6 @@ mod tests {
             assert!(err.contains("symlink"), "{err}");
         }
 
-        // Untrusted image host is refused before making any request.
         let api = Api::new().unwrap();
         let err = api
             .fetch_image("https://evil.example/tracker.png", &[], false, None)
@@ -2526,7 +2449,6 @@ mod tests {
             .to_string();
         assert!(err.contains("untrusted host"), "{err}");
 
-        // Redirect from an allowed host to an untrusted host is refused.
         use axum::{
             http::{header, StatusCode},
             response::IntoResponse,
@@ -2556,7 +2478,6 @@ mod tests {
 
     #[tokio::test]
     async fn streaming_sha256_progress_and_github_url_parsing() {
-        // 1. GitHub URL parsing (valid forms + strict rejection of unsafe inputs).
         let t = parse_github_url("https://github.com/Plushie/MyAddon.git/", "").unwrap();
         assert_eq!(t.repo, "Plushie/MyAddon");
         assert_eq!(t.repo_name, "MyAddon");
@@ -2592,7 +2513,6 @@ mod tests {
             assert!(parse_github_url(bad, "").is_err(), "should reject {bad:?}");
         }
 
-        // 2. Streaming SHA-256 verification + progress callbacks.
         use axum::{
             http::{header, StatusCode},
             response::IntoResponse,
@@ -2654,7 +2574,6 @@ mod tests {
         let err = api.download_authed(&srv, &bad_info, None, true).await.unwrap_err().to_string();
         assert!(err.contains("checksum"), "{err}");
 
-        // 3. GitHub archive downloader follows same-origin redirect and blocks off-origin redirects.
         let target = parse_github_url("https://github.com/Plushie/MyAddon", "").unwrap();
         let gh_bytes = api.download_github_archive(&srv, &target).await.unwrap();
         assert_eq!(gh_bytes, payload);
@@ -2667,7 +2586,6 @@ mod tests {
             .to_string();
         assert!(err.contains("off-origin"), "{err}");
 
-        // 4. GitHub Releases self-update URL detection & asset naming.
         assert_eq!(
             parse_github_release_repo("https://github.com/plushie-aa/add-on-me").as_deref(),
             Some("plushie-aa/add-on-me")
@@ -2785,7 +2703,6 @@ mod tests {
         .await;
 
         let api = Api::new().unwrap();
-        // First Classic catalog fetch gets 200; second sends If-None-Match and reuses body on 304.
         let first = api.list_classic(&srv).await.unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].info.id, "CachedAddon");
@@ -2794,14 +2711,12 @@ mod tests {
         assert_eq!(addons_200.load(Ordering::SeqCst), 1);
         assert_eq!(addons_304.load(Ordering::SeqCst), 1);
 
-        // GitHub manifest fetch also sends If-None-Match and reuses body on 304.
         let r1 = api.github_client_release(&srv, "owner/repo").await.unwrap().unwrap();
         let r2 = api.github_client_release(&srv, "owner/repo").await.unwrap().unwrap();
         assert_eq!(r1.version, "0.2.0");
         assert_eq!(r2.version, "0.2.0");
         assert_eq!(gh_304.load(Ordering::SeqCst), 1);
 
-        // HTTP 429 with Retry-After records per-origin backoff.
         assert!(api.backoff_remaining(&rate_srv).is_none());
         let err = api.list_classic(&rate_srv).await.unwrap_err().to_string();
         assert!(err.contains("429"), "{err}");

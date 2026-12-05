@@ -4,10 +4,7 @@ import { ListView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, AddonRow, ListItem } from "theme.slint";
 import { AccentButton, SoftButton, Badge, Tag, Chevron, MarkdownView } from "components.slint";
 
-// Reusable container for any row inside a grouped source panel (flat addon row,
-// grid row, tag sub-header, or Discord sign-in prompt). Draws seamless 1px side
-// borders, a subtle inner divider between rows, and rounded bottom corners on
-// the final row of each section without double borders.
+// Grouped source panel row container (1px borders, divider, rounded bottom on last row).
 export component SectionPanelRow inherits Rectangle {
     in property <bool> section-last: false;
     in property <bool> show-divider: true;
@@ -60,9 +57,7 @@ export component SectionPanelRow inherits Rectangle {
     }
 }
 
-// Section header for one source: renders as the tinted top bar of a unified
-// grouped panel when expanded with rows underneath, or as a compact rounded
-// header bar when collapsed or empty.
+// Source section header bar.
 export component SourceHeading inherits Rectangle {
     in property <ListItem> item;
     in property <bool> busy;

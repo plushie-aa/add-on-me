@@ -1,7 +1,6 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    // Dark theme.
     let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
     slint_build::compile_with_config("ui/app.slint", config).expect("compiling ui/app.slint");
 
@@ -16,10 +15,7 @@ fn main() {
     }
 }
 
-/// Embeds `assets/icon.ico`, a Windows application manifest (`asInvoker`,
-/// Common Controls v6, PerMonitorV2 DPI, long paths), and a `VERSIONINFO` block
-/// into the Windows executable so Explorer, Task Manager, and Alt+Tab show the
-/// icon and `"add on me"`.
+/// Embeds the Windows icon, DPI/long-path manifest, and `VERSIONINFO` block.
 fn embed_windows_resources() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());

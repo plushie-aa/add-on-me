@@ -21,36 +21,23 @@ use crate::{
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, CLIENT_SIGNATURE_FILE, DATA_KEY_FILE,
     PUBLISHER_KEY_FILE,
 };
-/// Options controlling [`sign_addons_with_options`] and [`sign_client_release_with_options`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SignOptions {
-    /// Allow replacing a different key in `publisher.pub` (or `client/client.pub`).
     pub replace_key: bool,
-    /// Automatically increment `release` in `<id>.kdl` (or set `release 1` if missing)
-    /// before signing.
     pub bump: bool,
-    /// Skip entries whose existing signature is already valid for the signing key.
     pub only_changed: bool,
-    /// Optional new `version` string to write into the KDL config before signing.
     pub version: Option<String>,
-    /// Optional UTC expiration timestamp (`YYYY-MM-DDTHH:MM:SSZ`) to write into
-    /// `client/release.kdl` before signing (anti-freeze protection).
     pub expires_at: Option<String>,
-    /// Write and check `client/client.pub` instead of sharing `publisher.pub`
-    /// when signing client self-update releases.
+    /// Uses `client/client.pub` instead of `publisher.pub` for client releases.
     pub dedicated_client_key: bool,
 }
 
-/// Summary of signing a directory of addons.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SignReport {
-    /// Addons that were newly signed (signature filled in).
     pub signed: Vec<AddonInfo>,
-    /// Addon IDs skipped because their existing signature was already valid (`only_changed`).
     pub skipped: Vec<String>,
 }
 
-/// Verification outcome for one addon or client release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyStatus {
     Ok,
@@ -59,7 +46,6 @@ pub enum VerifyStatus {
     Error(String),
 }
 
-/// One entry in a [`VerifyReport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyEntry {
     pub id: String,
@@ -68,8 +54,6 @@ pub struct VerifyEntry {
     pub status: VerifyStatus,
 }
 
-/// Result of checking every addon (and optional client release) in a server folder
-/// against its `publisher.pub`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
     pub public_key: String,
@@ -84,8 +68,7 @@ impl VerifyReport {
     }
 }
 
-/// Verifies every `<id>.zip` (and `client/release.kdl`, if present) in `dir`
-/// against `dir/publisher.pub` (and `dir/client/client.pub` when present).
+/// Verifies all addon and client signatures in `dir` against their `.pub` key(s).
 pub async fn verify_dir(dir: &Path) -> anyhow::Result<VerifyReport> {
     let scanned = read_addons(dir).await?;
     let key_path = dir.join(PUBLISHER_KEY_FILE);
@@ -214,7 +197,6 @@ pub async fn verify_dir(dir: &Path) -> anyhow::Result<VerifyReport> {
     })
 }
 
-/// Checks `key_path` against `key` and returns whether the file already holds the same key.
 fn check_key_file(key_path: &Path, key: &ed25519_dalek::SigningKey, replace_key: bool) -> anyhow::Result<bool> {
     let public = addon_shared::format_public_key(&key.verifying_key());
     let existing = match std::fs::read_to_string(key_path) {
@@ -237,19 +219,11 @@ fn check_key_file(key_path: &Path, key: &ed25519_dalek::SigningKey, replace_key:
     Ok(same_key)
 }
 
-/// Checks `dir/publisher.pub` against `key` and returns whether the file already
-/// holds the same key.
 fn check_publisher_key_file(dir: &Path, key: &ed25519_dalek::SigningKey, replace_key: bool) -> anyhow::Result<bool> {
     check_key_file(&dir.join(PUBLISHER_KEY_FILE), key, replace_key)
 }
 
-/// Signs addons in `dir` with `key`: writes `<id>.sig` next to each zip and the
-/// public key to `publisher.pub`. `ids` picks the addons (empty = every zip in
-/// the folder). Each addon is signed exactly as the server lists it, so its
-/// config must be valid and give a release number. If any addon can't be
-/// signed, nothing is written and the error lists every problem. Refuses to
-/// replace a different key in `publisher.pub` unless `replace_key` is set.
-/// Returns the signed addons (signature filled in), sorted as listed.
+/// Signs addons in `dir` (all if `ids` is empty), writing `<id>.sig` and `publisher.pub`.
 pub async fn sign_addons(
     dir: &Path,
     key: &ed25519_dalek::SigningKey,
@@ -269,7 +243,7 @@ pub async fn sign_addons(
     Ok(report.signed)
 }
 
-/// Streamlined version of [`sign_addons`] supporting `--bump`, `--changed`, and `--version`.
+/// Signs addons with release bumping, change filtering, and version updates.
 pub async fn sign_addons_with_options(
     dir: &Path,
     key: &ed25519_dalek::SigningKey,
@@ -369,21 +343,13 @@ pub async fn sign_addons_with_options(
     Ok(SignReport { signed, skipped })
 }
 
-/// Summary of signing `live=#true` synced data files in a directory.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SignDataReport {
-    /// Addons whose `<id>.data.sig` was written/updated `(id, data_release)`.
     pub signed: Vec<(String, u64)>,
-    /// Addon IDs with live data that were already up to date.
     pub skipped: Vec<String>,
 }
 
-/// Signs `live=#true` synced data files in `dir` with the dedicated data-signing
-/// `key`, writing `dir/data.pub` and atomic `<id>.data.sig` files (auto-bumping
-/// each addon's `data_release` counter whenever any live file changed).
-///
-/// Only addons that declare at least one `live=#true` synced file are touched.
-/// Unchanged live data files are skipped unless `force` is true.
+/// Signs `live=#true` synced files with a data key, writing `data.pub` and `<id>.data.sig`.
 pub async fn sign_data_addons(
     dir: &Path,
     key: &ed25519_dalek::SigningKey,
@@ -458,8 +424,7 @@ pub async fn sign_data_addons(
     Ok(SignDataReport { signed, skipped })
 }
 
-/// Lightweight metadata snapshot `(size, mtime)` of every `live=#true` synced
-/// file under `dir`, used by `watch-data` to avoid signing a file mid-write.
+/// Snapshots `(size, mtime)` of `live=#true` files to detect active writes.
 pub async fn snapshot_live_files(dir: &Path) -> BTreeMap<PathBuf, (u64, Option<SystemTime>)> {
     let mut out = BTreeMap::new();
     let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
@@ -493,9 +458,7 @@ pub async fn snapshot_live_files(dir: &Path) -> BTreeMap<PathBuf, (u64, Option<S
     out
 }
 
-/// Waits until the `live=#true` files in `dir` stop changing for `debounce`
-/// (up to 5 attempts), returning `true` when stable and `false` if a writer is
-/// still actively modifying them.
+/// Polls up to 5 times until `live=#true` file snapshots stay unchanged for `debounce`.
 pub async fn wait_for_stable_live_files(dir: &Path, debounce: Duration) -> bool {
     if debounce.is_zero() {
         return true;
@@ -512,13 +475,11 @@ pub async fn wait_for_stable_live_files(dir: &Path, debounce: Duration) -> bool 
     false
 }
 
-/// True when `dir/client/release.kdl` exists.
 pub fn has_client_release(dir: &Path) -> bool {
     dir.join(CLIENT_DIR).join(CLIENT_RELEASE_FILE).is_file()
 }
 
-/// Signs the client self-update release in `dir/client/release.kdl` with `key`:
-/// writes `dir/client/release.sig` and `dir/publisher.pub`.
+/// Signs `client/release.kdl`, writing `client/release.sig` and the public key.
 pub async fn sign_client_release(
     dir: &Path,
     key: &ed25519_dalek::SigningKey,
@@ -536,9 +497,7 @@ pub async fn sign_client_release(
     .context("client release was unexpectedly skipped")
 }
 
-/// Streamlined version of [`sign_client_release`] supporting `--bump`, `--changed`,
-/// `--version`, `--expires-at`, and `--dedicated-key` (`client/client.pub`).
-/// Returns `Ok(None)` when skipped because its existing signature is already valid.
+/// Signs `client/release.kdl` with options; returns `Ok(None)` if unchanged and skipped.
 pub async fn sign_client_release_with_options(
     dir: &Path,
     key: &ed25519_dalek::SigningKey,
@@ -614,7 +573,6 @@ fn update_addon_kdl(
     if let Some(rel) = new_release {
         updated = set_top_level_kdl_node(&updated, "release", &format!("release {rel}"));
     }
-    // Validate the resulting KDL before touching disk.
     parse_config(&updated, id).with_context(|| format!("validating updated {}", kdl_path.display()))?;
     write_replacing(kdl_path, updated.as_bytes())
 }
@@ -643,8 +601,7 @@ fn update_client_release_kdl(
     write_replacing(kdl_path, updated.as_bytes())
 }
 
-/// Replaces the first top-level KDL line whose node name is `key` (preserving
-/// indentation, comments, and other lines), or appends `replacement` if absent.
+/// Replaces the first top-level `key` line (preserving comments/indent) or appends `replacement`.
 pub(crate) fn set_top_level_kdl_node(text: &str, key: &str, replacement: &str) -> String {
     let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = Vec::new();
@@ -659,7 +616,6 @@ pub(crate) fn set_top_level_kdl_node(text: &str, key: &str, replacement: &str) -
                 .strip_prefix(key)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']));
         if is_match {
-            // Keep any inline trailing `// comment` outside quotes.
             let comment = find_inline_comment(trimmed).unwrap_or("");
             if comment.is_empty() {
                 out.push(format!("{indent}{replacement}"));
@@ -743,9 +699,7 @@ pub(crate) fn brace_delta(line: &str) -> i32 {
     delta
 }
 
-/// Writes `path` atomically through a unique temporary file in the same folder
-/// (`sync_all` + `persist`), so concurrent writers never collide on a shared
-/// `.tmp` name and readers never see a half-written file.
+/// Atomically writes `path` via a unique sibling temp file (`sync_all` + `persist`).
 pub(crate) fn write_replacing(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     let parent = path
         .parent()

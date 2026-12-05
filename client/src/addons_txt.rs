@@ -1,7 +1,4 @@
-//! `addons.txt`: the installed addons in load order, one folder name per line.
-//!
-//! Maintained inside each addon install directory alongside the addon folders,
-//! matching how `classic-addon-manager` registers and unregisters addons.
+//! Manages `addons.txt` load order (one addon folder name per line).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -13,7 +10,6 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 
-/// Serialises read-modify-write operations on `addons.txt` within this process.
 static LOCK: Mutex<()> = Mutex::new(());
 
 fn lock() -> MutexGuard<'static, ()> {
@@ -70,17 +66,13 @@ fn read_lines_or_empty(dest: &Path) -> Result<Vec<String>> {
     }
 }
 
-/// Checks that `dest/addons.txt` is readable if it exists. Called before an
-/// addon's folder is replaced so an unreadable `addons.txt` fails early with
-/// the addon's files untouched.
+/// Fails early if `dest/addons.txt` exists but cannot be read, before modifying disk.
 pub fn check_readable(dest: &Path) -> Result<()> {
     let _guard = lock();
     let _ = read_lines_or_empty(dest)?;
     Ok(())
 }
 
-/// Appends `addon_name` to `dest/addons.txt` unless it is already listed.
-/// Creates `addons.txt` (and `dest`) if missing.
 pub fn add(dest: &Path, addon_name: &str) -> Result<()> {
     if addon_name.is_empty() {
         return Ok(());
@@ -96,8 +88,6 @@ pub fn add(dest: &Path, addon_name: &str) -> Result<()> {
     write_lines(dest, &names)
 }
 
-/// Replaces `old_name` with `new_name` in `dest/addons.txt` (preserving order
-/// where possible), or appends `new_name` if `old_name` wasn't listed.
 pub fn replace(dest: &Path, old_name: &str, new_name: &str) -> Result<()> {
     if !new_name.is_empty() {
         validate_entry(new_name)?;
@@ -130,15 +120,11 @@ pub fn replace(dest: &Path, old_name: &str, new_name: &str) -> Result<()> {
     write_lines(dest, &out)
 }
 
-/// Returns the entries currently listed in `dest/addons.txt` (empty if the file
-/// doesn't exist yet).
 pub fn list(dest: &Path) -> Result<Vec<String>> {
     let _guard = lock();
     read_lines_or_empty(dest)
 }
 
-/// Removes `addon_name` from `dest/addons.txt` if present. A missing file is a
-/// no-op.
 pub fn remove(dest: &Path, addon_name: &str) -> Result<()> {
     if addon_name.is_empty() {
         return Ok(());
@@ -156,9 +142,7 @@ pub fn remove(dest: &Path, addon_name: &str) -> Result<()> {
     write_lines(dest, &names)
 }
 
-/// Orders `names` so every addon appears after all addons it (transitively)
-/// depends on. Only edges whose target is also in `names` are followed.
-/// Unrelated entries keep their existing order. A cycle yields an error.
+/// Topologically sorts `names` so dependencies precede dependents, preserving unrelated order; errors on cycles.
 pub fn resolve_load_order(
     names: &[String],
     deps_by_name: &HashMap<String, Vec<String>>,
@@ -212,8 +196,6 @@ pub fn resolve_load_order(
     Ok(ordered)
 }
 
-/// Rewrites `dest/addons.txt` so dependencies load before their dependents.
-/// Only reorders listed addons; a missing file is a no-op.
 pub fn sort(dest: &Path, deps_by_name: &HashMap<String, Vec<String>>) -> Result<()> {
     let _guard = lock();
     let names = match read_lines(dest) {
@@ -236,9 +218,7 @@ fn write_lines(dest: &Path, names: &[String]) -> Result<()> {
     write_atomic(&target, data.as_bytes()).with_context(|| format!("writing {}", target.display()))
 }
 
-/// Writes `data` to a temporary file next to `target`, syncs it, and renames
-/// it into place. Preserves Unix permission bits on existing files, or uses
-/// mode `0o644` for new ones.
+/// Atomically writes `target`, preserving existing Unix mode bits (or `0o644` if new).
 fn write_atomic(target: &Path, data: &[u8]) -> Result<()> {
     let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -293,7 +273,6 @@ mod tests {
         add(dest, "Alpha").unwrap(); // no duplicates
         assert_eq!(fs::read_to_string(path(dest)).unwrap(), "Alpha\nBeta");
 
-        // Unmanaged entries and CRLF line endings survive updates.
         fs::write(path(dest), "Manual\r\nAlpha\r\n\r\nBeta\r\n").unwrap();
         replace(dest, "Alpha", "AlphaRenamed").unwrap();
         assert_eq!(fs::read_to_string(path(dest)).unwrap(), "Manual\nAlphaRenamed\nBeta");
@@ -301,7 +280,6 @@ mod tests {
         remove(dest, "AlphaRenamed").unwrap();
         assert_eq!(fs::read_to_string(path(dest)).unwrap(), "Manual\nBeta");
 
-        // Removing a missing entry is a no-op.
         remove(dest, "NotThere").unwrap();
         assert_eq!(fs::read_to_string(path(dest)).unwrap(), "Manual\nBeta");
     }
@@ -327,7 +305,6 @@ mod tests {
         sort(dest, &deps).unwrap();
         assert_eq!(fs::read_to_string(path(dest)).unwrap(), "Base\nMid\nTop");
 
-        // Circular dependency fails without touching the file.
         let cycle = HashMap::from([
             ("Top".to_string(), vec!["Base".to_string()]),
             ("Base".to_string(), vec!["Top".to_string()]),

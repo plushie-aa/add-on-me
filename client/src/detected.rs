@@ -1,8 +1,4 @@
-//! Detects addons already present on disk in the user's addon folder:
-//! - Manually installed folders (listed in `addons.txt` and/or containing `main.lua`)
-//! - Addons installed by the official `classic-addon-manager`, enriched with
-//!   metadata read (read-only) from its `managed_addons.json` (both v1 and legacy
-//!   Go array formats).
+//! Scans the addon folder for manual installs and official `classic-addon-manager` installs (`managed_addons.json`).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,13 +12,9 @@ use serde::{Deserialize, Deserializer};
 
 use crate::addons_txt;
 
-/// Cap on files listed per detected addon folder so an unexpectedly huge folder
-/// cannot stall the UI.
 const MAX_LISTED_FILES: usize = 5_000;
-/// Cap on cached per-folder scan entries so memory stays bounded.
 const MAX_SCAN_CACHE_ENTRIES: usize = 512;
 
-/// Metadata stamp for detecting on-disk modifications without reading file contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
     modified: Option<SystemTime>,
@@ -49,19 +41,15 @@ impl FileStamp {
 }
 
 struct CachedFolderScan {
-    /// Sorted list of non-skipped relative paths inside the addon folder
-    /// (needed because adding/removing a file can change `require(...)` lint warnings).
+    /// Non-skipped relative paths (needed because file changes affect `require(...)` lint warnings).
     rel_files: Vec<String>,
-    /// Stamps for `main.lua` and every non-skipped `.lua` file.
     lua_stamps: Vec<(String, FileStamp)>,
     main_lua: MainLuaStatus,
     readme_stamp: Option<(String, FileStamp)>,
     readme: Option<String>,
 }
 
-/// Reusable in-memory cache across `detected::scan_cached` calls so rescans
-/// skip re-reading and `full_moon`-parsing `.lua` files and `README.md` for
-/// addon folders whose files haven't changed on disk.
+/// In-memory stamp cache avoiding redundant `.lua` AST parsing and `README.md` reads.
 #[derive(Default)]
 pub struct ScanCache {
     entries: HashMap<(PathBuf, String), CachedFolderScan>,
@@ -83,30 +71,21 @@ pub struct CamAddon {
     pub dependencies: Vec<String>,
 }
 
-/// How an addon detected on disk was installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectedOrigin {
-    /// Tracked in `classic-addon-manager`'s `managed_addons.json`.
     ClassicManager(Box<CamAddon>),
-    /// Present in the addon folder without a `managed_addons.json` entry.
     Manual,
 }
 
 /// One addon folder found on disk in `install_dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedAddon {
-    /// Folder name inside `install_dir` (e.g. `OpenAddon`).
     pub folder: String,
-    /// Parent addon install folder.
     pub install_dir: PathBuf,
-    /// Whether `folder` is listed in `install_dir/addons.txt`.
     pub in_addons_txt: bool,
-    /// Files currently on disk inside `install_dir/folder`, relative to
-    /// `install_dir`, `/`-separated and sorted.
+    /// Relative to `install_dir`, `/`-separated and sorted.
     pub files: Vec<String>,
-    /// Contents of `README.md` inside `install_dir/folder`, if present.
     pub readme: Option<String>,
-    /// Validation status and metadata extracted from `install_dir/folder/main.lua`.
     pub main_lua: MainLuaStatus,
     pub origin: DetectedOrigin,
 }
@@ -116,8 +95,6 @@ impl DetectedAddon {
         self.main_lua.info()
     }
 
-    /// Non-blocking Lua lint warnings (e.g. missing `OnLoad`, broken local
-    /// `require`, or disallowed sandbox calls), joined for UI display.
     pub fn lua_warnings(&self, is_library: bool) -> Option<String> {
         let info = self.main_lua.info()?;
         if !self.main_lua.is_valid() {
@@ -136,8 +113,7 @@ impl DetectedAddon {
     }
 }
 
-/// Default location of the official `classic-addon-manager`'s `managed_addons.json`:
-/// `$CAM_CONFIG_DIR/managed_addons.json` if set, otherwise `<config_dir>/ClassicAddonManager/managed_addons.json`.
+/// `$CAM_CONFIG_DIR/managed_addons.json` or `<config_dir>/ClassicAddonManager/managed_addons.json`.
 pub fn cam_managed_addons_path() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("CAM_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(dir).join("managed_addons.json"));
@@ -200,9 +176,7 @@ fn normalize_go_time(raw: Option<&str>) -> Option<String> {
     }
 }
 
-/// Reads the official `classic-addon-manager`'s `managed_addons.json` (read-only).
-/// Supports both v1 (`{"version": 1, "addons": [...]}`) and legacy Go array (`[...]`)
-/// formats. Returns an empty map if the file is missing or unreadable.
+/// Reads `classic-addon-manager`'s `managed_addons.json` (v1 or legacy array format); empty on error.
 pub fn load_cam_managed(path: &Path) -> HashMap<String, CamAddon> {
     let Ok(bytes) = fs::read(path) else {
         return HashMap::new();
@@ -248,9 +222,7 @@ pub fn load_cam_managed(path: &Path) -> HashMap<String, CamAddon> {
     out
 }
 
-/// Finds a root-level icon file (`icon.png`, `icon.webp`, `icon.jpg`, `icon.jpeg`,
-/// case-insensitive) inside `folder` using the already-indexed `files` list
-/// (no extra filesystem I/O). Returns the relative filename inside `folder`.
+/// Finds a root-level `icon.{png,webp,jpg,jpeg}` inside `folder` from the indexed `files` list.
 pub fn local_icon_rel<'a>(files: &'a [String], folder: &str) -> Option<&'a str> {
     if folder.is_empty() {
         return None;
@@ -270,15 +242,12 @@ pub fn local_icon_rel<'a>(files: &'a [String], folder: &str) -> Option<&'a str> 
     None
 }
 
-/// Scans `install_dir` for installed addon folders, cross-referencing `addons.txt`
-/// and (optionally) `classic-addon-manager`'s `managed_addons.json`.
 #[cfg(test)]
 pub fn scan(install_dir: &Path, cam_managed_path: Option<&Path>) -> Vec<DetectedAddon> {
     scan_cached(install_dir, cam_managed_path, &mut ScanCache::default())
 }
 
-/// Like [`scan`], but walks each addon folder once and reuses cached Lua AST
-/// validation and local `README.md` contents from `cache` when file stamps match.
+/// Scans `install_dir` for addon folders, reusing cached Lua AST and README results when stamps match.
 pub fn scan_cached(
     install_dir: &Path,
     cam_managed_path: Option<&Path>,
@@ -389,18 +358,13 @@ pub fn scan_cached(
 }
 
 struct WalkedAddonDir {
-    /// All files relative to `install_dir` (e.g. `"MyAddon/main.lua"`), sorted.
     files: Vec<String>,
-    /// Non-skipped files relative to `addon_dir` (e.g. `"main.lua"`), sorted.
     rel_files: Vec<String>,
-    /// Sorted `(rel_path, FileStamp)` for `main.lua` and every non-skipped `.lua` file.
     lua_stamps: Vec<(String, FileStamp)>,
-    /// Root-level `README.md` (case-insensitive) file name and stamp, if present.
     readme_stamp: Option<(String, FileStamp)>,
 }
 
-/// Walks `install_dir/folder` once to collect listed files, Lua validation inputs/stamps,
-/// and root `README.md` metadata without following symlinks.
+/// Walks `install_dir/folder` once without following symlinks.
 fn walk_addon_dir(
     install_dir: &Path,
     folder: &str,
@@ -552,7 +516,6 @@ mod tests {
         assert_eq!(a.published_at.as_deref(), Some("2026-10-01T12:00:00Z"));
         assert_eq!(a.dependencies, vec!["CoreLib"]);
 
-        // Legacy bare JSON array (Go client) with zero timestamp and null fields.
         let legacy = dir.path().join("legacy.json");
         fs::write(
             &legacy,
@@ -587,7 +550,6 @@ mod tests {
         fs::write(addons.join("ManualAddon/main.lua"), "manual").unwrap();
         fs::write(addons.join("ManualAddon/sub/helper.lua"), "h").unwrap();
 
-        // Ignored folders: UpdateNotification, hidden, temp backup, and random folder without main.lua.
         fs::create_dir_all(addons.join("AddonUpdateNotification")).unwrap();
         fs::write(addons.join("AddonUpdateNotification/main.lua"), "notif").unwrap();
         fs::create_dir_all(addons.join(".hidden")).unwrap();
@@ -693,11 +655,9 @@ return addon
         assert_eq!(first[0].lua_meta().and_then(|m| m.version.as_deref()), Some("1.0"));
         assert_eq!(first[0].readme.as_deref(), Some("# Initial README\n"));
 
-        // Second scan hits cache and returns identical results.
         let second = scan_cached(&addons, None, &mut cache);
         assert_eq!(second, first);
 
-        // Editing main.lua (different length/mtime) and README.md invalidates both caches.
         fs::write(
             addons.join("FastAddon/main.lua"),
             "return { name = 'Fast', version = '2.0.1', OnLoad = function() end }\n",

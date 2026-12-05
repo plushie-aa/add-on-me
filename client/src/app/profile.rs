@@ -9,11 +9,7 @@ use crate::{api::Api, settings::SourceKind};
 use super::ops::{add_classic_source, add_source, install, refresh, set_enabled};
 use super::Shared;
 
-/// Summary of what importing a `.kdl` profile will do, shown for explicit user
-/// confirmation before adding any remote sources or installing addons.
-///
-/// Holds the already-parsed [`AddonProfile`] so confirming the dialog imports
-/// the exact contents the user reviewed without re-reading from disk (no TOCTOU).
+/// Parsed profile preview held until confirmation so import uses the reviewed snapshot (no TOCTOU).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileImportPreview {
     pub path: PathBuf,
@@ -22,8 +18,7 @@ pub struct ProfileImportPreview {
     pub(crate) profile: crate::settings::AddonProfile,
 }
 
-/// Loads and validates a `.kdl` addon profile without modifying settings or
-/// contacting any servers, returning a human-readable preview for user review.
+/// Loads and validates a `.kdl` profile without mutating settings or making network calls.
 pub async fn preview_import_profile(shared: &Shared, path: PathBuf) -> Result<ProfileImportPreview> {
     let read_path = path.clone();
     let profile = tokio::task::spawn_blocking(move || crate::settings::AddonProfile::load(&read_path))
@@ -115,8 +110,7 @@ pub async fn preview_import_profile(shared: &Shared, path: PathBuf) -> Result<Pr
     })
 }
 
-/// Imports a `.kdl` profile that was already parsed and reviewed in
-/// [`preview_import_profile`] without re-reading the file from disk.
+/// Imports a previously reviewed [`ProfileImportPreview`] without re-reading from disk.
 pub async fn import_reviewed_profile(
     shared: &Shared,
     api: &Api,
@@ -125,9 +119,6 @@ pub async fn import_reviewed_profile(
     import_parsed_profile(shared, api, preview.profile).await
 }
 
-/// Imports a confirmed `.kdl` profile from disk: adds missing sources, refreshes
-/// their lists, installs missing addons, and restores disabled states and
-/// per-file sync opt-outs.
 #[cfg_attr(not(test), allow(dead_code))]
 pub async fn import_profile(shared: &Shared, api: &Api, path: PathBuf) -> Result<String> {
     let profile = tokio::task::spawn_blocking(move || crate::settings::AddonProfile::load(&path))
@@ -142,7 +133,6 @@ async fn import_parsed_profile(
     profile: crate::settings::AddonProfile,
 ) -> Result<String> {
 
-    // 1. Validate and add missing sources.
     let mut added_sources = 0usize;
     let mut notes = Vec::new();
     for src in &profile.sources {
@@ -174,16 +164,13 @@ async fn import_parsed_profile(
         }
     }
 
-    // 2. Refresh so all configured sources' addon lists are available.
     if !shared.lock().unwrap().settings.sources.is_empty() {
         let _ = refresh(shared, api).await;
     }
 
-    // 3. Install missing addons and apply disabled + sync-disabled states.
     let mut installed_count = 0usize;
     let mut updated_state = 0usize;
     for entry in &profile.addons {
-        // Pre-seed per-file sync opt-outs so install respects them from the start.
         {
             let mut app = shared.lock().unwrap();
             if let Some(existing) = app.settings.addons.iter_mut().find(|a| a.id == entry.id) {

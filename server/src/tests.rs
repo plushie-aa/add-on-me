@@ -67,7 +67,6 @@
         assert_eq!(list[0].description, "First.");
         assert_eq!(list[0].size, 11);
         assert_eq!(list[0].sha256, hex::encode(Sha256::digest(b"alpha bytes")));
-        // Defaults for the newer fields.
         assert_eq!(list[0].alias, "");
         assert_eq!(list[0].release, None);
         assert_eq!(list[0].path, "alpha");
@@ -86,9 +85,6 @@
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, b"alpha bytes");
 
-        // On Unix, FileStamp also tracks inode + ctime, so even an in-place
-        // replacement with identical size and restored mtime (`cp -p`, `touch -r`)
-        // invalidates the hash cache.
         #[cfg(unix)]
         {
             let alpha_path = dir.path().join("alpha.zip");
@@ -100,7 +96,6 @@
             assert_eq!(alpha.sha256, hex::encode(Sha256::digest(b"ALPHA BYTES")));
         }
 
-        // A replaced zip is noticed (new hash) without a restart.
         std::fs::write(dir.path().join("zeta.zip"), b"zeta bytes, version two").unwrap();
         let (_, body) = get(&app, "/api/addons/zeta").await;
         let zeta: AddonInfo = serde_json::from_slice(&body).unwrap();
@@ -142,7 +137,6 @@
             assert_eq!(get(&app, uri).await.0, StatusCode::NOT_FOUND, "{uri}");
         }
 
-        // A listed file that is missing keeps the addon out of the list.
         std::fs::remove_file(dir.path().join("cool/prices.json")).unwrap();
         assert!(list(&app).await.is_empty());
     }
@@ -226,7 +220,6 @@
                 ],
             }
         );
-        // A number is fine as a version, and relative icon paths are cleaned.
         assert_eq!(parse_config("version 2", "x").unwrap().version.as_deref(), Some("2"));
         assert_eq!(
             parse_config("icon \"./assets//icon.png\"", "x").unwrap().icon.as_deref(),
@@ -244,7 +237,6 @@
                 ..Config::default()
             }
         );
-        // The default path is the id, so sync targets go under it.
         assert!(parse_config("sync { file \"hello-world/a.txt\"; }", "hello-world").is_ok());
         assert!(parse_config("sync { file \"a.txt\"; }", "hello-world").is_err());
     }
@@ -352,7 +344,6 @@
         assert_eq!(signed.len(), 1);
         assert!(dir.path().join("hello.sig").is_file());
 
-        // The published key is the signer's, and the listing verifies with it.
         let (status, body) = get(&app, "/api/publisher-key").await;
         assert_eq!(status, StatusCode::OK);
         let published = parse_public_key(std::str::from_utf8(&body).unwrap()).unwrap();
@@ -364,18 +355,14 @@
         let one: AddonInfo = serde_json::from_slice(&body).unwrap();
         assert_eq!(verify(&one, &published), Ok(()));
 
-        // Changing a synced file (or anything else signed) breaks the
-        // signature; the addon is still listed and clients decide.
         std::fs::write(dir.path().join("hello/Hello/motd.txt"), b"changed").unwrap();
         let listed = list(&app).await;
         assert_eq!(listed.len(), 1);
         assert_eq!(verify(&listed[0], &published), Err(addon_shared::SignatureProblem::Invalid));
 
-        // Signing again (just that id) fixes it; the same key is accepted.
         sign_addons(dir.path(), &key, &["hello".to_string()], false).await.unwrap();
         assert_eq!(verify(&list(&app).await[0], &published), Ok(()));
 
-        // A different key is refused unless asked to replace the old one.
         let other = SigningKey::from_bytes(&[2u8; 32]);
         let err = sign_addons(dir.path(), &other, &[], false).await.unwrap_err();
         assert!(err.to_string().contains("--replace-key"), "{err:#}");
@@ -395,13 +382,10 @@
         let err = sign_addons(dir.path(), &key, &[], false).await.unwrap_err();
         assert!(format!("{err:#}").contains("norelease"), "{err:#}");
         assert!(format!("{err:#}").contains("release number"), "{err:#}");
-        // Nothing was written, not even for the addon that could be signed.
         assert!(!dir.path().join("hello.sig").exists());
         assert!(!dir.path().join(PUBLISHER_KEY_FILE).exists());
-        // Unknown ids are reported too.
         let err = sign_addons(dir.path(), &key, &["missing".to_string()], false).await.unwrap_err();
         assert!(format!("{err:#}").contains("missing.zip"), "{err:#}");
-        // Naming only the good one works.
         let signed = sign_addons(dir.path(), &key, &["hello".to_string()], false).await.unwrap();
         assert_eq!(signed[0].id, "hello");
     }
@@ -455,8 +439,6 @@
         let list: Vec<AddonInfo> = serde_json::from_slice(&res.bytes().await.unwrap()).unwrap();
         assert_eq!(list[0].id, "a");
 
-        // A client that doesn't trust the certificate gets nowhere, and
-        // neither does plain HTTP.
         let untrusting = reqwest::Client::builder()
             .tls_certs_only([])
             .resolve("localhost", addr)
@@ -516,7 +498,6 @@
         let _first = connect_from([127, 0, 0, 1]).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(closed(connect_from([127, 0, 0, 1]).await).await, "second connection from one IP stayed open");
-        // Another address still gets in.
         assert!(!closed(connect_from([127, 0, 0, 2]).await).await, "connection from another IP was closed");
 
         handle.shutdown();
@@ -543,21 +524,16 @@
         ));
         let mut buf = [0u8; 64];
 
-        // A client that starts a request and stalls holds the only slot...
         let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
         slow.write_all(b"GET /api/addons HTTP/1.1\r\nHost: x\r\n").await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        // ...so another connection is closed straight away...
         let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
         let n = tokio::time::timeout(Duration::from_millis(250), extra.read(&mut buf)).await;
         assert!(matches!(n, Ok(Ok(0)) | Ok(Err(_))), "extra connection was not closed: {n:?}");
-        // ...until the stalled one is dropped after the header timeout.
         let n = tokio::time::timeout(Duration::from_secs(3), slow.read(&mut buf)).await;
         assert!(matches!(n, Ok(Ok(0)) | Ok(Err(_))), "stalled connection was not closed: {n:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        // Then a normal request goes through, and the kept-alive connection
-        // is closed once it has been idle for the header timeout.
         let mut ok = tokio::net::TcpStream::connect(addr).await.unwrap();
         ok.write_all(b"GET /api/addons HTTP/1.1\r\nHost: x\r\n\r\n").await.unwrap();
         let mut response = Vec::new();
@@ -583,7 +559,6 @@
     async fn signs_and_serves_client_releases() {
         let dir = tempfile::tempdir().unwrap();
         let app = router(dir.path().to_path_buf());
-        // No client/release.kdl yet -> 404.
         let (status, _) = get(&app, CLIENT_RELEASE_PATH).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
 
@@ -636,7 +611,6 @@
         let dir = tempfile::tempdir().unwrap();
         let key = SigningKey::from_bytes(&[77u8; 32]);
 
-        // Addon with comments in KDL and no release yet + bare zip with no KDL.
         std::fs::write(dir.path().join("alpha.zip"), b"alpha-v1").unwrap();
         std::fs::write(
             dir.path().join("alpha.kdl"),
@@ -645,29 +619,24 @@
         .unwrap();
         std::fs::write(dir.path().join("beta.zip"), b"beta-v1").unwrap();
 
-        // First `sign --bump` sets release 1 on both (creating beta.kdl).
         let opts = SignOptions { bump: true, ..SignOptions::default() };
         let r1 = sign_addons_with_options(dir.path(), &key, &[], &opts).await.unwrap();
         assert_eq!(r1.signed.len(), 2);
         assert!(r1.skipped.is_empty());
         assert_eq!(r1.signed[0].release, Some(1));
         assert_eq!(r1.signed[1].release, Some(1));
-        // Preserved comments in alpha.kdl.
         let alpha_kdl = std::fs::read_to_string(dir.path().join("alpha.kdl")).unwrap();
         assert!(alpha_kdl.contains("// Top comment"));
         assert!(alpha_kdl.contains("// keep comment"));
         assert!(alpha_kdl.contains("release 1"));
 
-        // Verify passes cleanly.
         let report = verify_dir(dir.path()).await.unwrap();
         assert!(report.all_ok(), "{report:?}");
 
-        // Second `sign --bump` with nothing changed skips both without bumping!
         let r2 = sign_addons_with_options(dir.path(), &key, &[], &opts).await.unwrap();
         assert!(r2.signed.is_empty());
         assert_eq!(r2.skipped, vec!["alpha", "beta"]);
 
-        // Modify only alpha.zip -> `verify_dir` catches invalid sig, then `sign --bump` bumps only alpha to release 2!
         std::fs::write(dir.path().join("alpha.zip"), b"alpha-v2").unwrap();
         let bad = verify_dir(dir.path()).await.unwrap();
         assert!(!bad.all_ok());
@@ -680,7 +649,6 @@
         assert_eq!(r3.signed[0].release, Some(2));
         assert_eq!(r3.skipped, vec!["beta"]);
 
-        // Explicit single-addon bump + --version updates version and bumps release to 3.
         let v_opts = SignOptions {
             bump: true,
             version: Some("1.2.0".into()),
@@ -736,7 +704,6 @@
         assert!(report.signed.is_some());
         assert!(verify_dir(&out_dir).await.unwrap().all_ok());
 
-        // Preserves custom tags in existing .kdl on subsequent pack.
         let kdl_path = out_dir.join("my-cool.kdl");
         let mut kdl = std::fs::read_to_string(&kdl_path).unwrap();
         kdl.push_str("tags \"ui\" \"qol\"\n");
@@ -762,7 +729,6 @@
         assert_eq!(signed2.tags, vec!["qol", "ui"]);
         assert_eq!(signed2.author, "PackTester");
 
-        // Rejects packing a folder with invalid main.lua.
         let bad_dir = tmp.path().join("BadAddon");
         std::fs::create_dir_all(&bad_dir).unwrap();
         std::fs::write(bad_dir.join("main.lua"), "print('no return')").unwrap();
@@ -783,7 +749,6 @@
             .is_err()
         );
 
-        // Rejects packing a folder with a syntax error in a helper `.lua` file.
         let bad_helper_dir = tmp.path().join("BadHelperAddon");
         std::fs::create_dir_all(&bad_helper_dir).unwrap();
         std::fs::write(
@@ -809,7 +774,6 @@
             .is_err()
         );
 
-        // Rejects packing when --dir points inside <ADDON_DIR> (would recursively zip itself).
         assert!(
             pack_addon(
                 &PackOptions {
@@ -827,7 +791,6 @@
             .is_err()
         );
 
-        // /healthz returns 200 ok, and listing cache stays fresh on updates.
         let app = router(out_dir.clone());
         let (status, body) = get(&app, "/healthz").await;
         assert_eq!(status, StatusCode::OK);
@@ -836,10 +799,8 @@
         let first = list(&app).await;
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].version, "1.0.0");
-        // Cached hit returns identical list.
         assert_eq!(list(&app).await, first);
 
-        // Rejects symlinked synced files under <dir>/<id>/.
         #[cfg(unix)]
         {
             let secret = tmp.path().join("secret.txt");
@@ -907,8 +868,6 @@
         assert_eq!(String::from_utf8_lossy(&pub1).trim(), format_public_key(&addon_key.verifying_key()));
         assert_eq!(String::from_utf8_lossy(&pub2).trim(), format_public_key(&client_key.verifying_key()));
 
-        // Client-only server signed with --dedicated-key (no root publisher.pub, no addon zips)
-        // must still pass `verify_dir`.
         let client_only = tempfile::tempdir().unwrap();
         let co_client = client_only.path().join(CLIENT_DIR);
         std::fs::create_dir_all(&co_client).unwrap();
@@ -940,7 +899,6 @@
         std::fs::write(served.join("ok.zip"), b"zip-bytes").unwrap();
         let app = router(served.clone());
 
-        // Security headers on metadata & download responses.
         let meta_res = app
             .clone()
             .oneshot(Request::get("/api/addons").body(Body::empty()).unwrap())
@@ -967,7 +925,6 @@
             "nosniff"
         );
 
-        // Symlinked <id>.zip and symlinked client/release.kdl must be rejected.
         #[cfg(unix)]
         {
             let secret = tmp.path().join("outside.txt");
@@ -988,8 +945,6 @@
             assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
         }
 
-        // max_connections_per_ip == 0 disables per-IP limit (behind a reverse proxy)
-        // while keeping the global max_connections cap active.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = Handle::new();
@@ -1012,7 +967,6 @@
             assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("HTTP/1.1 200"));
             streams.push(s);
         }
-        // 4th simultaneous connection exceeds global max_connections=3.
         if let Ok(mut extra) = TcpStream::connect(addr).await {
             let _ = extra.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
             let mut buf = [0u8; 64];
@@ -1039,7 +993,6 @@
         )
         .unwrap();
 
-        // Main signing refuses live=#true addon until data.pub (or data-key) exists.
         assert!(
             sign_addons_with_options(
                 dir.path(),
@@ -1051,10 +1004,8 @@
             .is_err()
         );
 
-        // 1. Sign live data with dedicated data_key -> writes data.pub + market.data.sig (release 1).
         let d1 = sign_data_addons(dir.path(), &data_key, &[], false, false).await.unwrap();
         assert_eq!(d1.signed, vec![("market".into(), 1)]);
-        // 2. Sign main addon once with offline main_key -> pins data.pub in main signature.
         sign_addons_with_options(
             dir.path(),
             &main_key,
@@ -1065,7 +1016,6 @@
         .unwrap();
         assert!(verify_dir(dir.path()).await.unwrap().all_ok());
 
-        // 3. Updating prices.json invalidates data sig, NOT main sig; re-signing with data_key bumps to data release 2!
         std::fs::write(dir.path().join("market/prices.json"), r#"{"gold":250}"#).unwrap();
         let info_mid = read_addon(dir.path(), "market").await.unwrap().unwrap();
         assert_eq!(verify(&info_mid, &main_key.verifying_key()), Ok(()));
@@ -1076,12 +1026,10 @@
         assert_eq!(d2.signed, vec![("market".into(), 2)]);
         assert!(verify_dir(dir.path()).await.unwrap().all_ok());
 
-        // Second pass with unchanged file skips cleanly.
         let d3 = sign_data_addons(dir.path(), &data_key, &[], false, false).await.unwrap();
         assert!(d3.signed.is_empty());
         assert_eq!(d3.skipped, vec!["market"]);
 
-        // GET /api/data-key serves data.pub.
         let app = router(dir.path().to_path_buf());
         let (st, body) = get(&app, DATA_KEY_PATH).await;
         assert_eq!(st, StatusCode::OK);
@@ -1102,7 +1050,6 @@
         let discord_down = Arc::new(AtomicBool::new(false));
         let member_kicked = Arc::new(AtomicBool::new(false));
 
-        // Local mock Discord API server.
         let d_down = discord_down.clone();
         let m_kicked = member_kicked.clone();
         let mock_discord = Router::new()
@@ -1174,7 +1121,6 @@
             let _ = axum::serve(mock_listener, mock_discord).await;
         });
 
-        // Build addon-server with public, member-only, and officer-only addons.
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("pub-addon.zip"), b"pub").unwrap();
         std::fs::write(dir.path().join("member-addon.zip"), b"mem").unwrap();
@@ -1211,7 +1157,6 @@
         );
         let app = router_with_auth(dir.path().to_path_buf(), Some(auth));
 
-        // 1. Anonymous user sees only pub-addon and gets 401 on gated downloads.
         let anon_list = list(&app).await;
         assert_eq!(anon_list.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), vec!["pub-addon"]);
         let (st, _) = get(&app, "/api/addons/member-addon/download").await;
@@ -1219,7 +1164,6 @@
         let (st, _) = get(&app, "/api/addons/officer-addon/download").await;
         assert_eq!(st, StatusCode::UNAUTHORIZED);
 
-        // Helper to run full PKCE login flow on `app`.
         async fn login_as(app: &Router, oauth_code: &str, verifier: &str) -> String {
             let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
             let start_res = app
@@ -1239,7 +1183,6 @@
             .unwrap();
             let state = start.auth_url.split("state=").nth(1).unwrap().to_string();
 
-            // Wrong verifier must get 401 on poll.
             let bad_poll = app
                 .clone()
                 .oneshot(
@@ -1258,7 +1201,6 @@
                 .unwrap();
             assert_eq!(bad_poll.status(), StatusCode::UNAUTHORIZED);
 
-            // Simulate Discord browser callback.
             let cb_res = app
                 .clone()
                 .oneshot(
@@ -1270,7 +1212,6 @@
                 .unwrap();
             assert_eq!(cb_res.status(), StatusCode::OK);
 
-            // Claim token with real verifier.
             let poll_res = app
                 .clone()
                 .oneshot(
@@ -1312,7 +1253,6 @@
             (st, body)
         }
 
-        // 2. Member sees pub + member, NOT officer (403 on officer download).
         let member_tok = login_as(&app, "member-code", &"m".repeat(48)).await;
         let (st, body) = get_authed(&app, "/api/addons", &member_tok).await;
         assert_eq!(st, StatusCode::OK);
@@ -1339,7 +1279,6 @@
         );
         assert_eq!(get_authed(&app, "/api/addons/officer-addon/download", &member_tok).await.0, StatusCode::FORBIDDEN);
 
-        // /api/auth/info reports explicit status ("ok", "unauthorized", "forbidden").
         let (st, body) = get_authed(&app, AUTH_INFO_PATH, &member_tok).await;
         assert_eq!(st, StatusCode::OK);
         let ai: AuthInfo = serde_json::from_slice(&body).unwrap();
@@ -1352,7 +1291,6 @@
         assert_eq!(bad_ai.status.as_deref(), Some("unauthorized"));
         assert!(bad_ai.user.is_none());
 
-        // 3. Officer sees all 3 and can download officer-addon.
         let officer_tok = login_as(&app, "officer-code", &"o".repeat(48)).await;
         let (st, body) = get_authed(&app, "/api/addons", &officer_tok).await;
         assert_eq!(st, StatusCode::OK);
@@ -1361,14 +1299,10 @@
         assert!(off_addons.iter().find(|a| a.id == "officer-addon").unwrap().restricted);
         assert_eq!(get_authed(&app, "/api/addons/officer-addon/download", &officer_tok).await.0, StatusCode::OK);
 
-        // 4. Outage grace window: after 5m TTL expires (60ms in test), Discord outage still lets
-        //    previously verified Officer download within the 60s grace window!
         tokio::time::sleep(Duration::from_millis(80)).await;
         discord_down.store(true, Ordering::SeqCst);
         assert_eq!(get_authed(&app, "/api/addons/officer-addon/download", &officer_tok).await.0, StatusCode::OK);
 
-        // 5. Kick revocation: when Discord recovers and returns 404 for Member, access is revoked
-        //    for gated addons, while public addons on a mixed server remain accessible!
         discord_down.store(false, Ordering::SeqCst);
         member_kicked.store(true, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1449,7 +1383,6 @@
             HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
         );
 
-        // 6 concurrent requests on a cold cache must coalesce into 1 Discord Bot API call.
         let mut set = tokio::task::JoinSet::new();
         for _ in 0..6 {
             let a = auth.clone();
@@ -1462,8 +1395,6 @@
         }
         assert_eq!(hits.load(Ordering::SeqCst), 1, "concurrent lookups should coalesce");
 
-        // After TTL + grace expire, a 429 must trigger Retry-After backoff and return
-        // `status: "unavailable"` while preserving `user: Some(...)` so clients keep their token.
         tokio::time::sleep(Duration::from_millis(120)).await;
         rate_limited.store(true, Ordering::SeqCst);
         let info1 = auth.auth_info(&headers).await;
@@ -1471,7 +1402,6 @@
         assert_eq!(info1.user.as_ref().map(|u| u.username.as_str()), Some("alice"));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        // Immediate retry must NOT hit Discord again during backoff!
         let info2 = auth.auth_info(&headers).await;
         assert_eq!(info2.status.as_deref(), Some("unavailable"));
         assert_eq!(hits.load(Ordering::SeqCst), 2, "429 Retry-After backoff should prevent hammering Discord");
@@ -1483,26 +1413,21 @@
         let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-body";
         let webp_bytes = b"RIFF\x00\x00\x00\x00WEBPfake-webp";
 
-        // 1. Flat drop-in <id>.png
         std::fs::write(dir.path().join("flat.zip"), b"zip1").unwrap();
         std::fs::write(dir.path().join("flat.png"), png_bytes).unwrap();
 
-        // 2. Folder drop-in <id>/icon.webp (takes precedence over flat <id>.png)
         std::fs::write(dir.path().join("nested.zip"), b"zip2").unwrap();
         std::fs::create_dir_all(dir.path().join("nested")).unwrap();
         std::fs::write(dir.path().join("nested/icon.webp"), webp_bytes).unwrap();
         std::fs::write(dir.path().join("nested.png"), png_bytes).unwrap();
 
-        // 3. Explicit relative path in <id>.kdl resolved under <id>/
         std::fs::write(dir.path().join("custom.zip"), b"zip3").unwrap();
         std::fs::write(dir.path().join("custom.kdl"), "icon \"assets/logo.png\"\nrelease 1\n").unwrap();
         std::fs::create_dir_all(dir.path().join("custom/assets")).unwrap();
         std::fs::write(dir.path().join("custom/assets/logo.png"), png_bytes).unwrap();
 
-        // 4. Addon with no icon -> icon: None and 404 on /icon
         std::fs::write(dir.path().join("plain.zip"), b"zip4").unwrap();
 
-        // 5. pack_addon automatically extracts root icon.png into <out_dir>/<id>.png and signs it
         let src_dir = tempfile::tempdir().unwrap();
         let packed_src = src_dir.path().join("PackedHud");
         std::fs::create_dir_all(&packed_src).unwrap();
@@ -1546,7 +1471,6 @@
         assert_eq!(by_id("packed").icon.as_deref(), Some("/api/addons/packed/icon"));
         assert!(verify(&by_id("packed"), &key.verifying_key()).is_ok());
 
-        // Check actual /api/addons/{id}/icon responses + Content-Type headers.
         let res = app
             .clone()
             .oneshot(Request::builder().uri("/api/addons/flat/icon").body(Body::empty()).unwrap())
@@ -1592,14 +1516,12 @@
             discord_authorize_base: "https://discord.com/oauth2/authorize".into(),
         };
 
-        // Reject spoofed loopback prefixes and embedded credentials in ADDON_PUBLIC_URL.
         assert!(DiscordAuth::new(base_cfg("http://localhost.evil.com")).is_err());
         assert!(DiscordAuth::new(base_cfg("http://127.0.0.1.evil.com")).is_err());
         assert!(DiscordAuth::new(base_cfg("https://user:pass@addons.example.com")).is_err());
         assert!(DiscordAuth::new(base_cfg("http://127.0.0.1:3000")).is_ok());
         let auth = Arc::new(DiscordAuth::new(base_cfg("https://addons.example.com")).unwrap());
 
-        // Per-IP pending login cap blocks one abusive IP without locking out another IP.
         let ip_a: std::net::IpAddr = "198.51.100.10".parse().unwrap();
         let ip_b: std::net::IpAddr = "198.51.100.20".parse().unwrap();
         let challenge = "a".repeat(43);
@@ -1619,7 +1541,6 @@
             .0,
             StatusCode::TOO_MANY_REQUESTS
         );
-        // Legitimate user on ip_b can still start a login!
         assert!(auth
             .start_login_for_ip(
                 DiscordStartRequest { code_challenge: challenge.clone() },
@@ -1627,7 +1548,6 @@
             )
             .is_ok());
 
-        // Per-IP poll rate limit blocks cycling random login_ids from one abusive IP.
         for i in 0..60 {
             let fake_id = format!("{i:064x}");
             assert!(auth.check_poll_rate_limit_for_ip(&fake_id, Some(ip_a)).is_ok());
@@ -1637,10 +1557,8 @@
             auth.check_poll_rate_limit_for_ip(&next_fake, Some(ip_a)),
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
-        // Legitimate user on ip_b can still poll!
         assert!(auth.check_poll_rate_limit_for_ip(&next_fake, Some(ip_b)).is_ok());
 
-        // Referrer-Policy: no-referrer is sent and oversized auth POST bodies (>4 KiB) are rejected.
         let dir = tempfile::tempdir().unwrap();
         let app = router_with_auth(dir.path().to_path_buf(), Some(auth));
         let res = app
@@ -1662,7 +1580,6 @@
             .unwrap();
         assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-        // GET /api/addons emits an ETag and answers 304 Not Modified on matching If-None-Match.
         let pub_dir = tempfile::tempdir().unwrap();
         std::fs::write(pub_dir.path().join("cool.zip"), b"zip").unwrap();
         std::fs::write(
