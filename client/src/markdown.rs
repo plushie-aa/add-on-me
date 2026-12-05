@@ -1,12 +1,12 @@
-//! Lightweight GFM-to-block converter and safe image loader for rendering addon READMEs in Slint.
+//! GFM-to-block converter (`pulldown-cmark`) and safe image loader for rendering READMEs and release notes in Slint.
 
 use std::{
-    collections::HashMap,
-    io::Cursor,
+    io::{Cursor, Read},
     path::{Path, PathBuf},
 };
 
 use addon_shared::clean_rel_path;
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// Allowlisted remote hosts for automatic icon and README image fetches.
 const SAFE_IMAGE_HOSTS: &[&str] = &[
@@ -73,7 +73,7 @@ pub enum ImageSource {
     Local { base_dir: PathBuf, rel: String },
 }
 
-/// One rendered README block.
+/// One rendered Markdown block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     /// `"h1"`, `"h2"`, `"h3"`, `"p"`, `"bullet"`, `"quote"`, `"code"`, `"rule"`, or `"image"`.
@@ -106,128 +106,101 @@ impl Block {
     }
 }
 
-/// Parses Markdown text into a bounded list of styled blocks for display.
-pub fn parse(input: &str) -> Vec<Block> {
-    let cleaned = strip_html_comments(input);
-    let lines: Vec<&str> = cleaned.lines().collect();
-    let mut blocks: Vec<Block> = Vec::new();
-    let mut image_count = 0usize;
-    let mut i = 0;
+#[derive(Clone, Copy)]
+struct ListState {
+    ordered: bool,
+    next_index: u64,
+}
 
-    while i < lines.len() && blocks.len() < MAX_BLOCKS {
-        let line = lines[i];
-        let trimmed = line.trim();
+struct ImageCapture {
+    url: String,
+    alt: String,
+}
 
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
+struct Builder {
+    blocks: Vec<Block>,
+    truncated: bool,
+    image_count: usize,
+
+    // Active text buffer & inline image queue for the current paragraph/heading/item.
+    buf: String,
+    pending_images: Vec<(String, String)>,
+    image_capture: Option<ImageCapture>,
+
+    // Structural state.
+    heading_kind: Option<&'static str>,
+    in_code_block: bool,
+    code_buf: String,
+    blockquote_depth: usize,
+    lists: Vec<ListState>,
+    item_depth: usize,
+    item_prefix: Option<(i32, String)>,
+    html_heading_kind: Option<&'static str>,
+
+    // Table state.
+    in_table: bool,
+    table_rows: Vec<Vec<String>>,
+    table_row: Vec<String>,
+    in_table_cell: bool,
+    cell_buf: String,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Builder {
+            blocks: Vec::new(),
+            truncated: false,
+            image_count: 0,
+            buf: String::new(),
+            pending_images: Vec::new(),
+            image_capture: None,
+            heading_kind: None,
+            in_code_block: false,
+            code_buf: String::new(),
+            blockquote_depth: 0,
+            lists: Vec::new(),
+            item_depth: 0,
+            item_prefix: None,
+            html_heading_kind: None,
+            in_table: false,
+            table_rows: Vec::new(),
+            table_row: Vec::new(),
+            in_table_cell: false,
+            cell_buf: String::new(),
         }
+    }
 
-        if let Some(fence_char) = fence_marker(trimmed) {
-            let fence_len = trimmed.bytes().take_while(|&b| b == fence_char).count();
-            i += 1;
-            let mut code_lines = Vec::new();
-            while i < lines.len() {
-                let t = lines[i].trim();
-                if t.bytes().take_while(|&b| b == fence_char).count() >= fence_len
-                    && t.bytes().all(|b| b == fence_char || b == b' ')
-                {
-                    i += 1;
-                    break;
-                }
-                code_lines.push(lines[i]);
-                i += 1;
+    fn push_block(&mut self, block: Block) {
+        if self.blocks.len() >= MAX_BLOCKS {
+            self.truncated = true;
+            return;
+        }
+        self.blocks.push(block);
+    }
+
+    fn flush_pending_images(&mut self) {
+        for (alt, url) in std::mem::take(&mut self.pending_images) {
+            if self.image_count >= MAX_IMAGES_PER_README || self.blocks.len() >= MAX_BLOCKS {
+                break;
             }
-            let text = code_lines.join("\n").trim_end_matches('\n').to_string();
+            self.push_block(Block::image(alt, url));
+            self.image_count += 1;
+        }
+    }
+
+    fn flush_text_block(&mut self, kind: &'static str) {
+        let text = normalize_whitespace(&std::mem::take(&mut self.buf));
+        if !text.is_empty() {
+            self.push_block(Block::simple(kind, text));
+        }
+        self.flush_pending_images();
+    }
+
+    fn flush_list_item(&mut self) {
+        let text = normalize_whitespace(&std::mem::take(&mut self.buf));
+        if let Some((indent, prefix)) = self.item_prefix.take() {
             if !text.is_empty() {
-                blocks.push(Block::simple("code", text));
-            }
-            continue;
-        }
-
-        if is_horizontal_rule(trimmed) {
-            blocks.push(Block::simple("rule", String::new()));
-            i += 1;
-            continue;
-        }
-
-        if let Some((level, heading)) = parse_atx_heading(trimmed) {
-            let text = clean_inline(heading);
-            if !text.is_empty() {
-                let kind = match level {
-                    1 => "h1",
-                    2 => "h2",
-                    _ => "h3",
-                };
-                blocks.push(Block::simple(kind, text));
-            }
-            i += 1;
-            continue;
-        }
-
-        if trimmed.starts_with('>') {
-            let mut quote_lines = Vec::new();
-            while i < lines.len() {
-                let t = lines[i].trim();
-                if let Some(rest) = t.strip_prefix('>') {
-                    quote_lines.push(rest.trim_start());
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let text = clean_inline(&quote_lines.join(" "));
-            if !text.is_empty() {
-                blocks.push(Block::simple("quote", text));
-            }
-            continue;
-        }
-
-        if i + 1 < lines.len() && is_table_separator(lines[i + 1].trim()) && trimmed.contains('|') {
-            let mut table_rows = Vec::new();
-            table_rows.push(parse_table_row(trimmed));
-            i += 2; // skip header + separator
-            while i < lines.len() {
-                let t = lines[i].trim();
-                if t.is_empty() || !t.contains('|') {
-                    break;
-                }
-                table_rows.push(parse_table_row(t));
-                i += 1;
-            }
-            let rendered = format_table(&table_rows);
-            if !rendered.is_empty() {
-                blocks.push(Block::simple("code", rendered));
-            }
-            continue;
-        }
-
-        if let Some((indent, prefix, first_text)) = parse_list_item(line) {
-            let mut item_parts = vec![first_text.to_string()];
-            i += 1;
-            // Continuation lines indented further without starting a new block.
-            while i < lines.len() {
-                let next = lines[i];
-                let next_trimmed = next.trim();
-                if next_trimmed.is_empty()
-                    || parse_list_item(next).is_some()
-                    || parse_atx_heading(next_trimmed).is_some()
-                    || fence_marker(next_trimmed).is_some()
-                    || next_trimmed.starts_with('>')
-                    || is_horizontal_rule(next_trimmed)
-                {
-                    break;
-                }
-                if next.starts_with("  ") || next.starts_with('\t') {
-                    item_parts.push(next_trimmed.to_string());
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let text = clean_inline(&item_parts.join(" "));
-            if !text.is_empty() {
-                blocks.push(Block {
+                self.push_block(Block {
                     kind: "bullet",
                     text,
                     prefix,
@@ -235,151 +208,305 @@ pub fn parse(input: &str) -> Vec<Block> {
                     image_url: String::new(),
                 });
             }
-            continue;
+        } else if !text.is_empty() {
+            let kind = if self.blockquote_depth > 0 { "quote" } else { "p" };
+            self.push_block(Block::simple(kind, text));
         }
+        self.flush_pending_images();
+    }
 
-        if let Some((kind, inner)) = parse_html_heading(trimmed) {
-            let text = clean_inline(&inner);
-            if !text.is_empty() {
-                blocks.push(Block::simple(kind, text));
-            }
-            i += 1;
-            continue;
+    fn push_text(&mut self, s: &str) {
+        if let Some(cap) = &mut self.image_capture {
+            cap.alt.push_str(s);
+        } else if self.in_code_block {
+            self.code_buf.push_str(s);
+        } else if self.in_table_cell {
+            self.cell_buf.push_str(s);
+        } else {
+            self.buf.push_str(s);
         }
+    }
 
-        if i + 1 < lines.len() {
-            let next_trimmed = lines[i + 1].trim();
-            if is_setext_underline(next_trimmed, '=') {
-                let text = clean_inline(trimmed);
-                if !text.is_empty() {
-                    blocks.push(Block::simple("h1", text));
-                }
-                i += 2;
+    fn handle_html(&mut self, raw: &str, is_block: bool) {
+        // Ignore HTML comments outside code blocks.
+        let trimmed = raw.trim();
+        if trimmed.starts_with("<!--") {
+            return;
+        }
+        // Scan all tags in `raw` in a single linear O(n) pass.
+        let mut cursor = raw;
+        while let Some(lt) = cursor.find('<') {
+            let after_lt = &cursor[lt + 1..];
+            let Some(gt) = after_lt.find('>') else {
+                break;
+            };
+            let inner = after_lt[..gt].trim();
+            cursor = &after_lt[gt + 1..];
+
+            if inner.is_empty() || inner.starts_with("!--") {
                 continue;
             }
-            if is_setext_underline(next_trimmed, '-') {
-                let text = clean_inline(trimmed);
-                if !text.is_empty() {
-                    blocks.push(Block::simple("h2", text));
+            let lower = inner.to_ascii_lowercase();
+
+            if matches!(lower.as_str(), "hr" | "hr/" | "hr /") {
+                if is_block {
+                    self.flush_list_item();
+                    self.push_block(Block::simple("rule", String::new()));
                 }
-                i += 2;
                 continue;
             }
-        }
+            if matches!(lower.as_str(), "br" | "br/" | "br /") {
+                self.push_text("\n");
+                continue;
+            }
+            if matches!(lower.as_str(), "/p" | "/div") {
+                if !self.buf.is_empty() && !self.buf.ends_with('\n') {
+                    self.push_text("\n");
+                }
+                continue;
+            }
 
-        let mut para = Vec::new();
-        while i < lines.len() {
-            let cur = lines[i];
-            let cur_trimmed = cur.trim();
-            if cur_trimmed.is_empty() {
-                break;
-            }
-            if !para.is_empty()
-                && (fence_marker(cur_trimmed).is_some()
-                    || parse_atx_heading(cur_trimmed).is_some()
-                    || cur_trimmed.starts_with('>')
-                    || is_horizontal_rule(cur_trimmed)
-                    || parse_list_item(cur).is_some()
-                    || parse_html_heading(cur_trimmed).is_some())
+            // Extract `<img src="..." alt="...">`.
+            if lower.starts_with("img")
+                && matches!(lower.as_bytes().get(3), Some(b' ' | b'\t' | b'\n' | b'\r' | b'/') | None)
             {
-                break;
+                let attrs = &inner[3..];
+                if let Some(src) = parse_html_attr(attrs, "src") {
+                    let url = clean_image_dest(&src);
+                    if !url.is_empty() {
+                        let alt = parse_html_attr(attrs, "alt")
+                            .map(|a| decode_basic_entities(a.trim()))
+                            .unwrap_or_default();
+                        self.pending_images.push((alt, url));
+                    }
+                }
+                continue;
             }
-            // Respect explicit line breaks (`<br>` or trailing two spaces).
-            let hard_break = cur.ends_with("  ") || cur_trimmed.ends_with("<br>") || cur_trimmed.ends_with("<br/>") || cur_trimmed.ends_with("<br />");
-            para.push((cur_trimmed, hard_break));
-            i += 1;
-            // Stop before a Setext heading underline on the next line if para has 1 line.
-            if i < lines.len()
-                && (is_setext_underline(lines[i].trim(), '=') || is_setext_underline(lines[i].trim(), '-'))
-            {
-                break;
+
+            // Detect inline/block HTML headings (`<h1>`..`<h6>`).
+            if let Some(kind) = html_heading_open(&lower) {
+                self.flush_list_item();
+                self.html_heading_kind = Some(kind);
+                // If the same HTML block also carries inner text before `</hN>`, capture it.
+                if is_block {
+                    if let Some(close_idx) = find_html_heading_close(cursor) {
+                        let heading_text = strip_simple_tags(&cursor[..close_idx]);
+                        let clean = normalize_whitespace(&decode_basic_entities(&heading_text));
+                        if !clean.is_empty() {
+                            self.push_block(Block::simple(kind, clean));
+                        }
+                        self.html_heading_kind = None;
+                        if let Some(close_gt) = cursor[close_idx..].find('>') {
+                            cursor = &cursor[close_idx + close_gt + 1..];
+                        }
+                    }
+                }
+                continue;
             }
-        }
-        let mut joined = String::new();
-        for (idx, (part, hard_break)) in para.iter().enumerate() {
-            if idx > 0 {
-                if para[idx - 1].1 {
-                    joined.push('\n');
-                } else {
-                    joined.push(' ');
+            if html_heading_close(&lower) {
+                if let Some(kind) = self.html_heading_kind.take() {
+                    self.flush_text_block(kind);
                 }
             }
-            joined.push_str(part);
-            let _ = hard_break;
         }
-        let images = extract_images(&joined);
-        let text = clean_inline(&joined);
-        if !text.is_empty() {
-            blocks.push(Block::simple("p", text));
+        if is_block {
+            self.flush_pending_images();
         }
-        for (alt, url) in images {
-            if image_count >= MAX_IMAGES_PER_README || blocks.len() >= MAX_BLOCKS {
-                break;
+    }
+}
+
+/// Parses Markdown text into a bounded list of styled blocks using `pulldown-cmark` (GFM).
+pub fn parse(input: &str) -> Vec<Block> {
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(input, options);
+    let mut b = Builder::new();
+
+    for event in parser {
+        if b.blocks.len() >= MAX_BLOCKS {
+            b.truncated = true;
+            break;
+        }
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Heading { level, .. } => {
+                    b.flush_list_item();
+                    b.heading_kind = Some(match level {
+                        HeadingLevel::H1 => "h1",
+                        HeadingLevel::H2 => "h2",
+                        _ => "h3",
+                    });
+                }
+                Tag::Paragraph => {}
+                Tag::BlockQuote(_) => {
+                    b.flush_list_item();
+                    b.blockquote_depth += 1;
+                }
+                Tag::CodeBlock(_) => {
+                    b.flush_list_item();
+                    b.in_code_block = true;
+                    b.code_buf.clear();
+                }
+                Tag::List(start) => {
+                    // Flush parent list item's text before starting a nested sublist.
+                    if b.item_depth > 0 {
+                        b.flush_list_item();
+                    }
+                    b.lists.push(ListState {
+                        ordered: start.is_some(),
+                        next_index: start.unwrap_or(1),
+                    });
+                }
+                Tag::Item => {
+                    b.flush_list_item();
+                    b.item_depth += 1;
+                    let indent = (b.lists.len().saturating_sub(1) as i32).min(3);
+                    let prefix = if let Some(top) = b.lists.last_mut() {
+                        if top.ordered {
+                            let n = top.next_index;
+                            top.next_index = top.next_index.saturating_add(1);
+                            format!("{n}.")
+                        } else {
+                            "•".into()
+                        }
+                    } else {
+                        "•".into()
+                    };
+                    b.item_prefix = Some((indent, prefix));
+                }
+                Tag::Table(_) => {
+                    b.flush_list_item();
+                    b.in_table = true;
+                    b.table_rows.clear();
+                }
+                Tag::TableHead | Tag::TableRow => {
+                    b.table_row.clear();
+                }
+                Tag::TableCell => {
+                    b.in_table_cell = true;
+                    b.cell_buf.clear();
+                }
+                Tag::Image { dest_url, .. } => {
+                    b.image_capture = Some(ImageCapture {
+                        url: clean_image_dest(&dest_url),
+                        alt: String::new(),
+                    });
+                }
+                _ => {}
+            },
+            Event::End(tag_end) => match tag_end {
+                TagEnd::Heading(_) => {
+                    let kind = b.heading_kind.take().unwrap_or("h3");
+                    b.flush_text_block(kind);
+                }
+                TagEnd::Paragraph => {
+                    if let Some(kind) = b.html_heading_kind {
+                        b.flush_text_block(kind);
+                    } else if b.item_depth > 0 {
+                        b.flush_list_item();
+                    } else {
+                        let kind = if b.blockquote_depth > 0 { "quote" } else { "p" };
+                        b.flush_text_block(kind);
+                    }
+                }
+                TagEnd::BlockQuote(_) => {
+                    b.flush_text_block("quote");
+                    b.blockquote_depth = b.blockquote_depth.saturating_sub(1);
+                }
+                TagEnd::CodeBlock => {
+                    b.in_code_block = false;
+                    let code = std::mem::take(&mut b.code_buf)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string();
+                    if !code.is_empty() {
+                        b.push_block(Block::simple("code", code));
+                    }
+                }
+                TagEnd::List(_) => {
+                    b.lists.pop();
+                }
+                TagEnd::Item => {
+                    b.flush_list_item();
+                    b.item_depth = b.item_depth.saturating_sub(1);
+                }
+                TagEnd::TableCell => {
+                    b.in_table_cell = false;
+                    let cell = normalize_whitespace(&std::mem::take(&mut b.cell_buf));
+                    b.table_row.push(cell);
+                }
+                TagEnd::TableHead | TagEnd::TableRow => {
+                    if !b.table_row.is_empty() {
+                        let row = std::mem::take(&mut b.table_row);
+                        b.table_rows.push(row);
+                    }
+                }
+                TagEnd::Table => {
+                    b.in_table = false;
+                    let rendered = format_table(&b.table_rows);
+                    b.table_rows.clear();
+                    if !rendered.is_empty() {
+                        b.push_block(Block::simple("code", rendered));
+                    }
+                }
+                TagEnd::Image => {
+                    if let Some(cap) = b.image_capture.take() {
+                        if !cap.url.is_empty() {
+                            b.pending_images.push((cap.alt.trim().to_string(), cap.url));
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(text) | Event::Code(text) => {
+                b.push_text(&text);
             }
-            blocks.push(Block::image(alt, url));
-            image_count += 1;
+            Event::SoftBreak => {
+                if !b.in_code_block {
+                    b.push_text(" ");
+                }
+            }
+            Event::HardBreak => {
+                b.push_text("\n");
+            }
+            Event::Rule => {
+                b.flush_list_item();
+                b.push_block(Block::simple("rule", String::new()));
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some((_, prefix)) = &mut b.item_prefix {
+                    *prefix = if checked { "☑".into() } else { "☐".into() };
+                }
+            }
+            Event::Html(html) => {
+                b.handle_html(&html, true);
+            }
+            Event::InlineHtml(html) => {
+                b.handle_html(&html, false);
+            }
+            Event::InlineMath(m) | Event::DisplayMath(m) => {
+                b.push_text(&m);
+            }
+            Event::FootnoteReference(r) => {
+                b.push_text(&format!("[{r}]"));
+            }
         }
     }
 
-    if blocks.len() >= MAX_BLOCKS && i < lines.len() {
-        blocks.push(Block::simple("quote", "… README truncated for display.".into()));
+    b.flush_list_item();
+    if b.truncated {
+        b.blocks.push(Block::simple("quote", "… README truncated for display.".into()));
     }
-    blocks
+    b.blocks
 }
 
-fn strip_html_comments(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        rest = &rest[start + 4..];
-        match rest.find("-->") {
-            Some(end) => rest = &rest[end + 3..],
-            None => return out,
-        }
-    }
-    out.push_str(rest);
-    out
+fn normalize_whitespace(s: &str) -> String {
+    s.split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn fence_marker(trimmed: &str) -> Option<u8> {
-    if trimmed.starts_with("```") {
-        Some(b'`')
-    } else if trimmed.starts_with("~~~") {
-        Some(b'~')
-    } else {
-        None
-    }
-}
-
-fn is_horizontal_rule(trimmed: &str) -> bool {
-    let lower = trimmed.to_ascii_lowercase();
-    if matches!(lower.as_str(), "<hr>" | "<hr/>" | "<hr />") {
-        return true;
-    }
-    let chars: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    chars.len() >= 3 && matches!(chars[0], '-' | '*' | '_') && chars.iter().all(|&c| c == chars[0])
-}
-
-fn is_setext_underline(trimmed: &str, ch: char) -> bool {
-    trimmed.len() >= 3 && trimmed.chars().all(|c| c == ch)
-}
-
-fn parse_atx_heading(trimmed: &str) -> Option<(usize, &str)> {
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    if !(1..=6).contains(&hashes) {
-        return None;
-    }
-    let rest = &trimmed[hashes..];
-    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
-        return None;
-    }
-    let content = rest.trim().trim_end_matches('#').trim();
-    Some((hashes, content))
-}
-
-fn parse_html_heading(trimmed: &str) -> Option<(&'static str, String)> {
-    let lower = trimmed.to_ascii_lowercase();
+fn html_heading_open(lower_inner: &str) -> Option<&'static str> {
     for (tag, kind) in [
         ("h1", "h1"),
         ("h2", "h2"),
@@ -388,69 +515,40 @@ fn parse_html_heading(trimmed: &str) -> Option<(&'static str, String)> {
         ("h5", "h3"),
         ("h6", "h3"),
     ] {
-        let open = format!("<{tag}");
-        let close = format!("</{tag}>");
-        if lower.starts_with(&open)
-            && matches!(lower.as_bytes().get(open.len()), Some(b'>' | b' ' | b'\t'))
+        if lower_inner == tag
+            || (lower_inner.starts_with(tag)
+                && matches!(lower_inner.as_bytes().get(tag.len()), Some(b' ' | b'\t')))
         {
-            if let Some(gt) = trimmed.find('>') {
-                let after = &trimmed[gt + 1..];
-                if let Some(end) = after.to_ascii_lowercase().find(&close) {
-                    return Some((kind, after[..end].to_string()));
-                }
-            }
+            return Some(kind);
         }
     }
     None
 }
 
-fn parse_list_item(line: &str) -> Option<(i32, String, &str)> {
-    let leading_spaces: usize = line
-        .chars()
-        .take_while(|&c| c == ' ' || c == '\t')
-        .map(|c| if c == '\t' { 4 } else { 1 })
-        .sum();
-    let indent = ((leading_spaces / 2) as i32).min(3);
-    let trimmed = line.trim_start();
-
-    // Unordered list: `- `, `* `, `+ ` (and GitHub task lists `- [x] ` / `- [ ] `).
-    if let Some(rest) = trimmed
-        .strip_prefix("- ")
-        .or_else(|| trimmed.strip_prefix("* "))
-        .or_else(|| trimmed.strip_prefix("+ "))
-    {
-        if let Some(task) = rest.strip_prefix("[x] ").or_else(|| rest.strip_prefix("[X] ")) {
-            return Some((indent, "☑".into(), task.trim()));
-        }
-        if let Some(task) = rest.strip_prefix("[ ] ") {
-            return Some((indent, "☐".into(), task.trim()));
-        }
-        return Some((indent, "•".into(), rest.trim()));
-    }
-
-    // Ordered list: `1. ` or `1) `.
-    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits > 0 && digits <= 4 {
-        let after = &trimmed[digits..];
-        if let Some(rest) = after.strip_prefix(". ").or_else(|| after.strip_prefix(") ")) {
-            return Some((indent, format!("{}.", &trimmed[..digits]), rest.trim()));
-        }
-    }
-    None
+fn html_heading_close(lower_inner: &str) -> bool {
+    matches!(lower_inner, "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6")
 }
 
-fn is_table_separator(trimmed: &str) -> bool {
-    if !trimmed.contains('-') || !trimmed.contains('|') {
-        return false;
-    }
-    trimmed
-        .chars()
-        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+fn find_html_heading_close(s: &str) -> Option<usize> {
+    let lower = s.to_ascii_lowercase();
+    ["</h1", "</h2", "</h3", "</h4", "</h5", "</h6"]
+        .into_iter()
+        .filter_map(|tag| lower.find(tag))
+        .min()
 }
 
-fn parse_table_row(trimmed: &str) -> Vec<String> {
-    let inner = trimmed.trim().trim_start_matches('|').trim_end_matches('|');
-    inner.split('|').map(|c| clean_inline(c.trim())).collect()
+fn strip_simple_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn format_table(rows: &[Vec<String>]) -> String {
@@ -495,235 +593,25 @@ fn format_table(rows: &[Vec<String>]) -> String {
     out.trim_end().to_string()
 }
 
-/// Strips inline Markdown/HTML formatting, images, links, and decodes basic entities.
-fn clean_inline(input: &str) -> String {
-    let s = replace_br_and_strip_html(input);
-    let s = strip_md_images_and_links(&s);
-    let s = strip_emphasis(&s);
-    let s = decode_html_entities(&s);
-    // Collapse runs of spaces per line while preserving explicit line breaks.
-    s.split('\n')
-        .map(|line| {
-            line.split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn replace_br_and_strip_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(rel_end) = input[i..].find('>') {
-                let tag = &input[i + 1..i + rel_end];
-                let tag_trim = tag.trim();
-                // Preserve autolinks like <https://example.com>.
-                if tag_trim.starts_with("http://") || tag_trim.starts_with("https://") {
-                    out.push_str(tag_trim);
-                    i += rel_end + 1;
-                    continue;
-                }
-                let lower = tag_trim.to_ascii_lowercase();
-                if lower == "br" || lower == "br/" || lower == "br /" || lower == "/p" || lower == "/div" {
-                    out.push('\n');
-                    i += rel_end + 1;
-                    continue;
-                }
-                // Only strip things that look like HTML tags (`<tag...>` or `</tag>`).
-                let first = tag_trim.chars().next();
-                if first.is_some_and(|c| c.is_ascii_alphabetic() || c == '/' || c == '!') {
-                    i += rel_end + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn strip_md_images_and_links(input: &str) -> String {
-    let no_imgs = replace_bracket_paren(input, true);
-    replace_bracket_paren(&no_imgs, false)
-}
-
-fn replace_bracket_paren(input: &str, images_only: bool) -> String {
-    let brackets = match_pairs(input, b'[', b']', true);
-    let parens = match_pairs(input, b'(', b')', false);
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < input.len() {
-        let rest = &input[i..];
-        let is_img = rest.starts_with("![");
-        let is_link = !images_only && rest.starts_with('[');
-        if (images_only && is_img) || is_link {
-            let open_bracket = if is_img { i + 1 } else { i };
-            if let Some(&close_bracket) = brackets.get(&open_bracket) {
-                let after_bracket = close_bracket + 1;
-                if input.as_bytes().get(after_bracket) == Some(&b'(') {
-                    if let Some(&close_paren) = parens.get(&after_bracket) {
-                        if !is_img {
-                            out.push_str(&input[open_bracket + 1..close_bracket]);
-                        }
-                        i = close_paren + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Precomputes matching delimiter indices in O(n) to avoid quadratic rescans on unclosed delimiters.
-fn match_pairs(s: &str, open: u8, close: u8, respect_backslash: bool) -> HashMap<usize, usize> {
-    let bytes = s.as_bytes();
-    let mut stack: Vec<usize> = Vec::new();
-    let mut pairs = HashMap::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if respect_backslash && b == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if b == open {
-            stack.push(i);
-        } else if b == close {
-            if let Some(start) = stack.pop() {
-                pairs.insert(start, i);
-            }
-        }
-        i += 1;
-    }
-    pairs
-}
-
-fn strip_emphasis(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let chars: Vec<char> = input.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        // Backslash escape of Markdown punctuation.
-        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '*' | '_' | '`' | '~' | '[' | ']' | '#') {
-            out.push(chars[i + 1]);
-            i += 2;
-            continue;
-        }
-        // Double delimiters: **, __, ~~
-        if i + 1 < chars.len() && chars[i + 1] == c && matches!(c, '*' | '_' | '~') {
-            i += 2;
-            continue;
-        }
-        // Inline code backticks
-        if c == '`' {
-            i += 1;
-            continue;
-        }
-        // Single `*` used as emphasis (not surrounded by spaces on both sides)
-        if c == '*' {
-            let prev_space = i == 0 || chars[i - 1].is_whitespace();
-            let next_space = i + 1 >= chars.len() || chars[i + 1].is_whitespace();
-            if !(prev_space && next_space) {
-                i += 1;
-                continue;
-            }
-        }
-        // Single `_` only when at a word boundary (preserve snake_case identifiers like `main_lua`).
-        if c == '_' {
-            let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
-            let next_alnum = i + 1 < chars.len() && chars[i + 1].is_alphanumeric();
-            if !(prev_alnum && next_alnum) {
-                i += 1;
-                continue;
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
-}
-
-fn decode_html_entities(input: &str) -> String {
+/// Decodes basic HTML entities in attribute values (replaces `&amp;` last to prevent double-unescaping).
+fn decode_basic_entities(input: &str) -> String {
     input
-        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&nbsp;", " ")
-}
-
-fn extract_images(input: &str) -> Vec<(String, String)> {
-    let brackets = match_pairs(input, b'[', b']', true);
-    let parens = match_pairs(input, b'(', b')', false);
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < input.len() {
-        let rest = &input[i..];
-        if rest.starts_with("![") {
-            let open_bracket = i + 1;
-            if let Some(&close_bracket) = brackets.get(&open_bracket) {
-                let after_bracket = close_bracket + 1;
-                if input.as_bytes().get(after_bracket) == Some(&b'(') {
-                    if let Some(&close_paren) = parens.get(&after_bracket) {
-                        let alt = &input[open_bracket + 1..close_bracket];
-                        let raw_url = &input[after_bracket + 1..close_paren];
-                        let url = clean_image_dest(raw_url);
-                        if !url.is_empty() {
-                            out.push((decode_html_entities(alt.trim()), url));
-                        }
-                        i = close_paren + 1;
-                        continue;
-                    }
-                }
-            }
-        } else if rest.starts_with('<') {
-            let lower_prefix = rest.get(..4).map(str::to_ascii_lowercase);
-            if matches!(lower_prefix.as_deref(), Some("<img"))
-                && matches!(rest.as_bytes().get(4), Some(b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>'))
-            {
-                if let Some(end) = rest.find('>') {
-                    let tag = &rest[4..end];
-                    if let Some(src) = parse_html_attr(tag, "src") {
-                        let url = clean_image_dest(&src);
-                        if !url.is_empty() {
-                            let alt = parse_html_attr(tag, "alt")
-                                .map(|a| decode_html_entities(a.trim()))
-                                .unwrap_or_default();
-                            out.push((alt, url));
-                        }
-                    }
-                    i += end + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = rest.chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-    out
+        .replace("&amp;", "&")
 }
 
 fn clean_image_dest(raw: &str) -> String {
     let s = raw.trim();
     if let Some(inner) = s.strip_prefix('<').and_then(|t| t.split_once('>')).map(|(a, _)| a) {
-        return decode_html_entities(inner.trim());
+        return decode_basic_entities(inner.trim());
     }
     let url = s.split_whitespace().next().unwrap_or("");
-    decode_html_entities(url)
+    decode_basic_entities(url)
 }
 
 fn parse_html_attr(tag: &str, name: &str) -> Option<String> {
@@ -765,6 +653,18 @@ fn parse_html_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+fn is_safe_git_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 128
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.contains("..")
+        && !branch.contains('\\')
+        && !branch.contains('?')
+        && !branch.contains('#')
+        && !branch.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 /// Resolves an image `src` to an allowlisted remote URL or a safe path inside `local_dir`.
 #[cfg(test)]
 pub fn resolve_image_source(
@@ -797,12 +697,12 @@ pub fn resolve_image_source_with_hosts(
     allow_http_eff: bool,
 ) -> Option<ImageSource> {
     let url = clean_image_dest(raw);
-    if url.is_empty() || url.starts_with('#') || url.starts_with("data:") {
+    if url.is_empty() || url.starts_with('#') || url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
         return None;
     }
 
-    let is_https = url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://");
-    let is_http = !is_https && url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://");
+    let is_https = url.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    let is_http = !is_https && url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"));
     if is_https || is_http {
         let rewritten = if is_https {
             rewrite_github_blob(&url, raw_base)
@@ -830,6 +730,9 @@ pub fn resolve_image_source_with_hosts(
             "" => "main",
             b => b,
         };
+        if !is_safe_git_branch(branch) {
+            return None;
+        }
         let base = raw_base.trim_end_matches('/');
         let candidate = format!("{base}/{repo}/refs/heads/{branch}/{rel}");
         let parsed = reqwest::Url::parse(&candidate).ok()?;
@@ -943,7 +846,23 @@ fn load_local_image_with_max(base_dir: &Path, rel: &str, max_width: u32, max_hei
             return None;
         }
     }
-    let bytes = std::fs::read(&cur).ok()?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&cur).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() || fd_meta.len() == 0 || fd_meta.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity((fd_meta.len() as usize).min(MAX_IMAGE_BYTES as usize));
+    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return None;
+    }
     decode_image_with_max(&bytes, max_width, max_height)
 }
 
@@ -1045,6 +964,44 @@ print(x)
     }
 
     #[test]
+    fn preserves_inline_code_entities_headings_and_ref_links() {
+        let md = "\
+# C# Guide
+
+Edit `<id>.kdl` with `Vec<String>` and `__all__` and `2*3*4`.
+
+Literal entity: &amp;lt;tag&gt; &mdash; ok.
+
+Read [the guide][g].
+
+[g]: https://example.com/guide
+
+```xml
+<!-- keep this comment inside code -->
+<root/>
+```
+";
+        let blocks = parse(md);
+        assert_eq!(blocks[0], Block::simple("h1", "C# Guide".into()));
+        assert_eq!(
+            blocks[1],
+            Block::simple(
+                "p",
+                "Edit <id>.kdl with Vec<String> and __all__ and 2*3*4.".into()
+            )
+        );
+        assert_eq!(
+            blocks[2],
+            Block::simple("p", "Literal entity: &lt;tag> — ok.".into())
+        );
+        assert_eq!(blocks[3], Block::simple("p", "Read the guide.".into()));
+        assert_eq!(
+            blocks[4],
+            Block::simple("code", "<!-- keep this comment inside code -->\n<root/>".into())
+        );
+    }
+
+    #[test]
     fn resolves_github_blob_relative_and_local_images_and_decodes_png() {
         let raw_base = "https://raw.githubusercontent.com";
         assert_eq!(
@@ -1052,6 +1009,26 @@ print(x)
             Some(ImageSource::Remote(
                 "https://raw.githubusercontent.com/alice/addon/refs/heads/dev/docs/ui.png".into()
             ))
+        );
+        // Multi-byte UTF-8 paths crossing byte indices 7 and 8 must not panic.
+        assert_eq!(
+            resolve_image_source("aa画像.png", raw_base, "", "", Some(Path::new("/tmp/addon")), &[], false),
+            Some(ImageSource::Local {
+                base_dir: PathBuf::from("/tmp/addon"),
+                rel: "aa画像.png".into(),
+            })
+        );
+        assert_eq!(
+            resolve_image_source("日本語.png", raw_base, "", "", Some(Path::new("/tmp/addon")), &[], false),
+            Some(ImageSource::Local {
+                base_dir: PathBuf::from("/tmp/addon"),
+                rel: "日本語.png".into(),
+            })
+        );
+        // Unsafe branch traversal is rejected.
+        assert_eq!(
+            resolve_image_source("docs/ui.png", raw_base, "alice/addon", "../../evil/repo", None, &[], false),
+            None
         );
         assert_eq!(
             resolve_image_source(
@@ -1123,12 +1100,15 @@ print(x)
     }
 
     #[test]
-    fn unclosed_image_markers_stay_linear() {
-        let pathological = "![".repeat(25_000);
+    fn unclosed_markers_stay_linear() {
+        let pathological_img = "![".repeat(25_000);
+        let pathological_lt = "<".repeat(25_000);
         let start = std::time::Instant::now();
-        let blocks = parse(&pathological);
+        let blocks1 = parse(&pathological_img);
+        let blocks2 = parse(&pathological_lt);
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
-        assert!(!blocks.is_empty());
+        assert!(!blocks1.is_empty());
+        assert!(!blocks2.is_empty());
     }
 
     #[cfg(unix)]

@@ -108,19 +108,32 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
         );
     }
 
+    const MAX_TOTAL_LUA_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_LUA_SCRIPTS: usize = 512;
+
     let read_zip_lua = |archive: &mut ZipArchive<Cursor<&[u8]>>, idx: usize, label: &str| -> Result<Vec<u8>> {
         let mut entry = archive
             .by_index(idx)
             .with_context(|| format!("reading {label} from the zip"))?;
         let declared = entry.size();
-        let cap = (main_lua::MAX_MAIN_LUA_BYTES as u64).min(declared);
-        let mut bytes = Vec::with_capacity(cap.min(64 * 1024) as usize);
-        let read_limit = (main_lua::MAX_MAIN_LUA_BYTES as u64) + 1;
-        io::Read::take(&mut entry, read_limit.min(declared.saturating_add(1)))
+        if declared > main_lua::MAX_MAIN_LUA_BYTES as u64 {
+            bail!(
+                "{label} is larger than {} MiB",
+                main_lua::MAX_MAIN_LUA_BYTES / (1024 * 1024)
+            );
+        }
+        let mut bytes = Vec::with_capacity((declared as usize).min(64 * 1024));
+        io::Read::take(&mut entry, declared.saturating_add(1))
             .read_to_end(&mut bytes)
             .with_context(|| format!("reading {label} from the zip"))?;
         if bytes.len() as u64 > declared {
             bail!("a file in the zip is larger than the zip says");
+        }
+        if bytes.len() > main_lua::MAX_MAIN_LUA_BYTES {
+            bail!(
+                "{label} is larger than {} MiB",
+                main_lua::MAX_MAIN_LUA_BYTES / (1024 * 1024)
+            );
         }
         Ok(bytes)
     };
@@ -130,7 +143,8 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
 
     let prefix = format!("{root_name}/");
     let mut sub_files: Vec<String> = Vec::new();
-    let mut extra_lua: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut extra_lints: Vec<(String, main_lua::ScriptLint)> = Vec::new();
+    let mut total_lua_bytes: u64 = main_bytes.len() as u64;
     for (idx, rel) in &all_files {
         let Some(sub) = rel.strip_prefix(&prefix) else {
             continue;
@@ -140,12 +154,24 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
         }
         sub_files.push(sub.to_string());
         if !sub.eq_ignore_ascii_case("main.lua") && main_lua::is_lua_rel_path(sub) {
+            if extra_lints.len() >= MAX_LUA_SCRIPTS {
+                bail!("archive contains too many Lua scripts (limit {MAX_LUA_SCRIPTS})");
+            }
             let bytes = read_zip_lua(archive, *idx, rel)?;
-            extra_lua.push((sub.to_string(), bytes));
+            total_lua_bytes = total_lua_bytes.saturating_add(bytes.len() as u64);
+            if total_lua_bytes > MAX_TOTAL_LUA_BYTES {
+                bail!("archive contains too much Lua source code");
+            }
+            let lint = main_lua::lint_lua_script(&bytes).map_err(|why| {
+                anyhow::anyhow!(
+                    "invalid archive: {root_name} is not a valid ArcheAge Classic addon ({sub}: {why})"
+                )
+            })?;
+            extra_lints.push((sub.to_string(), lint));
         }
     }
 
-    let main_lua = main_lua::validate_addon_scripts(&root_name, &main_bytes, &sub_files, &extra_lua)
+    let main_lua = main_lua::finalize_addon_validation(&root_name, &main_bytes, &sub_files, extra_lints)
         .map_err(|why| {
             anyhow::anyhow!(
                 "invalid archive: {root_name} is not a valid ArcheAge Classic addon ({why})"
@@ -380,6 +406,7 @@ pub fn uninstall_dir(dest: &Path, addon_path: &str) -> Result<()> {
         bail!("the addon's folder {addon_path:?} is not a safe relative path");
     }
     check_no_symlinks(dest, addon_path)?;
+    check_leaf_not_symlink(&dest.join(addon_path))?;
     let target = dest.join(addon_path);
     if let Err(err) = remove_all(&target) {
         let hint = io_lock_hint(&err);
@@ -434,6 +461,7 @@ pub fn check_sync_targets(
             bail!("the addon's config syncs {t}, which is outside its folder {addon_path}");
         }
         check_no_symlinks(dest, t)?;
+        check_leaf_not_symlink(&dest.join(t))?;
         if let Some(owner) = dir_owner(other_paths, t) {
             conflicts.push(format!("{t} (inside a folder that belongs to {owner})"));
             continue;
@@ -462,17 +490,45 @@ pub fn check_sync_targets(
     Ok(())
 }
 
-/// True when `dest/target` is missing or its content doesn't hash to `sha256`.
+/// True when `dest/target` is missing, symlinked, oversized, or doesn't hash to `sha256`.
 pub fn needs_sync(dest: &Path, target: &str, sha256: &str) -> bool {
     use sha2::{Digest, Sha256};
-    match fs::read(dest.join(target)) {
-        Ok(bytes) => !hex::encode(Sha256::digest(&bytes)).eq_ignore_ascii_case(sha256),
-        Err(_) => true,
+    const MAX_SYNC_HASH_BYTES: u64 = 128 * 1024 * 1024;
+    if check_no_symlinks(dest, target).is_err() {
+        return true;
     }
+    let path = dest.join(target);
+    let Ok(meta) = fs::symlink_metadata(&path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SYNC_HASH_BYTES {
+        return true;
+    }
+    let Ok(mut file) = fs::File::open(&path) else {
+        return true;
+    };
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > MAX_SYNC_HASH_BYTES {
+                    return true;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(_) => return true,
+        }
+    }
+    !hex::encode(hasher.finalize()).eq_ignore_ascii_case(sha256)
 }
 
 pub fn write_synced(dest: &Path, target: &str, bytes: &[u8]) -> Result<()> {
     check_no_symlinks(dest, target)?;
+    check_leaf_not_symlink(&dest.join(target))?;
     write_atomically(dest, target, false, |out| {
         io::Write::write_all(out, bytes)?;
         Ok(())
@@ -517,13 +573,13 @@ fn extract_into_stage(
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let executable = entry.unix_mode().is_some_and(|m| m & 0o111 != 0);
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(if executable { 0o755 } else { 0o644 });
+        // Never preserve executable bits from addon zips (addons are Lua/data assets only).
+        opts.mode(0o644);
     }
     let mut out = opts.open(&target)?;
     let declared = entry.size();
@@ -534,11 +590,8 @@ fn extract_into_stage(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = if executable { 0o755 } else { 0o644 };
-        out.set_permissions(fs::Permissions::from_mode(mode))?;
+        out.set_permissions(fs::Permissions::from_mode(0o644))?;
     }
-    #[cfg(not(unix))]
-    let _ = executable;
     Ok(())
 }
 
@@ -863,6 +916,18 @@ fn entry_name<R: io::Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
     entry.name().map(|n| n.into_owned()).unwrap_or_else(|_| "(unreadable name)".into())
 }
 
+/// Refuses a symlink at `path` itself (missing paths are allowed).
+fn check_leaf_not_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            bail!("{} is a symbolic link; the manager does not operate on links", path.display())
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("inspecting {}", path.display()))),
+    }
+}
+
 /// Refuses any symlink component under `dest` along `rel` (`dest` itself may be a symlink).
 fn check_no_symlinks(dest: &Path, rel: &str) -> Result<()> {
     let mut path = dest.to_path_buf();
@@ -874,7 +939,8 @@ fn check_no_symlinks(dest: &Path, rel: &str) -> Result<()> {
                 bail!("{} is a symbolic link; the manager does not write through links", path.display())
             }
             Ok(_) => {}
-            Err(_) => break, // Doesn't exist yet; nothing below it can be a link.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("inspecting {}", path.display()))),
         }
     }
     Ok(())
@@ -913,6 +979,16 @@ fn name_problem(rel: &str) -> Option<&'static str> {
         }
         if part.ends_with('.') || part.ends_with(' ') {
             return Some("ends with a dot or space");
+        }
+        let lower_part = part.to_ascii_lowercase();
+        if lower_part.contains(".{") && lower_part.ends_with('}') {
+            return Some("uses a Windows shell CLSID folder name");
+        }
+        const BUNDLE_EXTS: &[&str] = &[
+            ".app", ".workflow", ".action", ".pkg", ".mpkg", ".prefpane", ".bundle", ".command",
+        ];
+        if BUNDLE_EXTS.iter().any(|ext| lower_part.ends_with(ext)) {
+            return Some("uses a macOS bundle/executable extension");
         }
         if part.chars().any(|c| {
             c.is_control()
@@ -1298,7 +1374,7 @@ pub(crate) mod tests {
         install(&buf.into_inner(), &dest, "Cool", None, &[], &HashMap::new(), &HashSet::new(), None).unwrap();
         let mode = |p: &str| fs::metadata(dest.join(p)).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode("Cool/main.lua"), 0o644);
-        assert_eq!(mode("Cool/run.sh"), 0o755);
+        assert_eq!(mode("Cool/run.sh"), 0o644);
         let names: Vec<_> = fs::read_dir(dest.join("Cool")).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names.len(), 2, "{names:?}");
     }

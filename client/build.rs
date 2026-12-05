@@ -119,6 +119,8 @@ fn embed_windows_resources() {
         }
         println!("cargo:warning=windres not found; Windows .exe will not include embedded icon/metadata");
     } else {
+        // Restrict static PE import DLL resolution to System32 before main() runs.
+        println!("cargo:rustc-link-arg=/DEPENDENTLOADFLAG:0x800");
         let res_path = out_dir.join("add-on-me-res.res");
         for tool in ["rc.exe", "rc", "llvm-rc"] {
             let status = Command::new(tool)

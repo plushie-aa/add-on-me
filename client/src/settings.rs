@@ -1009,6 +1009,9 @@ impl BundledConfig {
                             src.url
                         );
                     }
+                    if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
+                        bail!("source {:?}: bundled source urls may not include credentials", src.name);
+                    }
                     if src.key.is_none() {
                         bail!(
                             "source {:?}: bundled sources must include a pinned key=\"ed25519:…\"",
@@ -1267,6 +1270,9 @@ impl AddonProfile {
                     if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
                         bail!("source {:?} must use an https:// or http:// url", src.name);
                     }
+                    if !parsed.username().is_empty() || parsed.password().is_some() {
+                        bail!("source {:?} url may not include credentials", src.name);
+                    }
                     if !profile.sources.iter().any(|s| s.url == src.url) {
                         profile.sources.push(src);
                     }
@@ -1295,6 +1301,9 @@ impl AddonProfile {
                         .with_context(|| format!("addon {id:?} has an invalid source url {source_url:?}"))?;
                     if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
                         bail!("addon {id:?} source must use an https:// or http:// url");
+                    }
+                    if !parsed.username().is_empty() || parsed.password().is_some() {
+                        bail!("addon {id:?} source url may not include credentials");
                     }
                     let disabled = match node.get("disabled") {
                         None => false,

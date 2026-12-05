@@ -61,15 +61,15 @@ pub fn autostart_command(exe: &Path) -> String {
         // Windows Run values do not backslash-escape backslashes.
         format!("\"{}\" --tray", raw.replace('"', ""))
     } else {
-        // XDG Desktop Entry `Exec=` escaping: escape `\`, `"`, `$`, `` ` ``, and
-        // double `%` so field codes like `%f`/`%u` are never expanded.
+        // Two-level XDG Desktop Entry escaping: keyfile string unescaping runs before `Exec=`
+        // double-quote unescaping, so backslashes must be escaped twice (`\\` -> `\\\\`, etc.).
         let mut escaped = String::with_capacity(raw.len());
         for ch in raw.chars() {
             match ch {
-                '\\' => escaped.push_str("\\\\"),
-                '"' => escaped.push_str("\\\""),
-                '$' => escaped.push_str("\\$"),
-                '`' => escaped.push_str("\\`"),
+                '\\' => escaped.push_str("\\\\\\\\"),
+                '"' => escaped.push_str("\\\\\""),
+                '$' => escaped.push_str("\\\\$"),
+                '`' => escaped.push_str("\\\\`"),
                 '%' => escaped.push_str("%%"),
                 other => escaped.push(other),
             }
@@ -201,14 +201,31 @@ mod linux_impl {
     }
 
     pub fn set_enabled(exe: &Path, enable: bool) -> Result<()> {
+        use std::io::Write;
         let path = desktop_path().context("could not find your ~/.config/autostart directory")?;
-        if enable {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("creating {}", parent.display()))?;
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing to overwrite symlinked autostart entry {}", path.display());
             }
-            std::fs::write(&path, desktop_contents(exe))
+        }
+        if enable {
+            let parent = path
+                .parent()
+                .context("autostart entry has no parent directory")?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".add-on-me-autostart-")
+                .tempfile_in(parent)
+                .with_context(|| format!("creating temp autostart file in {}", parent.display()))?;
+            tmp.write_all(desktop_contents(exe).as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
+            tmp.as_file()
+                .sync_all()
+                .with_context(|| format!("syncing {}", path.display()))?;
+            tmp.persist(&path)
+                .map_err(|e| e.error)
+                .with_context(|| format!("saving {}", path.display()))?;
         } else if path.exists() {
             std::fs::remove_file(&path)
                 .with_context(|| format!("removing {}", path.display()))?;
@@ -230,8 +247,8 @@ mod tests {
         {
             let tricky = autostart_command(Path::new("/opt/100% $HOME `id`/add-on-me"));
             assert!(tricky.contains("100%%"));
-            assert!(tricky.contains("\\$HOME"));
-            assert!(tricky.contains("\\`id\\`"));
+            assert!(tricky.contains("\\\\$HOME"));
+            assert!(tricky.contains("\\\\`id\\\\`"));
         }
         assert!(set_enabled_for_exe(Path::new("/opt/bad\nExec=evil"), true).is_err());
     }

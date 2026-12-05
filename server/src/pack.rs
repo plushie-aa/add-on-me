@@ -102,8 +102,9 @@ pub async fn pack_addon(
     }
 
     let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_lower = std::collections::HashSet::new();
     let mut skipped_symlinks = 0usize;
-    collect_pack_files(&opts.addon_dir, "", &mut files, &mut skipped_symlinks)?;
+    collect_pack_files(&opts.addon_dir, "", 0, &mut files, &mut seen_lower, &mut skipped_symlinks)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let zip_path = opts.out_dir.join(format!("{id}.zip"));
@@ -275,21 +276,35 @@ fn has_top_level_kdl_node(text: &str, key: &str) -> bool {
     false
 }
 
+const MAX_PACK_FILES: usize = 20_000;
+const MAX_PACK_DEPTH: usize = 32;
+
 fn collect_pack_files(
     dir: &Path,
     prefix: &str,
+    depth: usize,
     out: &mut Vec<(String, PathBuf)>,
+    seen_lower: &mut std::collections::HashSet<String>,
     skipped_symlinks: &mut usize,
 ) -> anyhow::Result<()> {
+    if depth > MAX_PACK_DEPTH {
+        anyhow::bail!("addon directory nesting exceeds {MAX_PACK_DEPTH} levels");
+    }
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .with_context(|| format!("reading {}", dir.display()))?
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("listing {}", dir.display()))?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if matches!(name.as_str(), ".data" | ".git" | ".DS_Store" | "Thumbs.db") {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            anyhow::bail!("refusing to pack non-UTF-8 file name in {}", dir.display());
+        };
+        if matches!(name, ".data" | ".git" | ".DS_Store" | "Thumbs.db" | "__MACOSX") {
             continue;
+        }
+        if let Some(why) = crate::publish::zip_segment_problem(name) {
+            anyhow::bail!("refusing to pack unsafe file name {name:?} in {}: {why}", dir.display());
         }
         let path = entry.path();
         let meta = std::fs::symlink_metadata(&path)
@@ -299,13 +314,19 @@ fn collect_pack_files(
             continue;
         }
         let rel = if prefix.is_empty() {
-            name
+            name.to_string()
         } else {
             format!("{prefix}/{name}")
         };
+        if !seen_lower.insert(rel.to_ascii_lowercase()) {
+            anyhow::bail!("refusing to pack case-colliding path {rel:?}");
+        }
         if meta.is_dir() {
-            collect_pack_files(&path, &rel, out, skipped_symlinks)?;
+            collect_pack_files(&path, &rel, depth + 1, out, seen_lower, skipped_symlinks)?;
         } else if meta.is_file() {
+            if out.len() >= MAX_PACK_FILES {
+                anyhow::bail!("addon contains more than {MAX_PACK_FILES} files");
+            }
             out.push((rel, path));
         }
     }

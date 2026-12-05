@@ -64,6 +64,16 @@ pub async fn preview_import_profile(shared: &Shared, path: PathBuf) -> Result<Pr
 
     for entry in &profile.addons {
         let existing = app.settings.addon(&entry.id);
+        let source_known = app
+            .settings
+            .sources
+            .iter()
+            .any(|s| s.url.eq_ignore_ascii_case(&entry.source_url))
+            || profile
+                .sources
+                .iter()
+                .any(|s| s.url.eq_ignore_ascii_case(&entry.source_url));
+        let is_direct_github = crate::api::parse_github_url(&entry.source_url, "").is_ok();
         match existing {
             None => {
                 let mut extras = Vec::new();
@@ -78,10 +88,24 @@ pub async fn preview_import_profile(shared: &Shared, path: PathBuf) -> Result<Pr
                 } else {
                     format!(" [{}]", extras.join(", "))
                 };
-                items.push(format!(
-                    "Install addon: {} (from {}){suffix}",
-                    entry.id, entry.source_url
-                ));
+                if is_direct_github {
+                    has_unpinned_sources = true;
+                    items.push(format!(
+                        "⚠ Install unsigned GitHub addon: {} (from {}){suffix}",
+                        entry.id, entry.source_url
+                    ));
+                } else if !source_known {
+                    has_unpinned_sources = true;
+                    items.push(format!(
+                        "⚠ Install addon from unlisted source: {} (from {}){suffix}",
+                        entry.id, entry.source_url
+                    ));
+                } else {
+                    items.push(format!(
+                        "Install addon: {} (from {}){suffix}",
+                        entry.id, entry.source_url
+                    ));
+                }
             }
             Some(cur) => {
                 let mut changes = Vec::new();

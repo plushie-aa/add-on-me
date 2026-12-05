@@ -1325,7 +1325,8 @@ impl App {
         if !su.enabled || self.effective_self_update_keys().is_empty() {
             return false;
         }
-        let is_github = addon_shared::is_valid_github_repo(target);
+        let is_github = crate::api::parse_github_release_repo(target).is_some()
+            || addon_shared::is_valid_github_repo(target.trim());
         let backoff_url = if is_github {
             self.github_web_url.as_str()
         } else {

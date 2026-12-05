@@ -2,8 +2,10 @@
 
 pub mod auth;
 mod catalog;
+pub mod metrics;
 mod pack;
 pub mod publish;
+mod publish_db;
 mod routes;
 mod signing;
 mod tls;
@@ -13,13 +15,15 @@ mod tests;
 
 pub use auth::{AccessPolicy, AuthFailure, DiscordAuth, DiscordAuthConfig, VerifiedMember};
 pub use catalog::{read_addon, read_addons};
+pub use metrics::ServerMetrics;
 pub use pack::{pack_addon, PackOptions, PackReport};
-pub use publish::{PublishConfig, PublishService};
-pub use routes::{router, router_with_auth, router_with_options};
+pub use publish::{verify_publish_consistency, PublishConfig, PublishQuotas, PublishService};
+pub use routes::{router, router_with_auth, router_with_metrics, router_with_options};
 pub use signing::{
     has_client_release, sign_addons, sign_addons_with_options, sign_client_release,
     sign_client_release_with_options, sign_data_addons, snapshot_live_files, verify_dir,
-    wait_for_stable_live_files, SignDataReport, SignOptions, SignReport, VerifyEntry, VerifyReport, VerifyStatus,
+    verify_dir_with_publish, wait_for_stable_live_files, SignDataReport, SignOptions, SignReport,
+    VerifyEntry, VerifyReport, VerifyStatus,
 };
 pub use tls::{load_tls, serve, serve_with, serve_with_auth, serve_with_options, zeroize_bytes, Limits, Transport};
 

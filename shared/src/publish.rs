@@ -1,7 +1,7 @@
 //! DTOs, route constants, and Ed25519 signing helpers for per-server addon publishing.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use crate::SignatureProblem;
@@ -14,6 +14,21 @@ pub const PUBLISH_COLLAB_REQUEST_PATH: &str = "/api/publish/collaborators/reques
 pub const PUBLISH_COLLAB_REMOVE_PATH: &str = "/api/publish/collaborators/remove";
 pub const PUBLISH_REVIEW_SUBMISSION_PATH: &str = "/api/publish/review/submission";
 pub const PUBLISH_REVIEW_COLLAB_PATH: &str = "/api/publish/review/collaborator";
+pub const PUBLISH_UNPUBLISH_PATH: &str = "/api/publish/addon/unpublish";
+pub const PUBLISH_TRANSFER_PATH: &str = "/api/publish/addon/transfer";
+pub const PUBLISH_ROLLBACK_PATH: &str = "/api/publish/addon/rollback";
+
+pub fn publish_review_files_path(submission_id: &str) -> String {
+    format!("{PUBLISH_REVIEW_SUBMISSION_PATH}/{submission_id}/files")
+}
+
+pub fn publish_review_download_path(submission_id: &str) -> String {
+    format!("{PUBLISH_REVIEW_SUBMISSION_PATH}/{submission_id}/download")
+}
+
+pub fn publish_addon_history_path(addon_id: &str) -> String {
+    format!("/api/publish/addon/{addon_id}/history")
+}
 
 pub const MAX_PUBLISH_ZIP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PUBLISH_ICON_BYTES: usize = 2 * 1024 * 1024;
@@ -136,6 +151,85 @@ pub struct RegisterKeyRequest {
     /// Must be `true` to replace an already-linked key.
     #[serde(default)]
     pub replace: bool,
+    /// Optional signature by the previously registered Ed25519 key proving key continuity on rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_key_signature: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionFileEntry {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionFilesResponse {
+    pub submission_id: String,
+    pub addon_id: String,
+    pub zip_sha256: String,
+    pub files: Vec<SubmissionFileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnpublishAddonRequest {
+    pub addon_id: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub timestamp: i64,
+    #[serde(default)]
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferOwnerRequest {
+    pub addon_id: String,
+    pub new_owner_id: String,
+    #[serde(default)]
+    pub timestamp: i64,
+    #[serde(default)]
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackAddonRequest {
+    pub addon_id: String,
+    pub target_release: u64,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub timestamp: i64,
+    #[serde(default)]
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonHistoryEntry {
+    pub release: u64,
+    pub version: String,
+    pub zip_sha256: String,
+    pub zip_size: u64,
+    pub archived_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonHistoryResponse {
+    pub addon_id: String,
+    pub current_release: u64,
+    pub history: Vec<AddonHistoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonManageResponse {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<u64>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,7 +360,7 @@ pub fn verify_key_registration(
         .map_err(|_| SignatureProblem::Malformed)?;
     let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
     let payload = key_registration_payload(discord_user_id, nonce, public_key);
-    key.verify(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
 }
 
 /// Domain-separated payload signed for a zip upload.
@@ -331,7 +425,7 @@ pub fn verify_submit(
         .map_err(|_| SignatureProblem::Malformed)?;
     let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
     let payload = submit_payload(discord_user_id, addon_id, version, path, zip_sha256, timestamp);
-    key.verify(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
 }
 
 /// Domain-separated payload signed for collaborator `"request"` or `"remove"`.
@@ -390,7 +484,66 @@ pub fn verify_collaborator_action(
         .map_err(|_| SignatureProblem::Malformed)?;
     let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
     let payload = collaborator_action_payload(action, discord_user_id, addon_id, collaborator_id, timestamp);
-    key.verify(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+}
+
+/// Domain-separated payload signed by an addon owner for `unpublish`, `transfer`, or `rollback`.
+pub fn addon_manage_payload(
+    action: &str,
+    discord_user_id: &str,
+    addon_id: &str,
+    target: &str,
+    timestamp: i64,
+) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        action: &'a str,
+        discord_user_id: &'a str,
+        addon_id: &'a str,
+        target: &'a str,
+        timestamp: i64,
+    }
+    let mut out = b"addon-manager-publish-manage-v1\n".to_vec();
+    out.extend_from_slice(
+        &serde_json::to_vec(&Payload {
+            action,
+            discord_user_id,
+            addon_id,
+            target,
+            timestamp,
+        })
+        .expect("serializing addon manage payload"),
+    );
+    out
+}
+
+pub fn sign_addon_manage_action(
+    action: &str,
+    discord_user_id: &str,
+    addon_id: &str,
+    target: &str,
+    timestamp: i64,
+    key: &SigningKey,
+) -> String {
+    let payload = addon_manage_payload(action, discord_user_id, addon_id, target, timestamp);
+    B64.encode(key.sign(&payload).to_bytes())
+}
+
+pub fn verify_addon_manage_action(
+    action: &str,
+    discord_user_id: &str,
+    addon_id: &str,
+    target: &str,
+    timestamp: i64,
+    signature_b64: &str,
+    key: &VerifyingKey,
+) -> Result<(), SignatureProblem> {
+    let bytes = B64
+        .decode(signature_b64.trim())
+        .map_err(|_| SignatureProblem::Malformed)?;
+    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
+    let payload = addon_manage_payload(action, discord_user_id, addon_id, target, timestamp);
+    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
 }
 
 #[cfg(test)]

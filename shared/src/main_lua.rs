@@ -193,12 +193,18 @@ pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> M
     MainLuaStatus::Valid(info)
 }
 
-/// Validates in-memory `main.lua` and extra `.lua` scripts extracted from an archive.
-pub fn validate_addon_scripts(
+/// Parses and lints one non-`main.lua` script without retaining raw bytes or AST.
+pub fn lint_lua_script(bytes: &[u8]) -> Result<ScriptLint, String> {
+    let ast = parse_lua_ast(bytes)?;
+    Ok(lint_ast(&ast))
+}
+
+/// Finalizes addon script validation from `main.lua` bytes and pre-linted extra scripts.
+pub fn finalize_addon_validation(
     folder_name: &str,
     main_lua_bytes: &[u8],
     all_rel_files: &[String],
-    extra_lua_scripts: &[(String, Vec<u8>)],
+    extra_lints: Vec<(String, ScriptLint)>,
 ) -> Result<MainLuaInfo, String> {
     let (mut info, main_lint) = parse_main_lua_with_lint(main_lua_bytes)?;
     let files_lower: HashSet<String> = all_rel_files
@@ -206,18 +212,29 @@ pub fn validate_addon_scripts(
         .filter(|rel| !is_skipped_addon_subpath(rel))
         .map(|p| p.to_ascii_lowercase())
         .collect();
-    let mut all_lints: Vec<(String, ScriptLint)> = vec![("main.lua".to_string(), main_lint)];
+    let mut all_lints: Vec<(String, ScriptLint)> = Vec::with_capacity(extra_lints.len() + 1);
+    all_lints.push(("main.lua".to_string(), main_lint));
+    all_lints.extend(extra_lints);
+    append_addon_lint_warnings(&mut info.warnings, folder_name, &files_lower, &all_lints);
+    Ok(info)
+}
 
+/// Validates in-memory `main.lua` and extra `.lua` scripts extracted from an archive.
+pub fn validate_addon_scripts(
+    folder_name: &str,
+    main_lua_bytes: &[u8],
+    all_rel_files: &[String],
+    extra_lua_scripts: &[(String, Vec<u8>)],
+) -> Result<MainLuaInfo, String> {
+    let mut extra_lints = Vec::with_capacity(extra_lua_scripts.len());
     for (rel, bytes) in extra_lua_scripts {
         if is_skipped_addon_subpath(rel) || rel.eq_ignore_ascii_case("main.lua") {
             continue;
         }
-        let ast = parse_lua_ast(bytes).map_err(|why| format!("{rel}: {why}"))?;
-        all_lints.push((rel.clone(), lint_ast(&ast)));
+        let lint = lint_lua_script(bytes).map_err(|why| format!("{rel}: {why}"))?;
+        extra_lints.push((rel.clone(), lint));
     }
-
-    append_addon_lint_warnings(&mut info.warnings, folder_name, &files_lower, &all_lints);
-    Ok(info)
+    finalize_addon_validation(folder_name, main_lua_bytes, all_rel_files, extra_lints)
 }
 
 /// Checks Lua 5.1/LuaJIT syntax without requiring a top-level `return`.
@@ -319,7 +336,7 @@ fn parse_main_lua_with_lint(bytes: &[u8]) -> Result<(MainLuaInfo, ScriptLint), S
     }
 
     let mut state = ChunkAnalyzer::default();
-    state.visit_block(root);
+    state.visit_block(root, 0);
     let info = state.finish()?;
     let lint = lint_ast(&ast);
     Ok((info, lint))
@@ -341,7 +358,7 @@ fn format_parse_errors(errors: Vec<full_moon::Error>) -> String {
 }
 
 #[derive(Debug, Default)]
-struct ScriptLint {
+pub struct ScriptLint {
     requires: Vec<String>,
     disallowed_calls: Vec<String>,
 }
@@ -379,9 +396,15 @@ impl Visitor for ScriptLintVisitor {
             [Suffix::Call(Call::AnonymousCall(args)), ..] => {
                 if root_name == "require" {
                     if let Some(target) = first_string_arg(args) {
+                        if target.eq_ignore_ascii_case("ffi") {
+                            self.record_disallowed("require(\"ffi\")");
+                        }
                         self.lint.requires.push(target);
                     }
-                } else if matches!(root_name, "dofile" | "loadfile") {
+                } else if matches!(
+                    root_name,
+                    "dofile" | "loadfile" | "loadstring" | "load" | "getfenv" | "setfenv"
+                ) {
                     self.record_disallowed(root_name);
                 }
             }
@@ -431,6 +454,7 @@ fn is_disallowed_sandbox_call(module: &str, member: &str) -> bool {
             "execute" | "remove" | "rename" | "exit" | "getenv" | "tmpname" | "setlocale"
         ),
         "package" => member == "loadlib",
+        "debug" | "ffi" => true,
         _ => false,
     }
 }
@@ -642,6 +666,10 @@ enum ReturnTarget {
     Expr,
 }
 
+const MAX_ANALYZE_DEPTH: usize = 64;
+const MAX_SCALAR_BYTES: usize = 1024;
+const MAX_TRACKED_BINDINGS: usize = 512;
+
 #[derive(Default)]
 struct ChunkAnalyzer {
     scalars: HashMap<String, ScalarVal>,
@@ -652,7 +680,10 @@ struct ChunkAnalyzer {
 
 impl ChunkAnalyzer {
     /// Walks chunk-level statements without descending into nested function bodies.
-    fn visit_block(&mut self, block: &Block) {
+    fn visit_block(&mut self, block: &Block, depth: usize) {
+        if depth >= MAX_ANALYZE_DEPTH {
+            return;
+        }
         for stmt in block.stmts() {
             match stmt {
                 Stmt::LocalAssignment(la) => {
@@ -702,27 +733,27 @@ impl ChunkAnalyzer {
                         _ => None,
                     };
                     if let Some((tbl, field)) = target {
-                        if field == "OnLoad" {
+                        if field == "OnLoad" && (self.tables.contains_key(tbl) || self.tables.len() < MAX_TRACKED_BINDINGS) {
                             self.tables.entry(tbl.to_string()).or_default().has_on_load = true;
                         }
                     }
                 }
-                Stmt::Do(do_stmt) => self.visit_block(do_stmt.block()),
+                Stmt::Do(do_stmt) => self.visit_block(do_stmt.block(), depth + 1),
                 Stmt::If(if_stmt) => {
-                    self.visit_block(if_stmt.block());
+                    self.visit_block(if_stmt.block(), depth + 1);
                     if let Some(else_ifs) = if_stmt.else_if() {
                         for branch in else_ifs {
-                            self.visit_block(branch.block());
+                            self.visit_block(branch.block(), depth + 1);
                         }
                     }
                     if let Some(else_block) = if_stmt.else_block() {
-                        self.visit_block(else_block);
+                        self.visit_block(else_block, depth + 1);
                     }
                 }
-                Stmt::While(while_stmt) => self.visit_block(while_stmt.block()),
-                Stmt::Repeat(repeat_stmt) => self.visit_block(repeat_stmt.block()),
-                Stmt::NumericFor(for_stmt) => self.visit_block(for_stmt.block()),
-                Stmt::GenericFor(for_stmt) => self.visit_block(for_stmt.block()),
+                Stmt::While(while_stmt) => self.visit_block(while_stmt.block(), depth + 1),
+                Stmt::Repeat(repeat_stmt) => self.visit_block(repeat_stmt.block(), depth + 1),
+                Stmt::NumericFor(for_stmt) => self.visit_block(for_stmt.block(), depth + 1),
+                Stmt::GenericFor(for_stmt) => self.visit_block(for_stmt.block(), depth + 1),
                 _ => {}
             }
         }
@@ -741,11 +772,15 @@ impl ChunkAnalyzer {
     fn record_var_binding(&mut self, name: &str, expr: &Expression) {
         let expr = unwrap_parens(expr);
         if let Expression::TableConstructor(table) = expr {
-            let fields = extract_table_fields(table, &self.scalars);
-            self.tables.insert(name.to_string(), fields);
+            if self.tables.contains_key(name) || self.tables.len() < MAX_TRACKED_BINDINGS {
+                let fields = extract_table_fields(table, &self.scalars);
+                self.tables.insert(name.to_string(), fields);
+            }
             self.scalars.remove(name);
         } else if let Some(val) = eval_scalar_expr(expr, &self.scalars) {
-            self.scalars.insert(name.to_string(), val);
+            if self.scalars.contains_key(name) || self.scalars.len() < MAX_TRACKED_BINDINGS {
+                self.scalars.insert(name.to_string(), val);
+            }
             self.tables.remove(name);
         } else {
             self.scalars.remove(name);
@@ -873,7 +908,12 @@ impl ChunkAnalyzer {
 }
 
 fn unwrap_parens(mut expr: &Expression) -> &Expression {
+    let mut depth = 0usize;
     while let Expression::Parentheses { expression, .. } = expr {
+        depth += 1;
+        if depth >= MAX_ANALYZE_DEPTH {
+            break;
+        }
         expr = expression;
     }
     expr
@@ -930,8 +970,22 @@ fn eval_scalar_expr(
     expr: &Expression,
     scalars: &HashMap<String, ScalarVal>,
 ) -> Option<ScalarVal> {
+    eval_scalar_expr_depth(expr, scalars, 0)
+}
+
+fn eval_scalar_expr_depth(
+    expr: &Expression,
+    scalars: &HashMap<String, ScalarVal>,
+    depth: usize,
+) -> Option<ScalarVal> {
+    if depth >= MAX_ANALYZE_DEPTH {
+        return None;
+    }
     match unwrap_parens(expr) {
-        Expression::String(tok) => decode_string_token(tok).map(ScalarVal::Text),
+        Expression::String(tok) => {
+            let s = decode_string_token(tok)?;
+            (s.len() <= MAX_SCALAR_BYTES).then_some(ScalarVal::Text(s))
+        }
         Expression::Number(tok) => match tok.token_type() {
             TokenType::Number { text } => Some(ScalarVal::Number(text.to_string())),
             _ => None,
@@ -955,10 +1009,16 @@ fn eval_scalar_expr(
             binop: BinOp::TwoDots(_),
             rhs,
         } => {
-            let left = eval_scalar_expr(lhs, scalars)?;
-            let right = eval_scalar_expr(rhs, scalars)?;
-            let mut combined = left.as_metadata_str()?.to_string();
-            combined.push_str(right.as_metadata_str()?);
+            let left = eval_scalar_expr_depth(lhs, scalars, depth + 1)?;
+            let right = eval_scalar_expr_depth(rhs, scalars, depth + 1)?;
+            let l = left.as_metadata_str()?;
+            let r = right.as_metadata_str()?;
+            if l.len().saturating_add(r.len()) > MAX_SCALAR_BYTES {
+                return None;
+            }
+            let mut combined = String::with_capacity(l.len() + r.len());
+            combined.push_str(l);
+            combined.push_str(r);
             Some(ScalarVal::Text(combined))
         }
         _ => None,
@@ -1259,5 +1319,21 @@ return { run = run }
         assert!(problem.contains("sub/helper.lua"), "{problem}");
         assert!(problem.contains("Lua syntax error"), "{problem}");
         assert_eq!(broken.info().and_then(|i| i.name.as_deref()), Some("Cool HUD"));
+    }
+
+    #[test]
+    fn billion_laughs_string_concat_and_dynamic_code_lints() {
+        // Exponential string doubling (Billion Laughs) must be capped instead of OOMing.
+        let mut src = String::from("local s0 = 'aaaaaaaaaa'\n");
+        for i in 1..=32 {
+            src.push_str(&format!("local s{i} = s{} .. s{}\n", i - 1, i - 1));
+        }
+        src.push_str("local f = require('ffi')\nlocal g = loadstring('return 1')\nlocal d = debug.getinfo(1)\n");
+        src.push_str("return { name = s32, version = '1.0', OnLoad = function() end }\n");
+        let info = validate_addon_scripts("Bomb", src.as_bytes(), &["main.lua".into()], &[]).unwrap();
+        assert!(info.name.is_none(), "oversized concat must drop scalar instead of OOMing");
+        assert!(info.warnings.iter().any(|w| w.contains("ffi")), "{:?}", info.warnings);
+        assert!(info.warnings.iter().any(|w| w.contains("loadstring")), "{:?}", info.warnings);
+        assert!(info.warnings.iter().any(|w| w.contains("debug.")), "{:?}", info.warnings);
     }
 }

@@ -1685,19 +1685,34 @@ async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSourc
         ImageSource::Remote(url) => {
             let (allowed_hosts, allow_http, auth_token) = {
                 let app = shared.lock().unwrap();
-                let tok = reqwest::Url::parse(url).ok().and_then(|img_u| {
-                    app.settings.sources.iter().find_map(|s| {
-                        let src_u = reqwest::Url::parse(&s.url).ok()?;
-                        if src_u.scheme() == img_u.scheme()
-                            && src_u.host_str().zip(img_u.host_str()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-                            && src_u.port_or_known_default() == img_u.port_or_known_default()
-                        {
-                            app.credentials.get(&s.url)
-                        } else {
-                            None
-                        }
+                // Attach a source's Discord Bearer token ONLY for addon icon fetches matching that
+                // source's full origin + base path prefix (`/api/addons/<id>/icon`), never for
+                // third-party README images or sibling subpaths on shared hosts.
+                let tok = if is_icon {
+                    reqwest::Url::parse(url).ok().and_then(|img_u| {
+                        let img_path = img_u.path();
+                        app.settings.sources.iter().find_map(|s| {
+                            let src_u = reqwest::Url::parse(&s.url).ok()?;
+                            let base_path = src_u.path().trim_end_matches('/');
+                            let icon_prefix = format!("{base_path}/api/addons/");
+                            if src_u.scheme() == img_u.scheme()
+                                && src_u
+                                    .host_str()
+                                    .zip(img_u.host_str())
+                                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                                && src_u.port_or_known_default() == img_u.port_or_known_default()
+                                && img_path.starts_with(&icon_prefix)
+                                && img_path.ends_with("/icon")
+                            {
+                                app.credentials.get(&s.url)
+                            } else {
+                                None
+                            }
+                        })
                     })
-                });
+                } else {
+                    None
+                };
                 (app.allowed_image_hosts(), app.allow_http_images(), tok)
             };
             match api

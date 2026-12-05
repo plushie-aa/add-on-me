@@ -141,10 +141,35 @@ pub fn open_external_url(raw: &str, allow_http: bool) -> Result<()> {
     }
 }
 
-/// Opens a verified existing local directory (refusing symlinks) in the OS file manager.
+fn is_unsafe_folder_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    // Reject macOS executable/installer bundle suffixes and Windows Shell CLSID namespace folders.
+    const BUNDLE_EXTS: &[&str] = &[
+        ".app", ".workflow", ".action", ".pkg", ".mpkg", ".prefpane", ".bundle", ".command",
+    ];
+    if BUNDLE_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+    lower.contains(".{") && lower.ends_with('}')
+}
+
+/// Opens a verified existing local directory (refusing symlinks, UNC paths, and bundle folders) in the OS file manager.
 pub fn open_local_folder(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
         anyhow::bail!("no folder path is set");
+    }
+    let raw = path.to_string_lossy();
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        anyhow::bail!("refusing to open network/UNC path {}", path.display());
+    }
+    if !path.is_absolute() {
+        anyhow::bail!("refusing to open relative folder path {}", path.display());
+    }
+    if is_unsafe_folder_name(path) {
+        anyhow::bail!("refusing to open shell-handled folder {}", path.display());
     }
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -159,16 +184,41 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
     if !meta.is_dir() {
         anyhow::bail!("{} is not a folder", path.display());
     }
+    // Check ancestor directories for symlinks before invoking OS file manager.
+    let mut anc = path.parent();
+    while let Some(p) = anc {
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            if m.file_type().is_symlink() {
+                anyhow::bail!("refusing to open folder under symlink ancestor {}", p.display());
+            }
+        }
+        anc = p.parent();
+    }
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if is_unsafe_folder_name(&canonical) {
+        anyhow::bail!("refusing to open shell-handled folder {}", canonical.display());
+    }
     #[cfg(windows)]
     {
         use std::ptr::{null, null_mut};
+        use windows_sys::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+        };
         use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        let verb: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = path
-            .to_string_lossy()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        // Strip Windows `\\?\` verbatim prefix that ShellExecuteW rejects.
+        let win_str = canonical.to_string_lossy();
+        let display_str = win_str.strip_prefix("\\\\?\\").unwrap_or(&win_str);
+        if display_str.starts_with("\\\\") || display_str.starts_with("UNC\\") {
+            anyhow::bail!("refusing to open network/UNC path {}", path.display());
+        }
+        let verb: Vec<u16> = "explore\0".encode_utf16().collect();
+        let target: Vec<u16> = display_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let com_hr = unsafe {
+            CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
         let res = unsafe {
             ShellExecuteW(
                 null_mut(),
@@ -179,6 +229,9 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
                 SW_SHOWNORMAL,
             )
         };
+        if com_hr >= 0 {
+            unsafe { CoUninitialize() };
+        }
         if (res as isize) <= 32 {
             anyhow::bail!("could not open folder {}", path.display());
         }
@@ -186,8 +239,10 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
+        // Reveal in Finder (`-R`) so macOS never executes a directory as a bundle.
         std::process::Command::new("open")
-            .arg(path)
+            .args(["-R", "--"])
+            .arg(&canonical)
             .spawn()
             .map_err(|e| anyhow::anyhow!("could not open folder {}: {e}", path.display()))?;
         Ok(())
@@ -195,7 +250,7 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(path)
+            .arg(&canonical)
             .spawn()
             .map_err(|e| anyhow::anyhow!("could not open folder {}: {e}", path.display()))?;
         Ok(())

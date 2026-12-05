@@ -43,6 +43,8 @@ pub(crate) struct AppState {
     pub(crate) dir: Arc<PathBuf>,
     pub(crate) auth: Option<Arc<DiscordAuth>>,
     pub(crate) publish: Option<Arc<PublishService>>,
+    pub(crate) metrics: Arc<crate::metrics::ServerMetrics>,
+    pub(crate) metrics_token: Option<Arc<String>>,
     hashes: Arc<Mutex<HashMap<PathBuf, CachedHash>>>,
     hash_locks: Arc<tokio::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
     warned: Arc<Mutex<HashSet<String>>>,
@@ -60,10 +62,22 @@ impl AppState {
         auth: Option<Arc<DiscordAuth>>,
         publish: Option<Arc<PublishService>>,
     ) -> Self {
+        Self::with_metrics(dir, auth, publish, Arc::default(), None)
+    }
+
+    pub(crate) fn with_metrics(
+        dir: PathBuf,
+        auth: Option<Arc<DiscordAuth>>,
+        publish: Option<Arc<PublishService>>,
+        metrics: Arc<crate::metrics::ServerMetrics>,
+        metrics_token: Option<Arc<String>>,
+    ) -> Self {
         AppState {
             dir: Arc::new(dir),
             auth,
             publish,
+            metrics,
+            metrics_token,
             hashes: Arc::default(),
             hash_locks: Arc::default(),
             warned: Arc::default(),
@@ -287,6 +301,14 @@ pub async fn read_addon(dir: &Path, id: &str) -> anyhow::Result<Option<AddonInfo
 }
 
 pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -> anyhow::Result<Option<String>> {
+    use tokio::io::AsyncReadExt;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(pm) = tokio::fs::symlink_metadata(parent).await {
+            if pm.file_type().is_symlink() {
+                anyhow::bail!("refusing to follow symlink parent for {what} ({})", parent.display());
+            }
+        }
+    }
     let meta = match tokio::fs::symlink_metadata(path).await {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -305,9 +327,23 @@ pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -
             max_bytes
         );
     }
-    let text = tokio::fs::read_to_string(path)
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("opening {}", path.display()))?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
         .await
         .with_context(|| format!("reading {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "{what} ({}) grew larger than {} bytes while reading",
+            path.display(),
+            max_bytes
+        );
+    }
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("{what} ({}) is not valid UTF-8", path.display()))?;
     Ok(Some(text))
 }
 
@@ -749,16 +785,20 @@ async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow
         }
     }
     let owned = path.to_path_buf();
-    let sha256 = tokio::task::spawn_blocking(move || sha256_file(&owned)).await??;
+    let (actual_stamp, sha256) = tokio::task::spawn_blocking(move || sha256_file_with_stamp(&owned)).await??;
     {
         let mut hashes = state.hashes.lock().unwrap();
         if hashes.len() >= MAX_HASH_CACHE_ENTRIES && !hashes.contains_key(path) {
-            hashes.clear();
+            let remove_n = (MAX_HASH_CACHE_ENTRIES / 4).max(1);
+            let keys: Vec<PathBuf> = hashes.keys().take(remove_n).cloned().collect();
+            for k in keys {
+                hashes.remove(&k);
+            }
         }
         hashes.insert(
             path.to_path_buf(),
             CachedHash {
-                stamp,
+                stamp: actual_stamp,
                 sha256: sha256.clone(),
             },
         );
@@ -766,9 +806,11 @@ async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow
     Ok(sha256)
 }
 
-fn sha256_file(path: &Path) -> anyhow::Result<String> {
+fn sha256_file_with_stamp(path: &Path) -> anyhow::Result<(FileStamp, String)> {
     let mut file =
         std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let meta = file.metadata().with_context(|| format!("stating {}", path.display()))?;
+    let stamp = FileStamp::of(&meta);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -778,5 +820,5 @@ fn sha256_file(path: &Path) -> anyhow::Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hex::encode(hasher.finalize()))
+    Ok((stamp, hex::encode(hasher.finalize())))
 }

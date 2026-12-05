@@ -3,7 +3,10 @@
 use std::{
     collections::HashMap,
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -168,6 +171,8 @@ impl AuthFailure {
 struct SessionClaims {
     sub: String,
     usr: String,
+    #[serde(default)]
+    gid: String,
     iat: u64,
     exp: u64,
 }
@@ -196,6 +201,7 @@ struct PendingLogin {
 
 pub struct DiscordAuth {
     config: DiscordAuthConfig,
+    trusted_proxies: Vec<IpAddr>,
     http: reqwest::Client,
     members: Mutex<HashMap<String, CachedMember>>,
     /// Coalesces concurrent Bot API lookups per user after TTL expiry.
@@ -204,6 +210,9 @@ pub struct DiscordAuth {
     discord_backoff_until: Mutex<Option<Instant>>,
     pending: Mutex<HashMap<String, PendingLogin>>,
     rate_limits: Mutex<HashMap<String, (Instant, usize)>>,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    discord_429_total: AtomicU64,
 }
 
 impl DiscordAuth {
@@ -217,13 +226,58 @@ impl DiscordAuth {
             .context("initializing Discord HTTP client")?;
         Ok(DiscordAuth {
             config,
+            trusted_proxies: Vec::new(),
             http,
             members: Mutex::default(),
             member_locks: tokio::sync::Mutex::default(),
             discord_backoff_until: Mutex::default(),
             pending: Mutex::default(),
             rate_limits: Mutex::default(),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            discord_429_total: AtomicU64::new(0),
         })
+    }
+
+    pub fn metrics_snapshot(&self) -> crate::metrics::AuthMetricsSnapshot {
+        let cached_members = self.members.lock().unwrap().len() as u64;
+        let backoff_remaining_secs = self
+            .discord_backoff_until
+            .lock()
+            .unwrap()
+            .and_then(|until| until.checked_duration_since(Instant::now()))
+            .map_or(0, |d| d.as_secs());
+        crate::metrics::AuthMetricsSnapshot {
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            cached_members,
+            discord_429_total: self.discord_429_total.load(Ordering::Relaxed),
+            backoff_remaining_secs,
+        }
+    }
+
+    pub fn with_trusted_proxies(mut self, proxies: Vec<IpAddr>) -> Self {
+        self.trusted_proxies = proxies.into_iter().map(|ip| ip.to_canonical()).collect();
+        self
+    }
+
+    /// Resolves the client IP, honoring `X-Forwarded-For` ONLY when the direct TCP peer is an explicitly configured trusted proxy.
+    pub fn resolve_client_ip(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+        let peer_ip = peer?.to_canonical();
+        if self.trusted_proxies.is_empty() || !self.trusted_proxies.contains(&peer_ip) {
+            return Some(peer_ip);
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            for part in xff.rsplit(',') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    let canon = ip.to_canonical();
+                    if !self.trusted_proxies.contains(&canon) {
+                        return Some(canon);
+                    }
+                }
+            }
+        }
+        Some(peer_ip)
     }
 
     pub fn config(&self) -> &DiscordAuthConfig {
@@ -627,6 +681,21 @@ impl DiscordAuth {
     }
 
     pub async fn authenticate_optional(&self, headers: &HeaderMap) -> Result<Option<VerifiedMember>, AuthFailure> {
+        self.authenticate_inner(headers, true).await
+    }
+
+    /// Authenticates for privileged mutations (publishing/review) with a short 30s role TTL and NO outage grace cache.
+    pub async fn authenticate_fresh(&self, headers: &HeaderMap) -> Result<VerifiedMember, AuthFailure> {
+        self.authenticate_inner(headers, false)
+            .await?
+            .ok_or(AuthFailure::Unauthorized("Discord sign-in required"))
+    }
+
+    async fn authenticate_inner(
+        &self,
+        headers: &HeaderMap,
+        allow_grace: bool,
+    ) -> Result<Option<VerifiedMember>, AuthFailure> {
         let Some(raw) = headers.get(axum::http::header::AUTHORIZATION) else {
             return Ok(None);
         };
@@ -640,7 +709,7 @@ impl DiscordAuth {
             .verify_session_token(token)
             .ok_or(AuthFailure::Unauthorized("invalid or expired session token"))?;
 
-        let roles = self.resolve_member_roles(&claims.sub).await?;
+        let roles = self.resolve_member_roles_inner(&claims.sub, allow_grace).await?;
         if !self.config.required_roles.is_empty()
             && !roles.iter().any(|r| self.config.required_roles.contains(r))
         {
@@ -653,6 +722,62 @@ impl DiscordAuth {
             },
             roles,
         }))
+    }
+
+    /// Queries the Discord Bot API to verify guild membership and return the member's authoritative username.
+    pub async fn lookup_guild_member_username(&self, user_id: &str) -> Result<Option<String>, AuthFailure> {
+        #[derive(Deserialize)]
+        struct MemberUser {
+            #[serde(default)]
+            username: String,
+            #[serde(default)]
+            global_name: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct GuildMemberFull {
+            #[serde(default)]
+            nick: Option<String>,
+            #[serde(default)]
+            user: Option<MemberUser>,
+        }
+        let url = format!(
+            "{}/guilds/{}/members/{}",
+            self.config.discord_api_base.trim_end_matches('/'),
+            self.config.guild_id,
+            user_id
+        );
+        let res = self
+            .http
+            .get(&url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bot {}", self.config.bot_token),
+            )
+            .send()
+            .await
+            .map_err(|_| AuthFailure::Unavailable("could not reach Discord API"))?;
+        match res.status() {
+            reqwest::StatusCode::OK => {
+                let m: GuildMemberFull = res
+                    .json()
+                    .await
+                    .map_err(|_| AuthFailure::Unavailable("invalid Discord member response"))?;
+                let name = m
+                    .user
+                    .as_ref()
+                    .and_then(|u| {
+                        let g = u.global_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                        let n = (!u.username.trim().is_empty()).then_some(u.username.trim());
+                        n.or(g)
+                    })
+                    .or_else(|| m.nick.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(sanitize_username)
+                    .unwrap_or_default();
+                Ok(Some(name))
+            }
+            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            _ => Err(AuthFailure::Unavailable("Discord API rejected member lookup")),
+        }
     }
 
     pub fn check_addon_access(
@@ -674,8 +799,22 @@ impl DiscordAuth {
     }
 
     async fn resolve_member_roles(&self, user_id: &str) -> Result<Vec<String>, AuthFailure> {
+        self.resolve_member_roles_inner(user_id, true).await
+    }
+
+    async fn resolve_member_roles_inner(
+        &self,
+        user_id: &str,
+        allow_grace: bool,
+    ) -> Result<Vec<String>, AuthFailure> {
+        let ttl = if allow_grace {
+            self.config.role_cache_ttl
+        } else {
+            self.config.role_cache_ttl.min(Duration::from_secs(30))
+        };
         if let Some(cached) = self.members.lock().unwrap().get(user_id).cloned() {
-            if cached.fetched_at.elapsed() < self.config.role_cache_ttl {
+            if cached.fetched_at.elapsed() < ttl {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return if cached.in_guild {
                     Ok(cached.roles)
                 } else {
@@ -698,7 +837,8 @@ impl DiscordAuth {
 
         let cached = self.members.lock().unwrap().get(user_id).cloned();
         if let Some(ref c) = cached {
-            if c.fetched_at.elapsed() < self.config.role_cache_ttl {
+            if c.fetched_at.elapsed() < ttl {
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return if c.in_guild {
                     Ok(c.roles.clone())
                 } else {
@@ -706,6 +846,7 @@ impl DiscordAuth {
                 };
             }
         }
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
 
         let in_backoff = self
             .discord_backoff_until
@@ -722,10 +863,12 @@ impl DiscordAuth {
             Ok(Some(roles)) => Ok(roles),
             Ok(None) => Err(AuthFailure::Forbidden("not a member of the required Discord server")),
             Err(()) => {
-                // On API outage, serve grace cache only for verified members; fail closed otherwise.
-                if let Some(c) = cached {
-                    if c.in_guild && c.fetched_at.elapsed() < self.config.outage_grace_ttl {
-                        return Ok(c.roles);
+                // On API outage, serve grace cache only for read paths (never for privileged mutations).
+                if allow_grace {
+                    if let Some(c) = cached {
+                        if c.in_guild && c.fetched_at.elapsed() < self.config.outage_grace_ttl {
+                            return Ok(c.roles);
+                        }
                     }
                 }
                 Err(AuthFailure::Unavailable(
@@ -768,6 +911,7 @@ impl DiscordAuth {
                 Ok(None)
             }
             reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                self.discord_429_total.fetch_add(1, Ordering::Relaxed);
                 let secs = res
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
@@ -790,7 +934,14 @@ impl DiscordAuth {
             let grace = self.config.outage_grace_ttl;
             map.retain(|_, v| v.fetched_at.elapsed() < grace);
             if map.len() >= MAX_MEMBER_CACHE {
-                map.clear();
+                // Evict oldest 10% instead of wiping the whole cache (prevents Bot API stampedes).
+                let evict_count = (MAX_MEMBER_CACHE / 10).max(1);
+                let mut entries: Vec<(String, Instant)> =
+                    map.iter().map(|(k, v)| (k.clone(), v.fetched_at)).collect();
+                entries.sort_unstable_by_key(|(_, t)| *t);
+                for (k, _) in entries.into_iter().take(evict_count) {
+                    map.remove(&k);
+                }
             }
         }
         map.insert(
@@ -808,12 +959,14 @@ impl DiscordAuth {
         let claims = SessionClaims {
             sub: user.id.clone(),
             usr: user.username.clone(),
+            gid: self.config.guild_id.clone(),
             iat: now,
             exp: now.saturating_add(self.config.session_ttl.as_secs().max(60)),
         };
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("serializing session claims"));
-        let mac = hmac_sha256(&self.config.session_secret, payload.as_bytes());
-        format!("{SESSION_TOKEN_PREFIX}{payload}.{}", URL_SAFE_NO_PAD.encode(mac))
+        let mac_input = format!("{SESSION_TOKEN_PREFIX}{payload}");
+        let mac = hmac_sha256(&self.config.session_secret, mac_input.as_bytes());
+        format!("{mac_input}.{}", URL_SAFE_NO_PAD.encode(mac))
     }
 
     fn verify_session_token(&self, token: &str) -> Option<SessionClaims> {
@@ -822,14 +975,15 @@ impl DiscordAuth {
         if sig_b64.contains('.') || payload_b64.len() > 4096 {
             return None;
         }
-        let expected_mac = hmac_sha256(&self.config.session_secret, payload_b64.as_bytes());
+        let mac_input = format!("{SESSION_TOKEN_PREFIX}{payload_b64}");
+        let expected_mac = hmac_sha256(&self.config.session_secret, mac_input.as_bytes());
         let provided_mac = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
         if !ct_eq(&expected_mac, &provided_mac) {
             return None;
         }
         let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
         let claims: SessionClaims = serde_json::from_slice(&payload_bytes).ok()?;
-        if !is_valid_discord_snowflake(&claims.sub) {
+        if !is_valid_discord_snowflake(&claims.sub) || claims.gid != self.config.guild_id {
             return None;
         }
         let now = unix_now_secs();
@@ -903,14 +1057,8 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
 fn url_encode(s: &str) -> String {

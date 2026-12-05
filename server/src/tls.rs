@@ -23,7 +23,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
-use crate::{auth::DiscordAuth, publish::PublishService, routes::router_with_options};
+use crate::{auth::DiscordAuth, metrics::ServerMetrics, publish::PublishService, routes::router_with_metrics};
 pub enum Transport {
     Https(RustlsConfig),
     /// Plain HTTP for development or local reverse-proxy use only.
@@ -40,6 +40,8 @@ pub struct Limits {
     pub write_timeout: Duration,
     /// HTTP/2 `(ping_interval, ping_timeout)`.
     pub http2_keep_alive: (Duration, Duration),
+    /// Optional Bearer token required for `/metrics` (when `None`, `/metrics` allows loopback only).
+    pub metrics_token: Option<String>,
 }
 
 impl Default for Limits {
@@ -51,6 +53,7 @@ impl Default for Limits {
             header_read_timeout: Duration::from_secs(15),
             write_timeout: Duration::from_secs(30),
             http2_keep_alive: (Duration::from_secs(30), Duration::from_secs(10)),
+            metrics_token: None,
         }
     }
 }
@@ -103,12 +106,41 @@ pub async fn serve_with_options(
         .keep_alive_interval(limits.http2_keep_alive.0)
         .keep_alive_timeout(limits.http2_keep_alive.1)
         .max_concurrent_streams(64);
-    let app = router_with_options(dir, auth, publish).into_make_service_with_connect_info::<SocketAddr>();
+    let is_https = matches!(transport, Transport::Https(_));
+    let metrics = Arc::new(ServerMetrics::default());
+    let metrics_token = limits
+        .metrics_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Arc::new(s.to_string()));
+    // Periodically sweep expired pending submissions when publishing is enabled.
+    let _ttl_sweeper = publish.as_ref().map(|pub_svc| {
+        let svc = Arc::clone(pub_svc);
+        AbortOnDrop(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let expired = svc.sweep_expired_submissions().await;
+                if expired > 0 {
+                    println!("publish TTL sweeper: expired {expired} abandoned pending submission(s)");
+                }
+            }
+        }))
+    });
+    let mut app_router = router_with_metrics(dir, auth, publish, Arc::clone(&metrics), metrics_token);
+    if is_https {
+        app_router = app_router.layer(axum::middleware::from_fn(hsts_header));
+    }
+    let app = app_router.into_make_service_with_connect_info::<SocketAddr>();
     let limit = ConnectionLimit {
         permits: Arc::new(Semaphore::new(limits.max_connections)),
         per_ip: Arc::default(),
         max_per_ip: limits.max_connections_per_ip,
+        idle_read_timeout: limits.write_timeout.max(Duration::from_secs(60)),
         write_timeout: limits.write_timeout,
+        metrics,
     };
     match transport {
         Transport::Https(config) => {
@@ -157,32 +189,60 @@ pub fn zeroize_bytes(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+async fn hsts_header(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(
+        axum::http::header::STRICT_TRANSPORT_SECURITY,
+        axum::http::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
+    res
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Clone)]
 struct ConnectionLimit {
     permits: Arc<Semaphore>,
     per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
     max_per_ip: usize,
+    idle_read_timeout: Duration,
     write_timeout: Duration,
+    metrics: Arc<ServerMetrics>,
 }
 
 impl ConnectionLimit {
-    fn admit(&self, stream: &TcpStream) -> std::io::Result<(OwnedSemaphorePermit, Option<IpSlot>)> {
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| std::io::Error::other("too many open connections"))?;
+    fn admit(&self, stream: &TcpStream) -> std::io::Result<(OwnedSemaphorePermit, Option<IpSlot>, ConnMetricGuard)> {
+        let permit = match self.permits.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                self.metrics.inc_rejected_connection();
+                return Err(std::io::Error::other("too many open connections"));
+            }
+        };
         if self.max_per_ip == 0 {
-            return Ok((permit, None));
+            self.metrics.inc_connection();
+            return Ok((permit, None, ConnMetricGuard { metrics: Arc::clone(&self.metrics) }));
         }
         let ip = stream.peer_addr()?.ip().to_canonical();
         let mut counts = self.per_ip.lock().unwrap();
         let count = counts.entry(ip).or_insert(0);
         if *count >= self.max_per_ip {
+            self.metrics.inc_rejected_connection();
             return Err(std::io::Error::other(format!("too many open connections from {ip}")));
         }
         *count += 1;
-        Ok((permit, Some(IpSlot { counts: self.per_ip.clone(), ip })))
+        self.metrics.inc_connection();
+        Ok((
+            permit,
+            Some(IpSlot { counts: self.per_ip.clone(), ip }),
+            ConnMetricGuard { metrics: Arc::clone(&self.metrics) },
+        ))
     }
 }
 
@@ -192,18 +252,31 @@ impl<S> Accept<TcpStream, S> for ConnectionLimit {
     type Future = std::future::Ready<std::io::Result<(Limited<TcpStream>, S)>>;
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
-        std::future::ready(self.admit(&stream).map(|(permit, slot)| {
+        std::future::ready(self.admit(&stream).map(|(permit, slot, conn_guard)| {
             (
                 Limited {
                     io: stream,
                     _permit: permit,
                     _slot: slot,
+                    _conn_guard: conn_guard,
+                    idle_read_timeout: self.idle_read_timeout,
+                    read_deadline: None,
                     write_timeout: self.write_timeout,
                     write_deadline: None,
                 },
                 service,
             )
         }))
+    }
+}
+
+struct ConnMetricGuard {
+    metrics: Arc<ServerMetrics>,
+}
+
+impl Drop for ConnMetricGuard {
+    fn drop(&mut self) {
+        self.metrics.dec_connection();
     }
 }
 
@@ -228,11 +301,33 @@ struct Limited<I> {
     io: I,
     _permit: OwnedSemaphorePermit,
     _slot: Option<IpSlot>,
+    _conn_guard: ConnMetricGuard,
+    idle_read_timeout: Duration,
+    read_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     write_timeout: Duration,
     write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl<I> Limited<I> {
+    fn poll_read_timeout(&mut self, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        if self.idle_read_timeout.is_zero() {
+            return Poll::Pending;
+        }
+        let sleep = self
+            .read_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.idle_read_timeout)));
+        match sleep.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                self.read_deadline = None;
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "connection idle read timed out",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
     fn poll_write_timeout(&mut self, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         if self.write_timeout.is_zero() {
             return Poll::Pending;
@@ -255,7 +350,17 @@ impl<I> Limited<I> {
 
 impl<I: AsyncRead + Unpin> AsyncRead for Limited<I> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+        let this = self.get_mut();
+        match Pin::new(&mut this.io).poll_read(cx, buf) {
+            Poll::Ready(res) => {
+                this.read_deadline = None;
+                Poll::Ready(res)
+            }
+            Poll::Pending => match this.poll_read_timeout(cx) {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                _ => Poll::Pending,
+            },
+        }
     }
 }
 

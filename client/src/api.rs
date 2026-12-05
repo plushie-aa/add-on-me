@@ -761,6 +761,163 @@ impl Api {
         .await
     }
 
+    /// Lists files and text previews of a pending submission (`GET /api/publish/review/submission/{id}/files`).
+    #[allow(dead_code)]
+    pub async fn publish_inspect_submission_files(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        submission_id: &str,
+    ) -> Result<addon_shared::publish::SubmissionFilesResponse> {
+        let path = addon_shared::publish::publish_review_files_path(submission_id);
+        let url = parse_base(base_url)?
+            .join(path.trim_start_matches('/'))
+            .context("building submission inspection address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(auth_token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on submission inspection; refusing");
+        }
+        let bytes = read_publish_response(response, base_url, "submission inspection", 4 * 1024 * 1024).await?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("{base_url} sent invalid submission inspection response"))
+    }
+
+    /// Downloads the staged zip of a pending submission (`GET /api/publish/review/submission/{id}/download`).
+    #[allow(dead_code)]
+    pub async fn publish_download_submission_zip(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        submission_id: &str,
+    ) -> Result<Vec<u8>> {
+        let path = addon_shared::publish::publish_review_download_path(submission_id);
+        let url = parse_base(base_url)?
+            .join(path.trim_start_matches('/'))
+            .context("building submission download address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(auth_token)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on submission download; refusing");
+        }
+        read_publish_response(
+            response,
+            base_url,
+            "submission download",
+            addon_shared::publish::MAX_PUBLISH_ZIP_BYTES as u64,
+        )
+        .await
+    }
+
+    /// Unpublishes (yanks) a live addon (`POST /api/publish/addon/unpublish`).
+    #[allow(dead_code)]
+    pub async fn publish_unpublish_addon(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::UnpublishAddonRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_UNPUBLISH_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "addon unpublish",
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
+    /// Transfers addon ownership (`POST /api/publish/addon/transfer`).
+    #[allow(dead_code)]
+    pub async fn publish_transfer_owner(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::TransferOwnerRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_TRANSFER_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "ownership transfer",
+            Duration::from_secs(20),
+        )
+        .await
+    }
+
+    /// Lists archived releases available for rollback (`GET /api/publish/addon/{id}/history`).
+    #[allow(dead_code)]
+    pub async fn publish_addon_history(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        addon_id: &str,
+    ) -> Result<addon_shared::publish::AddonHistoryResponse> {
+        let path = addon_shared::publish::publish_addon_history_path(addon_id);
+        let url = parse_base(base_url)?
+            .join(path.trim_start_matches('/'))
+            .context("building addon history address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(auth_token)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on addon history; refusing");
+        }
+        let bytes = read_publish_response(response, base_url, "addon history", 1024 * 1024).await?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("{base_url} sent invalid addon history response"))
+    }
+
+    /// Rolls back an addon to a prior archived release (`POST /api/publish/addon/rollback`).
+    #[allow(dead_code)]
+    pub async fn publish_rollback_addon(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::RollbackAddonRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_ROLLBACK_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "addon rollback",
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn publish_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
         &self,
@@ -1595,11 +1752,20 @@ impl Api {
                 let next = url
                     .join(loc)
                     .with_context(|| format!("invalid redirect {loc:?} while downloading {name}"))?;
+                if !next.username().is_empty() || next.password().is_some() {
+                    bail!("download for {name} redirected to a URL with embedded credentials");
+                }
                 match next.scheme() {
                     "https" => {}
                     "http" if allow_http => {}
                     "http" => bail!("download for {name} redirected to plain http:// ({next}), which is not allowed"),
                     other => bail!("download for {name} redirected to unsupported scheme {other:?}"),
+                }
+                let next_host = next.host_str().unwrap_or("");
+                let is_test_loopback =
+                    cfg!(test) && base.host_str().is_some_and(is_loopback_host) && is_loopback_host(next_host);
+                if !same_origin(&next, &base) && !is_allowed_github_download_host(next_host) && !is_test_loopback {
+                    bail!("download for {name} redirected to disallowed host {next_host:?}");
                 }
                 url = next;
                 continue;
@@ -1760,6 +1926,7 @@ impl Api {
             segs.push("README.md");
         }
 
+        let base_origin = url.clone();
         let base_scheme = url.scheme().to_string();
         for _ in 0..=3 {
             let response = self
@@ -1774,8 +1941,17 @@ impl Api {
                     bail!("README redirect for {repo} had no Location header");
                 };
                 let next = url.join(loc).context("invalid redirect while fetching README.md")?;
+                if !next.username().is_empty() || next.password().is_some() {
+                    bail!("README redirect for {repo} contained embedded credentials");
+                }
                 if base_scheme == "https" && next.scheme() != "https" {
                     bail!("refusing insecure redirect while fetching README.md for {repo}");
+                }
+                let host = next.host_str().unwrap_or("").to_ascii_lowercase();
+                let allowed = same_origin(&next, &base_origin)
+                    || matches!(host.as_str(), "raw.githubusercontent.com" | "github.com" | "www.github.com");
+                if !allowed {
+                    bail!("refusing README redirect for {repo} to disallowed host {host:?}");
                 }
                 url = next;
                 continue;

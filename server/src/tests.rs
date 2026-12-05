@@ -1614,3 +1614,255 @@
         assert_eq!(second.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(second.headers().get(header::ETAG).unwrap(), etag.as_str());
     }
+
+    #[tokio::test]
+    async fn sqlite_wal_migration_ttl_sweeper_quotas_metrics_and_verify_consistency() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog_dir = tmp.path().join("catalog");
+        let publish_dir = catalog_dir.join(".publish");
+        std::fs::create_dir_all(publish_dir.join("staged")).unwrap();
+
+        let server_key = SigningKey::from_bytes(&[71u8; 32]);
+        let author_key = SigningKey::from_bytes(&[72u8; 32]);
+        let author_pub = format_public_key(&author_key.verifying_key());
+        let alice_id = "222222222222222222";
+
+        // Build a valid addon zip and sign it in the catalog so live disk matches legacy state.json.
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("LegacyAddon/main.lua", opts).unwrap();
+            std::io::Write::write_all(
+                &mut w,
+                b"return { name = 'Legacy Addon', version = '1.0.0', OnLoad = function() end }",
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        let zip_bytes = zip_buf.into_inner();
+        let zip_sha = hex::encode(Sha256::digest(&zip_bytes));
+        std::fs::write(catalog_dir.join("legacy-addon.zip"), &zip_bytes).unwrap();
+        std::fs::write(
+            catalog_dir.join("legacy-addon.kdl"),
+            "name \"Legacy Addon\"\nversion \"1.0.0\"\nrelease 1\npath \"LegacyAddon\"\n",
+        )
+        .unwrap();
+        sign_addons(&catalog_dir, &server_key, &[], false).await.unwrap();
+
+        // Plant a legacy state.json with a linked key, one live addon, and one already-stale pending submission.
+        let old_sub_id = "abcdef0123456789abcdef01";
+        std::fs::write(publish_dir.join("staged").join(format!("{old_sub_id}.zip")), &zip_bytes).unwrap();
+        let legacy_json = serde_json::json!({
+            "keys": {
+                alice_id: {
+                    "public_key": author_pub,
+                    "username": "alice",
+                    "registered_at": "2026-01-01T00:00:00Z",
+                    "force_review_next": false
+                }
+            },
+            "addons": {
+                "legacy-addon": {
+                    "id": "legacy-addon",
+                    "name": "Legacy Addon",
+                    "version": "1.0.0",
+                    "release": 1,
+                    "path": "LegacyAddon",
+                    "owner_id": alice_id,
+                    "owner_name": "alice"
+                }
+            },
+            "submissions": [{
+                "submission_id": old_sub_id,
+                "addon_id": "stale-addon",
+                "name": "Stale Addon",
+                "version": "0.1.0",
+                "path": "StaleAddon",
+                "submitter_id": alice_id,
+                "submitter_name": "alice",
+                "is_update": false,
+                "status": "pending",
+                "zip_size": zip_bytes.len(),
+                "zip_sha256": zip_sha,
+                "created_at": "2020-01-01T00:00:00Z"
+            }],
+            "collaborator_requests": [],
+            "recent_sigs": {}
+        });
+        std::fs::write(
+            publish_dir.join("state.json"),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        // Opening PublishService must auto-migrate state.json -> publish.db (WAL) and rename state.json.
+        let svc = Arc::new(
+            PublishService::new(PublishConfig {
+                signing_key: server_key.clone(),
+                reviewer_roles: vec!["999999999999999999".into()],
+                allowed_roles: vec![],
+                review_updates: false,
+                state_dir: publish_dir.clone(),
+            })
+            .unwrap()
+            .with_quotas(PublishQuotas {
+                max_addons_per_user: 1,
+                max_total_addons: 10,
+                max_user_storage_bytes: 10 * 1024 * 1024,
+                max_total_storage_bytes: 50 * 1024 * 1024,
+                pending_ttl: Duration::from_secs(60),
+            }),
+        );
+        assert!(publish_dir.join("publish.db").is_file());
+        assert!(publish_dir.join("state.json.migrated").is_file());
+        assert!(!publish_dir.join("state.json").exists());
+
+        // Healthy verify_dir_with_publish checks signatures + SQLite integrity + live/staged consistency.
+        let report = verify_dir_with_publish(&catalog_dir, Some(&publish_dir)).await.unwrap();
+        assert!(report.publish_checked);
+        assert!(report.all_ok(), "expected clean verify report: {report:?}");
+
+        // TTL sweeper must expire the 2020 pending submission, remove its staged zip, and write audit log.
+        let expired = svc.sweep_expired_submissions().await;
+        assert_eq!(expired, 1);
+        assert!(!publish_dir.join("staged").join(format!("{old_sub_id}.zip")).exists());
+        let snap = svc.metrics_snapshot().await;
+        assert_eq!(snap.addons_total, 1);
+        assert_eq!(snap.author_keys_total, 1);
+        assert_eq!(snap.pending_submissions, 0);
+        assert_eq!(snap.expired_submissions_total, 1);
+        let audit = std::fs::read_to_string(publish_dir.join("audit.jsonl")).unwrap();
+        assert!(audit.contains("\"submission_expired\""), "{audit}");
+
+        // Re-opening PublishService reads persisted state directly from SQLite WAL.
+        let alice = VerifiedMember {
+            user: addon_shared::AuthUser {
+                id: alice_id.into(),
+                username: "alice".into(),
+            },
+            roles: vec![],
+        };
+        let status = svc.status(&alice).await.unwrap();
+        assert_eq!(status.my_addons.len(), 1);
+        assert_eq!(status.my_addons[0].id, "legacy-addon");
+
+        // Per-user addon count quota (max_addons_per_user = 1) rejects a second new addon.
+        let mut zip2_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut zip2_buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("SecondAddon/main.lua", opts).unwrap();
+            std::io::Write::write_all(
+                &mut w,
+                b"return { name = 'Second Addon', version = '1.0.0', OnLoad = function() end }",
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        let zip2_bytes = zip2_buf.into_inner();
+        let zip2_sha = hex::encode(Sha256::digest(&zip2_bytes));
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let sig = addon_shared::publish::sign_submit(
+            alice_id,
+            "second-addon",
+            "1.0.0",
+            "SecondAddon",
+            &zip2_sha,
+            ts,
+            &author_key,
+        );
+        let app_state = crate::catalog::AppState::with_options(catalog_dir.clone(), None, Some(Arc::clone(&svc)));
+        let quota_err = svc
+            .submit(
+                &app_state,
+                &alice,
+                addon_shared::publish::PublishSubmitRequest {
+                    id: "second-addon".into(),
+                    name: "Second Addon".into(),
+                    version: "1.0.0".into(),
+                    description: String::new(),
+                    long_description: String::new(),
+                    path: "SecondAddon".into(),
+                    tags: vec![],
+                    author: "alice".into(),
+                    repo: String::new(),
+                    branch: String::new(),
+                    dependencies: vec![],
+                    keywords: vec![],
+                    library: false,
+                    kofi: None,
+                    notes: String::new(),
+                    zip_base64: B64.encode(&zip2_bytes),
+                    icon_base64: None,
+                    icon_ext: None,
+                    timestamp: ts,
+                    signature: sig,
+                },
+            )
+            .await
+            .expect_err("quota must reject second addon");
+        assert_eq!(quota_err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(quota_err.message.contains("per-account limit"), "{}", quota_err.message);
+
+        // Prometheus /metrics endpoint: loopback open by default, Bearer-protected when token configured.
+        let metrics = Arc::new(ServerMetrics::default());
+        let app_token = router_with_metrics(
+            catalog_dir.clone(),
+            None,
+            Some(Arc::clone(&svc)),
+            Arc::clone(&metrics),
+            Some(Arc::new("secret-metrics-token".into())),
+        );
+        let (st_no_tok, _) = get(&app_token, "/metrics").await;
+        assert_eq!(st_no_tok, StatusCode::UNAUTHORIZED);
+        let res_ok = app_token
+            .oneshot(
+                Request::get("/metrics")
+                    .header(header::AUTHORIZATION, "Bearer secret-metrics-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_ok.status(), StatusCode::OK);
+        let metrics_text = String::from_utf8(
+            res_ok.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(metrics_text.contains("addon_server_catalog_addons 1"), "{metrics_text}");
+        assert!(metrics_text.contains("addon_server_publish_addons 1"), "{metrics_text}");
+        assert!(
+            metrics_text.contains("addon_server_publish_expired_submissions_total 1"),
+            "{metrics_text}"
+        );
+        assert!(
+            metrics_text.contains("addon_server_http_requests_total{class=\"4xx\"} 1"),
+            "{metrics_text}"
+        );
+
+        // Verify catches release drift and orphaned staged files.
+        std::fs::write(
+            catalog_dir.join("legacy-addon.kdl"),
+            "name \"Legacy Addon\"\nversion \"1.0.0\"\nrelease 99\npath \"LegacyAddon\"\n",
+        )
+        .unwrap();
+        std::fs::write(publish_dir.join("staged").join("orphan.zip"), b"junk").unwrap();
+        let bad_report = verify_dir_with_publish(&catalog_dir, Some(&publish_dir)).await.unwrap();
+        assert!(!bad_report.all_ok());
+        assert!(
+            bad_report.publish_issues.iter().any(|m| m.contains("release mismatch")),
+            "{:?}",
+            bad_report.publish_issues
+        );
+        assert!(
+            bad_report.publish_issues.iter().any(|m| m.contains("orphan.zip")),
+            "{:?}",
+            bad_report.publish_issues
+        );
+    }

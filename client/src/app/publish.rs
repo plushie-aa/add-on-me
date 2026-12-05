@@ -6,9 +6,9 @@ use std::{
 };
 
 use addon_shared::publish::{
-    sign_collaborator_action, sign_key_registration, sign_submit, CollaboratorActionRequest, PublishStatus,
-    PublishSubmitRequest, PublishSubmitResponse, RegisterKeyRequest, ReviewDecisionRequest, MAX_PUBLISH_ICON_BYTES,
-    MAX_PUBLISH_ZIP_BYTES,
+    key_registration_payload, sign_collaborator_action, sign_key_registration, sign_submit,
+    CollaboratorActionRequest, PublishStatus, PublishSubmitRequest, PublishSubmitResponse, RegisterKeyRequest,
+    ReviewDecisionRequest, MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_ZIP_BYTES,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -78,7 +78,7 @@ pub async fn fetch_publish_status(shared: &Shared, api: &Api, source_url: &str) 
 
 /// Links a local Ed25519 author key via challenge-response; when `replace`, persists only after server confirmation.
 pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, replace: bool) -> Result<String> {
-    let (token, allow_http, discord_id, signing_key, public_key, persist_after) = {
+    let (token, allow_http, discord_id, signing_key, public_key, old_key, persist_after) = {
         let app = shared.lock().unwrap();
         app.check_url_allowed(source_url)?;
         let token = app
@@ -91,23 +91,37 @@ pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, repla
             .and_then(|a| a.user.as_ref())
             .map(|u| u.id.clone())
             .ok_or_else(|| anyhow!("Sign in with Discord on this server first."))?;
+        let prev_key = app.credentials.get_author_key(source_url);
         let (sk, pk, persist_after) = if replace {
             let (sk, pk) = crate::credentials::CredentialStore::generate_author_key()?;
             (sk, pk, true)
-        } else if let Some(existing) = app.credentials.get_author_key(source_url) {
+        } else if let Some(existing) = prev_key.clone() {
             let pk = addon_shared::format_public_key(&existing.verifying_key());
             (existing, pk, false)
         } else {
             let (sk, pk) = crate::credentials::CredentialStore::generate_author_key()?;
             (sk, pk, true)
         };
-        (token, app.settings.allow_http, discord_id, sk, pk, persist_after)
+        (
+            token,
+            app.settings.allow_http,
+            discord_id,
+            sk,
+            pk,
+            replace.then_some(prev_key).flatten(),
+            persist_after,
+        )
     };
 
     let challenge = api
         .publish_key_challenge(source_url, &token, allow_http)
         .await?;
     let sig = sign_key_registration(&discord_id, &challenge.nonce, &signing_key);
+    let old_key_signature = old_key.map(|prev| {
+        use ed25519_dalek::Signer;
+        let payload = key_registration_payload(&discord_id, &challenge.nonce, &public_key);
+        B64.encode(prev.sign(&payload).to_bytes())
+    });
     let resp = api
         .publish_key_register(
             source_url,
@@ -118,6 +132,7 @@ pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, repla
                 public_key,
                 signature: sig,
                 replace,
+                old_key_signature,
             },
         )
         .await?;
@@ -433,6 +448,7 @@ async fn ensure_ready_signing_key(
                     public_key: local_pub,
                     signature: sig,
                     replace: false,
+                    old_key_signature: None,
                 },
             )
             .await?;

@@ -59,17 +59,26 @@ pub struct VerifyReport {
     pub public_key: String,
     pub addons: Vec<VerifyEntry>,
     pub client: Option<VerifyEntry>,
+    pub publish_checked: bool,
+    pub publish_issues: Vec<String>,
 }
 
 impl VerifyReport {
     pub fn all_ok(&self) -> bool {
         self.addons.iter().all(|a| a.status == VerifyStatus::Ok)
             && self.client.as_ref().is_none_or(|c| c.status == VerifyStatus::Ok)
+            && self.publish_issues.is_empty()
     }
 }
 
-/// Verifies all addon and client signatures in `dir` against their `.pub` key(s).
+/// Verifies all addon and client signatures in `dir` (and `<dir>/.publish` if present).
 pub async fn verify_dir(dir: &Path) -> anyhow::Result<VerifyReport> {
+    verify_dir_with_publish(dir, None).await
+}
+
+/// Verifies all addon and client signatures in `dir` plus publish DB consistency in `publish_dir`
+/// (defaulting to `<dir>/.publish` if present).
+pub async fn verify_dir_with_publish(dir: &Path, publish_dir: Option<&Path>) -> anyhow::Result<VerifyReport> {
     let scanned = read_addons(dir).await?;
     let key_path = dir.join(PUBLISHER_KEY_FILE);
     let client_key_path = dir.join(CLIENT_DIR).join(CLIENT_PUBLISHER_KEY_FILE);
@@ -190,10 +199,22 @@ pub async fn verify_dir(dir: &Path) -> anyhow::Result<VerifyReport> {
     let display_key = addon_key
         .or(client_key_used)
         .context("no publisher key found in folder")?;
+
+    let effective_pub_dir = publish_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join(".publish"));
+    let (publish_checked, publish_issues) = match crate::publish::verify_publish_consistency(dir, &effective_pub_dir) {
+        Ok(Some(issues)) => (true, issues),
+        Ok(None) => (false, Vec::new()),
+        Err(e) => (true, vec![format!("publish state error: {e:#}")]),
+    };
+
     Ok(VerifyReport {
         public_key: addon_shared::format_public_key(&display_key),
         addons,
         client,
+        publish_checked,
+        publish_issues,
     })
 }
 
@@ -605,13 +626,13 @@ fn update_client_release_kdl(
 pub(crate) fn set_top_level_kdl_node(text: &str, key: &str, replacement: &str) -> String {
     let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut out = Vec::new();
-    let mut depth: i32 = 0;
+    let mut state = KdlLineState::default();
     let mut replaced = false;
     for raw_line in text.lines() {
         let trimmed = raw_line.trim_start();
         let indent = &raw_line[..raw_line.len() - trimmed.len()];
         let is_match = !replaced
-            && depth == 0
+            && state.is_top_level()
             && trimmed
                 .strip_prefix(key)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']));
@@ -623,12 +644,10 @@ pub(crate) fn set_top_level_kdl_node(text: &str, key: &str, replacement: &str) -
                 out.push(format!("{indent}{replacement} {comment}"));
             }
             replaced = true;
+            state.advance(replacement);
         } else {
             out.push(raw_line.to_string());
-        }
-        depth += brace_delta(trimmed);
-        if depth < 0 {
-            depth = 0;
+            state.advance(trimmed);
         }
     }
     if !replaced {
@@ -639,6 +658,90 @@ pub(crate) fn set_top_level_kdl_node(text: &str, key: &str, replacement: &str) -
         joined.push_str(line_ending);
     }
     joined
+}
+
+#[derive(Default)]
+struct KdlLineState {
+    depth: i32,
+    block_comment_depth: usize,
+    in_multiline_string: bool,
+}
+
+impl KdlLineState {
+    fn is_top_level(&self) -> bool {
+        self.depth == 0 && self.block_comment_depth == 0 && !self.in_multiline_string
+    }
+
+    fn advance(&mut self, line: &str) {
+        let b = line.as_bytes();
+        let mut i = 0;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        while i < b.len() {
+            if self.in_multiline_string {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if b[i] == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if b.get(i..i + 3) == Some(b"\"\"\"") {
+                    self.in_multiline_string = false;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if self.block_comment_depth > 0 {
+                if b.get(i..i + 2) == Some(b"/*") {
+                    self.block_comment_depth += 1;
+                    i += 2;
+                } else if b.get(i..i + 2) == Some(b"*/") {
+                    self.block_comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b[i] == b'\\' {
+                    escaped = true;
+                } else if b[i] == b'"' {
+                    in_quotes = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b.get(i..i + 2) == Some(b"//") {
+                break;
+            }
+            if b.get(i..i + 2) == Some(b"/*") {
+                self.block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b.get(i..i + 3) == Some(b"\"\"\"") {
+                self.in_multiline_string = true;
+                i += 3;
+                continue;
+            }
+            match b[i] {
+                b'"' => in_quotes = true,
+                b'{' => self.depth += 1,
+                b'}' => self.depth = (self.depth - 1).max(0),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
 }
 
 fn find_inline_comment(line: &str) -> Option<&str> {
@@ -699,8 +802,13 @@ pub(crate) fn brace_delta(line: &str) -> i32 {
     delta
 }
 
-/// Atomically writes `path` via a unique sibling temp file (`sync_all` + `persist`).
+/// Atomically writes `path` via a unique sibling temp file (`sync_all` + `persist`), refusing symlinks.
 pub(crate) fn write_replacing(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to overwrite symlink {}", path.display());
+        }
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

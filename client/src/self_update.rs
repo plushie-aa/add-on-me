@@ -274,7 +274,7 @@ pub fn verify_executable_format(bytes: &[u8], target: &str) -> Result<()> {
         return Ok(());
     }
 
-    Ok(())
+    bail!("unsupported self-update target format: {target:?}")
 }
 
 /// Re-verifies `path` is a non-symlink regular file matching `expected_sha256` (TOCTOU guard before restart).
@@ -340,6 +340,15 @@ pub fn replace_executable_for_target(exe_path: &Path, new_bytes: &[u8], target: 
     }
     if !parent_meta.is_dir() {
         bail!("parent folder {} is not a directory", parent.display());
+    }
+    let mut anc = parent.parent();
+    while let Some(dir) = anc {
+        if let Ok(m) = std::fs::symlink_metadata(dir) {
+            if m.file_type().is_symlink() {
+                bail!("refusing to self-update under symlinked folder {}", dir.display());
+            }
+        }
+        anc = dir.parent();
     }
 
     let resolved = strip_windows_verbatim(exe_path.to_path_buf());

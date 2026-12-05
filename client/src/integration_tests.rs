@@ -1141,11 +1141,48 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
     assert_eq!(mod_status.pending_reviews.len(), 1);
     assert_eq!(mod_status.pending_reviews[0].submission_id, submission_id);
 
+    // Improvement #1: reviewer code inspection endpoints (non-reviewer rejected, moderator gets file previews + zip).
+    let alice_tok = alice.lock().unwrap().credentials.get(&server_url).unwrap();
+    let mod_tok = moderator.lock().unwrap().credentials.get(&server_url).unwrap();
+    assert!(
+        api.publish_inspect_submission_files(&server_url, &alice_tok, true, &submission_id)
+            .await
+            .is_err(),
+        "non-reviewer must not inspect pending submissions"
+    );
+    let inspected = api
+        .publish_inspect_submission_files(&server_url, &mod_tok, true, &submission_id)
+        .await
+        .unwrap();
+    assert_eq!(inspected.addon_id, "cool-addon");
+    assert_eq!(inspected.files.len(), 1);
+    assert_eq!(inspected.files[0].path, "CoolAddon/main.lua");
+    assert!(
+        inspected.files[0]
+            .preview
+            .as_deref()
+            .unwrap_or("")
+            .contains("Cool Addon")
+    );
+    let staged_zip_bytes = api
+        .publish_download_submission_zip(&server_url, &mod_tok, true, &submission_id)
+        .await
+        .unwrap();
+    assert_eq!(staged_zip_bytes, std::fs::read(&zip_v1).unwrap());
+
     let approve_msg =
         app::publish::review_submission(&moderator, &api, &server_url, &submission_id, true, "LGTM")
             .await
             .unwrap();
     assert!(approve_msg.contains("release 1"), "{approve_msg}");
+
+    // S2: Operator-managed KDL policy (`warning`) must survive author update publishes.
+    {
+        let kdl_path = served.join("cool-addon.kdl");
+        let mut kdl_text = std::fs::read_to_string(&kdl_path).unwrap();
+        kdl_text.push_str("warning \"Operator security notice\"\n");
+        std::fs::write(&kdl_path, kdl_text).unwrap();
+    }
 
     app::refresh(&bob, &api).await.unwrap();
     let bob_rows = bob.lock().unwrap().rows();
@@ -1204,10 +1241,44 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
         .unwrap();
     assert_eq!(update_resp.status, "published");
     assert_eq!(update_resp.release, Some(2));
+    // Verify operator-managed KDL directive survived Bob's update publish.
+    let updated_kdl = std::fs::read_to_string(served.join("cool-addon.kdl")).unwrap();
+    assert!(
+        updated_kdl.contains("warning \"Operator security notice\""),
+        "operator warning must survive update publish: {updated_kdl}"
+    );
 
     app::refresh(&alice, &api).await.unwrap();
     let install_msg = app::install(&alice, &api, &server_url, "cool-addon").await.unwrap();
     assert!(install_msg.contains("1.1.0"), "{install_msg}");
+
+    // Improvement #2: history, rollback (monotonic release 3), ownership transfer, and unpublish.
+    let hist = api
+        .publish_addon_history(&server_url, &alice_tok, true, "cool-addon")
+        .await
+        .unwrap();
+    assert_eq!(hist.current_release, 2);
+    assert_eq!(hist.history.len(), 1);
+    assert_eq!(hist.history[0].release, 1);
+    assert_eq!(hist.history[0].version, "1.0.0");
+
+    let rb_resp = api
+        .publish_rollback_addon(
+            &server_url,
+            &mod_tok,
+            true,
+            &addon_shared::publish::RollbackAddonRequest {
+                addon_id: "cool-addon".into(),
+                target_release: 1,
+                reason: "revert regression".into(),
+                timestamp: 0,
+                signature: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb_resp.status, "rolled_back");
+    assert_eq!(rb_resp.release, Some(3));
 
     app::publish::remove_collaborator(&alice, &api, &server_url, "cool-addon", bob_id)
         .await
@@ -1225,6 +1296,68 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
             .await
             .is_err()
     );
+
+    let xfer = api
+        .publish_transfer_owner(
+            &server_url,
+            &mod_tok,
+            true,
+            &addon_shared::publish::TransferOwnerRequest {
+                addon_id: "cool-addon".into(),
+                new_owner_id: bob_id.into(),
+                timestamp: 0,
+                signature: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(xfer.status, "transferred");
+
+    let unpub = api
+        .publish_unpublish_addon(
+            &server_url,
+            &mod_tok,
+            true,
+            &addon_shared::publish::UnpublishAddonRequest {
+                addon_id: "cool-addon".into(),
+                reason: "cleanup".into(),
+                timestamp: 0,
+                signature: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(unpub.status, "unpublished");
+    assert!(!served.join("cool-addon.zip").exists());
+
+    // Improvement #3: verify append-only JSONL audit log recorded the lifecycle.
+    let audit_raw = std::fs::read_to_string(served.join(".publish/audit.jsonl")).unwrap();
+    let actions: Vec<String> = audit_raw
+        .lines()
+        .map(|line| {
+            let v: serde_json::Value = serde_json::from_str(line).expect("valid audit JSON line");
+            v["action"].as_str().unwrap().to_string()
+        })
+        .collect();
+    for expected in [
+        "key_register",
+        "submit_queued",
+        "submission_inspected",
+        "submission_downloaded",
+        "review_submission_approved",
+        "collab_requested",
+        "review_collab_approved",
+        "submit_published",
+        "addon_rolled_back",
+        "collab_removed",
+        "addon_transferred",
+        "addon_unpublished",
+    ] {
+        assert!(
+            actions.iter().any(|a| a == expected),
+            "missing audit action {expected:?} in {actions:?}"
+        );
+    }
 
     stop.shutdown();
 }

@@ -190,6 +190,11 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
     if !expanded.is_absolute() {
         bail!("Give the full path of the zip, like /home/you/Downloads/addon.zip");
     }
+    if let Ok(meta) = std::fs::symlink_metadata(&expanded) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to install from symlinked zip {}", expanded.display());
+        }
+    }
     let path = canonicalize_clean(&expanded).with_context(|| format!("could not find {}", expanded.display()))?;
     if path.to_str().is_none() {
         // The path is remembered as text in the settings file.

@@ -9,9 +9,9 @@ use std::{
 
 use addon_server::{
     has_client_release, load_tls, pack_addon, serve_with_options, sign_addons_with_options,
-    sign_client_release_with_options, sign_data_addons, snapshot_live_files, verify_dir,
+    sign_client_release_with_options, sign_data_addons, snapshot_live_files, verify_dir_with_publish,
     wait_for_stable_live_files, zeroize_bytes, DiscordAuth, DiscordAuthConfig, Limits, PackOptions,
-    PublishConfig, PublishService, SignOptions, Transport, VerifyStatus,
+    PublishConfig, PublishQuotas, PublishService, SignOptions, Transport, VerifyStatus,
 };
 use addon_shared::{format_public_key, format_secret_key, parse_secret_key};
 use anyhow::{bail, Context};
@@ -61,6 +61,13 @@ serve (the default): serve the addons in a folder over HTTPS
                               or comma-separated $PUBLISH_ALLOWED_ROLES)
   --publish-review-updates    require moderator review for updates too (default: new addons only)
   --publish-dir FOLDER        directory for publishing state & pending zips (default: FOLDER/.publish)
+  --publish-max-addons-per-user N  max published addons per author (default: 20, 0 = unlimited)
+  --publish-max-total-addons N     max total published addons (default: 500, 0 = unlimited)
+  --publish-max-user-storage-mib N max live+staged MiB per author (default: 256, 0 = unlimited)
+  --publish-max-total-storage-mib N max total catalog+staged+history MiB (default: 4096, 0 = unlimited)
+  --publish-pending-ttl-hours N    expire abandoned pending submissions after N hours (default: 336)
+  --metrics-token TOKEN       Bearer token for Prometheus /metrics (default: loopback-only without token;
+                              or set $ADDON_METRICS_TOKEN / $ADDON_METRICS_TOKEN_FILE)
 
 healthcheck: probe a running addon-server (for Docker HEALTHCHECK / monitoring)
   --addr ADDRESS              address to probe (default: 127.0.0.1:3000)
@@ -110,6 +117,7 @@ sign: sign addons so clients can check they come from you
 
 verify: check all addon (and client) signatures against FOLDER/publisher.pub
   --dir FOLDER        folder holding the addon .zip files (default: ./addons)
+  --publish-dir DIR   optional publish state directory to check (default: FOLDER/.publish if present)
 
 pack: validate main.lua, zip an addon folder, update <id>.kdl, and optionally sign
   <ADDON_DIR>         source addon directory containing main.lua
@@ -124,7 +132,7 @@ pack: validate main.lua, zip an addon folder, update <id>.kdl, and optionally si
 #[derive(Debug, PartialEq)]
 enum Command {
     Help,
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     Healthcheck {
         addr: SocketAddr,
         tcp_only: bool,
@@ -152,7 +160,10 @@ enum Command {
         debounce_ms: u64,
         replace_key: bool,
     },
-    Verify { dir: PathBuf },
+    Verify {
+        dir: PathBuf,
+        publish_dir: Option<PathBuf>,
+    },
     Pack {
         options: PackOptions,
         key: Option<PathBuf>,
@@ -178,6 +189,9 @@ struct ServeArgs {
     publish_allowed_roles: Vec<String>,
     publish_review_updates: bool,
     publish_dir: Option<PathBuf>,
+    publish_quotas: PublishQuotas,
+    trusted_proxies: Vec<std::net::IpAddr>,
+    metrics_token: Option<String>,
 }
 
 fn value(args: &mut impl Iterator<Item = String>, flag: &str, what: &str) -> anyhow::Result<String> {
@@ -209,6 +223,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
     let mut publish_allowed_roles: Vec<String> = Vec::new();
     let mut publish_review_updates = false;
     let mut publish_dir: Option<PathBuf> = None;
+    let mut publish_quotas = PublishQuotas::default();
+    let mut trusted_proxies: Vec<std::net::IpAddr> = Vec::new();
+    let mut metrics_token: Option<String> = None;
     let mut health_addr: SocketAddr = "127.0.0.1:3000".parse()?;
     let mut health_tcp = false;
     let (mut cert, mut key, mut dev_http) = (None, None, false);
@@ -240,6 +257,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                 max_connections_per_ip = value(&mut args, "--max-connections-per-ip", "a non-negative integer")?
                     .parse::<usize>()
                     .context("--max-connections-per-ip must be 0 or a positive integer")?;
+            }
+            ("serve", "--trusted-proxy") => {
+                let ip: std::net::IpAddr = value(&mut args, "--trusted-proxy", "a proxy IP address")?
+                    .parse()
+                    .context("--trusted-proxy must be a valid IPv4 or IPv6 address")?;
+                trusted_proxies.push(ip);
             }
             ("serve", "--tls-cert") => cert = Some(PathBuf::from(value(&mut args, "--tls-cert", "a PEM file")?)),
             ("serve", "--tls-key") => key = Some(PathBuf::from(value(&mut args, "--tls-key", "a PEM file")?)),
@@ -287,8 +310,41 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                 )?);
             }
             ("serve", "--publish-review-updates") => publish_review_updates = true,
-            ("serve", "--publish-dir") => {
+            ("serve" | "verify", "--publish-dir") => {
                 publish_dir = Some(PathBuf::from(value(&mut args, "--publish-dir", "a folder")?));
+            }
+            ("serve", "--publish-max-addons-per-user") => {
+                publish_quotas.max_addons_per_user =
+                    value(&mut args, "--publish-max-addons-per-user", "a non-negative integer")?
+                        .parse::<usize>()
+                        .context("--publish-max-addons-per-user must be 0 or a positive integer")?;
+            }
+            ("serve", "--publish-max-total-addons") => {
+                publish_quotas.max_total_addons =
+                    value(&mut args, "--publish-max-total-addons", "a non-negative integer")?
+                        .parse::<usize>()
+                        .context("--publish-max-total-addons must be 0 or a positive integer")?;
+            }
+            ("serve", "--publish-max-user-storage-mib") => {
+                let mib = value(&mut args, "--publish-max-user-storage-mib", "MiB")?
+                    .parse::<u64>()
+                    .context("--publish-max-user-storage-mib must be 0 or a positive integer")?;
+                publish_quotas.max_user_storage_bytes = mib.saturating_mul(1024 * 1024);
+            }
+            ("serve", "--publish-max-total-storage-mib") => {
+                let mib = value(&mut args, "--publish-max-total-storage-mib", "MiB")?
+                    .parse::<u64>()
+                    .context("--publish-max-total-storage-mib must be 0 or a positive integer")?;
+                publish_quotas.max_total_storage_bytes = mib.saturating_mul(1024 * 1024);
+            }
+            ("serve", "--publish-pending-ttl-hours") => {
+                let hours = value(&mut args, "--publish-pending-ttl-hours", "hours")?
+                    .parse::<u64>()
+                    .context("--publish-pending-ttl-hours must be 0 or a positive integer")?;
+                publish_quotas.pending_ttl = Duration::from_secs(hours.saturating_mul(3600));
+            }
+            ("serve", "--metrics-token") => {
+                metrics_token = Some(value(&mut args, "--metrics-token", "a bearer token")?);
             }
             ("healthcheck", "--addr") => {
                 health_addr = value(&mut args, "--addr", "an address such as 127.0.0.1:3000")?
@@ -367,7 +423,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                     bail!("--dev-http turns HTTPS off; don't combine it with --tls-cert/--tls-key\n\n{USAGE}")
                 }
             };
-            Ok(Command::Serve(ServeArgs {
+            Ok(Command::Serve(Box::new(ServeArgs {
                 dir,
                 bind,
                 tls,
@@ -385,7 +441,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                 publish_allowed_roles,
                 publish_review_updates,
                 publish_dir,
-            }))
+                publish_quotas,
+                trusted_proxies,
+                metrics_token,
+            })))
         }
         "healthcheck" => Ok(Command::Healthcheck {
             addr: health_addr,
@@ -428,7 +487,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
             debounce_ms: watch_debounce_ms,
             replace_key,
         }),
-        "verify" => Ok(Command::Verify { dir }),
+        "verify" => Ok(Command::Verify { dir, publish_dir }),
         "pack" => Ok(Command::Pack {
             options: PackOptions {
                 addon_dir: pack_dir.with_context(|| format!("pack needs <ADDON_DIR>\n\n{USAGE}"))?,
@@ -533,7 +592,21 @@ fn build_discord_auth(args: &ServeArgs) -> anyhow::Result<Option<Arc<DiscordAuth
         discord_api_base: "https://discord.com/api/v10".into(),
         discord_authorize_base: "https://discord.com/oauth2/authorize".into(),
     };
-    Ok(Some(Arc::new(DiscordAuth::new(cfg)?)))
+    let mut proxies = args.trusted_proxies.clone();
+    if let Ok(raw) = std::env::var("ADDON_TRUSTED_PROXIES") {
+        for part in raw.split([',', ' ', '\t']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                let ip: std::net::IpAddr = trimmed
+                    .parse()
+                    .with_context(|| format!("invalid IP {trimmed:?} in ADDON_TRUSTED_PROXIES"))?;
+                if !proxies.contains(&ip) {
+                    proxies.push(ip);
+                }
+            }
+        }
+    }
+    Ok(Some(Arc::new(DiscordAuth::new(cfg)?.with_trusted_proxies(proxies))))
 }
 
 #[tokio::main]
@@ -550,7 +623,7 @@ async fn main() -> std::process::ExitCode {
 async fn run() -> anyhow::Result<()> {
     match parse_args(std::env::args().skip(1))? {
         Command::Help => println!("{USAGE}"),
-        Command::Serve(args) => serve(args).await?,
+        Command::Serve(args) => serve(*args).await?,
         Command::Healthcheck { addr, tcp_only } => healthcheck(addr, tcp_only).await?,
         Command::Keygen { out } => keygen(&out)?,
         Command::Pack { options, key } => {
@@ -598,8 +671,8 @@ async fn run() -> anyhow::Result<()> {
                 );
             }
         }
-        Command::Verify { dir } => {
-            let report = verify_dir(&dir).await?;
+        Command::Verify { dir, publish_dir } => {
+            let report = verify_dir_with_publish(&dir, publish_dir.as_deref()).await?;
             println!("publisher key: {}", report.public_key);
             for entry in &report.addons {
                 let rel = entry.release.map_or("-".to_string(), |r| r.to_string());
@@ -627,8 +700,17 @@ async fn run() -> anyhow::Result<()> {
                     VerifyStatus::Error(why) => println!("  ERROR    client: {why}"),
                 }
             }
+            if report.publish_checked {
+                if report.publish_issues.is_empty() {
+                    println!("  OK       publish database & staged submissions consistent");
+                } else {
+                    for issue in &report.publish_issues {
+                        println!("  INVALID  publish state: {issue}");
+                    }
+                }
+            }
             if !report.all_ok() {
-                bail!("one or more entries failed signature verification");
+                bail!("one or more entries failed verification");
             }
         }
         Command::SignData {
@@ -869,6 +951,32 @@ fn build_publish_service(
                 .map(PathBuf::from)
         })
         .unwrap_or_else(|| args.dir.join(".publish"));
+    let mut quotas = args.publish_quotas.clone();
+    if let Ok(v) = std::env::var("PUBLISH_MAX_ADDONS_PER_USER") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            quotas.max_addons_per_user = n;
+        }
+    }
+    if let Ok(v) = std::env::var("PUBLISH_MAX_TOTAL_ADDONS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            quotas.max_total_addons = n;
+        }
+    }
+    if let Ok(v) = std::env::var("PUBLISH_MAX_USER_STORAGE_MIB") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            quotas.max_user_storage_bytes = n.saturating_mul(1024 * 1024);
+        }
+    }
+    if let Ok(v) = std::env::var("PUBLISH_MAX_TOTAL_STORAGE_MIB") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            quotas.max_total_storage_bytes = n.saturating_mul(1024 * 1024);
+        }
+    }
+    if let Ok(v) = std::env::var("PUBLISH_PENDING_TTL_HOURS") {
+        if let Ok(n) = v.trim().parse::<u64>() {
+            quotas.pending_ttl = Duration::from_secs(n.saturating_mul(3600));
+        }
+    }
     let cfg = PublishConfig {
         signing_key,
         reviewer_roles,
@@ -876,7 +984,7 @@ fn build_publish_service(
         review_updates,
         state_dir,
     };
-    Ok(Some(Arc::new(PublishService::new(cfg)?)))
+    Ok(Some(Arc::new(PublishService::new(cfg)?.with_quotas(quotas))))
 }
 
 async fn serve(args: ServeArgs) -> anyhow::Result<()> {
@@ -928,9 +1036,14 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         wait_for_shutdown_signal().await;
         on_signal.graceful_shutdown(Some(Duration::from_secs(10)));
     });
+    let metrics_token = args
+        .metrics_token
+        .clone()
+        .or_else(|| env_secret("ADDON_METRICS_TOKEN").ok().flatten());
     let limits = Limits {
         max_connections: args.max_connections,
         max_connections_per_ip: args.max_connections_per_ip,
+        metrics_token,
         ..Limits::default()
     };
     serve_with_options(listener, args.dir, transport, limits, handle, auth, publish).await?;
@@ -1051,7 +1164,7 @@ mod tests {
 
     fn serve_args(cmd: Command) -> ServeArgs {
         match cmd {
-            Command::Serve(args) => args,
+            Command::Serve(args) => *args,
             other => panic!("expected serve, got {other:?}"),
         }
     }
@@ -1094,6 +1207,9 @@ mod tests {
             publish_allowed_roles: Vec::new(),
             publish_review_updates: false,
             publish_dir: None,
+            publish_quotas: PublishQuotas::default(),
+            trusted_proxies: Vec::new(),
+            metrics_token: None,
         });
         let args = serve_args(
             parse(&[
@@ -1141,6 +1257,9 @@ mod tests {
             publish_allowed_roles: Vec::new(),
             publish_review_updates: false,
             publish_dir: None,
+            publish_quotas: PublishQuotas::default(),
+            trusted_proxies: Vec::new(),
+            metrics_token: None,
         });
         assert_eq!(
             parse(&["sign-data", "--key", "data.key", "--dir", "d", "--force", "a"]).unwrap(),
@@ -1265,7 +1384,10 @@ mod tests {
         );
         assert_eq!(
             parse(&["verify", "--dir", "example-addons"]).unwrap(),
-            Command::Verify { dir: "example-addons".into() }
+            Command::Verify {
+                dir: "example-addons".into(),
+                publish_dir: None,
+            }
         );
         assert_eq!(
             parse(&["pack", "./MyAddon", "--dir", "out", "--id", "my-addon", "--bump", "--key", "k"]).unwrap(),

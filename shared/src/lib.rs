@@ -5,7 +5,7 @@ pub mod main_lua;
 pub mod publish;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 fn is_false(b: &bool) -> bool {
@@ -343,7 +343,7 @@ pub fn verify_client_release(info: &ClientRelease, key: &VerifyingKey) -> Result
     let encoded = info.signature.as_deref().ok_or(SignatureProblem::Missing)?;
     let bytes = B64.decode(encoded.trim()).map_err(|_| SignatureProblem::Malformed)?;
     let signature = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    key.verify(&client_signing_payload(info), &signature)
+    key.verify_strict(&client_signing_payload(info), &signature)
         .map_err(|_| SignatureProblem::Invalid)?;
     if info.release == 0 {
         return Err(SignatureProblem::NoRelease);
@@ -547,7 +547,9 @@ pub fn is_safe_live_data_path(path: &str) -> bool {
     const FORBIDDEN_EXTS: &[&str] = &[
         ".lua", ".luac", ".dll", ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js",
         ".jse", ".mjs", ".cjs", ".wsf", ".wsh", ".sh", ".so", ".dylib", ".com", ".msi", ".msp",
-        ".scr", ".pif", ".jar", ".py", ".rb", ".pl",
+        ".scr", ".pif", ".jar", ".py", ".rb", ".pl", ".lnk", ".url", ".hta", ".chm", ".cpl",
+        ".reg", ".scf", ".msc", ".command", ".desktop", ".appimage", ".pkg", ".app", ".workflow",
+        ".action",
     ];
     !FORBIDDEN_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
@@ -598,7 +600,7 @@ pub fn verify_data(info: &AddonInfo, data_key: &VerifyingKey) -> Result<(), Sign
     let bytes = B64.decode(encoded.trim()).map_err(|_| SignatureProblem::Malformed)?;
     let signature = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
     data_key
-        .verify(&data_signing_payload(info), &signature)
+        .verify_strict(&data_signing_payload(info), &signature)
         .map_err(|_| SignatureProblem::Invalid)?;
     if !info.data_release.is_some_and(|r| r > 0) {
         return Err(SignatureProblem::NoRelease);
@@ -633,7 +635,7 @@ pub fn verify(info: &AddonInfo, key: &VerifyingKey) -> Result<(), SignatureProbl
     let encoded = info.signature.as_deref().ok_or(SignatureProblem::Missing)?;
     let bytes = B64.decode(encoded.trim()).map_err(|_| SignatureProblem::Malformed)?;
     let signature = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    key.verify(&signing_payload(info), &signature)
+    key.verify_strict(&signing_payload(info), &signature)
         .map_err(|_| SignatureProblem::Invalid)?;
     if info.release.is_none() {
         return Err(SignatureProblem::NoRelease);
@@ -668,6 +670,21 @@ pub fn kdl_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(
+                    c,
+                    '\u{0085}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                ) =>
+            {
+                out.push_str(&format!("\\u{{{:x}}}", c as u32));
+            }
             c => out.push(c),
         }
     }
@@ -701,7 +718,7 @@ pub fn apply_lua_fallbacks(
 pub fn parse_public_key(text: &str) -> Option<VerifyingKey> {
     let b64 = text.trim().strip_prefix("ed25519:")?;
     let bytes: [u8; 32] = B64.decode(b64).ok()?.try_into().ok()?;
-    VerifyingKey::from_bytes(&bytes).ok()
+    VerifyingKey::from_bytes(&bytes).ok().filter(|vk| !vk.is_weak())
 }
 
 pub fn format_public_key(key: &VerifyingKey) -> String {
@@ -781,6 +798,7 @@ pub fn is_valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 100
         && !id.starts_with('.')
+        && !id.ends_with('.')
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
