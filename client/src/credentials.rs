@@ -13,6 +13,27 @@ use zeroize::Zeroizing;
 const MAX_CREDS_BYTES: u64 = 256 * 1024;
 const KEYRING_SERVICE: &str = "add-on-me";
 
+fn open_keyring_entry(key: &str) -> keyring::Result<keyring::Entry> {
+    #[cfg(windows)]
+    {
+        if keyring::Entry::store_status().is_err() {
+            return Err(keyring::Error::NoDefaultStore);
+        }
+        // Preserve the exact `add-on-me:<key>` Windows Credential Manager target name and
+        // local-machine persistence so existing Windows installs keep tokens/author keys on upgrade.
+        let target = format!("{KEYRING_SERVICE}:{key}");
+        let mut mods = std::collections::HashMap::with_capacity(2);
+        mods.insert("target", target.as_str());
+        mods.insert("persistence", "local");
+        let inner = keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, key, &mods)?;
+        Ok(keyring::Entry { inner })
+    }
+    #[cfg(not(windows))]
+    {
+        keyring::Entry::new(KEYRING_SERVICE, key)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CredentialStore {
     file_path: PathBuf,
@@ -37,7 +58,7 @@ impl CredentialStore {
     pub fn get(&self, source_url: &str) -> Option<String> {
         let key = normalize_key(source_url);
         if self.use_os_keyring {
-            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &key) {
+            if let Ok(entry) = open_keyring_entry(&key) {
                 match entry.get_password() {
                     Ok(secret) => return Some(secret),
                     Err(keyring::Error::NoEntry) => {
@@ -61,7 +82,7 @@ impl CredentialStore {
     pub fn set(&self, source_url: &str, token: &str) -> Result<()> {
         let key = normalize_key(source_url);
         if self.use_os_keyring {
-            match keyring::Entry::new(KEYRING_SERVICE, &key).and_then(|e| e.set_password(token)) {
+            match open_keyring_entry(&key).and_then(|e| e.set_password(token)) {
                 Ok(()) => {
                     let _ = delete_from_file(&self.file_path, &key);
                     return Ok(());
@@ -85,7 +106,7 @@ impl CredentialStore {
     pub fn delete(&self, source_url: &str) -> Result<()> {
         let key = normalize_key(source_url);
         if self.use_os_keyring {
-            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &key) {
+            if let Ok(entry) = open_keyring_entry(&key) {
                 match entry.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => {}
                     Err(_) => {}

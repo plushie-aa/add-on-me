@@ -62,10 +62,18 @@ pub fn set_enabled_for_exe(exe: &Path, enable: bool) -> Result<()> {
     }
     let auto = build_auto_launch(exe)?;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if let Some(desktop) = dirs::config_dir().map(|d| d.join("autostart").join(format!("{APP_NAME}.desktop"))) {
-        if let Ok(meta) = std::fs::symlink_metadata(&desktop) {
-            if meta.file_type().is_symlink() {
-                anyhow::bail!("refusing to overwrite symlinked autostart entry {}", desktop.display());
+    if let Some(home) = dirs::home_dir() {
+        let config_dir = home.join(".config");
+        let autostart_dir = config_dir.join("autostart");
+        let desktop = autostart_dir.join(format!("{APP_NAME}.desktop"));
+        for candidate in [&config_dir, &autostart_dir, &desktop] {
+            if let Ok(meta) = std::fs::symlink_metadata(candidate) {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "refusing to write autostart through symlinked path {}",
+                        candidate.display()
+                    );
+                }
             }
         }
     }

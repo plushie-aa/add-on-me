@@ -320,13 +320,14 @@ fn decode_lua_source(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> 
             MAX_MAIN_LUA_BYTES / (1024 * 1024)
         ));
     }
-    if bytes.starts_with(b"\x1bLua") || bytes.starts_with(b"\x1bLJ") {
+    let after_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if after_bom.starts_with(b"\x1bLua") || after_bom.starts_with(b"\x1bLJ") {
         return Err("compiled Lua/LuaJIT bytecode is not supported; expected a Lua source file".into());
     }
     if bytes.contains(&0) {
         return Err("file appears to be binary, not Lua source".into());
     }
-    Ok(String::from_utf8_lossy(bytes))
+    Ok(String::from_utf8_lossy(after_bom))
 }
 
 fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
@@ -366,6 +367,26 @@ fn parse_lua_script_or_expr_ast(bytes: &[u8]) -> Result<Ast, String> {
 pub fn validate_lua_data_literal(bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
         return Err("live .lua data file is empty".into());
+    }
+    if bytes.len() > MAX_MAIN_LUA_BYTES {
+        return Err(format!(
+            "live .lua data file is larger than {} MiB",
+            MAX_MAIN_LUA_BYTES / (1024 * 1024)
+        ));
+    }
+    let after_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if after_bom.starts_with(b"\x1bLua") || after_bom.starts_with(b"\x1bLJ") {
+        return Err("compiled Lua/LuaJIT bytecode is not allowed in live .lua data files".into());
+    }
+    if after_bom.starts_with(b"#!") {
+        return Err("script shebang (#!) is not allowed in live .lua data files".into());
+    }
+    if bytes.contains(&0) {
+        return Err("live .lua data file appears to be binary".into());
+    }
+    // Require strict UTF-8 for live data files to avoid byte-vs-UTF-8 parser differentials.
+    if std::str::from_utf8(after_bom).is_err() {
+        return Err("live .lua data file must be valid UTF-8 text".into());
     }
     let ast = parse_lua_script_or_expr_ast(bytes)?;
     let root = ast.nodes();

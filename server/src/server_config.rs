@@ -52,10 +52,6 @@ pub struct ServerFileConfig {
     pub publish_max_total_storage_mib: Option<u64>,
     pub publish_pending_ttl_hours: Option<u64>,
     pub metrics_token: Option<String>,
-    pub dev_auth: Option<bool>,
-    pub dev_user: Option<String>,
-    pub dev_user_id: Option<String>,
-    pub dev_no_reviewer: Option<bool>,
 }
 
 impl Drop for ServerFileConfig {
@@ -315,10 +311,9 @@ pub fn parse_server_config(text: &str, base_dir: &Path) -> Result<ServerFileConf
             "publish-max-total-storage-mib" => cfg.publish_max_total_storage_mib = Some(req_u64(node, name)?),
             "publish-pending-ttl-hours" => cfg.publish_pending_ttl_hours = Some(req_u64(node, name)?),
             "metrics-token" => cfg.metrics_token = Some(req_str(node, name)?),
-            "dev-auth" => cfg.dev_auth = Some(req_bool(node, name)?),
-            "dev-user" => cfg.dev_user = Some(req_str(node, name)?),
-            "dev-user-id" => cfg.dev_user_id = Some(req_str(node, name)?),
-            "dev-no-reviewer" => cfg.dev_no_reviewer = Some(req_bool(node, name)?),
+            "dev-auth" | "dev-user" | "dev-user-id" | "dev-no-reviewer" => {
+                bail!("{name} cannot be set in addon-server.kdl; pass --dev-auth flags on the command line for local development only");
+            }
             other => bail!("unknown setting {other:?} in server config"),
         }
     }

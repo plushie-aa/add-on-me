@@ -306,7 +306,7 @@ struct ServeCliArgs {
     /// Expire abandoned pending submissions after N hours (default: 336)
     #[arg(long, env = "PUBLISH_PENDING_TTL_HOURS", value_name = "N")]
     publish_pending_ttl_hours: Option<u64>,
-    /// Bearer token for Prometheus /metrics (default: loopback-only without token; or ADDON_METRICS_TOKEN_FILE)
+    /// Bearer token for Prometheus /metrics (prefer ADDON_METRICS_TOKEN_FILE, ADDON_METRICS_TOKEN, or mode-0600 addon-server.kdl over CLI flags)
     #[arg(long, env = "ADDON_METRICS_TOKEN", value_name = "TOKEN")]
     metrics_token: Option<String>,
 }
@@ -455,7 +455,7 @@ struct PublishQuotaFlags {
     pending_ttl: Option<Duration>,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 struct ServeArgs {
     config_loaded_from: Option<PathBuf>,
     dir: PathBuf,
@@ -464,16 +464,18 @@ struct ServeArgs {
     max_connections: usize,
     max_connections_per_ip: usize,
     discord_guild: Option<String>,
+    discord_guild_from_cfg: Option<String>,
     discord_roles: Vec<String>,
     require_auth: bool,
     auth_client_updates: bool,
     public_url: Option<String>,
+    public_url_from_cfg: Option<String>,
     discord_cache_secs: u64,
     discord_grace_secs: u64,
     discord_client_id_from_cfg: Option<String>,
-    discord_client_secret_from_cfg: Option<String>,
-    discord_bot_token_from_cfg: Option<String>,
-    auth_session_secret_from_cfg: Option<String>,
+    discord_client_secret_from_cfg: Option<Zeroizing<String>>,
+    discord_bot_token_from_cfg: Option<Zeroizing<String>>,
+    auth_session_secret_from_cfg: Option<Zeroizing<String>>,
     publish_key: Option<PathBuf>,
     publish_data_key: Option<PathBuf>,
     publish_reviewer_roles: Vec<String>,
@@ -482,11 +484,64 @@ struct ServeArgs {
     publish_dir: Option<PathBuf>,
     publish_quotas: PublishQuotaFlags,
     trusted_proxies: Vec<IpAddr>,
-    metrics_token: Option<String>,
+    metrics_token: Option<Zeroizing<String>>,
+    metrics_token_from_cfg: Option<Zeroizing<String>>,
     dev_auth: bool,
     dev_user: Option<String>,
     dev_user_id: Option<String>,
     dev_no_reviewer: bool,
+}
+
+impl std::fmt::Debug for ServeArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServeArgs")
+            .field("config_loaded_from", &self.config_loaded_from)
+            .field("dir", &self.dir)
+            .field("bind", &self.bind)
+            .field("tls", &self.tls)
+            .field("max_connections", &self.max_connections)
+            .field("max_connections_per_ip", &self.max_connections_per_ip)
+            .field("discord_guild", &self.discord_guild)
+            .field("discord_guild_from_cfg", &self.discord_guild_from_cfg)
+            .field("discord_roles", &self.discord_roles)
+            .field("require_auth", &self.require_auth)
+            .field("auth_client_updates", &self.auth_client_updates)
+            .field("public_url", &self.public_url)
+            .field("public_url_from_cfg", &self.public_url_from_cfg)
+            .field("discord_cache_secs", &self.discord_cache_secs)
+            .field("discord_grace_secs", &self.discord_grace_secs)
+            .field("discord_client_id_from_cfg", &self.discord_client_id_from_cfg)
+            .field(
+                "discord_client_secret_from_cfg",
+                &self.discord_client_secret_from_cfg.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "discord_bot_token_from_cfg",
+                &self.discord_bot_token_from_cfg.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "auth_session_secret_from_cfg",
+                &self.auth_session_secret_from_cfg.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("publish_key", &self.publish_key)
+            .field("publish_data_key", &self.publish_data_key)
+            .field("publish_reviewer_roles", &self.publish_reviewer_roles)
+            .field("publish_allowed_roles", &self.publish_allowed_roles)
+            .field("publish_review_updates", &self.publish_review_updates)
+            .field("publish_dir", &self.publish_dir)
+            .field("publish_quotas", &self.publish_quotas)
+            .field("trusted_proxies", &self.trusted_proxies)
+            .field("metrics_token", &self.metrics_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "metrics_token_from_cfg",
+                &self.metrics_token_from_cfg.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("dev_auth", &self.dev_auth)
+            .field("dev_user", &self.dev_user)
+            .field("dev_user_id", &self.dev_user_id)
+            .field("dev_no_reviewer", &self.dev_no_reviewer)
+            .finish()
+    }
 }
 
 fn resolve_expires_at(expires_at: Option<String>, expires_in_days: Option<u64>) -> Option<String> {
@@ -557,8 +612,9 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                     bail!("--dev-http turns HTTPS off; don't combine it with --tls-cert/--tls-key")
                 }
             };
-            let discord_guild = non_empty_str(s.discord_guild).or_else(|| cfg.discord_guild.take());
-            let dev_auth = s.dev_auth.or(cfg.dev_auth).unwrap_or(false);
+            let discord_guild = non_empty_str(s.discord_guild);
+            let discord_guild_from_cfg = cfg.discord_guild.take();
+            let dev_auth = s.dev_auth.unwrap_or(false);
             if dev_auth {
                 if tls.is_some() {
                     bail!("--dev-auth requires --dev-http (it is strictly for local development)");
@@ -568,7 +624,7 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                         "--dev-auth may only bind to a loopback address like 127.0.0.1:3000 (got {bind})"
                     );
                 }
-                if discord_guild.is_some() {
+                if discord_guild.is_some() || discord_guild_from_cfg.is_some() {
                     bail!("--dev-auth cannot be combined with --discord-guild");
                 }
             }
@@ -598,19 +654,21 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                 max_connections,
                 max_connections_per_ip,
                 discord_guild,
+                discord_guild_from_cfg,
                 discord_roles: merge_unique_strings(s.discord_role, &cfg.discord_roles),
                 require_auth: s.require_auth.or(cfg.require_auth).unwrap_or(false),
                 auth_client_updates: s
                     .auth_client_updates
                     .or(cfg.auth_client_updates)
                     .unwrap_or(false),
-                public_url: non_empty_str(s.public_url).or_else(|| cfg.public_url.take()),
+                public_url: non_empty_str(s.public_url),
+                public_url_from_cfg: cfg.public_url.take(),
                 discord_cache_secs: s.discord_cache_secs.or(cfg.discord_cache_secs).unwrap_or(300),
                 discord_grace_secs: s.discord_grace_secs.or(cfg.discord_grace_secs).unwrap_or(3600),
                 discord_client_id_from_cfg: cfg.discord_client_id.take(),
-                discord_client_secret_from_cfg: cfg.discord_client_secret.take(),
-                discord_bot_token_from_cfg: cfg.discord_bot_token.take(),
-                auth_session_secret_from_cfg: cfg.auth_session_secret.take(),
+                discord_client_secret_from_cfg: cfg.discord_client_secret.take().map(Zeroizing::new),
+                discord_bot_token_from_cfg: cfg.discord_bot_token.take().map(Zeroizing::new),
+                auth_session_secret_from_cfg: cfg.auth_session_secret.take().map(Zeroizing::new),
                 publish_key: non_empty_path(s.publish_key).or_else(|| cfg.publish_key.take()),
                 publish_data_key: non_empty_path(s.publish_data_key)
                     .or_else(|| cfg.publish_data_key.take()),
@@ -629,11 +687,12 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                 publish_dir: non_empty_path(s.publish_dir).or_else(|| cfg.publish_dir.take()),
                 publish_quotas,
                 trusted_proxies: merge_unique_ips(s.trusted_proxy, &cfg.trusted_proxies),
-                metrics_token: non_empty_str(s.metrics_token).or_else(|| cfg.metrics_token.take()),
+                metrics_token: non_empty_str(s.metrics_token).map(Zeroizing::new),
+                metrics_token_from_cfg: cfg.metrics_token.take().map(Zeroizing::new),
                 dev_auth,
-                dev_user: non_empty_str(s.dev_user).or_else(|| cfg.dev_user.take()),
-                dev_user_id: non_empty_str(s.dev_user_id).or_else(|| cfg.dev_user_id.take()),
-                dev_no_reviewer: s.dev_no_reviewer.or(cfg.dev_no_reviewer).unwrap_or(false),
+                dev_user: non_empty_str(s.dev_user),
+                dev_user_id: non_empty_str(s.dev_user_id),
+                dev_no_reviewer: s.dev_no_reviewer.unwrap_or(false),
             })))
         }
         SubCmd::Healthcheck { addr, tcp } => Ok(Command::Healthcheck { addr, tcp_only: tcp }),
@@ -810,12 +869,29 @@ const DEV_DEFAULT_USER_ID: &str = "100000000000000001";
 const DEV_DEFAULT_USERNAME: &str = "dev-local";
 const DEV_DEFAULT_REVIEWER_ROLE: &str = "999000000000000001";
 
-fn build_discord_auth(args: &ServeArgs) -> anyhow::Result<Option<Arc<DiscordAuth>>> {
+fn resolve_with_env_file(
+    cli_or_env: Option<String>,
+    env_name: &str,
+    from_cfg: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(v) = cli_or_env {
+        return Ok(Some(v));
+    }
+    if let Some(v) = env_secret(env_name)? {
+        return Ok(Some(v));
+    }
+    Ok(from_cfg)
+}
+
+fn build_discord_auth(args: &mut ServeArgs) -> anyhow::Result<Option<Arc<DiscordAuth>>> {
     if args.dev_auth {
         if args.tls.is_some() || !args.bind.ip().is_loopback() {
             bail!("--dev-auth requires --dev-http and a loopback --bind address");
         }
-        if args.discord_guild.is_some() || env_secret("DISCORD_GUILD_ID")?.is_some() {
+        if args.discord_guild.is_some()
+            || args.discord_guild_from_cfg.is_some()
+            || env_secret("DISCORD_GUILD_ID")?.is_some()
+        {
             bail!("--dev-auth cannot be combined with --discord-guild / DISCORD_GUILD_ID");
         }
         let user = addon_shared::AuthUser {
@@ -844,29 +920,43 @@ fn build_discord_auth(args: &ServeArgs) -> anyhow::Result<Option<Arc<DiscordAuth
         }
         return Ok(Some(Arc::new(DiscordAuth::new_dev(user, roles)?)));
     }
-    let guild_id = match args.discord_guild.clone() {
-        Some(g) => Some(g),
-        None => env_secret("DISCORD_GUILD_ID")?,
-    };
+    let guild_id = resolve_with_env_file(
+        args.discord_guild.take(),
+        "DISCORD_GUILD_ID",
+        args.discord_guild_from_cfg.take(),
+    )?;
     let Some(guild_id) = guild_id else {
         return Ok(None);
     };
-    let public_url = match args.public_url.clone() {
-        Some(u) => Some(u),
-        None => env_secret("ADDON_PUBLIC_URL")?,
-    }
+    let public_url = resolve_with_env_file(
+        args.public_url.take(),
+        "ADDON_PUBLIC_URL",
+        args.public_url_from_cfg.take(),
+    )?
     .context("Discord auth requires --public-url URL (or ADDON_PUBLIC_URL / public-url in addon-server.kdl)")?;
     let client_id = env_secret("DISCORD_CLIENT_ID")?
-        .or_else(|| args.discord_client_id_from_cfg.clone())
+        .or_else(|| args.discord_client_id_from_cfg.take())
         .context("Discord auth requires DISCORD_CLIENT_ID (or DISCORD_CLIENT_ID_FILE / discord-client-id in addon-server.kdl)")?;
     let client_secret = env_secret("DISCORD_CLIENT_SECRET")?
-        .or_else(|| args.discord_client_secret_from_cfg.clone())
+        .or_else(|| {
+            args.discord_client_secret_from_cfg
+                .take()
+                .map(|mut z| std::mem::take(&mut *z))
+        })
         .context("Discord auth requires DISCORD_CLIENT_SECRET (or DISCORD_CLIENT_SECRET_FILE / discord-client-secret in addon-server.kdl)")?;
     let bot_token = env_secret("DISCORD_BOT_TOKEN")?
-        .or_else(|| args.discord_bot_token_from_cfg.clone())
+        .or_else(|| {
+            args.discord_bot_token_from_cfg
+                .take()
+                .map(|mut z| std::mem::take(&mut *z))
+        })
         .context("Discord auth requires DISCORD_BOT_TOKEN (or DISCORD_BOT_TOKEN_FILE / discord-bot-token in addon-server.kdl)")?;
     let session_secret_str = env_secret("AUTH_SESSION_SECRET")?
-        .or_else(|| args.auth_session_secret_from_cfg.clone())
+        .or_else(|| {
+            args.auth_session_secret_from_cfg
+                .take()
+                .map(|mut z| std::mem::take(&mut *z))
+        })
         .context("Discord auth requires AUTH_SESSION_SECRET (or AUTH_SESSION_SECRET_FILE / auth-session-secret in addon-server.kdl, at least 32 bytes)")?;
 
     let cfg = DiscordAuthConfig {
@@ -1235,7 +1325,7 @@ fn build_publish_service(
     Ok(Some(Arc::new(PublishService::new(cfg)?.with_quotas(quotas))))
 }
 
-async fn serve(args: ServeArgs) -> anyhow::Result<()> {
+async fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
     if let Some(ref cfg_path) = args.config_loaded_from {
         println!("Loaded server config from {}", cfg_path.display());
     }
@@ -1243,7 +1333,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         Some((cert, key)) => Transport::Https(load_tls(cert, key)?),
         None => Transport::DevHttp,
     };
-    let auth = build_discord_auth(&args)?;
+    let auth = build_discord_auth(&mut args)?;
     let publish = build_publish_service(&args, auth.as_ref())?;
     if !args.dir.is_dir() {
         std::fs::create_dir_all(&args.dir)
@@ -1296,17 +1386,21 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         wait_for_shutdown_signal().await;
         on_signal.graceful_shutdown(Some(Duration::from_secs(10)));
     });
-    let metrics_token = match args.metrics_token.clone() {
-        Some(t) => Some(t),
-        None => env_secret("ADDON_METRICS_TOKEN")?,
-    };
+    let metrics_token = resolve_with_env_file(
+        args.metrics_token.take().map(|mut z| std::mem::take(&mut *z)),
+        "ADDON_METRICS_TOKEN",
+        args.metrics_token_from_cfg.take().map(|mut z| std::mem::take(&mut *z)),
+    )?;
     let limits = Limits {
         max_connections: args.max_connections,
         max_connections_per_ip: args.max_connections_per_ip,
         metrics_token,
         ..Limits::default()
     };
-    serve_with_options(listener, args.dir, transport, limits, handle, auth, publish).await?;
+    let dir = std::mem::take(&mut args.dir);
+    // Drop ServeArgs now so any remaining Zeroizing secret buffers are wiped before serving.
+    drop(args);
+    serve_with_options(listener, dir, transport, limits, handle, auth, publish).await?;
     Ok(())
 }
 
@@ -1456,10 +1550,12 @@ mod tests {
             max_connections: defaults.max_connections,
             max_connections_per_ip: defaults.max_connections_per_ip,
             discord_guild: None,
+            discord_guild_from_cfg: None,
             discord_roles: vec![],
             require_auth: false,
             auth_client_updates: false,
             public_url: None,
+            public_url_from_cfg: None,
             discord_cache_secs: 300,
             discord_grace_secs: 3600,
             discord_client_id_from_cfg: None,
@@ -1475,6 +1571,7 @@ mod tests {
             publish_quotas: PublishQuotaFlags::default(),
             trusted_proxies: Vec::new(),
             metrics_token: None,
+            metrics_token_from_cfg: None,
             dev_auth: false,
             dev_user: None,
             dev_user_id: None,
@@ -1516,10 +1613,12 @@ mod tests {
             max_connections: 1024,
             max_connections_per_ip: 0,
             discord_guild: Some("123456789012345678".into()),
+            discord_guild_from_cfg: None,
             discord_roles: vec!["222222222222222222".into()],
             require_auth: true,
             auth_client_updates: true,
             public_url: Some("https://addons.example.com".into()),
+            public_url_from_cfg: None,
             discord_cache_secs: 120,
             discord_grace_secs: 1800,
             discord_client_id_from_cfg: None,
@@ -1535,6 +1634,7 @@ mod tests {
             publish_quotas: PublishQuotaFlags::default(),
             trusted_proxies: Vec::new(),
             metrics_token: None,
+            metrics_token_from_cfg: None,
             dev_auth: false,
             dev_user: None,
             dev_user_id: None,
@@ -1641,11 +1741,41 @@ publish-max-addons-per-user 40
         assert_eq!(loaded.max_connections, 1024);
         assert_eq!(loaded.max_connections_per_ip, 16);
         assert_eq!(loaded.trusted_proxies.len(), 2);
-        assert_eq!(loaded.discord_guild.as_deref(), Some("123456789012345678"));
+        assert_eq!(loaded.discord_guild_from_cfg.as_deref(), Some("123456789012345678"));
         assert!(loaded.require_auth);
         assert_eq!(loaded.publish_key, Some(tmp.path().join("keys/publisher.key")));
         assert_eq!(loaded.publish_data_key, Some(tmp.path().join("keys/data.key")));
         assert_eq!(loaded.publish_quotas.max_addons_per_user, Some(40));
+
+        // Secrets in ServeArgs must be redacted in Debug output.
+        let secret_cfg = tmp.path().join("secrets.kdl");
+        std::fs::write(
+            &secret_cfg,
+            r#"
+dev-http #true
+discord-client-secret "super-secret-client"
+discord-bot-token "super-secret-bot"
+auth-session-secret "super-secret-session-0123456789abcdef"
+metrics-token "super-secret-metrics"
+"#,
+        )
+        .unwrap();
+        let secret_loaded = serve_args(parse(&["--config", &secret_cfg.to_string_lossy()]).unwrap());
+        let dbg = format!("{secret_loaded:?}");
+        for leak in [
+            "super-secret-client",
+            "super-secret-bot",
+            "super-secret-session",
+            "super-secret-metrics",
+        ] {
+            assert!(!dbg.contains(leak), "Debug output leaked secret {leak}: {dbg}");
+        }
+        assert!(dbg.contains("[REDACTED]"));
+
+        // dev-auth must be rejected in addon-server.kdl (CLI-only).
+        let dev_auth_cfg = tmp.path().join("dev-auth.kdl");
+        std::fs::write(&dev_auth_cfg, "dev-http #true\ndev-auth #true\n").unwrap();
+        assert!(parse(&["--config", &dev_auth_cfg.to_string_lossy()]).is_err());
 
         // CLI flags override config file values.
         let overridden = serve_args(

@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 addon-shared.workspace = true
 anyhow.workspace = true
-auto-launch = "0.6"
+auto-launch = "0.6.1"
 base64.workspace = true
 dirs = "6"
 ed25519-dalek.workspace = true
@@ -36,6 +36,7 @@ x11rb = "0.13"
 zbus = "5"
 
 [target.'cfg(windows)'.dependencies]
+keyring-core = "1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

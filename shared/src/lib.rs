@@ -671,10 +671,14 @@ pub fn validate_live_data_bytes(path: &str, bytes: &[u8]) -> Result<(), String> 
 }
 
 fn has_disallowed_executable_header(bytes: &[u8]) -> bool {
+    let after_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     if bytes.starts_with(b"\x1bLua")
         || bytes.starts_with(b"\x1bLJ")
         || bytes.starts_with(b"\x7fELF")
         || bytes.starts_with(b"#!")
+        || after_bom.starts_with(b"\x1bLua")
+        || after_bom.starts_with(b"\x1bLJ")
+        || after_bom.starts_with(b"#!")
     {
         return true;
     }
@@ -1335,12 +1339,15 @@ mod tests {
             b"return { version = 1, items = { { id = 100, price = 42.5 } } }"
         )
         .is_ok());
+        // Valid UTF-8 BOM followed by pure literal table is accepted.
+        assert!(validate_live_data_bytes("Notify/bom.lua", b"\xEF\xBB\xBF{ ok = true }").is_ok());
 
         // `main.lua` is never allowed as a live data file even if it's a pure literal table.
         assert!(validate_live_data_bytes("Notify/main.lua", b"return {}").is_err());
         assert!(validate_live_data_bytes("Notify/MAIN.LUA", b"{}").is_err());
 
-        // Executable Lua constructs, variables, calls, expressions, statements, and bytecode must fail.
+        // Executable Lua constructs, variables, calls, expressions, statements, shebangs,
+        // BOM-prefixed bytecode, invalid UTF-8, and bytecode must fail.
         for bad in [
             b"return { OnLoad = function() end }".as_slice(),
             b"os.execute('calc')\nreturn {}".as_slice(),
@@ -1351,6 +1358,10 @@ mod tests {
             b"return { a = 1 + 2 }".as_slice(),
             b"\x1bLuaQ\x00".as_slice(),
             b"\x1bLJ\x01\x02".as_slice(),
+            b"\xEF\xBB\xBF\x1bLJ\x01\x02".as_slice(),
+            b"#!/usr/bin/env lua\nreturn {}".as_slice(),
+            b"\xEF\xBB\xBF#!/bin/sh\nreturn {}".as_slice(),
+            b"return { bad = \"\xff\" }".as_slice(),
             b"".as_slice(),
             b"   -- just a comment".as_slice(),
         ] {
@@ -1375,7 +1386,9 @@ mod tests {
         for bad_magic in [
             b"\x7fELF\x02\x01\x01\x00".as_slice(),
             b"#!/bin/sh\necho hi".as_slice(),
+            b"\xEF\xBB\xBF#!/bin/sh\necho hi".as_slice(),
             b"\x1bLJ\x01\x02".as_slice(),
+            b"\xEF\xBB\xBF\x1bLJ\x01\x02".as_slice(),
             b"\x1bLuaQ\x00".as_slice(),
             b"\xcf\xfa\xed\xfe\x07\x00\x00\x01".as_slice(),
             pe_sample.as_slice(),
