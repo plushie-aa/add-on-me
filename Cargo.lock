@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "add-on-me"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "addon-server",
  "addon-shared",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "addon-server"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "addon-shared",
  "anyhow",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "addon-shared"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
