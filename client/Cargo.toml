@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 addon-shared.workspace = true
 anyhow.workspace = true
+auto-launch = "0.6"
 base64.workspace = true
 dirs = "6"
 ed25519-dalek.workspace = true
@@ -16,14 +17,17 @@ getrandom = "0.4"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 kdl.workspace = true
+keyring = "4"
 pulldown-cmark = { version = "0.13", default-features = false }
 reqwest = { version = "0.13", features = ["json"] }
+rfd = "0.17"
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 sha2.workspace = true
 slint = { version = "1.16", features = ["unstable-winit-030"] }
 tokio.workspace = true
+zeroize.workspace = true
 zip.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -36,13 +40,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
-    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
-    "Win32_System_Registry",
-    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

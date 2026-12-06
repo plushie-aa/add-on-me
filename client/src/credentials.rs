@@ -1,4 +1,6 @@
-//! Per-source bearer token and author key storage (Windows Credential Manager, or mode-0600 `credentials.json` on Unix/tests; never in `settings.kdl`).
+//! Per-source bearer token and author key storage via `keyring` (Windows Credential Manager,
+//! macOS Keychain, Linux Secret Service via `zbus`), with a mode-0600 `credentials.json` fallback
+//! for tests, custom settings paths, and headless Linux systems; never written to `settings.kdl`.
 
 use std::{
     collections::BTreeMap,
@@ -6,14 +8,15 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
+use zeroize::Zeroizing;
 
 const MAX_CREDS_BYTES: u64 = 256 * 1024;
+const KEYRING_SERVICE: &str = "add-on-me";
 
 #[derive(Debug, Clone)]
 pub struct CredentialStore {
     file_path: PathBuf,
-    #[cfg(windows)]
-    use_win_credman: bool,
+    use_os_keyring: bool,
 }
 
 impl CredentialStore {
@@ -22,29 +25,57 @@ impl CredentialStore {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("credentials.json");
-        #[cfg(windows)]
-        let use_win_credman = !cfg!(test) && crate::settings::default_path() == settings_path;
+        let use_os_keyring = !cfg!(test)
+            && crate::settings::default_path() == settings_path
+            && keyring::Entry::store_status().is_ok();
         CredentialStore {
             file_path,
-            #[cfg(windows)]
-            use_win_credman,
+            use_os_keyring,
         }
     }
 
     pub fn get(&self, source_url: &str) -> Option<String> {
         let key = normalize_key(source_url);
-        #[cfg(windows)]
-        if self.use_win_credman {
-            return win_cred_read(&key);
+        if self.use_os_keyring {
+            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &key) {
+                match entry.get_password() {
+                    Ok(secret) => return Some(secret),
+                    Err(keyring::Error::NoEntry) => {
+                        // Smooth migration: check any legacy `credentials.json` entry.
+                        if let Some(legacy) = read_file_map(&self.file_path).ok().and_then(|mut m| m.remove(&key)) {
+                            let _ = entry.set_password(&legacy);
+                            let _ = delete_from_file(&self.file_path, &key);
+                            return Some(legacy);
+                        }
+                        return None;
+                    }
+                    Err(_) => {
+                        // Headless/locked keyring daemon: fall back to mode-0600 file.
+                    }
+                }
+            }
         }
         read_file_map(&self.file_path).ok()?.remove(&key)
     }
 
     pub fn set(&self, source_url: &str, token: &str) -> Result<()> {
         let key = normalize_key(source_url);
-        #[cfg(windows)]
-        if self.use_win_credman {
-            return win_cred_write(&key, token);
+        if self.use_os_keyring {
+            match keyring::Entry::new(KEYRING_SERVICE, &key).and_then(|e| e.set_password(token)) {
+                Ok(()) => {
+                    let _ = delete_from_file(&self.file_path, &key);
+                    return Ok(());
+                }
+                Err(e) => {
+                    // On Windows/macOS the OS store is always available; surface errors there.
+                    // On Linux/Unix, gracefully fall back to mode-0600 `credentials.json` if
+                    // Secret Service is unavailable or locked (e.g. headless / minimal WM).
+                    #[cfg(any(windows, target_os = "macos"))]
+                    return Err(anyhow::anyhow!("failed to save credential in OS keyring: {e}"));
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let _ = e;
+                }
+            }
         }
         let mut map = read_file_map(&self.file_path).unwrap_or_default();
         map.insert(key, token.to_string());
@@ -53,31 +84,26 @@ impl CredentialStore {
 
     pub fn delete(&self, source_url: &str) -> Result<()> {
         let key = normalize_key(source_url);
-        #[cfg(windows)]
-        if self.use_win_credman {
-            win_cred_delete(&key);
-            return Ok(());
-        }
-        let mut map = read_file_map(&self.file_path).unwrap_or_default();
-        if map.remove(&key).is_some() {
-            if map.is_empty() {
-                let _ = std::fs::remove_file(&self.file_path);
-            } else {
-                write_file_map(&self.file_path, &map)?;
+        if self.use_os_keyring {
+            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &key) {
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(_) => {}
+                }
             }
         }
-        Ok(())
+        delete_from_file(&self.file_path, &key)
     }
 
     pub fn get_author_key(&self, source_url: &str) -> Option<ed25519_dalek::SigningKey> {
         let key = author_storage_key(source_url);
-        let raw = self.get(&key)?;
+        let raw = Zeroizing::new(self.get(&key)?);
         addon_shared::parse_secret_key(&raw)
     }
 
     pub fn set_author_key(&self, source_url: &str, signing_key: &ed25519_dalek::SigningKey) -> Result<()> {
         let key = author_storage_key(source_url);
-        let formatted = addon_shared::format_secret_key(signing_key);
+        let formatted = Zeroizing::new(addon_shared::format_secret_key(signing_key));
         self.set(&key, &formatted)
     }
 
@@ -92,10 +118,9 @@ impl CredentialStore {
     }
 
     pub fn generate_author_key() -> Result<(ed25519_dalek::SigningKey, String)> {
-        let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("generating author signing key: {e}"))?;
+        let mut raw = Zeroizing::new([0u8; 32]);
+        getrandom::fill(raw.as_mut()).map_err(|e| anyhow::anyhow!("generating author signing key: {e}"))?;
         let sk = ed25519_dalek::SigningKey::from_bytes(&raw);
-        zeroize_slice(&mut raw);
         let pub_text = addon_shared::format_public_key(&sk.verifying_key());
         Ok((sk, pub_text))
     }
@@ -111,6 +136,18 @@ impl CredentialStore {
         let key = author_storage_key(source_url);
         self.delete(&key)
     }
+}
+
+fn delete_from_file(path: &Path, key: &str) -> Result<()> {
+    let mut map = read_file_map(path).unwrap_or_default();
+    if map.remove(key).is_some() {
+        if map.is_empty() {
+            let _ = std::fs::remove_file(path);
+        } else {
+            write_file_map(path, &map)?;
+        }
+    }
+    Ok(())
 }
 
 fn author_storage_key(source_url: &str) -> String {
@@ -133,19 +170,9 @@ fn read_file_map(path: &Path) -> Result<BTreeMap<String, String>> {
     if !meta.is_file() || meta.len() > MAX_CREDS_BYTES {
         bail!("credentials file {} is invalid or too large", path.display());
     }
-    let mut bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = Zeroizing::new(std::fs::read(path).with_context(|| format!("reading {}", path.display()))?);
     let map: BTreeMap<String, String> = serde_json::from_slice(&bytes).unwrap_or_default();
-    zeroize_slice(&mut bytes);
     Ok(map)
-}
-
-fn zeroize_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
@@ -156,7 +183,7 @@ fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
             bail!("refusing to overwrite symlink {}", path.display());
         }
     }
-    let mut data = serde_json::to_vec(map)?;
+    let data = Zeroizing::new(serde_json::to_vec(map)?);
     let mut tmp = tempfile::Builder::new()
         .prefix(".credentials-")
         .tempfile_in(parent)
@@ -168,91 +195,17 @@ fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
             .set_permissions(std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("restricting permissions on {}", path.display()))?;
     }
-    let write_res = {
+    {
         use std::io::Write;
         tmp.as_file_mut()
             .write_all(&data)
             .and_then(|()| tmp.as_file().sync_all())
-    };
-    zeroize_slice(&mut data);
-    write_res.with_context(|| format!("writing {}", path.display()))?;
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
     tmp.persist(path)
         .map_err(|e| e.error)
         .with_context(|| format!("saving {}", path.display()))?;
     Ok(())
-}
-
-#[cfg(windows)]
-fn win_target_wide(key: &str) -> Vec<u16> {
-    format!("add-on-me:{key}")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect()
-}
-
-#[cfg(windows)]
-fn win_cred_read(key: &str) -> Option<String> {
-    use windows_sys::Win32::Security::Credentials::{CredFree, CredReadW, CREDENTIALW, CRED_TYPE_GENERIC};
-    let target = win_target_wide(key);
-    let mut ptr: *mut CREDENTIALW = std::ptr::null_mut();
-    let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) };
-    if ok == 0 || ptr.is_null() {
-        return None;
-    }
-    let token = unsafe {
-        let cred = &*ptr;
-        if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
-            None
-        } else {
-            let slice = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
-            String::from_utf8(slice.to_vec()).ok()
-        }
-    };
-    unsafe { CredFree(ptr.cast()) };
-    token
-}
-
-#[cfg(windows)]
-fn win_cred_write(key: &str, token: &str) -> Result<()> {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::Security::Credentials::{
-        CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
-    };
-    let mut target = win_target_wide(key);
-    let mut user: Vec<u16> = "add-on-me".encode_utf16().chain(std::iter::once(0)).collect();
-    let mut blob = token.as_bytes().to_vec();
-    let cred = CREDENTIALW {
-        Flags: 0,
-        Type: CRED_TYPE_GENERIC,
-        TargetName: target.as_mut_ptr(),
-        Comment: std::ptr::null_mut(),
-        LastWritten: FILETIME {
-            dwLowDateTime: 0,
-            dwHighDateTime: 0,
-        },
-        CredentialBlobSize: u32::try_from(blob.len()).context("token too large")?,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        AttributeCount: 0,
-        Attributes: std::ptr::null_mut(),
-        TargetAlias: std::ptr::null_mut(),
-        UserName: user.as_mut_ptr(),
-    };
-    let ok = unsafe { CredWriteW(&cred, 0) };
-    zeroize_slice(&mut blob);
-    if ok == 0 {
-        bail!("failed to save credential in Windows Credential Manager");
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn win_cred_delete(key: &str) {
-    use windows_sys::Win32::Security::Credentials::{CredDeleteW, CRED_TYPE_GENERIC};
-    let target = win_target_wide(key);
-    unsafe {
-        CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0);
-    }
 }
 
 #[cfg(test)]

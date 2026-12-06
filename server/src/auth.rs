@@ -20,6 +20,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use zeroize::Zeroize;
+
 use crate::zeroize_bytes;
 
 const MAX_PENDING_LOGINS: usize = 512;
@@ -77,11 +79,9 @@ impl std::fmt::Debug for DiscordAuthConfig {
 
 impl Drop for DiscordAuthConfig {
     fn drop(&mut self) {
-        zeroize_bytes(&mut self.session_secret);
-        unsafe {
-            zeroize_bytes(self.client_secret.as_bytes_mut());
-            zeroize_bytes(self.bot_token.as_bytes_mut());
-        }
+        self.session_secret.zeroize();
+        self.client_secret.zeroize();
+        self.bot_token.zeroize();
     }
 }
 
@@ -559,9 +559,7 @@ impl DiscordAuth {
                 "application/x-www-form-urlencoded",
             )
             .body(form_body.as_bytes().to_vec());
-        unsafe {
-            zeroize_bytes(form_body.as_bytes_mut());
-        }
+        form_body.zeroize();
         drop(form_body);
         let token_res = token_req
             .send()
@@ -578,9 +576,7 @@ impl DiscordAuth {
         let me_url = format!("{}/users/@me", self.config.discord_api_base.trim_end_matches('/'));
         let me_req = self.http.get(&me_url).bearer_auth(&token_body.access_token);
         // Zeroize Discord access token immediately; never persist it.
-        unsafe {
-            zeroize_bytes(token_body.access_token.as_bytes_mut());
-        }
+        token_body.access_token.zeroize();
         drop(token_body);
         let me_res = me_req
             .send()

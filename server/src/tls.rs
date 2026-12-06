@@ -163,11 +163,12 @@ pub fn load_tls(cert_path: &Path, key_path: &Path) -> anyhow::Result<RustlsConfi
     if certs.is_empty() {
         anyhow::bail!("{} holds no certificate (expected -----BEGIN CERTIFICATE-----)", cert_path.display());
     }
-    let mut key_pem = std::fs::read(key_path).with_context(|| format!("reading {}", key_path.display()))?;
-    let key_res = PrivateKeyDer::from_pem_slice(&key_pem)
-        .with_context(|| format!("{} holds no PEM private key", key_path.display()));
-    zeroize_bytes(&mut key_pem);
-    let key = key_res?;
+    let key_pem = zeroize::Zeroizing::new(
+        std::fs::read(key_path).with_context(|| format!("reading {}", key_path.display()))?,
+    );
+    let key = PrivateKeyDer::from_pem_slice(&key_pem)
+        .with_context(|| format!("{} holds no PEM private key", key_path.display()))?;
+    drop(key_pem);
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -179,14 +180,9 @@ pub fn load_tls(cert_path: &Path, key_path: &Path) -> anyhow::Result<RustlsConfi
     Ok(RustlsConfig::from_config(Arc::new(config)))
 }
 
-/// Clears `buf` in place with volatile writes and a compiler fence.
+/// Clears `buf` in place using `zeroize`.
 pub fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        unsafe {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    zeroize::Zeroize::zeroize(buf);
 }
 
 async fn hsts_header(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
