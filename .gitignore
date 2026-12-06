@@ -9,3 +9,6 @@
 .env
 .env.*
 !example-keys/publisher.key
+dev-addons/
+dev.key
+dev.key.pub
