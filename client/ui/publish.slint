@@ -5,7 +5,7 @@ import {
     Theme, Colors, SourceItem, PublishAddonItem, PublishSubmissionItem,
     PublishCollabRequestItem
 } from "theme.slint";
-import { AccentButton, SoftButton, Badge, SettingsTab, Card } from "components.slint";
+import { AccentButton, SoftButton, Badge, SettingsTab, Card, Switch } from "components.slint";
 
 component ModeSegment inherits Rectangle {
     in property <bool> is-update;
@@ -72,9 +72,82 @@ component ModeSegment inherits Rectangle {
 }
 
 component FieldLabel inherits Text {
-    color: Colors.text-soft;
-    font-size: 11.5px;
+    color: Colors.text;
+    font-size: 12px;
     font-weight: 600;
+}
+
+component FieldHint inherits Text {
+    color: Colors.muted;
+    font-size: 11px;
+    wrap: word-wrap;
+}
+
+component FormSection inherits VerticalLayout {
+    in property <string> title;
+    in property <string> hint;
+    spacing: 8px;
+
+    VerticalLayout {
+        spacing: 2px;
+        Text {
+            text: root.title;
+            color: Colors.text;
+            font-size: 14px;
+            font-weight: 700;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            color: Colors.muted;
+            font-size: 11.5px;
+            wrap: word-wrap;
+        }
+    }
+
+    Rectangle {
+        background: Colors.card;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Colors.border;
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 16px;
+            @children
+        }
+    }
+}
+
+component TagPill inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: root.active ? Theme.accent.with-alpha(0.65) : Colors.border;
+    background: root.active
+        ? Theme.accent.with-alpha(0.20)
+        : ta.has-hover ? #ffffff12 : Colors.inset;
+    animate background { duration: 90ms; }
+    animate border-color { duration: 90ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Text {
+            text: root.label;
+            color: root.active ? Colors.text : Colors.text-soft;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
 }
 
 export component PublishPage inherits Rectangle {
@@ -110,15 +183,28 @@ export component PublishPage inherits Rectangle {
     in-out property <string> draft-repo;
     in-out property <string> draft-branch;
     in-out property <string> draft-tags;
+    in property <[bool]> draft-tag-active;
+    in-out property <string> draft-keywords;
+    in-out property <bool> draft-library: false;
+    in-out property <string> draft-dependencies;
+    in-out property <string> draft-kofi;
     in-out property <string> draft-notes;
     in-out property <string> draft-zip;
     in-out property <string> draft-icon;
+    in property <image> draft-icon-preview;
+    in property <bool> draft-has-icon-preview: false;
     in-out property <string> draft-warnings;
 
     // Collaborator request inputs.
     in-out property <string> collab-addon-id;
     in-out property <string> collab-discord-id;
     in-out property <string> collab-name;
+
+    // Server-synced file upload inputs.
+    in-out property <string> sync-addon-id;
+    in-out property <string> sync-file-path;
+    in-out property <string> sync-target-path;
+    in-out property <bool> sync-live: false;
 
     // Reviewer note input (shared across queue actions).
     in-out property <string> review-note;
@@ -128,10 +214,19 @@ export component PublishPage inherits Rectangle {
     callback discord-sign-in(string);
     callback link-author-key(bool); // replace
     callback browse-zip();
+    callback browse-folder();
+    callback source-path-changed(string, bool); // path, explicit_submit
     callback browse-icon();
+    callback icon-path-changed(string);
+    callback toggle-tag(string);
+    callback tags-text-changed(string);
+    callback reset-draft();
     callback submit-addon();
     callback request-collaborator(string, string, string); // addon_id, discord_id, name
     callback remove-collaborator(string, string);          // addon_id, discord_id
+    callback browse-sync-file(string);                     // addon_folder
+    callback upsert-sync-file(string, string, string, string, bool); // addon_id, addon_folder, local_file, target, live
+    callback remove-sync-file(string, string);             // addon_id, target
     callback review-submission(string, bool, string);      // submission_id, approve, note
     callback review-collaborator(string, bool, string);    // request_id, approve, note
     callback copy-text(string);
@@ -288,6 +383,7 @@ export component PublishPage inherits Rectangle {
         // ---- Main content area
         ScrollView {
             horizontal-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
             viewport-width: self.width;
             VerticalLayout {
                 padding: 20px;
@@ -483,195 +579,416 @@ export component PublishPage inherits Rectangle {
                     }
 
                     // ==== TAB 0: SUBMIT NEW ADDON / PUSH UPDATE ====
-                    if root.publish-tab == 0: Card {
-                        title: root.draft-is-update ? "Push an Addon Update" : "Submit a New Addon";
-                        hint: root.draft-is-update
-                            ? (root.server-review-updates
-                                ? "Signed with your Ed25519 key and queued for moderator review."
-                                : "Signed with your Ed25519 key and published immediately for owners and approved collaborators.")
-                            : "Validated for LuaJIT syntax & zip safety, signed locally, and sent to server moderators for review.";
+                    if root.publish-tab == 0: VerticalLayout {
+                        spacing: 20px;
 
-                        HorizontalLayout {
-                            spacing: 10px;
-                            ModeSegment {
-                                is-update: root.draft-is-update;
-                                select(upd) => { root.draft-is-update = upd; }
+                        // Mode toggle + signing key status
+                        VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                ModeSegment {
+                                    is-update: root.draft-is-update;
+                                    select(upd) => {
+                                        if !upd && root.draft-is-update {
+                                            root.reset-draft();
+                                        }
+                                        root.draft-is-update = upd;
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    if root.author-key-linked: Badge {
+                                        text: "Author key linked";
+                                        tint: Colors.ok;
+                                    }
+                                    if !root.author-key-linked && !root.author-key-mismatch: Badge {
+                                        text: "Key auto-links on submit";
+                                        tint: Colors.muted;
+                                    }
+                                }
                             }
-                            Rectangle { horizontal-stretch: 1; }
-                            VerticalLayout {
-                                alignment: center;
-                                if root.author-key-linked: Badge {
-                                    text: "Author key linked";
-                                    tint: Colors.ok;
-                                }
-                                if !root.author-key-linked && !root.author-key-mismatch: Badge {
-                                    text: "Key auto-links on submit";
-                                    tint: Colors.muted;
-                                }
+                            Text {
+                                text: root.draft-is-update
+                                    ? (root.server-review-updates
+                                        ? "Push an update — signed with your Ed25519 key and queued for moderator review."
+                                        : "Push an update — signed with your Ed25519 key and published immediately for owners and approved collaborators.")
+                                    : "Submit a new addon — validated for LuaJIT syntax, signed locally, and sent to server moderators for review.";
+                                color: Colors.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
                             }
                         }
 
-                        // Zip file picker
-                        VerticalLayout {
-                            spacing: 4px;
-                            FieldLabel { text: "Addon .zip archive *"; }
-                            HorizontalLayout {
-                                spacing: 8px;
+                        // ---- Section 1: Package
+                        FormSection {
+                            title: "Package";
+                            hint: "Select an addon .zip archive or an unzipped addon folder (zipped automatically on submit).";
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: "Addon .zip or folder *"; }
                                 LineEdit {
-                                    horizontal-stretch: 1;
-                                    placeholder-text: "Path to addon .zip (contains <Folder>/main.lua)";
+                                    placeholder-text: "Path to addon .zip or folder (contains main.lua)";
                                     text <=> root.draft-zip;
+                                    edited(val) => { root.source-path-changed(val, false); }
+                                    accepted(val) => { root.source-path-changed(val, true); }
                                 }
-                                if root.can-browse: SoftButton {
-                                    text: "Browse…";
-                                    enabled: !root.busy;
-                                    clicked => { root.browse-zip(); }
+                                if root.can-browse: HorizontalLayout {
+                                    alignment: start;
+                                    spacing: 8px;
+                                    SoftButton {
+                                        text: "Browse .zip…";
+                                        height: 30px;
+                                        enabled: !root.busy;
+                                        clicked => { root.browse-zip(); }
+                                    }
+                                    SoftButton {
+                                        text: "Browse folder…";
+                                        height: 30px;
+                                        enabled: !root.busy;
+                                        clicked => { root.browse-folder(); }
+                                    }
+                                }
+                                FieldHint {
+                                    text: "Fields below auto-populate from main.lua, addon.kdl, manifest.json, and icon.png. You can also drag & drop a .zip or folder here.";
+                                }
+                            }
+
+                            if root.draft-warnings != "": Rectangle {
+                                background: Colors.attention.with-alpha(0.11);
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: Colors.attention.with-alpha(0.45);
+                                HorizontalLayout {
+                                    padding: 12px;
+                                    Text {
+                                        text: "Lua check warnings: " + root.draft-warnings;
+                                        color: Colors.attention;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                    }
                                 }
                             }
                         }
 
-                        if root.draft-warnings != "": Rectangle {
-                            background: Colors.attention.with-alpha(0.11);
-                            border-radius: 8px;
-                            border-width: 1px;
-                            border-color: Colors.attention.with-alpha(0.45);
+                        // ---- Section 2: Identity
+                        FormSection {
+                            title: "Identity";
+                            hint: "How your addon is identified and displayed in the catalog.";
+
+                            // ID + Folder
                             HorizontalLayout {
-                                padding: 10px;
-                                Text {
-                                    text: "Lua check warnings: " + root.draft-warnings;
-                                    color: Colors.attention;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
+                                spacing: 14px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "Addon ID *"; }
+                                    LineEdit {
+                                        placeholder-text: "e.g. my-addon";
+                                        text <=> root.draft-id;
+                                    }
+                                    FieldHint { text: "Unique catalog slug — no spaces."; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "In-game folder name *"; }
+                                    LineEdit {
+                                        placeholder-text: "e.g. MyAddon";
+                                        text <=> root.draft-path;
+                                    }
+                                    FieldHint { text: "Folder extracted inside AAClassic/Addon/."; }
                                 }
                             }
-                        }
 
-                        // ID + Folder
-                        HorizontalLayout {
-                            spacing: 10px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                FieldLabel { text: "Addon ID *"; }
-                                LineEdit {
-                                    placeholder-text: "e.g. my-addon";
-                                    text <=> root.draft-id;
+                            // Display name + Version
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VerticalLayout {
+                                    horizontal-stretch: 2;
+                                    spacing: 6px;
+                                    FieldLabel { text: "Display name *"; }
+                                    LineEdit {
+                                        placeholder-text: "My Awesome Addon";
+                                        text <=> root.draft-name;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "Version *"; }
+                                    LineEdit {
+                                        placeholder-text: "1.0.0";
+                                        text <=> root.draft-version;
+                                    }
                                 }
                             }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                FieldLabel { text: "In-game folder name *"; }
-                                LineEdit {
-                                    placeholder-text: "e.g. MyAddon";
-                                    text <=> root.draft-path;
-                                }
-                            }
-                        }
 
-                        // Name + Version
-                        HorizontalLayout {
-                            spacing: 10px;
+                            // Icon with live preview
                             VerticalLayout {
-                                horizontal-stretch: 2;
-                                spacing: 4px;
-                                FieldLabel { text: "Display name *"; }
-                                LineEdit {
-                                    placeholder-text: "My Awesome Addon";
-                                    text <=> root.draft-name;
-                                }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                FieldLabel { text: "Version *"; }
-                                LineEdit {
-                                    placeholder-text: "1.0.0";
-                                    text <=> root.draft-version;
-                                }
-                            }
-                        }
+                                spacing: 6px;
+                                FieldLabel { text: "Icon"; }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Rectangle {
+                                        width: 44px;
+                                        height: 44px;
+                                        border-radius: 9px;
+                                        border-width: 1px;
+                                        border-color: Colors.border;
+                                        background: Colors.inset;
+                                        clip: true;
 
-                        // Description
-                        VerticalLayout {
-                            spacing: 4px;
-                            FieldLabel { text: "Short description"; }
-                            LineEdit {
-                                placeholder-text: "One-line summary shown on the addon card";
-                                text <=> root.draft-description;
+                                        if root.draft-has-icon-preview: Image {
+                                            width: 100%;
+                                            height: 100%;
+                                            source: root.draft-icon-preview;
+                                            image-fit: cover;
+                                        }
+                                        if !root.draft-has-icon-preview: Path {
+                                            width: 20px;
+                                            height: 20px;
+                                            x: 12px;
+                                            y: 12px;
+                                            viewbox-x: 0;
+                                            viewbox-y: 0;
+                                            viewbox-width: 24;
+                                            viewbox-height: 24;
+                                            stroke: Colors.muted;
+                                            stroke-width: 1.7px;
+                                            MoveTo { x: 4; y: 5; }
+                                            LineTo { x: 20; y: 5; }
+                                            LineTo { x: 20; y: 19; }
+                                            LineTo { x: 4; y: 19; }
+                                            Close { }
+                                            MoveTo { x: 4; y: 16; }
+                                            LineTo { x: 9.5; y: 11; }
+                                            LineTo { x: 14; y: 15.5; }
+                                            LineTo { x: 16.5; y: 13; }
+                                            LineTo { x: 20; y: 16.5; }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 6px;
+                                        LineEdit {
+                                            placeholder-text: "Path to .png, .webp, or .jpg (optional)";
+                                            text <=> root.draft-icon;
+                                            edited(val) => { root.icon-path-changed(val); }
+                                        }
+                                        if root.can-browse || root.draft-icon != "": HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
+                                            if root.can-browse: SoftButton {
+                                                text: root.draft-icon != "" ? "Change icon" : "Choose icon…";
+                                                height: 28px;
+                                                text-size: 12px;
+                                                enabled: !root.busy;
+                                                clicked => { root.browse-icon(); }
+                                            }
+                                            if root.draft-icon != "": SoftButton {
+                                                text: "Clear";
+                                                height: 28px;
+                                                text-size: 12px;
+                                                enabled: !root.busy;
+                                                clicked => {
+                                                    root.draft-icon = "";
+                                                    root.icon-path-changed("");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                FieldHint { text: "PNG, WebP, or JPG · 1:1 recommended · max 2 MiB."; }
                             }
-                        }
 
-                        // Author + Tags
-                        HorizontalLayout {
-                            spacing: 10px;
+                            // Description
                             VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
+                                spacing: 6px;
+                                FieldLabel { text: "Description"; }
+                                LineEdit {
+                                    placeholder-text: "One-line summary shown on the addon card";
+                                    text <=> root.draft-description;
+                                }
+                                FieldHint { text: "Short summary displayed on addon cards and in search results."; }
+                            }
+
+                            // Author
+                            VerticalLayout {
+                                spacing: 6px;
                                 FieldLabel { text: "Author"; }
                                 LineEdit {
-                                    placeholder-text: "Defaults to main.lua or Discord name";
+                                    placeholder-text: "Defaults to main.lua or your Discord name";
                                     text <=> root.draft-author;
                                 }
                             }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                FieldLabel { text: "Tags (comma-separated)"; }
-                                LineEdit {
-                                    placeholder-text: "ui, combat, qol";
-                                    text <=> root.draft-tags;
-                                }
-                            }
                         }
 
-                        // Repo + Icon
-                        HorizontalLayout {
-                            spacing: 10px;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                FieldLabel { text: "GitHub repo (optional)"; }
-                                LineEdit {
-                                    placeholder-text: "owner/repo";
-                                    text <=> root.draft-repo;
-                                }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                FieldLabel { text: "Icon image (optional)"; }
-                                HorizontalLayout {
+                        // ---- Section 3: Repository
+                        FormSection {
+                            title: "Repository";
+                            hint: "Optional GitHub user/repo and branch.";
+
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VerticalLayout {
+                                    horizontal-stretch: 2;
                                     spacing: 6px;
+                                    FieldLabel { text: "Repository"; }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            horizontal-stretch: 0;
+                                            background: Colors.inset;
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: Colors.border;
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                Text {
+                                                    text: "github.com/";
+                                                    color: Colors.muted;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            placeholder-text: "user/repo";
+                                            text <=> root.draft-repo;
+                                        }
+                                    }
+                                    FieldHint { text: "GitHub repository in user/repo form."; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "Branch"; }
                                     LineEdit {
-                                        horizontal-stretch: 1;
-                                        placeholder-text: ".png / .webp / .jpg";
-                                        text <=> root.draft-icon;
+                                        placeholder-text: "main";
+                                        text <=> root.draft-branch;
                                     }
-                                    if root.can-browse: SoftButton {
-                                        text: "…";
-                                        pad-x: 10px;
-                                        enabled: !root.busy;
-                                        clicked => { root.browse-icon(); }
-                                    }
+                                    FieldHint { text: "Optional branch name."; }
                                 }
                             }
                         }
 
-                        // Notes
-                        VerticalLayout {
-                            spacing: 4px;
-                            FieldLabel {
-                                text: root.draft-is-update ? "Release notes (optional)" : "Notes for reviewers (optional)";
+                        // ---- Section 4: Discoverability
+                        FormSection {
+                            title: "Discoverability";
+                            hint: "Help players find your addon in the catalog.";
+
+                            // Tags (preset pills + editable comma-separated input)
+                            VerticalLayout {
+                                spacing: 8px;
+                                FieldLabel { text: "Tags"; }
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        TagPill { label: "Automation"; active: root.draft-tag-active[0]; clicked => { root.toggle-tag("automation"); } }
+                                        TagPill { label: "Chat"; active: root.draft-tag-active[1]; clicked => { root.toggle-tag("chat"); } }
+                                        TagPill { label: "Combat"; active: root.draft-tag-active[2]; clicked => { root.toggle-tag("combat"); } }
+                                        TagPill { label: "Economy"; active: root.draft-tag-active[3]; clicked => { root.toggle-tag("economy"); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        TagPill { label: "Fishing"; active: root.draft-tag-active[4]; clicked => { root.toggle-tag("fishing"); } }
+                                        TagPill { label: "Inventory"; active: root.draft-tag-active[5]; clicked => { root.toggle-tag("inventory"); } }
+                                        TagPill { label: "Library"; active: root.draft-tag-active[6]; clicked => { root.toggle-tag("library"); } }
+                                        TagPill { label: "Map"; active: root.draft-tag-active[7]; clicked => { root.toggle-tag("map"); } }
+                                        TagPill { label: "Other"; active: root.draft-tag-active[8]; clicked => { root.toggle-tag("other"); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        alignment: start;
+                                        TagPill { label: "PvE"; active: root.draft-tag-active[9]; clicked => { root.toggle-tag("pve"); } }
+                                        TagPill { label: "PvP"; active: root.draft-tag-active[10]; clicked => { root.toggle-tag("pvp"); } }
+                                        TagPill { label: "QoL"; active: root.draft-tag-active[11]; clicked => { root.toggle-tag("qol"); } }
+                                        TagPill { label: "Raid"; active: root.draft-tag-active[12]; clicked => { root.toggle-tag("raid"); } }
+                                        TagPill { label: "Social"; active: root.draft-tag-active[13]; clicked => { root.toggle-tag("social"); } }
+                                        TagPill { label: "UI"; active: root.draft-tag-active[14]; clicked => { root.toggle-tag("ui"); } }
+                                    }
+                                }
+                                LineEdit {
+                                    placeholder-text: "Selected or custom tags (comma-separated, e.g. ui, combat, qol)";
+                                    text <=> root.draft-tags;
+                                    edited(val) => { root.tags-text-changed(val); }
+                                }
+                                FieldHint { text: "Click tags above or type comma-separated tags describing what your addon does."; }
                             }
-                            LineEdit {
-                                placeholder-text: "What changed or what reviewers should know";
-                                text <=> root.draft-notes;
+
+                            // Keywords
+                            VerticalLayout {
+                                spacing: 6px;
+                                FieldLabel { text: "Keywords"; }
+                                LineEdit {
+                                    placeholder-text: "e.g. buff, timer, alert, dps";
+                                    text <=> root.draft-keywords;
+                                }
+                                FieldHint { text: "Optional comma-separated search keywords."; }
+                            }
+
+                            // Library toggle
+                            VerticalLayout {
+                                spacing: 4px;
+                                Switch {
+                                    text: "Library";
+                                    checked <=> root.draft-library;
+                                }
+                                FieldHint { text: "This addon is a library other addons depend on, not a standalone addon."; }
                             }
                         }
 
-                        Rectangle { height: 1px; background: Colors.border; }
+                        // ---- Section 5: Optional
+                        FormSection {
+                            title: "Optional";
+                            hint: "Dependencies, support link, and notes for this submission.";
 
+                            HorizontalLayout {
+                                spacing: 14px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "Dependencies"; }
+                                    LineEdit {
+                                        placeholder-text: "e.g. core-lib, ui-utils";
+                                        text <=> root.draft-dependencies;
+                                    }
+                                    FieldHint { text: "Comma-separated addon IDs installed alongside your addon."; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 6px;
+                                    FieldLabel { text: "Ko-fi username"; }
+                                    LineEdit {
+                                        placeholder-text: "yourname";
+                                        text <=> root.draft-kofi;
+                                    }
+                                    FieldHint { text: "Players can support you at ko-fi.com."; }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 6px;
+                                FieldLabel {
+                                    text: root.draft-is-update ? "Release notes" : "Notes for reviewers";
+                                }
+                                LineEdit {
+                                    placeholder-text: "What changed or what reviewers should know";
+                                    text <=> root.draft-notes;
+                                }
+                            }
+                        }
+
+                        // Submit footer
                         HorizontalLayout {
                             alignment: end;
                             spacing: 8px;
@@ -720,12 +1037,15 @@ export component PublishPage inherits Rectangle {
                                                     font-size: 13.5px;
                                                     font-weight: 600;
                                                     vertical-alignment: center;
+                                                    overflow: elide;
                                                 }
                                                 VerticalLayout {
                                                     alignment: center;
                                                     Badge {
-                                                        text: addon.is-owner ? "Owner" : "Collaborator";
-                                                        tint: addon.is-owner ? Theme.accent : Colors.members;
+                                                        text: addon.is-owner ? "Owner"
+                                                            : (addon.is-collaborator ? "Collaborator" : "Catalog");
+                                                        tint: addon.is-owner ? Theme.accent
+                                                            : (addon.is-collaborator ? Colors.members : Colors.muted);
                                                     }
                                                 }
                                                 VerticalLayout {
@@ -740,9 +1060,10 @@ export component PublishPage inherits Rectangle {
                                                 text: "ID: " + addon.id + "  ·  Folder: " + addon.path + "  ·  Owner: " + addon.owner-name;
                                                 color: Colors.muted;
                                                 font-size: 11px;
+                                                wrap: word-wrap;
                                             }
                                         }
-                                        VerticalLayout {
+                                        if addon.is-owner || addon.is-collaborator: VerticalLayout {
                                             alignment: center;
                                             SoftButton {
                                                 text: "Push update";
@@ -755,14 +1076,20 @@ export component PublishPage inherits Rectangle {
                                                     root.draft-name = addon.name;
                                                     root.draft-version = addon.version;
                                                     root.draft-path = addon.path;
-                                                    root.draft-author = "";
+                                                    root.draft-author = addon.author;
                                                     root.draft-description = addon.description;
                                                     root.draft-repo = addon.repo;
                                                     root.draft-branch = addon.branch;
                                                     root.draft-tags = addon.tags-csv;
+                                                    root.tags-text-changed(addon.tags-csv);
+                                                    root.draft-keywords = addon.keywords-csv;
+                                                    root.draft-library = addon.library;
+                                                    root.draft-dependencies = addon.dependencies-csv;
+                                                    root.draft-kofi = addon.kofi;
                                                     root.draft-notes = "";
                                                     root.draft-zip = "";
                                                     root.draft-icon = "";
+                                                    root.icon-path-changed("");
                                                     root.draft-warnings = "";
                                                     root.publish-tab = 0;
                                                 }
@@ -783,6 +1110,7 @@ export component PublishPage inherits Rectangle {
                                                 color: Colors.text-soft;
                                                 font-size: 12px;
                                                 vertical-alignment: center;
+                                                overflow: elide;
                                             }
                                             if addon.is-owner: SoftButton {
                                                 text: "Remove";
@@ -809,6 +1137,7 @@ export component PublishPage inherits Rectangle {
                                                 color: Colors.text-soft;
                                                 font-size: 12px;
                                                 vertical-alignment: center;
+                                                overflow: elide;
                                             }
                                             if addon.is-owner: SoftButton {
                                                 text: "Cancel";
@@ -822,11 +1151,74 @@ export component PublishPage inherits Rectangle {
                                         }
                                     }
 
-                                    // Owner action: request adding a collaborator
-                                    if addon.is-owner: HorizontalLayout {
+                                    // Server-synced files list
+                                    if addon.sync-files.length > 0: VerticalLayout {
+                                        padding-top: 2px;
+                                        spacing: 4px;
+                                        Text { text: "Server-synced files"; color: Colors.text-soft; font-size: 11px; font-weight: 600; }
+                                        for sf in addon.sync-files: HorizontalLayout {
+                                            spacing: 8px;
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: sf.target + "  (" + sf.size + ")";
+                                                color: Colors.text-soft;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            if sf.live: VerticalLayout {
+                                                alignment: center;
+                                                Badge {
+                                                    text: "Live";
+                                                    tint: Colors.ok;
+                                                }
+                                            }
+                                            SoftButton {
+                                                text: "Update";
+                                                height: 26px;
+                                                text-size: 11.5px;
+                                                pad-x: 9px;
+                                                enabled: !root.busy;
+                                                clicked => {
+                                                    root.sync-addon-id = addon.id;
+                                                    root.sync-file-path = "";
+                                                    root.sync-target-path = sf.target;
+                                                    root.sync-live = sf.live;
+                                                }
+                                            }
+                                            SoftButton {
+                                                text: "Remove";
+                                                danger: true;
+                                                height: 26px;
+                                                text-size: 11.5px;
+                                                pad-x: 9px;
+                                                enabled: !root.busy;
+                                                clicked => { root.remove-sync-file(addon.id, sf.target); }
+                                            }
+                                        }
+                                    }
+
+                                    // Action buttons: synced files + collaborators
+                                    HorizontalLayout {
                                         alignment: start;
-                                        spacing: 6px;
+                                        spacing: 8px;
                                         SoftButton {
+                                            text: root.sync-addon-id == addon.id ? "Hide synced file form" : "+ Synced file";
+                                            height: 28px;
+                                            text-size: 12px;
+                                            pad-x: 10px;
+                                            clicked => {
+                                                if root.sync-addon-id == addon.id {
+                                                    root.sync-addon-id = "";
+                                                } else {
+                                                    root.sync-addon-id = addon.id;
+                                                    root.sync-file-path = "";
+                                                    root.sync-target-path = "";
+                                                    root.sync-live = false;
+                                                }
+                                            }
+                                        }
+                                        if addon.is-owner: SoftButton {
                                             text: root.collab-addon-id == addon.id ? "Hide collaborator form" : "+ Request collaborator";
                                             height: 28px;
                                             text-size: 12px;
@@ -838,6 +1230,77 @@ export component PublishPage inherits Rectangle {
                                                     root.collab-addon-id = addon.id;
                                                     root.collab-discord-id = "";
                                                     root.collab-name = "";
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.sync-addon-id == addon.id: Rectangle {
+                                        background: Colors.card;
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Colors.border;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                FieldLabel { text: "Local file to upload *"; }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    LineEdit {
+                                                        horizontal-stretch: 1;
+                                                        placeholder-text: "Path to file (max 8 MiB)";
+                                                        text <=> root.sync-file-path;
+                                                    }
+                                                    if root.can-browse: SoftButton {
+                                                        text: "Browse…";
+                                                        height: 30px;
+                                                        enabled: !root.busy;
+                                                        clicked => { root.browse-sync-file(addon.path); }
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                FieldLabel { text: "Target path inside " + addon.path + "/"; }
+                                                LineEdit {
+                                                    placeholder-text: addon.path + "/data.json (or just data.json / .data/prices.json)";
+                                                    text <=> root.sync-target-path;
+                                                }
+                                                FieldHint {
+                                                    text: "Synced automatically to clients inside " + addon.path + "/. Must not collide with files in the addon .zip.";
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    spacing: 2px;
+                                                    Switch {
+                                                        text: "Live data file";
+                                                        checked <=> root.sync-live;
+                                                    }
+                                                    FieldHint {
+                                                        text: "Pure data files only (.json, .txt, .csv, or literal-table .lua like away.lua — no functions/code); updates without bumping the addon release.";
+                                                    }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    AccentButton {
+                                                        text: "Upload & sync";
+                                                        height: 30px;
+                                                        text-size: 12px;
+                                                        enabled: !root.busy && !root.author-key-mismatch;
+                                                        clicked => {
+                                                            root.upsert-sync-file(
+                                                                addon.id,
+                                                                addon.path,
+                                                                root.sync-file-path,
+                                                                root.sync-target-path,
+                                                                root.sync-live,
+                                                            );
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -897,6 +1360,7 @@ export component PublishPage inherits Rectangle {
                                             font-size: 12.5px;
                                             font-weight: 600;
                                             vertical-alignment: center;
+                                            overflow: elide;
                                         }
                                         VerticalLayout {
                                             alignment: center;
@@ -1047,6 +1511,7 @@ export component PublishPage inherits Rectangle {
                                             font-size: 13.5px;
                                             font-weight: 600;
                                             vertical-alignment: center;
+                                            overflow: elide;
                                         }
                                         VerticalLayout {
                                             alignment: center;
@@ -1067,6 +1532,7 @@ export component PublishPage inherits Rectangle {
                                         text: "Submitted by @" + sub.submitter-name + " (" + sub.submitter-id + ")  ·  Folder: " + sub.path;
                                         color: Colors.muted;
                                         font-size: 11px;
+                                        wrap: word-wrap;
                                     }
                                     if sub.description != "": Text {
                                         text: sub.description;
@@ -1129,6 +1595,7 @@ export component PublishPage inherits Rectangle {
                                         color: Colors.text;
                                         font-size: 13.5px;
                                         font-weight: 600;
+                                        overflow: elide;
                                     }
                                     Text {
                                         text: "Owner @" + req.owner-name + " requests collaborator "

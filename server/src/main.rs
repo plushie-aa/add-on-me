@@ -9,9 +9,10 @@ use std::{
 
 use addon_server::{
     has_client_release, load_tls, pack_addon, serve_with_options, sign_addons_with_options,
-    sign_client_release_with_options, sign_data_addons, snapshot_live_files, verify_dir_with_publish,
-    wait_for_stable_live_files, zeroize_bytes, DiscordAuth, DiscordAuthConfig, Limits, PackOptions,
-    PublishConfig, PublishQuotas, PublishService, SignOptions, Transport, VerifyStatus,
+    sign_client_release_with_options, sign_data_addons_with_expiry, snapshot_live_files,
+    verify_dir_with_publish, wait_for_stable_live_files, zeroize_bytes, DiscordAuth, DiscordAuthConfig,
+    Limits, PackOptions, PublishConfig, PublishQuotas, PublishService, SignOptions, Transport,
+    VerifyStatus,
 };
 use addon_shared::{format_public_key, format_secret_key, parse_secret_key};
 use anyhow::{bail, Context};
@@ -39,6 +40,12 @@ serve (the default): serve the addons in a folder over HTTPS
   --tls-key FILE              private key of that certificate, PEM
   --dev-http                  serve plain HTTP instead, without a certificate. For
                               development or loopback/internal reverse-proxy use only.
+  --dev-auth                  local development auth bypass (no Discord required) for testing
+                              publishing & review locally. Requires --dev-http and a loopback
+                              --bind address (e.g. 127.0.0.1:3000).
+  --dev-user NAME             username used with --dev-auth (default: dev-local)
+  --dev-user-id ID            15-22 digit user ID used with --dev-auth (default: 100000000000000001)
+  --dev-no-reviewer           with --dev-auth, omit moderator reviewer role (test as regular author)
   --discord-guild ID          enable Discord Bot-synced auth for this Discord server ID
                               (or set $DISCORD_GUILD_ID; requires $DISCORD_CLIENT_ID,
                               $DISCORD_CLIENT_SECRET, $DISCORD_BOT_TOKEN,
@@ -55,6 +62,9 @@ serve (the default): serve the addons in a folder over HTTPS
   --publish-key FILE          enable per-server addon publishing & review (requires Discord
                               auth; secret key used to counter-sign approved addons, or set
                               $ADDON_PUBLISH_SIGNING_KEY)
+  --publish-data-key FILE     optional dedicated secret key for signing live=#true synced files
+                              in Publish Studio (defaults to --publish-key, or set
+                              $ADDON_PUBLISH_DATA_SIGNING_KEY)
   --publish-reviewer-role ID  Discord role ID allowed to approve/reject submissions and
                               collaborators (repeatable, or comma-separated $PUBLISH_REVIEWER_ROLES)
   --publish-allowed-role ID   optional Discord role ID required to submit addons (repeatable,
@@ -78,6 +88,8 @@ sign-data: sign live=#true synced data files with a dedicated data-signing key
   --dir FOLDER                folder holding the addon .zip files (default: ./addons)
   --replace-key               allow replacing a different key in FOLDER/data.pub
   --force                     re-sign even when live data files have not changed
+  --expires-in-days N         set live-data expires-at to N days from now (UTC, anti-freeze)
+  --expires-at UTC            set live-data expires-at (e.g. 2027-01-01T00:00:00Z)
   ID ...                      specific addon IDs (default: all addons with live=#true)
 
 watch-data: automatically re-sign changed live=#true synced data files on an interval
@@ -85,6 +97,7 @@ watch-data: automatically re-sign changed live=#true synced data files on an int
   --dir FOLDER                folder holding the addon .zip files (default: ./addons)
   --interval SECS             poll interval in seconds (default: 5)
   --debounce-ms MS            stability window before signing changed files (default: 300)
+  --expires-in-days N         re-sign live data with a rolling N-day UTC expiration (anti-freeze)
   --replace-key               allow replacing a different key in FOLDER/data.pub
 
 keygen: make a publisher key for signing addons
@@ -152,6 +165,7 @@ enum Command {
         ids: Vec<String>,
         replace_key: bool,
         force: bool,
+        expires_at: Option<String>,
     },
     WatchData {
         key: Option<PathBuf>,
@@ -159,6 +173,7 @@ enum Command {
         interval_secs: u64,
         debounce_ms: u64,
         replace_key: bool,
+        expires_in_days: Option<u64>,
     },
     Verify {
         dir: PathBuf,
@@ -194,6 +209,7 @@ struct ServeArgs {
     discord_cache_secs: u64,
     discord_grace_secs: u64,
     publish_key: Option<PathBuf>,
+    publish_data_key: Option<PathBuf>,
     publish_reviewer_roles: Vec<String>,
     publish_allowed_roles: Vec<String>,
     publish_review_updates: bool,
@@ -201,6 +217,10 @@ struct ServeArgs {
     publish_quotas: PublishQuotaFlags,
     trusted_proxies: Vec<std::net::IpAddr>,
     metrics_token: Option<String>,
+    dev_auth: bool,
+    dev_user: Option<String>,
+    dev_user_id: Option<String>,
+    dev_no_reviewer: bool,
 }
 
 fn value(args: &mut impl Iterator<Item = String>, flag: &str, what: &str) -> anyhow::Result<String> {
@@ -228,6 +248,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
     let mut discord_cache_secs: u64 = 300;
     let mut discord_grace_secs: u64 = 3600;
     let mut publish_key: Option<PathBuf> = None;
+    let mut publish_data_key: Option<PathBuf> = None;
     let mut publish_reviewer_roles: Vec<String> = Vec::new();
     let mut publish_allowed_roles: Vec<String> = Vec::new();
     let mut publish_review_updates = false;
@@ -235,12 +256,17 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
     let mut publish_quotas = PublishQuotaFlags::default();
     let mut trusted_proxies: Vec<std::net::IpAddr> = Vec::new();
     let mut metrics_token: Option<String> = None;
+    let mut dev_auth = false;
+    let mut dev_user: Option<String> = None;
+    let mut dev_user_id: Option<String> = None;
+    let mut dev_no_reviewer = false;
     let mut health_addr: SocketAddr = "127.0.0.1:3000".parse()?;
     let mut health_tcp = false;
     let (mut cert, mut key, mut dev_http) = (None, None, false);
     let (mut out, mut replace_key, mut force, mut client, mut ids) = (None, false, false, false, Vec::new());
     let mut watch_interval_secs: u64 = 5;
     let mut watch_debounce_ms: u64 = 300;
+    let mut watch_expires_in_days: Option<u64> = None;
     let (mut bump, mut only_changed, mut version) = (false, false, None);
     let (mut expires_at, mut dedicated_client_key, mut json_out) = (None, false, None);
     let (mut pack_dir, mut pack_id, mut pack_path) = (None, None, None);
@@ -304,6 +330,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
             ("serve", "--publish-key") => {
                 publish_key = Some(PathBuf::from(value(&mut args, "--publish-key", "a secret key file")?));
             }
+            ("serve", "--publish-data-key") => {
+                publish_data_key = Some(PathBuf::from(value(
+                    &mut args,
+                    "--publish-data-key",
+                    "a data secret key file",
+                )?));
+            }
             ("serve", "--publish-reviewer-role") => {
                 publish_reviewer_roles.push(value(
                     &mut args,
@@ -357,6 +390,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
             ("serve", "--metrics-token") => {
                 metrics_token = Some(value(&mut args, "--metrics-token", "a bearer token")?);
             }
+            ("serve", "--dev-auth") => dev_auth = true,
+            ("serve", "--dev-user") => {
+                dev_user = Some(value(&mut args, "--dev-user", "a dev username")?);
+            }
+            ("serve", "--dev-user-id") => {
+                dev_user_id = Some(value(&mut args, "--dev-user-id", "a 15-22 digit numeric ID")?);
+            }
+            ("serve", "--dev-no-reviewer") => dev_no_reviewer = true,
             ("healthcheck", "--addr") => {
                 health_addr = value(&mut args, "--addr", "an address such as 127.0.0.1:3000")?
                     .parse()
@@ -388,14 +429,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                 json_out = Some(PathBuf::from(value(&mut args, "--json-out", "a JSON output file")?))
             }
             ("sign", "--dedicated-key") => dedicated_client_key = true,
-            ("sign", "--expires-at") => {
+            ("sign" | "sign-data", "--expires-at") => {
                 let raw = value(&mut args, "--expires-at", "a UTC timestamp like 2027-01-01T00:00:00Z")?;
                 if addon_shared::parse_utc_timestamp_secs(&raw).is_none() {
                     bail!("--expires-at {raw:?} must be a UTC ISO-8601 timestamp like 2027-01-01T00:00:00Z");
                 }
                 expires_at = Some(raw);
             }
-            ("sign", "--expires-in-days") => {
+            ("sign" | "sign-data", "--expires-in-days") => {
                 let days: u64 = value(&mut args, "--expires-in-days", "a positive number of days")?
                     .parse()
                     .ok()
@@ -406,6 +447,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                     .unwrap_or_default()
                     .as_secs() as i64;
                 expires_at = Some(addon_shared::format_utc_timestamp_secs(now + (days as i64) * 86_400));
+            }
+            ("watch-data", "--expires-in-days") => {
+                let days: u64 = value(&mut args, "--expires-in-days", "a positive number of days")?
+                    .parse()
+                    .ok()
+                    .filter(|&d| (1..=3650).contains(&d))
+                    .context("--expires-in-days must be between 1 and 3650")?;
+                watch_expires_in_days = Some(days);
             }
             ("sign" | "pack", "--bump") => bump = true,
             ("sign", "--changed") => only_changed = true,
@@ -434,6 +483,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                     bail!("--dev-http turns HTTPS off; don't combine it with --tls-cert/--tls-key\n\n{USAGE}")
                 }
             };
+            if dev_auth {
+                if tls.is_some() {
+                    bail!("--dev-auth requires --dev-http (it is strictly for local development)");
+                }
+                if !bind.ip().is_loopback() {
+                    bail!(
+                        "--dev-auth may only bind to a loopback address like 127.0.0.1:3000 (got {bind})"
+                    );
+                }
+                if discord_guild.is_some() {
+                    bail!("--dev-auth cannot be combined with --discord-guild");
+                }
+            }
             Ok(Command::Serve(Box::new(ServeArgs {
                 dir,
                 bind,
@@ -448,6 +510,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                 discord_cache_secs,
                 discord_grace_secs,
                 publish_key,
+                publish_data_key,
                 publish_reviewer_roles,
                 publish_allowed_roles,
                 publish_review_updates,
@@ -455,6 +518,10 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
                 publish_quotas,
                 trusted_proxies,
                 metrics_token,
+                dev_auth,
+                dev_user,
+                dev_user_id,
+                dev_no_reviewer,
             })))
         }
         "healthcheck" => Ok(Command::Healthcheck {
@@ -490,6 +557,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
             ids,
             replace_key,
             force,
+            expires_at,
         }),
         "watch-data" => Ok(Command::WatchData {
             key,
@@ -497,6 +565,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
             interval_secs: watch_interval_secs,
             debounce_ms: watch_debounce_ms,
             replace_key,
+            expires_in_days: watch_expires_in_days,
         }),
         "verify" => Ok(Command::Verify { dir, publish_dir }),
         "pack" => Ok(Command::Pack {
@@ -554,7 +623,58 @@ fn env_bool(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+const DEV_DEFAULT_USER_ID: &str = "100000000000000001";
+const DEV_DEFAULT_USERNAME: &str = "dev-local";
+const DEV_DEFAULT_REVIEWER_ROLE: &str = "999000000000000001";
+
+fn merge_role_list(cli_roles: &[String], env_var: &str) -> Vec<String> {
+    let mut roles = cli_roles.to_vec();
+    if let Ok(raw) = std::env::var(env_var) {
+        for part in raw.split([',', ' ', '\t']) {
+            let t = part.trim();
+            if !t.is_empty() && !roles.iter().any(|r| r == t) {
+                roles.push(t.to_string());
+            }
+        }
+    }
+    roles
+}
+
 fn build_discord_auth(args: &ServeArgs) -> anyhow::Result<Option<Arc<DiscordAuth>>> {
+    if args.dev_auth {
+        if args.tls.is_some() || !args.bind.ip().is_loopback() {
+            bail!("--dev-auth requires --dev-http and a loopback --bind address");
+        }
+        if args.discord_guild.is_some() || env_secret("DISCORD_GUILD_ID")?.is_some() {
+            bail!("--dev-auth cannot be combined with --discord-guild / DISCORD_GUILD_ID");
+        }
+        let user = addon_shared::AuthUser {
+            id: args
+                .dev_user_id
+                .clone()
+                .unwrap_or_else(|| DEV_DEFAULT_USER_ID.into()),
+            username: args
+                .dev_user
+                .clone()
+                .unwrap_or_else(|| DEV_DEFAULT_USERNAME.into()),
+        };
+        let mut roles = merge_role_list(&args.publish_allowed_roles, "PUBLISH_ALLOWED_ROLES");
+        if !args.dev_no_reviewer {
+            let reviewer_roles = merge_role_list(&args.publish_reviewer_roles, "PUBLISH_REVIEWER_ROLES");
+            if reviewer_roles.is_empty() {
+                if !roles.iter().any(|r| r == DEV_DEFAULT_REVIEWER_ROLE) {
+                    roles.push(DEV_DEFAULT_REVIEWER_ROLE.into());
+                }
+            } else {
+                for r in reviewer_roles {
+                    if !roles.contains(&r) {
+                        roles.push(r);
+                    }
+                }
+            }
+        }
+        return Ok(Some(Arc::new(DiscordAuth::new_dev(user, roles)?)));
+    }
     let guild_id = match args.discord_guild.clone() {
         Some(g) => Some(g),
         None => env_secret("DISCORD_GUILD_ID")?,
@@ -730,13 +850,22 @@ async fn run() -> anyhow::Result<()> {
             ids,
             replace_key,
             force,
+            expires_at,
         } => {
             let key = resolve_data_signing_key_path(key)?;
             let text = std::fs::read_to_string(&key).with_context(|| format!("reading {}", key.display()))?;
             let secret = parse_secret_key(&text).with_context(|| {
                 format!("{} is not a secret key made by 'addon-server keygen'", key.display())
             })?;
-            let report = sign_data_addons(&dir, &secret, &ids, replace_key, force).await?;
+            let report = sign_data_addons_with_expiry(
+                &dir,
+                &secret,
+                &ids,
+                replace_key,
+                force,
+                expires_at.as_deref(),
+            )
+            .await?;
             for (id, rel) in &report.signed {
                 println!("signed live data {id} (data release {rel})");
             }
@@ -758,6 +887,7 @@ async fn run() -> anyhow::Result<()> {
             interval_secs,
             debounce_ms,
             replace_key,
+            expires_in_days,
         } => {
             let key = resolve_data_signing_key_path(key)?;
             let text = std::fs::read_to_string(&key).with_context(|| format!("reading {}", key.display()))?;
@@ -790,7 +920,23 @@ async fn run() -> anyhow::Result<()> {
                             eprintln!("watch-data: live files still changing, deferring signing to next tick");
                             continue;
                         }
-                        match sign_data_addons(&dir, &secret, &[], replace_key, false).await {
+                        let rolling_exp = expires_in_days.map(|days| {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs() as i64;
+                            addon_shared::format_utc_timestamp_secs(now + (days as i64) * 86_400)
+                        });
+                        match sign_data_addons_with_expiry(
+                            &dir,
+                            &secret,
+                            &[],
+                            replace_key,
+                            false,
+                            rolling_exp.as_deref(),
+                        )
+                        .await
+                        {
                             Ok(report) => {
                                 last_snapshot = Some(snapshot_live_files(&dir).await);
                                 for (id, rel) in &report.signed {
@@ -903,7 +1049,7 @@ fn build_publish_service(
         return Ok(None);
     };
     if auth.is_none() {
-        bail!("--publish-key / ADDON_PUBLISH_SIGNING_KEY requires Discord auth (--discord-guild)");
+        bail!("--publish-key / ADDON_PUBLISH_SIGNING_KEY requires Discord auth (--discord-guild) or --dev-auth");
     }
     if std::fs::symlink_metadata(&key_path)
         .with_context(|| format!("inspecting publish signing key {}", key_path.display()))?
@@ -924,6 +1070,10 @@ fn build_publish_service(
             key_path.display()
         )
     })?;
+    if !args.dir.is_dir() {
+        std::fs::create_dir_all(&args.dir)
+            .with_context(|| format!("creating addon folder {}", args.dir.display()))?;
+    }
     let pub_path = args.dir.join(addon_server::PUBLISHER_KEY_FILE);
     if let Ok(existing_pub) = std::fs::read_to_string(&pub_path) {
         if addon_shared::parse_public_key(&existing_pub) != Some(signing_key.verifying_key()) {
@@ -933,25 +1083,16 @@ fn build_publish_service(
                 format_public_key(&signing_key.verifying_key())
             );
         }
+    } else if !pub_path.exists() {
+        let pub_line = format!("{}\n", format_public_key(&signing_key.verifying_key()));
+        std::fs::write(&pub_path, pub_line)
+            .with_context(|| format!("writing {}", pub_path.display()))?;
     }
-    let mut reviewer_roles = args.publish_reviewer_roles.clone();
-    if let Ok(raw) = std::env::var("PUBLISH_REVIEWER_ROLES") {
-        for part in raw.split([',', ' ', '\t']) {
-            let t = part.trim();
-            if !t.is_empty() && !reviewer_roles.iter().any(|r| r == t) {
-                reviewer_roles.push(t.to_string());
-            }
-        }
+    let mut reviewer_roles = merge_role_list(&args.publish_reviewer_roles, "PUBLISH_REVIEWER_ROLES");
+    if args.dev_auth && reviewer_roles.is_empty() {
+        reviewer_roles.push(DEV_DEFAULT_REVIEWER_ROLE.into());
     }
-    let mut allowed_roles = args.publish_allowed_roles.clone();
-    if let Ok(raw) = std::env::var("PUBLISH_ALLOWED_ROLES") {
-        for part in raw.split([',', ' ', '\t']) {
-            let t = part.trim();
-            if !t.is_empty() && !allowed_roles.iter().any(|r| r == t) {
-                allowed_roles.push(t.to_string());
-            }
-        }
-    }
+    let allowed_roles = merge_role_list(&args.publish_allowed_roles, "PUBLISH_ALLOWED_ROLES");
     let review_updates = args.publish_review_updates || env_bool("PUBLISH_REVIEW_UPDATES");
     let state_dir = args
         .publish_dir
@@ -1016,8 +1157,38 @@ fn build_publish_service(
             quotas.pending_ttl = Duration::from_secs(hours.saturating_mul(3600));
         }
     }
+    let data_key_path = args.publish_data_key.clone().or_else(|| {
+        std::env::var_os("ADDON_PUBLISH_DATA_SIGNING_KEY")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    let data_signing_key = match data_key_path {
+        Some(dk_path) => {
+            if std::fs::symlink_metadata(&dk_path)
+                .with_context(|| format!("inspecting publish data signing key {}", dk_path.display()))?
+                .file_type()
+                .is_symlink()
+            {
+                bail!("refusing to read symlinked publish data signing key {}", dk_path.display());
+            }
+            let mut dk_bytes = std::fs::read(&dk_path)
+                .with_context(|| format!("reading publish data signing key {}", dk_path.display()))?;
+            let parsed_dk = std::str::from_utf8(&dk_bytes)
+                .ok()
+                .and_then(parse_secret_key);
+            zeroize_bytes(&mut dk_bytes);
+            Some(parsed_dk.with_context(|| {
+                format!(
+                    "{} is not a secret key made by 'addon-server keygen'",
+                    dk_path.display()
+                )
+            })?)
+        }
+        None => None,
+    };
     let cfg = PublishConfig {
         signing_key,
+        data_signing_key,
         reviewer_roles,
         allowed_roles,
         review_updates,
@@ -1056,15 +1227,24 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         args.bind
     );
     if let Some(ref a) = auth {
-        let cfg = a.config();
-        println!(
-            "Discord auth enabled for guild {} (require_all={}, client_updates_gated={}, cache={}s, grace={}s)",
-            cfg.guild_id,
-            cfg.require_auth_all,
-            cfg.auth_client_updates,
-            cfg.role_cache_ttl.as_secs(),
-            cfg.outage_grace_ttl.as_secs(),
-        );
+        if let Some(dev) = a.dev_member() {
+            eprintln!(
+                "WARNING: --dev-auth is active (loopback development only). Every request authenticates as @{} (id={}, reviewer={}).",
+                dev.user.username,
+                dev.user.id,
+                !args.dev_no_reviewer
+            );
+        } else {
+            let cfg = a.config();
+            println!(
+                "Discord auth enabled for guild {} (require_all={}, client_updates_gated={}, cache={}s, grace={}s)",
+                cfg.guild_id,
+                cfg.require_auth_all,
+                cfg.auth_client_updates,
+                cfg.role_cache_ttl.as_secs(),
+                cfg.outage_grace_ttl.as_secs(),
+            );
+        }
     }
     if publish.is_some() {
         println!("Per-server addon publishing & review queue enabled");
@@ -1242,6 +1422,7 @@ mod tests {
             discord_cache_secs: 300,
             discord_grace_secs: 3600,
             publish_key: None,
+            publish_data_key: None,
             publish_reviewer_roles: Vec::new(),
             publish_allowed_roles: Vec::new(),
             publish_review_updates: false,
@@ -1249,6 +1430,10 @@ mod tests {
             publish_quotas: PublishQuotaFlags::default(),
             trusted_proxies: Vec::new(),
             metrics_token: None,
+            dev_auth: false,
+            dev_user: None,
+            dev_user_id: None,
+            dev_no_reviewer: false,
         });
         let args = serve_args(
             parse(&[
@@ -1292,6 +1477,7 @@ mod tests {
             discord_cache_secs: 120,
             discord_grace_secs: 1800,
             publish_key: None,
+            publish_data_key: None,
             publish_reviewer_roles: Vec::new(),
             publish_allowed_roles: Vec::new(),
             publish_review_updates: false,
@@ -1299,6 +1485,10 @@ mod tests {
             publish_quotas: PublishQuotaFlags::default(),
             trusted_proxies: Vec::new(),
             metrics_token: None,
+            dev_auth: false,
+            dev_user: None,
+            dev_user_id: None,
+            dev_no_reviewer: false,
         });
         assert_eq!(
             parse(&["sign-data", "--key", "data.key", "--dir", "d", "--force", "a"]).unwrap(),
@@ -1308,6 +1498,7 @@ mod tests {
                 ids: vec!["a".into()],
                 replace_key: false,
                 force: true,
+                expires_at: None,
             }
         );
         assert_eq!(
@@ -1329,6 +1520,7 @@ mod tests {
                 interval_secs: 10,
                 debounce_ms: 500,
                 replace_key: false,
+                expires_in_days: None,
             }
         );
         assert_eq!(
@@ -1342,6 +1534,16 @@ mod tests {
         assert!(parse(&["--bind", "nonsense", "--dev-http"]).is_err());
         assert!(parse(&["--dev-http", "--bogus"]).is_err());
         assert!(parse(&["--dev-http", "extra"]).is_err());
+        // --dev-auth safety guards: requires --dev-http, loopback bind, and no --discord-guild.
+        assert!(parse(&["--dev-auth", "--tls-cert", "c.pem", "--tls-key", "k.pem"]).is_err());
+        assert!(parse(&["--dev-http", "--dev-auth", "--bind", "0.0.0.0:3000"]).is_err());
+        assert!(parse(&["--dev-http", "--dev-auth", "--discord-guild", "123456789012345678"]).is_err());
+        let dev_args = serve_args(
+            parse(&["--dev-http", "--dev-auth", "--dev-user", "tester", "--dev-no-reviewer"]).unwrap(),
+        );
+        assert!(dev_args.dev_auth);
+        assert_eq!(dev_args.dev_user.as_deref(), Some("tester"));
+        assert!(dev_args.dev_no_reviewer);
         assert_eq!(parse(&["--help"]).unwrap(), Command::Help);
         assert_eq!(parse(&["sign", "-h"]).unwrap(), Command::Help);
         assert_eq!(parse(&["help"]).unwrap(), Command::Help);

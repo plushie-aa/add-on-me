@@ -1035,6 +1035,7 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
     let publish = Arc::new(
         PublishService::new(PublishConfig {
             signing_key: server_key,
+            data_signing_key: None,
             reviewer_roles: vec![reviewer_role.into()],
             allowed_roles: vec![],
             review_updates: false,
@@ -1361,4 +1362,757 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
     }
 
     stop.shutdown();
+}
+
+#[tokio::test]
+async fn local_dev_auth_publishing_without_discord() {
+    let tmp = tempfile::tempdir().unwrap();
+    let served = tmp.path().join("served");
+    let addons_dir = tmp.path().join("AddOns");
+    std::fs::create_dir_all(&served).unwrap();
+    std::fs::create_dir_all(&addons_dir).unwrap();
+
+    let server_key = SigningKey::from_bytes(&[77u8; 32]);
+    std::fs::write(
+        served.join(addon_server::PUBLISHER_KEY_FILE),
+        format!("{}\n", addon_shared::format_public_key(&server_key.verifying_key())),
+    )
+    .unwrap();
+
+    let reviewer_role = "999000000000000001";
+    let auth = Arc::new(
+        addon_server::DiscordAuth::new_dev(
+            addon_shared::AuthUser {
+                id: "100000000000000001".into(),
+                username: "dev-local".into(),
+            },
+            vec![reviewer_role.into()],
+        )
+        .unwrap(),
+    );
+    let publish = Arc::new(
+        addon_server::PublishService::new(addon_server::PublishConfig {
+            signing_key: server_key,
+            data_signing_key: None,
+            reviewer_roles: vec![reviewer_role.into()],
+            allowed_roles: vec![],
+            review_updates: false,
+            state_dir: served.join(".publish"),
+        })
+        .unwrap(),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = axum_server::Handle::new();
+    let stop_srv = stop.clone();
+    let served_verify = served.clone();
+    tokio::spawn(async move {
+        addon_server::serve_with_options(
+            listener,
+            served,
+            addon_server::Transport::DevHttp,
+            addon_server::Limits::default(),
+            stop_srv,
+            Some(auth),
+            Some(publish),
+        )
+        .await
+        .unwrap();
+    });
+    let server_url = format!("http://{addr}");
+
+    let (mut app_state, _) = App::open(tmp.path().join("settings.kdl"));
+    app_state.settings.allow_http = true;
+    app_state.settings.default_install_dir = Some(addons_dir.clone());
+    app_state.cam_managed_path = None;
+    let shared = Arc::new(Mutex::new(app_state));
+    let api = Api::new().unwrap();
+
+    app::add_source(&shared, &api, "Local Dev", &server_url, "").await.unwrap();
+    app::refresh(&shared, &api).await.unwrap();
+
+    // No Discord sign-in or stored bearer token — dev auth session is active automatically.
+    {
+        let app_guard = shared.lock().unwrap();
+        assert!(app_guard.credentials.get(&server_url).is_none());
+        assert!(app::publish::is_dev_auth_session(&app_guard, &server_url));
+    }
+
+    // Link author key, submit a new addon zip, approve it in the Review Queue, and install it.
+    app::publish::link_author_key(&shared, &api, &server_url, false)
+        .await
+        .unwrap();
+
+    let draft_zip = tmp.path().join("LocalDevAddon.zip");
+    std::fs::write(
+        &draft_zip,
+        make_zip(&[(
+            "LocalDevAddon/main.lua",
+            "return { name = 'Local Dev Addon', version = '1.0.0', OnLoad = function() end }",
+        )]),
+    )
+    .unwrap();
+    let sub = app::publish::submit_addon(
+        &shared,
+        &api,
+        &server_url,
+        app::publish::PublishDraft {
+            id: "local-dev-addon".into(),
+            name: "Local Dev Addon".into(),
+            version: "1.0.0".into(),
+            path: "LocalDevAddon".into(),
+            zip_path: draft_zip.display().to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sub.status, "pending_review");
+    let sub_id = sub.submission_id.unwrap();
+
+    let st = app::publish::fetch_publish_status(&shared, &api, &server_url)
+        .await
+        .unwrap();
+    assert!(st.is_reviewer);
+    assert_eq!(st.pending_reviews.len(), 1);
+
+    app::publish::review_submission(&shared, &api, &server_url, &sub_id, true, "lgtm")
+        .await
+        .unwrap();
+
+    app::refresh(&shared, &api).await.unwrap();
+    app::install(&shared, &api, &server_url, "local-dev-addon")
+        .await
+        .unwrap();
+    assert!(addons_dir.join("LocalDevAddon/main.lua").is_file());
+
+    // Now publish directly from an unzipped addon folder (auto-zipped + metadata auto-populated,
+    // including a bare Lua table file like away.lua, addon.kdl tags/repo, and icon.png).
+    let folder_addon = tmp.path().join("Notify");
+    std::fs::create_dir_all(folder_addon.join(".git")).unwrap();
+    std::fs::create_dir_all(folder_addon.join(".data")).unwrap();
+    std::fs::write(folder_addon.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+    std::fs::write(folder_addon.join(".data/user.lua"), b"broken lua ignored").unwrap();
+    std::fs::write(
+        folder_addon.join("main.lua"),
+        b"return { name = 'Notify', author = 'Plushie', version = '2.0.0', desc = 'Away alerts', OnLoad = function() end }",
+    )
+    .unwrap();
+    std::fs::write(folder_addon.join("away.lua"), b"{ enabled = true, msg = 'AFK' }").unwrap();
+    std::fs::write(
+        folder_addon.join("addon.kdl"),
+        b"tags \"chat\" \"qol\"\nkeywords \"afk\" \"alert\"\ndependencies \"local-dev-addon\"\nlibrary #true\nkofi \"plushie\"\nrepo \"plushie-aa/notify\"\nbranch \"main\"\n",
+    )
+    .unwrap();
+    let tiny_png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89,
+    ];
+    std::fs::write(folder_addon.join("icon.png"), tiny_png).unwrap();
+
+    let inspected = app::publish::inspect_draft_source(&folder_addon).unwrap();
+    assert!(inspected.is_folder);
+    assert_eq!(inspected.suggested_id, "notify");
+    assert_eq!(inspected.icon_path, folder_addon.join("icon.png").to_string_lossy());
+
+    // Submit with blank text fields so submit_addon populates them from metadata and zips the folder.
+    let folder_sub = app::publish::submit_addon(
+        &shared,
+        &api,
+        &server_url,
+        app::publish::PublishDraft {
+            zip_path: format!("\"{}\"", folder_addon.display()),
+            icon_path: inspected.icon_path.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(folder_sub.status, "pending_review");
+    let folder_sub_id = folder_sub.submission_id.unwrap();
+    app::publish::review_submission(&shared, &api, &server_url, &folder_sub_id, true, "approved")
+        .await
+        .unwrap();
+
+    app::refresh(&shared, &api).await.unwrap();
+    {
+        let app_guard = shared.lock().unwrap();
+        let entry = &app_guard
+            .remote
+            .get(&server_url)
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|r| r.info.id == "notify")
+            .expect("published folder addon in catalog")
+            .info;
+        assert_eq!(entry.name, "Notify");
+        assert_eq!(entry.version, "2.0.0");
+        assert_eq!(entry.author, "Plushie");
+        assert_eq!(entry.description, "Away alerts");
+        assert_eq!(entry.repo, "plushie-aa/notify");
+        assert_eq!(entry.branch, "main");
+        assert_eq!(entry.tags, vec!["chat".to_string(), "qol".to_string()]);
+        assert!(entry.icon.is_some(), "expected auto-detected icon to be uploaded");
+    }
+    app::install(&shared, &api, &server_url, "notify")
+        .await
+        .unwrap();
+    assert!(addons_dir.join("Notify/main.lua").is_file());
+    assert!(addons_dir.join("Notify/away.lua").is_file());
+
+    // Add a static synced file (`motd.txt` -> auto-prefixed `Notify/motd.txt`) and a live data file
+    // (`.data/prices.json` -> `Notify/.data/prices.json`), then verify clients auto-sync both.
+    let motd_file = tmp.path().join("motd.txt");
+    std::fs::write(&motd_file, b"Hello from server sync!").unwrap();
+    let prices_file = tmp.path().join("prices.json");
+    std::fs::write(&prices_file, br#"{"gold":100}"#).unwrap();
+    let bad_lua = tmp.path().join("script.lua");
+    std::fs::write(&bad_lua, b"return { run = function() os.execute('calc') end }").unwrap();
+
+    // Live synced files must refuse executable Lua (functions/calls/statements) and `main.lua`,
+    // while native binaries like .exe must be refused even on non-live synced files.
+    assert!(
+        app::publish::upsert_sync_file(
+            &shared,
+            &api,
+            &server_url,
+            "notify",
+            "Notify",
+            &bad_lua.display().to_string(),
+            "script.lua",
+            true,
+        )
+        .await
+        .is_err()
+    );
+    let pure_lua = tmp.path().join("live_away.lua");
+    std::fs::write(&pure_lua, b"{ enabled = true, threshold = -5, msg = 'AFK' }").unwrap();
+    assert!(
+        app::publish::upsert_sync_file(
+            &shared,
+            &api,
+            &server_url,
+            "notify",
+            "Notify",
+            &pure_lua.display().to_string(),
+            "main.lua",
+            true,
+        )
+        .await
+        .is_err()
+    );
+    // Pure data-literal `.lua` tables (like `away.lua` / `live_away.lua`) ARE accepted as live files.
+    app::publish::upsert_sync_file(
+        &shared,
+        &api,
+        &server_url,
+        "notify",
+        "Notify",
+        &pure_lua.display().to_string(),
+        "live_away.lua",
+        true,
+    )
+    .await
+    .unwrap();
+    let bad_exe = tmp.path().join("helper.exe");
+    std::fs::write(&bad_exe, b"MZfake").unwrap();
+    assert!(
+        app::publish::upsert_sync_file(
+            &shared,
+            &api,
+            &server_url,
+            "notify",
+            "Notify",
+            &bad_exe.display().to_string(),
+            "helper.exe",
+            false,
+        )
+        .await
+        .is_err()
+    );
+
+    // `./notify/Motd.txt` normalizes without duplicating `Notify/`, and updating it to `motd.txt`
+    // (case-only rename) keeps the file intact.
+    app::publish::upsert_sync_file(
+        &shared,
+        &api,
+        &server_url,
+        "notify",
+        "Notify",
+        &motd_file.display().to_string(),
+        "./notify/Motd.txt",
+        false,
+    )
+    .await
+    .unwrap();
+    app::publish::upsert_sync_file(
+        &shared,
+        &api,
+        &server_url,
+        "notify",
+        "Notify",
+        &motd_file.display().to_string(),
+        "motd.txt",
+        false,
+    )
+    .await
+    .unwrap();
+    app::publish::upsert_sync_file(
+        &shared,
+        &api,
+        &server_url,
+        "notify",
+        "Notify",
+        &prices_file.display().to_string(),
+        ".data/prices.json",
+        true,
+    )
+    .await
+    .unwrap();
+
+    let st_after_sync = app::publish::fetch_publish_status(&shared, &api, &server_url)
+        .await
+        .unwrap();
+    let notify_summary = st_after_sync
+        .my_addons
+        .iter()
+        .find(|a| a.id == "notify")
+        .expect("notify in my_addons");
+    assert_eq!(notify_summary.author, "Plushie");
+    assert_eq!(notify_summary.keywords, vec!["afk".to_string(), "alert".to_string()]);
+    assert_eq!(notify_summary.dependencies, vec!["local-dev-addon".to_string()]);
+    assert!(notify_summary.library);
+    assert_eq!(notify_summary.kofi, "plushie");
+    assert_eq!(notify_summary.sync_files.len(), 3);
+    assert!(notify_summary
+        .sync_files
+        .iter()
+        .any(|f| f.target == "Notify/motd.txt" && !f.live));
+    assert!(notify_summary
+        .sync_files
+        .iter()
+        .any(|f| f.target == "Notify/.data/prices.json" && f.live));
+    assert!(notify_summary
+        .sync_files
+        .iter()
+        .any(|f| f.target == "Notify/live_away.lua" && f.live));
+
+    // Pushing an update zip that collides with an existing synced file (`Notify/motd.txt`) must be rejected.
+    let colliding_zip = tmp.path().join("notify-colliding.zip");
+    std::fs::write(
+        &colliding_zip,
+        make_zip(&[
+            (
+                "Notify/main.lua",
+                "return { name = 'Notify', author = 'Plushie', version = '2.0.1', OnLoad = function() end }",
+            ),
+            ("Notify/motd.txt", "collides with synced file"),
+        ]),
+    )
+    .unwrap();
+    assert!(
+        app::publish::submit_addon(
+            &shared,
+            &api,
+            &server_url,
+            app::publish::PublishDraft {
+                id: "notify".into(),
+                name: "Notify".into(),
+                version: "2.0.1".into(),
+                path: "Notify".into(),
+                zip_path: colliding_zip.display().to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .is_err()
+    );
+    let rel_before_live_update = notify_summary.release;
+
+    // Update the live file contents — main addon release must NOT bump, only live data signature updates.
+    std::fs::write(&prices_file, br#"{"gold":250}"#).unwrap();
+    app::publish::upsert_sync_file(
+        &shared,
+        &api,
+        &server_url,
+        "notify",
+        "Notify",
+        &prices_file.display().to_string(),
+        "Notify/.data/prices.json",
+        true,
+    )
+    .await
+    .unwrap();
+    let st_after_live = app::publish::fetch_publish_status(&shared, &api, &server_url)
+        .await
+        .unwrap();
+    let rel_after_live_update = st_after_live
+        .my_addons
+        .iter()
+        .find(|a| a.id == "notify")
+        .unwrap()
+        .release;
+    assert_eq!(rel_after_live_update, rel_before_live_update);
+
+    // Client installs/updates and auto-syncs both files from the server.
+    app::refresh(&shared, &api).await.unwrap();
+    app::install(&shared, &api, &server_url, "notify")
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(addons_dir.join("Notify/motd.txt")).unwrap(),
+        "Hello from server sync!"
+    );
+    assert_eq!(
+        std::fs::read_to_string(addons_dir.join("Notify/.data/prices.json")).unwrap(),
+        r#"{"gold":250}"#
+    );
+    assert_eq!(
+        std::fs::read_to_string(addons_dir.join("Notify/live_away.lua")).unwrap(),
+        "{ enabled = true, threshold = -5, msg = 'AFK' }"
+    );
+
+    // Remove the static synced file and live_away.lua and verify the catalog & signatures remain clean.
+    app::publish::remove_sync_file(&shared, &api, &server_url, "notify", "Notify/motd.txt")
+        .await
+        .unwrap();
+    app::publish::remove_sync_file(&shared, &api, &server_url, "notify", "Notify/live_away.lua")
+        .await
+        .unwrap();
+    let st_after_rm = app::publish::fetch_publish_status(&shared, &api, &server_url)
+        .await
+        .unwrap();
+    let remaining = &st_after_rm
+        .my_addons
+        .iter()
+        .find(|a| a.id == "notify")
+        .unwrap()
+        .sync_files;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].target, "Notify/.data/prices.json");
+
+    let pub_dir = served_verify.join(".publish");
+    let verify = addon_server::verify_dir_with_publish(&served_verify, Some(&pub_dir))
+        .await
+        .unwrap();
+    assert!(verify.all_ok(), "catalog + publish verify must pass: {verify:?}");
+
+    // Removing the final live file must preserve `min-data-release` so re-adding a live file
+    // continues monotonically instead of resetting `data_release` back to 1.
+    let before_remove_data_rel = addon_server::read_addon(&served_verify, "notify")
+        .await
+        .unwrap()
+        .unwrap()
+        .data_release
+        .unwrap();
+    assert!(before_remove_data_rel >= 2);
+    app::publish::remove_sync_file(&shared, &api, &server_url, "notify", "Notify/.data/prices.json")
+        .await
+        .unwrap();
+    // Client update with live file removed must preserve its local `data_release` high-water mark.
+    app::refresh(&shared, &api).await.unwrap();
+    app::install(&shared, &api, &server_url, "notify").await.unwrap();
+    assert_eq!(
+        shared.lock().unwrap().settings.addon("notify").unwrap().data_release,
+        Some(before_remove_data_rel)
+    );
+    // Re-add the live file: server must advance past `before_remove_data_rel` (not restart at 1).
+    app::publish::upsert_sync_file(
+        &shared,
+        &api,
+        &server_url,
+        "notify",
+        "Notify",
+        &prices_file.display().to_string(),
+        ".data/prices.json",
+        true,
+    )
+    .await
+    .unwrap();
+    let after_readd_data_rel = addon_server::read_addon(&served_verify, "notify")
+        .await
+        .unwrap()
+        .unwrap()
+        .data_release
+        .unwrap();
+    assert!(
+        after_readd_data_rel > before_remove_data_rel,
+        "expected monotonic data_release > {before_remove_data_rel}, got {after_readd_data_rel}"
+    );
+    app::refresh(&shared, &api).await.unwrap();
+    app::install(&shared, &api, &server_url, "notify").await.unwrap();
+    assert_eq!(
+        shared.lock().unwrap().settings.addon("notify").unwrap().data_release,
+        Some(after_readd_data_rel)
+    );
+
+    // Public `/files/` responses must send `Cache-Control: no-store` so proxies never serve stale live bytes.
+    let file_resp = reqwest::Client::new()
+        .get(format!("{server_url}/api/addons/notify/files/Notify/.data/prices.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file_resp.status(), reqwest::StatusCode::OK);
+    let cc = file_resp
+        .headers()
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cc.contains("no-store"), "expected no-store Cache-Control, got {cc:?}");
+
+    // External `data-key` guard: pinning a different external `data-key` on `notify` must block
+    // BOTH flipping `live: true -> false` AND removing the sole live file via Publish Studio.
+    let external_dk = SigningKey::from_bytes(&[99u8; 32]);
+    let external_dk_pub = addon_shared::format_public_key(&external_dk.verifying_key());
+    let kdl_path = served_verify.join("notify.kdl");
+    let orig_kdl = std::fs::read_to_string(&kdl_path).unwrap();
+    let patched_kdl = addon_shared::config::set_kdl_top_level_node(
+        &orig_kdl,
+        "data-key",
+        &format!("data-key {}", addon_shared::kdl_quote(&external_dk_pub)),
+    );
+    std::fs::write(&kdl_path, &patched_kdl).unwrap();
+
+    // Flipping `live: true -> false` must be rejected!
+    assert!(
+        app::publish::upsert_sync_file(
+            &shared,
+            &api,
+            &server_url,
+            "notify",
+            "Notify",
+            &prices_file.display().to_string(),
+            "Notify/.data/prices.json",
+            false,
+        )
+        .await
+        .is_err(),
+        "flipping live: true -> false must not bypass external data-key protection"
+    );
+    // Removing the sole live file must ALSO be rejected!
+    assert!(
+        app::publish::remove_sync_file(&shared, &api, &server_url, "notify", "Notify/.data/prices.json")
+            .await
+            .is_err(),
+        "removing the last live file must not bypass external data-key protection"
+    );
+    // Restore original KDL for clean shutdown.
+    std::fs::write(&kdl_path, &orig_kdl).unwrap();
+
+    stop.shutdown();
+}
+
+#[tokio::test]
+async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let served = tmp.path().join("served");
+    let addons = tmp.path().join("AddOns");
+    std::fs::create_dir_all(&served).unwrap();
+
+    let main_key = SigningKey::from_bytes(&[101u8; 32]);
+    let data_key = SigningKey::from_bytes(&[102u8; 32]);
+    let data_pub = addon_shared::format_public_key(&data_key.verifying_key());
+
+    // Addon v1 with one live file `Prices/prices.json`.
+    std::fs::write(
+        served.join("prices.zip"),
+        make_zip(&[("Prices/main.lua", "return { name = 'Prices', version = '1.0.0', OnLoad = function() end }")]),
+    )
+    .unwrap();
+    write_file(
+        served.join("prices.kdl"),
+        &format!(
+            "name \"Prices\"\nversion \"1.0.0\"\npath \"Prices\"\ndata-key \"{data_pub}\"\nsync {{\n  file \"Prices/prices.json\" live=#true\n}}\n"
+        ),
+    );
+    write_file(served.join("prices/Prices/prices.json"), r#"{"gold":100}"#);
+    sign_addons_with_options(
+        &served,
+        &main_key,
+        &[],
+        &SignOptions {
+            bump: true,
+            ..SignOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Sign with an already-expired timestamp -> verify_dir and client must reject it.
+    addon_server::sign_data_addons_with_expiry(
+        &served,
+        &data_key,
+        &[],
+        false,
+        true,
+        Some("2020-01-01T00:00:00Z"),
+    )
+    .await
+    .unwrap();
+    assert!(!verify_dir(&served).await.unwrap().all_ok());
+
+    // Re-sign with a far-future expiration -> verify_dir and client accept it.
+    addon_server::sign_data_addons_with_expiry(
+        &served,
+        &data_key,
+        &[],
+        false,
+        true,
+        Some("2099-01-01T00:00:00Z"),
+    )
+    .await
+    .unwrap();
+    assert!(verify_dir(&served).await.unwrap().all_ok());
+
+    let url = start_http_server(served.clone()).await;
+    let shared = new_signed_client(tmp.path().join("settings.kdl"), &addons, true);
+    let api = Api::new().unwrap();
+    app::add_source(&shared, &api, "Market", &url, "").await.unwrap();
+    app::refresh(&shared, &api).await.unwrap();
+    app::install(&shared, &api, &url, "prices").await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(),
+        r#"{"gold":100}"#
+    );
+
+    // Server publishes v2 zip AND updates existing live file AND introduces a brand-new live file `Prices/new_live.json`.
+    // With per-server auto_update OFF, `background_update_check` must refresh `Prices/prices.json`
+    // WITHOUT silently dropping the unapproved brand-new `Prices/new_live.json` onto disk.
+    std::fs::write(
+        served.join("prices.zip"),
+        make_zip(&[("Prices/main.lua", "return { name = 'Prices', version = '2.0.0', OnLoad = function() end }")]),
+    )
+    .unwrap();
+    write_file(
+        served.join("prices.kdl"),
+        &format!(
+            "name \"Prices\"\nversion \"2.0.0\"\nrelease 1\npath \"Prices\"\ndata-key \"{data_pub}\"\nsync {{\n  file \"Prices/prices.json\" live=#true\n  file \"Prices/new_live.json\" live=#true\n}}\n"
+        ),
+    );
+    write_file(served.join("prices/Prices/prices.json"), r#"{"gold":300}"#);
+    write_file(served.join("prices/Prices/new_live.json"), r#"{"new":true}"#);
+    sign_addons_with_options(
+        &served,
+        &main_key,
+        &[],
+        &SignOptions {
+            bump: true,
+            ..SignOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    addon_server::sign_data_addons_with_expiry(
+        &served,
+        &data_key,
+        &[],
+        false,
+        true,
+        Some("2099-01-01T00:00:00Z"),
+    )
+    .await
+    .unwrap();
+    assert!(verify_dir(&served).await.unwrap().all_ok());
+
+    // Clear fetch throttle so background_update_check polls immediately.
+    shared.lock().unwrap().source_last_fetched.clear();
+    app::background_update_check(&shared, &api).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(),
+        r#"{"gold":300}"#
+    );
+    assert!(
+        !addons.join("Prices/new_live.json").exists(),
+        "brand-new live file from unapproved pending release must not be written before user updates"
+    );
+    // Once the user explicitly updates, both the v2 zip and `Prices/new_live.json` are installed.
+    app::update_all(&shared, &api).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/new_live.json")).unwrap(),
+        r#"{"new":true}"#
+    );
+
+    // Defense-in-depth: `sign_data_addons_with_expiry` must reject executable Lua in a live `.lua`
+    // file, and even if a compromised `data.key` manually signs executable Lua on disk, the client
+    // must refuse to write it during sync.
+    write_file(
+        served.join("prices.kdl"),
+        &format!(
+            "name \"Prices\"\nversion \"2.0.0\"\nrelease 2\npath \"Prices\"\ndata-key \"{data_pub}\"\nsync {{\n  file \"Prices/prices.json\" live=#true\n  file \"Prices/new_live.json\" live=#true\n  file \"Prices/table.lua\" live=#true\n}}\n"
+        ),
+    );
+    write_file(served.join("prices/Prices/table.lua"), "{ ok = true }");
+    sign_addons_with_options(
+        &served,
+        &main_key,
+        &[],
+        &SignOptions {
+            bump: true,
+            ..SignOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    addon_server::sign_data_addons_with_expiry(
+        &served,
+        &data_key,
+        &[],
+        false,
+        true,
+        Some("2099-01-01T00:00:00Z"),
+    )
+    .await
+    .unwrap();
+    app::update_all(&shared, &api).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/table.lua")).unwrap(),
+        "{ ok = true }"
+    );
+
+    // Replace `table.lua` with executable Lua: `sign_data` must refuse to sign it.
+    write_file(
+        served.join("prices/Prices/table.lua"),
+        "return { pwn = function() os.execute('calc') end }",
+    );
+    assert!(
+        addon_server::sign_data_addons_with_expiry(
+            &served,
+            &data_key,
+            &[],
+            false,
+            true,
+            Some("2099-01-01T00:00:00Z"),
+        )
+        .await
+        .is_err(),
+        "sign-data must refuse to sign executable Lua in a live=#true file"
+    );
+
+    // Simulate a compromised `data.key` bypassing `sign-data` and signing the executable Lua directly.
+    let mut compromised = addon_server::read_addon(&served, "prices")
+        .await
+        .unwrap()
+        .unwrap();
+    let next_dr = compromised.data_release.unwrap_or(0) + 1;
+    compromised.data_release = Some(next_dr);
+    compromised.data_expires_at = Some("2099-01-01T00:00:00Z".into());
+    compromised.data_signature = None;
+    let forged_sig = addon_shared::sign_data(&compromised, &data_key);
+    let sig_kdl = addon_shared::config::format_data_signature_file_with_expiry(
+        next_dr,
+        &forged_sig,
+        Some("2099-01-01T00:00:00Z"),
+    );
+    write_file(served.join("prices.data.sig"), &sig_kdl);
+
+    shared.lock().unwrap().source_last_fetched.clear();
+    let _ = app::background_update_check(&shared, &api).await;
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/table.lua")).unwrap(),
+        "{ ok = true }",
+        "client must refuse to overwrite disk with executable Lua even when validly signed by data.key"
+    );
 }

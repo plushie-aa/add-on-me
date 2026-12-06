@@ -288,11 +288,12 @@ fn install_scanned_archive(
             }
         }
     }
+    let reserved_lower: HashSet<String> = reserved.iter().map(|r| r.to_ascii_lowercase()).collect();
     let mut file_plan: Vec<(usize, String, String)> = Vec::new();
     for (index, rel) in all_files {
         if let Some(sub) = rel.strip_prefix(&root_prefix) {
             let final_rel = format!("{addon_path}/{sub}");
-            if reserved.contains(&final_rel) {
+            if reserved_lower.contains(&final_rel.to_ascii_lowercase()) {
                 bail!(
                     "not installed, because {final_rel} conflicts with a file synced by the addon's config"
                 );
@@ -438,19 +439,25 @@ pub fn check_sync_targets(
     other_paths: &HashMap<String, String>,
     replacing_folder: bool,
 ) -> Result<()> {
-    let zip: HashSet<&str> = zip_files.iter().map(String::as_str).collect();
-    let data_prefix = if addon_path.is_empty() {
+    let zip_lower: HashSet<String> = zip_files.iter().map(|z| z.to_ascii_lowercase()).collect();
+    let previously_lower: HashSet<String> = previously_synced.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let owned_lower: HashMap<String, &String> = owned_by_others
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
+    let targets_lower: Vec<String> = targets.iter().map(|t| t.to_ascii_lowercase()).collect();
+    let data_prefix_lower = if addon_path.is_empty() {
         ".data/".to_string()
     } else {
-        format!("{addon_path}/.data/")
+        format!("{}/.data/", addon_path.to_ascii_lowercase())
     };
-    let data_dir = if addon_path.is_empty() {
+    let data_dir_lower = if addon_path.is_empty() {
         ".data".to_string()
     } else {
-        format!("{addon_path}/.data")
+        format!("{}/.data", addon_path.to_ascii_lowercase())
     };
     let mut conflicts = Vec::new();
-    for t in targets {
+    for (idx, t) in targets.iter().enumerate() {
         if to_rel_string(Path::new(t)).as_deref() != Some(t.as_str()) {
             bail!("the addon's config asks to sync to an unsafe path: {t:?}");
         }
@@ -466,19 +473,25 @@ pub fn check_sync_targets(
             conflicts.push(format!("{t} (inside a folder that belongs to {owner})"));
             continue;
         }
-        if let Some(other) = targets.iter().find(|o| o.starts_with(&format!("{t}/"))) {
-            bail!("the addon's config syncs both {t} and {other}, which is inside it");
+        let t_lower = &targets_lower[idx];
+        let t_prefix_lower = format!("{t_lower}/");
+        if let Some((_, other)) = targets
+            .iter()
+            .enumerate()
+            .find(|(j, _)| *j != idx && (targets_lower[*j] == *t_lower || targets_lower[*j].starts_with(&t_prefix_lower)))
+        {
+            bail!("the addon's config syncs both {t} and {other}, which collide or nest");
         }
-        if zip.contains(t.as_str()) {
+        if zip_lower.contains(t_lower) {
             conflicts.push(format!("{t} (also in the addon's zip)"));
-        } else if let Some(owner) = owned_by_others.get(t) {
+        } else if let Some(owner) = owned_lower.get(t_lower) {
             conflicts.push(format!("{t} (belongs to {owner})"));
         } else if let Ok(meta) = fs::symlink_metadata(dest.join(t)) {
-            let in_preserved_data = t.starts_with(&data_prefix) || *t == data_dir;
+            let in_preserved_data = t_lower.starts_with(&data_prefix_lower) || *t_lower == data_dir_lower;
             if !replacing_folder || in_preserved_data {
                 if meta.is_dir() {
                     conflicts.push(format!("{t} (is a folder)"));
-                } else if !previously_synced.contains(t) {
+                } else if !previously_lower.contains(t_lower) {
                     conflicts.push(format!("{t} (already in the folder, not installed by this manager)"));
                 }
             }
@@ -493,7 +506,8 @@ pub fn check_sync_targets(
 /// True when `dest/target` is missing, symlinked, oversized, or doesn't hash to `sha256`.
 pub fn needs_sync(dest: &Path, target: &str, sha256: &str) -> bool {
     use sha2::{Digest, Sha256};
-    const MAX_SYNC_HASH_BYTES: u64 = 128 * 1024 * 1024;
+    // Kept in lockstep with `api::MAX_SYNC_BYTES` so no downloadable synced file can loop endlessly.
+    const MAX_SYNC_HASH_BYTES: u64 = crate::api::MAX_SYNC_BYTES;
     if check_no_symlinks(dest, target).is_err() {
         return true;
     }
@@ -955,7 +969,7 @@ fn dir_owner<'a>(other_paths: &'a HashMap<String, String>, rel: &str) -> Option<
 }
 
 /// Checks for Windows-reserved names, mangled trailing dots/spaces, and invisible/bidi chars.
-fn name_problem(rel: &str) -> Option<&'static str> {
+pub(crate) fn name_problem(rel: &str) -> Option<&'static str> {
     const RESERVED: [&str; 26] = [
         "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4",
         "com5", "com6", "com7", "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
@@ -1335,6 +1349,43 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("outside its folder"), "{err}");
+
+        // Case-insensitive collisions & `.DATA/` protection on Windows/macOS.
+        assert!(check_sync_targets(
+            dest,
+            "Evil",
+            &["Evil/Prices.json".into(), "Evil/prices.json".into()],
+            &[],
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false
+        )
+        .is_err());
+        assert!(check_sync_targets(
+            dest,
+            "Evil",
+            &["Evil/DATA.JSON".into()],
+            &["Evil/data.json".into()],
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            false
+        )
+        .is_err());
+        fs::create_dir_all(dest.join("Evil/.DATA")).unwrap();
+        fs::write(dest.join("Evil/.DATA/user.json"), "keep").unwrap();
+        assert!(check_sync_targets(
+            dest,
+            "Evil",
+            &["Evil/.DATA/user.json".into()],
+            &[],
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            true
+        )
+        .is_err());
     }
 
     #[cfg(unix)]

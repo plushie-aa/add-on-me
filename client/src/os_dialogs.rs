@@ -78,6 +78,20 @@ pub const SAVE_PROFILE_DIALOG: FileDialogSpec = FileDialogSpec {
     save: true,
 };
 
+pub const SYNC_FILE_DIALOG: FileDialogSpec = FileDialogSpec {
+    title: "Choose a file to sync with this addon",
+    #[cfg(windows)]
+    win_filter: "All files (*.*)\0*.*\0Data files (*.json;*.txt;*.csv;*.kdl;*.lua)\0*.json;*.txt;*.csv;*.kdl;*.lua\0\0",
+    #[cfg(windows)]
+    def_ext: None,
+    #[cfg(not(windows))]
+    zenity_filter: "All files | *",
+    #[cfg(not(windows))]
+    kdialog_glob: "*",
+    default_name: "",
+    save: false,
+};
+
 /// Opens a validated `https://` URL (or `http://` when `allow_http`) in the default browser.
 pub fn open_external_url(raw: &str, allow_http: bool) -> Result<()> {
     let url = reqwest::Url::parse(raw.trim()).map_err(|_| anyhow::anyhow!("not a valid URL: {raw:?}"))?;
@@ -342,7 +356,9 @@ pub fn choose_file(spec: FileDialogSpec) -> Option<String> {
                     args.push(format!("--filename={}", spec.default_name));
                 }
                 args.push(format!("--file-filter={}", spec.zenity_filter));
-                args.push("--file-filter=All files | *".into());
+                if spec.zenity_filter != "All files | *" {
+                    args.push("--file-filter=All files | *".into());
+                }
                 std::process::Command::new("zenity").args(&args).output()
             }
             _ => {
@@ -352,6 +368,167 @@ pub fn choose_file(spec: FileDialogSpec) -> Option<String> {
                     .args(["--title", spec.title, mode, start, spec.kdialog_glob])
                     .output()
             }
+        }
+        .ok()?;
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !path.is_empty()).then_some(path)
+    }
+}
+
+#[cfg(windows)]
+fn win32_folder_dialog(title: &str) -> Option<String> {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+    use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        FileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+        FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN, SIGDN_FILESYSPATH,
+    };
+
+    const IID_IFILEDIALOG: GUID = GUID::from_u128(0x42f85136_db7e_439c_85f1_e4075d135fc8);
+
+    #[repr(C)]
+    struct ComObject {
+        vtable: *const *const c_void,
+    }
+
+    unsafe fn vtable_fn(obj: *mut c_void, index: usize) -> *const c_void {
+        let vtable = (*(obj as *const ComObject)).vtable;
+        *vtable.add(index)
+    }
+
+    unsafe fn com_release(obj: *mut c_void) {
+        if !obj.is_null() {
+            let release = std::mem::transmute::<*const c_void, unsafe extern "system" fn(*mut c_void) -> u32>(
+                vtable_fn(obj, 2),
+            );
+            release(obj);
+        }
+    }
+
+    let com_hr = unsafe {
+        CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+
+    let result = (|| -> Option<String> {
+        let mut dialog: *mut c_void = null_mut();
+        let hr = unsafe {
+            CoCreateInstance(
+                &FileOpenDialog,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &IID_IFILEDIALOG,
+                &mut dialog,
+            )
+        };
+        if hr < 0 || dialog.is_null() {
+            return None;
+        }
+
+        let picked = (|| -> Option<String> {
+            unsafe {
+                // IFileDialog::GetOptions (vtable index 10) / SetOptions (index 9)
+                let get_options = std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(*mut c_void, *mut FILEOPENDIALOGOPTIONS) -> HRESULT,
+                >(vtable_fn(dialog, 10));
+                let set_options = std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(*mut c_void, FILEOPENDIALOGOPTIONS) -> HRESULT,
+                >(vtable_fn(dialog, 9));
+                let mut opts: FILEOPENDIALOGOPTIONS = 0;
+                if get_options(dialog, &mut opts) < 0 {
+                    return None;
+                }
+                opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+                if set_options(dialog, opts) < 0 {
+                    return None;
+                }
+
+                // IFileDialog::SetTitle (vtable index 17)
+                let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+                let set_title = std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT,
+                >(vtable_fn(dialog, 17));
+                let _ = set_title(dialog, title_w.as_ptr());
+
+                // IModalWindow::Show (vtable index 3)
+                let show = std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,
+                >(vtable_fn(dialog, 3));
+                if show(dialog, null_mut()) < 0 {
+                    return None;
+                }
+
+                // IFileDialog::GetResult (vtable index 20)
+                let get_result = std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+                >(vtable_fn(dialog, 20));
+                let mut item: *mut c_void = null_mut();
+                if get_result(dialog, &mut item) < 0 || item.is_null() {
+                    return None;
+                }
+
+                // IShellItem::GetDisplayName (vtable index 5)
+                let get_name = std::mem::transmute::<
+                    *const c_void,
+                    unsafe extern "system" fn(*mut c_void, SIGDN, *mut PWSTR) -> HRESULT,
+                >(vtable_fn(item, 5));
+                let mut psz: PWSTR = null_mut();
+                let hr_name = get_name(item, SIGDN_FILESYSPATH, &mut psz);
+                com_release(item);
+                if hr_name < 0 || psz.is_null() {
+                    return None;
+                }
+
+                let mut len = 0usize;
+                while *psz.add(len) != 0 {
+                    len += 1;
+                }
+                let path = String::from_utf16_lossy(std::slice::from_raw_parts(psz, len))
+                    .trim()
+                    .to_string();
+                CoTaskMemFree(psz as *const c_void);
+                (!path.is_empty()).then_some(path)
+            }
+        })();
+
+        unsafe { com_release(dialog) };
+        picked
+    })();
+
+    if com_hr >= 0 {
+        unsafe { CoUninitialize() };
+    }
+    result
+}
+
+/// Shows one native folder picker dialog.
+pub fn choose_folder(title: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        win32_folder_dialog(title)
+    }
+    #[cfg(not(windows))]
+    {
+        let output = match file_chooser()? {
+            "zenity" => std::process::Command::new("zenity")
+                .args(["--file-selection", "--directory", &format!("--title={title}")])
+                .output(),
+            _ => std::process::Command::new("kdialog")
+                .args(["--title", title, "--getexistingdirectory", "."])
+                .output(),
         }
         .ok()?;
         let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -374,6 +551,21 @@ pub fn validate_dropped_zip_path(path: &Path) -> Result<String, String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
+/// Validates a `.zip` file or addon folder dropped onto Publish Studio.
+pub fn validate_dropped_publish_path(path: &Path) -> Result<String, String> {
+    if path.is_dir() {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    let is_zip = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if !is_zip {
+        return Err("Drop an addon .zip archive or addon folder here.".into());
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,10 +576,16 @@ mod tests {
         let zip = tmp.path().join("MyAddon.ZIP");
         std::fs::write(&zip, b"zip").unwrap();
         assert_eq!(validate_dropped_zip_path(&zip).unwrap(), zip.to_string_lossy());
+        assert_eq!(validate_dropped_publish_path(&zip).unwrap(), zip.to_string_lossy());
+        assert_eq!(
+            validate_dropped_publish_path(tmp.path()).unwrap(),
+            tmp.path().to_string_lossy()
+        );
 
         let txt = tmp.path().join("readme.txt");
         std::fs::write(&txt, b"hi").unwrap();
         assert!(validate_dropped_zip_path(&txt).unwrap_err().contains(".zip"));
+        assert!(validate_dropped_publish_path(&txt).unwrap_err().contains(".zip"));
 
         assert!(validate_dropped_zip_path(tmp.path()).unwrap_err().contains("not a folder"));
     }

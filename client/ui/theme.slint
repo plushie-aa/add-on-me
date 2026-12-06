@@ -167,20 +167,33 @@ export struct PublishCollabRequestItem {
     review-note: string,
 }
 
+export struct PublishSyncFileItem {
+    target: string,
+    size: string,
+    live: bool,
+}
+
 export struct PublishAddonItem {
     id: string,
     name: string,
     version: string,
     release: int,
     path: string,
+    author: string,
     description: string,
     repo: string,
     branch: string,
     tags-csv: string,
+    keywords-csv: string,
+    dependencies-csv: string,
+    library: bool,
+    kofi: string,
     owner-name: string,
     is-owner: bool,
+    is-collaborator: bool,
     collaborators: [PublishCollaboratorItem],
     pending-collaborators: [PublishCollabRequestItem],
+    sync-files: [PublishSyncFileItem],
 }
 
 export struct PublishSubmissionItem {

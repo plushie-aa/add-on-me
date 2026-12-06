@@ -4,11 +4,13 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
 use addon_shared::config::parse_client_release_config;
 use addon_shared::publish::{
-    CollaboratorActionRequest, PublishSubmitRequest, RegisterKeyRequest, ReviewDecisionRequest,
-    RollbackAddonRequest, TransferOwnerRequest, UnpublishAddonRequest, PUBLISH_COLLAB_REMOVE_PATH,
+    CollaboratorActionRequest, PublishSubmitRequest, PublishSyncFileRemoveRequest,
+    PublishSyncFileUpsertRequest, RegisterKeyRequest, ReviewDecisionRequest, RollbackAddonRequest,
+    TransferOwnerRequest, UnpublishAddonRequest, PUBLISH_COLLAB_REMOVE_PATH,
     PUBLISH_COLLAB_REQUEST_PATH, PUBLISH_KEY_CHALLENGE_PATH, PUBLISH_KEY_REGISTER_PATH,
     PUBLISH_REVIEW_COLLAB_PATH, PUBLISH_REVIEW_SUBMISSION_PATH, PUBLISH_ROLLBACK_PATH,
-    PUBLISH_STATUS_PATH, PUBLISH_SUBMIT_PATH, PUBLISH_TRANSFER_PATH, PUBLISH_UNPUBLISH_PATH,
+    PUBLISH_STATUS_PATH, PUBLISH_SUBMIT_PATH, PUBLISH_SYNC_REMOVE_PATH, PUBLISH_SYNC_UPSERT_PATH,
+    PUBLISH_TRANSFER_PATH, PUBLISH_UNPUBLISH_PATH,
 };
 use addon_shared::{
     clean_rel_path, is_valid_target, AddonInfo, AuthInfo, DiscordPollRequest, DiscordStartRequest,
@@ -33,10 +35,11 @@ use tokio_util::io::ReaderStream;
 use crate::{
     auth::{AccessPolicy, AuthFailure, DiscordAuth, VerifiedMember},
     catalog::{
-        addon_requires_auth, check_client_signature, check_no_symlinks_under, check_signatures,
-        collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy, policy_of,
-        read_bounded_text, read_config, resolve_addon_icon, scan_with_policies, try_cached_listing, AppState,
-        CachedListing, FileStamp, MAX_ICON_BYTES,
+        addon_requires_auth, check_client_signature, check_no_symlinks_under,
+        check_no_symlinks_under_meta, check_signatures, collect_listing_stamps, files_dir, find,
+        load_client_release, load_info_with_policy, policy_of, read_bounded_text, read_config,
+        resolve_addon_icon, scan_with_policies, try_cached_listing, AppState, CachedListing, FileStamp,
+        MAX_ICON_BYTES,
     },
     publish::{PublishError, PublishService},
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
@@ -73,6 +76,7 @@ pub fn router_with_metrics(
     const MAX_PUBLISH_JSON_BYTES: usize = 32 * 1024;
     // 16 MiB zip + 2 MiB icon base64-encoded (~24 MiB) + metadata JSON overhead.
     const MAX_PUBLISH_SUBMIT_BYTES: usize = 28 * 1024 * 1024;
+    const MAX_PUBLISH_SYNC_BODY_BYTES: usize = 12 * 1024 * 1024;
     let mut app = Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(prometheus_metrics))
@@ -152,6 +156,14 @@ pub fn router_with_metrics(
             .route(
                 PUBLISH_ROLLBACK_PATH,
                 post(publish_addon_rollback).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+            )
+            .route(
+                PUBLISH_SYNC_UPSERT_PATH,
+                post(publish_sync_file_upsert).layer(DefaultBodyLimit::max(MAX_PUBLISH_SYNC_BODY_BYTES)),
+            )
+            .route(
+                PUBLISH_SYNC_REMOVE_PATH,
+                post(publish_sync_file_remove).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
             );
     }
 
@@ -372,9 +384,10 @@ async fn auth_info(State(state): State<AppState>, headers: HeaderMap) -> Json<Au
 }
 
 async fn publish_status(
+    State(state): State<AppState>,
     PublishReadMember(publish, member): PublishReadMember,
 ) -> Result<Json<addon_shared::publish::PublishStatus>, ApiError> {
-    Ok(Json(publish.status(&member).await?))
+    Ok(Json(publish.status_with_catalog(Some(&state), &member).await?))
 }
 
 async fn publish_key_challenge(
@@ -501,6 +514,22 @@ async fn publish_addon_rollback(
     Json(req): Json<RollbackAddonRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
     Ok(Json(publish.rollback_addon(&state, &member, req).await?))
+}
+
+async fn publish_sync_file_upsert(
+    State(state): State<AppState>,
+    PublishFreshMember(publish, member): PublishFreshMember,
+    Json(req): Json<PublishSyncFileUpsertRequest>,
+) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
+    Ok(Json(publish.upsert_sync_file(&state, &member, req).await?))
+}
+
+async fn publish_sync_file_remove(
+    State(state): State<AppState>,
+    PublishFreshMember(publish, member): PublishFreshMember,
+    Json(req): Json<PublishSyncFileRemoveRequest>,
+) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
+    Ok(Json(publish.remove_sync_file(&state, &member, req).await?))
 }
 
 async fn auth_discord_start(
@@ -998,35 +1027,43 @@ async fn download_synced_file(
         return Err(ApiError::NotFound("file not found"));
     }
     let base = files_dir(&state, &id);
-    let file_path = match check_no_symlinks_under(&base, &wanted).await {
-        Ok(p) => p,
-        Err(e) => {
-            if e.chain()
-                .any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound))
-            {
-                return Err(ApiError::NotFound("file not found"));
-            }
-            return Err(ApiError::NotFound("file not found"));
-        }
+    let (file_path, expected_meta) = match check_no_symlinks_under_meta(&base, &wanted).await {
+        Ok(pair) => pair,
+        Err(_) => return Err(ApiError::NotFound("file not found")),
     };
     let file = match tokio::fs::File::open(&file_path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ApiError::NotFound("file not found")),
         Err(e) => return Err(anyhow::Error::from(e).context(format!("opening {}", file_path.display())).into()),
     };
-    let len = file.metadata().await.context("reading file size")?.len();
+    let opened_meta = file.metadata().await.context("reading file metadata")?;
+    if !opened_meta.is_file() {
+        return Err(ApiError::NotFound("file not found"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened_meta.dev(), opened_meta.ino()) != (expected_meta.dev(), expected_meta.ino()) {
+            return Err(ApiError::NotFound("file not found"));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_meta;
+    let len = opened_meta.len();
     println!("sync {id}/{wanted} ({len} bytes)");
-    let mut res = (
+    let cache_control = if restricted {
+        "private, no-store"
+    } else {
+        "no-store"
+    };
+    let res = (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
             (header::CONTENT_LENGTH, len.to_string()),
+            (header::CACHE_CONTROL, cache_control.to_string()),
         ],
         Body::from_stream(ReaderStream::new(file)),
     )
         .into_response();
-    if restricted {
-        res.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    }
     Ok(res)
 }

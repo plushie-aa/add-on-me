@@ -212,7 +212,8 @@ pub fn parse_github_release_repo(raw: &str) -> Option<String> {
 
 pub const MAX_LIST_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_ZIP_BYTES: u64 = 512 * 1024 * 1024;
-pub const MAX_SYNC_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_SYNC_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_LIVE_SYNC_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_CA_CERT_BYTES: u64 = 256 * 1024;
 const MAX_CLASSIC_REDIRECTS: usize = 10;
 
@@ -605,11 +606,11 @@ impl Api {
             .join(addon_shared::publish::PUBLISH_STATUS_PATH.trim_start_matches('/'))
             .context("building the publish status address")?;
         ensure_auth_transport_safe(&url, allow_http)?;
-        let response = self
-            .http
-            .get(url)
-            .bearer_auth(auth_token)
-            .timeout(Duration::from_secs(20))
+        let mut req = self.http.get(url).timeout(Duration::from_secs(20));
+        if !auth_token.is_empty() {
+            req = req.bearer_auth(auth_token);
+        }
+        let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
@@ -775,11 +776,11 @@ impl Api {
             .join(path.trim_start_matches('/'))
             .context("building submission inspection address")?;
         ensure_auth_transport_safe(&url, allow_http)?;
-        let response = self
-            .http
-            .get(url)
-            .bearer_auth(auth_token)
-            .timeout(Duration::from_secs(30))
+        let mut req = self.http.get(url).timeout(Duration::from_secs(30));
+        if !auth_token.is_empty() {
+            req = req.bearer_auth(auth_token);
+        }
+        let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
@@ -805,11 +806,11 @@ impl Api {
             .join(path.trim_start_matches('/'))
             .context("building submission download address")?;
         ensure_auth_transport_safe(&url, allow_http)?;
-        let response = self
-            .http
-            .get(url)
-            .bearer_auth(auth_token)
-            .timeout(Duration::from_secs(60))
+        let mut req = self.http.get(url).timeout(Duration::from_secs(60));
+        if !auth_token.is_empty() {
+            req = req.bearer_auth(auth_token);
+        }
+        let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
@@ -881,11 +882,11 @@ impl Api {
             .join(path.trim_start_matches('/'))
             .context("building addon history address")?;
         ensure_auth_transport_safe(&url, allow_http)?;
-        let response = self
-            .http
-            .get(url)
-            .bearer_auth(auth_token)
-            .timeout(Duration::from_secs(20))
+        let mut req = self.http.get(url).timeout(Duration::from_secs(20));
+        if !auth_token.is_empty() {
+            req = req.bearer_auth(auth_token);
+        }
+        let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
@@ -918,6 +919,44 @@ impl Api {
         .await
     }
 
+    pub async fn publish_sync_file_upsert(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::PublishSyncFileUpsertRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_SYNC_UPSERT_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "synced file upload",
+            Duration::from_secs(60),
+        )
+        .await
+    }
+
+    pub async fn publish_sync_file_remove(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::PublishSyncFileRemoveRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            base_url,
+            addon_shared::publish::PUBLISH_SYNC_REMOVE_PATH,
+            auth_token,
+            allow_http,
+            req,
+            "synced file removal",
+            Duration::from_secs(30),
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn publish_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
         &self,
@@ -933,12 +972,11 @@ impl Api {
             .join(path.trim_start_matches('/'))
             .with_context(|| format!("building {what} address"))?;
         ensure_auth_transport_safe(&url, allow_http)?;
-        let response = self
-            .http
-            .post(url)
-            .bearer_auth(auth_token)
-            .json(body_req)
-            .timeout(timeout)
+        let mut req = self.http.post(url).json(body_req).timeout(timeout);
+        if !auth_token.is_empty() {
+            req = req.bearer_auth(auth_token);
+        }
+        let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
@@ -1066,8 +1104,14 @@ impl Api {
         token: Option<&str>,
         allow_http: bool,
     ) -> Result<Vec<u8>> {
-        if file.size > MAX_SYNC_BYTES {
-            bail!("{} is larger than the {} allowed for a synced file", file.path, human_limit(MAX_SYNC_BYTES));
+        let max_bytes = if file.live { MAX_LIVE_SYNC_BYTES } else { MAX_SYNC_BYTES };
+        if file.size > max_bytes {
+            bail!(
+                "{} is larger than the {} allowed for a {}synced file",
+                file.path,
+                human_limit(max_bytes),
+                if file.live { "live " } else { "" }
+            );
         }
         let mut url = parse_base(base_url)?;
         url.path_segments_mut()
@@ -2463,7 +2507,9 @@ fn classic_to_remote(m: ClassicManifest, release: Option<&ClassicRelease>) -> Re
             sha256,
             sync: Vec::new(),
             data_key: None,
+            min_data_release: None,
             data_release: None,
+            data_expires_at: None,
             data_signature: None,
             restricted: false,
             signature: None,

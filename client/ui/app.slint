@@ -148,13 +148,24 @@ export component AppWindow inherits Window {
     in-out property <string> publish-draft-repo;
     in-out property <string> publish-draft-branch;
     in-out property <string> publish-draft-tags;
+    in property <[bool]> publish-draft-tag-active: [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false];
+    in-out property <string> publish-draft-keywords;
+    in-out property <bool> publish-draft-library: false;
+    in-out property <string> publish-draft-dependencies;
+    in-out property <string> publish-draft-kofi;
     in-out property <string> publish-draft-notes;
     in-out property <string> publish-draft-zip;
     in-out property <string> publish-draft-icon;
+    in property <image> publish-draft-icon-preview;
+    in property <bool> publish-draft-has-icon-preview: false;
     in-out property <string> publish-draft-warnings;
     in-out property <string> publish-collab-addon-id;
     in-out property <string> publish-collab-discord-id;
     in-out property <string> publish-collab-name;
+    in-out property <string> publish-sync-addon-id;
+    in-out property <string> publish-sync-file-path;
+    in-out property <string> publish-sync-target-path;
+    in-out property <bool> publish-sync-live: false;
     in-out property <string> publish-review-note;
     property <string> confirm-remove-id;
     in-out property <string> expanded-key;
@@ -240,10 +251,19 @@ export component AppWindow inherits Window {
     callback publish-refresh();
     callback publish-link-key(bool);
     callback publish-browse-zip();
+    callback publish-browse-folder();
+    callback publish-source-changed(string, bool);
     callback publish-browse-icon();
+    callback publish-icon-changed(string);
+    callback publish-toggle-tag(string);
+    callback publish-tags-changed(string);
+    callback publish-reset-draft();
     callback publish-submit();
     callback publish-request-collaborator(string, string, string);
     callback publish-remove-collaborator(string, string);
+    callback publish-browse-sync-file(string);
+    callback publish-upsert-sync-file(string, string, string, string, bool);
+    callback publish-remove-sync-file(string, string);
     callback publish-review-submission(string, bool, string);
     callback publish-review-collaborator(string, bool, string);
 
@@ -966,23 +986,43 @@ export component AppWindow inherits Window {
                     draft-repo <=> root.publish-draft-repo;
                     draft-branch <=> root.publish-draft-branch;
                     draft-tags <=> root.publish-draft-tags;
+                    draft-tag-active: root.publish-draft-tag-active;
+                    draft-keywords <=> root.publish-draft-keywords;
+                    draft-library <=> root.publish-draft-library;
+                    draft-dependencies <=> root.publish-draft-dependencies;
+                    draft-kofi <=> root.publish-draft-kofi;
                     draft-notes <=> root.publish-draft-notes;
                     draft-zip <=> root.publish-draft-zip;
                     draft-icon <=> root.publish-draft-icon;
+                    draft-icon-preview: root.publish-draft-icon-preview;
+                    draft-has-icon-preview: root.publish-draft-has-icon-preview;
                     draft-warnings <=> root.publish-draft-warnings;
                     collab-addon-id <=> root.publish-collab-addon-id;
                     collab-discord-id <=> root.publish-collab-discord-id;
                     collab-name <=> root.publish-collab-name;
+                    sync-addon-id <=> root.publish-sync-addon-id;
+                    sync-file-path <=> root.publish-sync-file-path;
+                    sync-target-path <=> root.publish-sync-target-path;
+                    sync-live <=> root.publish-sync-live;
                     review-note <=> root.publish-review-note;
                     select-server(url) => { root.publish-select-server(url); }
                     refresh-publish => { root.publish-refresh(); }
                     discord-sign-in(url) => { root.discord-sign-in(url); }
                     link-author-key(replace) => { root.publish-link-key(replace); }
                     browse-zip => { root.publish-browse-zip(); }
+                    browse-folder => { root.publish-browse-folder(); }
+                    source-path-changed(val, explicit) => { root.publish-source-changed(val, explicit); }
                     browse-icon => { root.publish-browse-icon(); }
+                    icon-path-changed(val) => { root.publish-icon-changed(val); }
+                    toggle-tag(tag) => { root.publish-toggle-tag(tag); }
+                    tags-text-changed(val) => { root.publish-tags-changed(val); }
+                    reset-draft => { root.publish-reset-draft(); }
                     submit-addon => { root.publish-submit(); }
                     request-collaborator(aid, cid, cname) => { root.publish-request-collaborator(aid, cid, cname); }
                     remove-collaborator(aid, cid) => { root.publish-remove-collaborator(aid, cid); }
+                    browse-sync-file(folder) => { root.publish-browse-sync-file(folder); }
+                    upsert-sync-file(aid, folder, local, target, live) => { root.publish-upsert-sync-file(aid, folder, local, target, live); }
+                    remove-sync-file(aid, target) => { root.publish-remove-sync-file(aid, target); }
                     review-submission(sid, ok, note) => { root.publish-review-submission(sid, ok, note); }
                     review-collaborator(rid, ok, note) => { root.publish-review-collaborator(rid, ok, note); }
                     copy-text(val) => { root.copy-to-clipboard(val); }

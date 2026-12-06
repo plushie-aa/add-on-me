@@ -17,6 +17,8 @@ pub const PUBLISH_REVIEW_COLLAB_PATH: &str = "/api/publish/review/collaborator";
 pub const PUBLISH_UNPUBLISH_PATH: &str = "/api/publish/addon/unpublish";
 pub const PUBLISH_TRANSFER_PATH: &str = "/api/publish/addon/transfer";
 pub const PUBLISH_ROLLBACK_PATH: &str = "/api/publish/addon/rollback";
+pub const PUBLISH_SYNC_UPSERT_PATH: &str = "/api/publish/addon/sync/upsert";
+pub const PUBLISH_SYNC_REMOVE_PATH: &str = "/api/publish/addon/sync/remove";
 
 pub fn publish_review_files_path(submission_id: &str) -> String {
     format!("{PUBLISH_REVIEW_SUBMISSION_PATH}/{submission_id}/files")
@@ -32,6 +34,7 @@ pub fn publish_addon_history_path(addon_id: &str) -> String {
 
 pub const MAX_PUBLISH_ZIP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PUBLISH_ICON_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_PUBLISH_SYNC_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Replay window for signed publishing requests (±5 minutes).
 pub const PUBLISH_TIMESTAMP_WINDOW_SECS: i64 = 300;
 
@@ -63,12 +66,23 @@ pub struct CollaboratorRequestInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedSyncFileSummary {
+    pub path: String,
+    pub target: String,
+    pub size: u64,
+    #[serde(default)]
+    pub live: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedAddonSummary {
     pub id: String,
     pub name: String,
     pub version: String,
     pub release: u64,
     pub path: String,
+    #[serde(default)]
+    pub author: String,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -77,13 +91,25 @@ pub struct PublishedAddonSummary {
     pub branch: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub library: bool,
+    #[serde(default)]
+    pub kofi: String,
     pub owner_id: String,
     pub owner_name: String,
     pub is_owner: bool,
     #[serde(default)]
+    pub is_collaborator: bool,
+    #[serde(default)]
     pub collaborators: Vec<CollaboratorInfo>,
     #[serde(default)]
     pub pending_collaborators: Vec<CollaboratorRequestInfo>,
+    #[serde(default)]
+    pub sync_files: Vec<PublishedSyncFileSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -546,6 +572,148 @@ pub fn verify_addon_manage_action(
     key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishSyncFileUpsertRequest {
+    pub addon_id: String,
+    pub target: String,
+    #[serde(default)]
+    pub live: bool,
+    pub content_base64: String,
+    #[serde(default)]
+    pub timestamp: i64,
+    #[serde(default)]
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishSyncFileRemoveRequest {
+    pub addon_id: String,
+    pub target: String,
+    #[serde(default)]
+    pub timestamp: i64,
+    #[serde(default)]
+    pub signature: String,
+}
+
+/// Domain-separated payload signed by an author for adding/updating a server-synced file.
+pub fn sync_file_upsert_payload(
+    discord_user_id: &str,
+    addon_id: &str,
+    target: &str,
+    live: bool,
+    content_sha256: &str,
+    timestamp: i64,
+) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        discord_user_id: &'a str,
+        addon_id: &'a str,
+        target: &'a str,
+        live: bool,
+        content_sha256: String,
+        timestamp: i64,
+    }
+    let mut out = b"addon-manager-publish-sync-upsert-v1\n".to_vec();
+    out.extend_from_slice(
+        &serde_json::to_vec(&Payload {
+            discord_user_id,
+            addon_id,
+            target,
+            live,
+            content_sha256: content_sha256.to_ascii_lowercase(),
+            timestamp,
+        })
+        .expect("serializing sync upsert payload"),
+    );
+    out
+}
+
+pub fn sign_sync_file_upsert(
+    discord_user_id: &str,
+    addon_id: &str,
+    target: &str,
+    live: bool,
+    content_sha256: &str,
+    timestamp: i64,
+    key: &SigningKey,
+) -> String {
+    let payload = sync_file_upsert_payload(discord_user_id, addon_id, target, live, content_sha256, timestamp);
+    B64.encode(key.sign(&payload).to_bytes())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_sync_file_upsert(
+    discord_user_id: &str,
+    addon_id: &str,
+    target: &str,
+    live: bool,
+    content_sha256: &str,
+    timestamp: i64,
+    signature_b64: &str,
+    key: &VerifyingKey,
+) -> Result<(), SignatureProblem> {
+    let bytes = B64
+        .decode(signature_b64.trim())
+        .map_err(|_| SignatureProblem::Malformed)?;
+    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
+    let payload = sync_file_upsert_payload(discord_user_id, addon_id, target, live, content_sha256, timestamp);
+    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+}
+
+/// Domain-separated payload signed by an author for removing a server-synced file.
+pub fn sync_file_remove_payload(
+    discord_user_id: &str,
+    addon_id: &str,
+    target: &str,
+    timestamp: i64,
+) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        discord_user_id: &'a str,
+        addon_id: &'a str,
+        target: &'a str,
+        timestamp: i64,
+    }
+    let mut out = b"addon-manager-publish-sync-remove-v1\n".to_vec();
+    out.extend_from_slice(
+        &serde_json::to_vec(&Payload {
+            discord_user_id,
+            addon_id,
+            target,
+            timestamp,
+        })
+        .expect("serializing sync remove payload"),
+    );
+    out
+}
+
+pub fn sign_sync_file_remove(
+    discord_user_id: &str,
+    addon_id: &str,
+    target: &str,
+    timestamp: i64,
+    key: &SigningKey,
+) -> String {
+    let payload = sync_file_remove_payload(discord_user_id, addon_id, target, timestamp);
+    B64.encode(key.sign(&payload).to_bytes())
+}
+
+pub fn verify_sync_file_remove(
+    discord_user_id: &str,
+    addon_id: &str,
+    target: &str,
+    timestamp: i64,
+    signature_b64: &str,
+    key: &VerifyingKey,
+) -> Result<(), SignatureProblem> {
+    let bytes = B64
+        .decode(signature_b64.trim())
+        .map_err(|_| SignatureProblem::Malformed)?;
+    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
+    let payload = sync_file_remove_payload(discord_user_id, addon_id, target, timestamp);
+    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +777,58 @@ mod tests {
             "234567890123456789",
             1_700_000_000,
             &col_sig,
+            &vk,
+        )
+        .is_err());
+
+        let sync_up = sign_sync_file_upsert(
+            "123456789012345678",
+            "hello",
+            "Hello/prices.json",
+            true,
+            "abcd1234",
+            1_700_000_000,
+            &key,
+        );
+        assert!(verify_sync_file_upsert(
+            "123456789012345678",
+            "hello",
+            "Hello/prices.json",
+            true,
+            "ABCD1234",
+            1_700_000_000,
+            &sync_up,
+            &vk,
+        )
+        .is_ok());
+        assert!(verify_sync_file_upsert(
+            "123456789012345678",
+            "hello",
+            "Hello/prices.json",
+            false,
+            "abcd1234",
+            1_700_000_000,
+            &sync_up,
+            &vk,
+        )
+        .is_err());
+
+        let sync_rm = sign_sync_file_remove("123456789012345678", "hello", "Hello/prices.json", 1_700_000_000, &key);
+        assert!(verify_sync_file_remove(
+            "123456789012345678",
+            "hello",
+            "Hello/prices.json",
+            1_700_000_000,
+            &sync_rm,
+            &vk,
+        )
+        .is_ok());
+        assert!(verify_sync_file_remove(
+            "123456789012345678",
+            "hello",
+            "Hello/other.json",
+            1_700_000_000,
+            &sync_rm,
             &vk,
         )
         .is_err());

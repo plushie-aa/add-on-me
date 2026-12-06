@@ -9,7 +9,7 @@ use std::{
 use full_moon::{
     ast::{
         Ast, BinOp, Block, Call, Expression, Field, FunctionArgs, FunctionCall, Index, LastStmt,
-        Prefix, Stmt, Suffix, TableConstructor, Var,
+        Prefix, Stmt, Suffix, TableConstructor, UnOp, Var,
     },
     tokenizer::{StringLiteralQuoteType, Symbol, TokenReference, TokenType},
     visitors::Visitor,
@@ -139,7 +139,12 @@ pub fn inspect_addon_dir(addon_dir: &Path) -> MainLuaStatus {
 
 /// Same as [`inspect_addon_dir`], reusing a pre-walked relative file list.
 pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> MainLuaStatus {
-    let main_lua_path = addon_dir.join("main.lua");
+    let main_rel = rel_files
+        .iter()
+        .find(|r| r.eq_ignore_ascii_case("main.lua"))
+        .map(String::as_str)
+        .unwrap_or("main.lua");
+    let main_lua_path = addon_dir.join(main_rel);
     let main_bytes = match read_lua_file_no_symlink(&main_lua_path, "main.lua") {
         Ok(Some(b)) => b,
         Ok(None) => return MainLuaStatus::Missing,
@@ -178,8 +183,8 @@ pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> M
                 };
             }
         };
-        match parse_lua_ast(&bytes) {
-            Ok(ast) => all_lints.push((rel.clone(), lint_ast(&ast))),
+        match lint_lua_script(&bytes) {
+            Ok(lint) => all_lints.push((rel.clone(), lint)),
             Err(reason) => {
                 return MainLuaStatus::InvalidScript {
                     path: rel.clone(),
@@ -194,9 +199,9 @@ pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> M
     MainLuaStatus::Valid(info)
 }
 
-/// Parses and lints one non-`main.lua` script without retaining raw bytes or AST.
+/// Parses and lints one non-`main.lua` script or standalone Lua object/expression (e.g. `api.File:Read` data files).
 pub fn lint_lua_script(bytes: &[u8]) -> Result<ScriptLint, String> {
-    let ast = parse_lua_ast(bytes)?;
+    let ast = parse_lua_script_or_expr_ast(bytes)?;
     Ok(lint_ast(&ast))
 }
 
@@ -238,9 +243,9 @@ pub fn validate_addon_scripts(
     finalize_addon_validation(folder_name, main_lua_bytes, all_rel_files, extra_lints)
 }
 
-/// Checks Lua 5.1/LuaJIT syntax without requiring a top-level `return`.
+/// Checks Lua 5.1/LuaJIT syntax (statement chunk or standalone Lua object/expression) without requiring a top-level `return`.
 pub fn validate_lua_syntax(bytes: &[u8]) -> Result<(), String> {
-    parse_lua_ast(bytes).map(|_| ())
+    parse_lua_script_or_expr_ast(bytes).map(|_| ())
 }
 
 /// Validates `main.lua` syntax and module return, extracting metadata and single-file warnings.
@@ -308,22 +313,177 @@ fn collect_dir_files(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
-fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
+fn decode_lua_source(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
     if bytes.len() > MAX_MAIN_LUA_BYTES {
         return Err(format!(
             "file is larger than {} MiB",
             MAX_MAIN_LUA_BYTES / (1024 * 1024)
         ));
     }
-    if bytes.starts_with(b"\x1bLua") {
-        return Err("compiled Lua bytecode is not supported; expected a Lua source file".into());
+    if bytes.starts_with(b"\x1bLua") || bytes.starts_with(b"\x1bLJ") {
+        return Err("compiled Lua/LuaJIT bytecode is not supported; expected a Lua source file".into());
     }
     if bytes.contains(&0) {
         return Err("file appears to be binary, not Lua source".into());
     }
-    let lossy = String::from_utf8_lossy(bytes);
+    Ok(String::from_utf8_lossy(bytes))
+}
+
+fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
+    let lossy = decode_lua_source(bytes)?;
     let src = lossy.strip_prefix('\u{FEFF}').unwrap_or(&lossy);
     full_moon::parse(src).map_err(format_parse_errors)
+}
+
+/// Parses a normal Lua chunk, falling back to a standalone Lua object/expression (e.g. bare `{ ... }`
+/// config/data files loaded via ArcheAge Classic's `api.File:Read(...)`).
+fn parse_lua_script_or_expr_ast(bytes: &[u8]) -> Result<Ast, String> {
+    let lossy = decode_lua_source(bytes)?;
+    let src = lossy.strip_prefix('\u{FEFF}').unwrap_or(&lossy);
+    match full_moon::parse(src) {
+        Ok(ast) => Ok(ast),
+        Err(orig_errs) => {
+            let wrapped = format!("return \n{src}");
+            if let Ok(ast) = full_moon::parse(&wrapped) {
+                let root = ast.nodes();
+                let single_expr = root.stmts().next().is_none()
+                    && matches!(
+                        root.last_stmt(),
+                        Some(LastStmt::Return(ret)) if ret.returns().len() == 1
+                    );
+                if single_expr {
+                    return Ok(ast);
+                }
+            }
+            Err(format_parse_errors(orig_errs))
+        }
+    }
+}
+
+/// Validates that `bytes` is a pure Lua data-literal file (`{ ... }` or `return { ... }` / literal value)
+/// containing ONLY literal primitives and nested literal tables — zero functions, calls, variables,
+/// operators (other than unary `-` on numbers), loops, statements, or bytecode.
+pub fn validate_lua_data_literal(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("live .lua data file is empty".into());
+    }
+    let ast = parse_lua_script_or_expr_ast(bytes)?;
+    let root = ast.nodes();
+    if root.stmts().next().is_some() {
+        return Err(
+            "live .lua data files may only contain a single pure literal table/value (no statements, assignments, or code)"
+                .into(),
+        );
+    }
+    let Some(LastStmt::Return(ret)) = root.last_stmt() else {
+        return Err(
+            "live .lua data files must be a literal table/value (e.g. `{ ... }` or `return { ... }`)".into(),
+        );
+    };
+    if ret.returns().len() != 1 {
+        return Err("live .lua data files must contain exactly one literal value/table".into());
+    }
+    let expr = ret.returns().iter().next().unwrap();
+    let mut budget = MAX_DATA_LITERAL_NODES;
+    check_pure_data_expr(expr, 0, &mut budget)
+}
+
+const MAX_DATA_LITERAL_NODES: usize = 200_000;
+
+fn check_pure_data_expr(expr: &Expression, depth: usize, budget: &mut usize) -> Result<(), String> {
+    if depth >= MAX_ANALYZE_DEPTH {
+        return Err(format!(
+            "live .lua data file exceeds maximum nesting depth of {MAX_ANALYZE_DEPTH}"
+        ));
+    }
+    if *budget == 0 {
+        return Err(format!(
+            "live .lua data file exceeds maximum of {MAX_DATA_LITERAL_NODES} literal elements"
+        ));
+    }
+    *budget -= 1;
+
+    match expr {
+        Expression::Parentheses { expression, .. } => check_pure_data_expr(expression, depth + 1, budget),
+        Expression::String(_) | Expression::Number(_) => Ok(()),
+        Expression::Symbol(tok)
+            if matches!(
+                tok.token_type(),
+                TokenType::Symbol {
+                    symbol: Symbol::Nil | Symbol::True | Symbol::False
+                }
+            ) =>
+        {
+            Ok(())
+        }
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } if matches!(unwrap_parens(expression), Expression::Number(_)) => Ok(()),
+        Expression::TableConstructor(table) => {
+            for field in table.fields() {
+                match field {
+                    Field::NameKey { value, .. } => {
+                        check_pure_data_expr(value, depth + 1, budget)?;
+                    }
+                    Field::ExpressionKey { key, value, .. } => {
+                        check_pure_data_key(key, depth + 1, budget)?;
+                        check_pure_data_expr(value, depth + 1, budget)?;
+                    }
+                    Field::NoKey(value) => {
+                        check_pure_data_expr(value, depth + 1, budget)?;
+                    }
+                    _ => {
+                        return Err(
+                            "live .lua data files may only contain literal table fields (no executable expressions)"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err(
+            "live .lua data files may only contain pure literal values/tables (no functions, calls, variables, or operators)"
+                .into(),
+        ),
+    }
+}
+
+fn check_pure_data_key(key: &Expression, depth: usize, budget: &mut usize) -> Result<(), String> {
+    if depth >= MAX_ANALYZE_DEPTH {
+        return Err(format!(
+            "live .lua data file exceeds maximum nesting depth of {MAX_ANALYZE_DEPTH}"
+        ));
+    }
+    if *budget == 0 {
+        return Err(format!(
+            "live .lua data file exceeds maximum of {MAX_DATA_LITERAL_NODES} literal elements"
+        ));
+    }
+    *budget -= 1;
+
+    match unwrap_parens(key) {
+        Expression::String(_) | Expression::Number(_) => Ok(()),
+        Expression::Symbol(tok)
+            if matches!(
+                tok.token_type(),
+                TokenType::Symbol {
+                    symbol: Symbol::True | Symbol::False
+                }
+            ) =>
+        {
+            Ok(())
+        }
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } if matches!(unwrap_parens(expression), Expression::Number(_)) => Ok(()),
+        _ => Err(
+            "live .lua data table keys must be literal strings, numbers, or booleans (no variables, calls, or nil)"
+                .into(),
+        ),
+    }
 }
 
 fn parse_main_lua_with_lint(bytes: &[u8]) -> Result<(MainLuaInfo, ScriptLint), String> {
@@ -1345,5 +1505,44 @@ return { run = run }
         assert!(!is_lua_rel_path("日本語"));
         assert!(is_lua_rel_path("한글.lua"));
         assert!(is_lua_rel_path("sub/한.LUA"));
+    }
+
+    #[test]
+    fn allows_standalone_lua_table_and_expression_data_files() {
+        let main = b"return { name = 'Notify', version = '1.0', OnLoad = function() end }\n";
+        let away_table = b"\
+-- saved away config
+{
+    enabled = true,
+    message = \"BRB\",
+    nested = { 1, 2, 3 },
+}
+";
+        let scalar = b"\"hello\"";
+        let info = validate_addon_scripts(
+            "notify",
+            main,
+            &["main.lua".into(), "away.lua".into(), "label.lua".into()],
+            &[
+                ("away.lua".into(), away_table.to_vec()),
+                ("label.lua".into(), scalar.to_vec()),
+            ],
+        )
+        .expect("bare Lua table/expression data files must be accepted");
+        assert_eq!(info.name.as_deref(), Some("Notify"));
+        assert!(validate_lua_syntax(away_table).is_ok());
+
+        // Sandbox lints still inspect functions inside bare Lua objects.
+        let risky_table = b"{ hook = function() os.execute('echo hi') end }";
+        let lint = lint_lua_script(risky_table).expect("valid bare table with function");
+        assert!(lint.disallowed_calls.iter().any(|c| c == "os.execute"));
+
+        // Broken syntax is still rejected with the original line number.
+        let broken = b"{\n  enabled = true,\n  bad = 1 + * 2,\n}\n";
+        let err = lint_lua_script(broken).unwrap_err();
+        assert!(err.contains("Lua syntax error"), "{err}");
+
+        // main.lua itself must still be a statement chunk with a `return`.
+        assert!(parse_and_validate(away_table).is_err());
     }
 }

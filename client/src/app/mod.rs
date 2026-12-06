@@ -818,7 +818,7 @@ impl App {
     pub fn is_pre_sync_disabled(&self, id: &str, target: &str) -> bool {
         self.pre_sync_disabled
             .get(id)
-            .is_some_and(|list| list.iter().any(|t| t == target))
+            .is_some_and(|list| list.iter().any(|t| t.eq_ignore_ascii_case(target)))
     }
 
     pub fn rescan_detected(&mut self) {
@@ -940,7 +940,21 @@ impl App {
         {
             let cache = self.trust_cache.lock().unwrap();
             if let Some(hit) = cache.get(&source.url).and_then(|m| m.get(&info.id)) {
-                if hit.source_key == key_text && hit.source_name == source.name && hit.info == *info {
+                let expired = info
+                    .data_expires_at
+                    .as_deref()
+                    .and_then(addon_shared::parse_utc_timestamp_secs)
+                    .is_some_and(|exp| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs() as i64)
+                            >= exp
+                    });
+                if !expired
+                    && hit.source_key == key_text
+                    && hit.source_name == source.name
+                    && hit.info == *info
+                {
                     return hit.trust.clone();
                 }
             }
@@ -998,7 +1012,10 @@ impl App {
                     let Some(dk) = parse_public_key(dk_text) else {
                         return Trust::Rejected("not trusted: live data key is unreadable".into());
                     };
-                    if let Err(problem) = addon_shared::verify_data(info, &dk) {
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs() as i64);
+                    if let Err(problem) = addon_shared::verify_data_at(info, &dk, now_unix) {
                         return Trust::Rejected(format!("not trusted: live data ({problem})"));
                     }
                 }

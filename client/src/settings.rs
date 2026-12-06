@@ -130,7 +130,7 @@ impl ManagedAddon {
     }
 
     pub fn is_sync_disabled(&self, target: &str) -> bool {
-        self.sync_disabled.iter().any(|t| t == target)
+        self.sync_disabled.iter().any(|t| t.eq_ignore_ascii_case(target))
     }
 
     pub fn set_sync_disabled(&mut self, target: &str, disabled: bool) {
@@ -140,7 +140,7 @@ impl ManagedAddon {
                 self.sync_disabled.sort();
             }
         } else {
-            self.sync_disabled.retain(|t| t != target);
+            self.sync_disabled.retain(|t| !t.eq_ignore_ascii_case(target));
         }
     }
 

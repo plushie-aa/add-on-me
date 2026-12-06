@@ -205,6 +205,7 @@
                 like_percentage: Some(95),
                 votes: Some(88),
                 data_key: None,
+                min_data_release: None,
                 require_auth: false,
                 require_roles: vec![],
                 sync: vec![
@@ -1702,6 +1703,7 @@
         let svc = Arc::new(
             PublishService::new(PublishConfig {
                 signing_key: server_key.clone(),
+                data_signing_key: None,
                 reviewer_roles: vec!["999999999999999999".into()],
                 allowed_roles: vec![],
                 review_updates: false,
@@ -1878,6 +1880,7 @@
             PublishService::new(PublishConfig {
                 state_dir: publish_dir.clone(),
                 signing_key: server_key,
+                data_signing_key: None,
                 reviewer_roles: vec!["999000000000000001".into()],
                 allowed_roles: vec![],
                 review_updates: false,

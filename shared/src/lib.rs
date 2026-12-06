@@ -70,9 +70,15 @@ pub struct AddonInfo {
     /// Delegated Ed25519 public key (`ed25519:<base64>`) for `live` synced files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_key: Option<String>,
+    /// Publisher-signed monotonic floor for `data_release` (prevents pairing a newer addon release with stale live data).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_data_release: Option<u64>,
     /// Monotonic release counter for `live` synced data files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_release: Option<u64>,
+    /// Optional UTC expiration (`YYYY-MM-DDTHH:MM:SSZ`) for `live` synced data (anti-freeze protection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_expires_at: Option<String>,
     /// Base64 Ed25519 signature over [`data_signing_payload`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_signature: Option<String>,
@@ -472,6 +478,8 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         votes: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         data_key: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        min_data_release: Option<u64>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         live_sync: Vec<(&'a str, &'a str)>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -525,6 +533,7 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         like_percentage: info.like_percentage,
         votes: info.votes,
         data_key: info.data_key.as_deref().filter(|s| !s.is_empty()),
+        min_data_release: info.min_data_release.filter(|&r| r > 0),
         live_sync,
         release_notes: info.release_notes.as_deref().filter(|s| !s.is_empty()),
     };
@@ -537,21 +546,168 @@ pub fn has_live_sync(info: &AddonInfo) -> bool {
     info.sync.iter().any(|f| f.live)
 }
 
-/// Rejects Lua and native/script executable extensions for `live` data paths.
+/// Strict allowlist for `live=#true` synced data paths (all path segments validated; `.lua` is
+/// allowed for pure literal data tables excluding `main.lua`, and requires [`validate_live_data_bytes`]).
 pub fn is_safe_live_data_path(path: &str) -> bool {
     let Some(clean) = clean_rel_path(path) else {
         return false;
     };
+    const RESERVED_NAMES: &[&str] = &[
+        "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4",
+        "com5", "com6", "com7", "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
+        "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    const BUNDLE_EXTS: &[&str] = &[
+        ".app", ".workflow", ".action", ".pkg", ".mpkg", ".prefpane", ".bundle", ".command",
+    ];
+    for seg in clean.split('/') {
+        if seg.is_empty() || seg.len() > 255 || seg.ends_with('.') || seg.ends_with(' ') {
+            return false;
+        }
+        let lower_seg = seg.to_ascii_lowercase();
+        if lower_seg.contains(".{") && lower_seg.ends_with('}') {
+            return false;
+        }
+        if BUNDLE_EXTS.iter().any(|ext| lower_seg.ends_with(ext)) {
+            return false;
+        }
+        let stem = seg
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_lowercase()
+            .replace('¹', "1")
+            .replace('²', "2")
+            .replace('³', "3");
+        if RESERVED_NAMES.contains(&stem.trim_end()) {
+            return false;
+        }
+        if seg.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
+                || matches!(
+                    c,
+                    '\u{00AD}'
+                        | '\u{034F}'
+                        | '\u{061C}'
+                        | '\u{115F}'
+                        | '\u{1160}'
+                        | '\u{180E}'
+                        | '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{3164}'
+                        | '\u{FE00}'..='\u{FE0F}'
+                        | '\u{FEFF}'
+                        | '\u{FFA0}'
+                        | '\u{E0000}'..='\u{E0FFF}'
+                )
+        }) {
+            return false;
+        }
+    }
     let leaf = clean.rsplit('/').next().unwrap_or("");
     let lower = leaf.to_ascii_lowercase();
-    const FORBIDDEN_EXTS: &[&str] = &[
-        ".lua", ".luac", ".dll", ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".vbs", ".vbe", ".js",
-        ".jse", ".mjs", ".cjs", ".wsf", ".wsh", ".sh", ".so", ".dylib", ".com", ".msi", ".msp",
-        ".scr", ".pif", ".jar", ".py", ".rb", ".pl", ".lnk", ".url", ".hta", ".chm", ".cpl",
-        ".reg", ".scf", ".msc", ".command", ".desktop", ".appimage", ".pkg", ".app", ".workflow",
-        ".action",
+    if lower == "main.lua" {
+        return false;
+    }
+    const ALLOWED_EXTS: &[&str] = &[
+        ".json", ".csv", ".tsv", ".txt", ".xml", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".dat",
+        ".md", ".png", ".jpg", ".jpeg", ".webp", ".lua",
     ];
-    !FORBIDDEN_EXTS.iter().any(|ext| lower.ends_with(ext))
+    ALLOWED_EXTS
+        .iter()
+        .any(|ext| lower.len() > ext.len() && lower.ends_with(ext))
+}
+
+/// Validates both the path and file contents of a `live=#true` synced file:
+/// - Enforces the strict data extension allowlist ([`is_safe_live_data_path`]).
+/// - For `.lua`, requires a pure literal AST via [`main_lua::validate_lua_data_literal`].
+/// - For image extensions, requires valid image magic bytes.
+/// - For all other data extensions, rejects executable/bytecode headers (`PE`, `ELF`, `Mach-O`, `Lua/LuaJIT`, `#!`).
+pub fn validate_live_data_bytes(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if !is_safe_live_data_path(path) {
+        return Err(format!(
+            "live synced file {path:?} is not an allowed data path (allowed: .json, .csv, .tsv, .txt, .xml, .toml, .yaml, .yml, .ini, .cfg, .dat, .md, .png, .jpg, .webp, or pure-literal .lua excluding main.lua)"
+        ));
+    }
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    let ext = leaf
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "lua" => main_lua::validate_lua_data_literal(bytes),
+        "png" => {
+            if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+                Ok(())
+            } else {
+                Err(format!("live file {path:?} does not have a valid PNG header"))
+            }
+        }
+        "jpg" | "jpeg" => {
+            if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                Ok(())
+            } else {
+                Err(format!("live file {path:?} does not have a valid JPEG header"))
+            }
+        }
+        "webp" => {
+            if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+                Ok(())
+            } else {
+                Err(format!("live file {path:?} does not have a valid WebP header"))
+            }
+        }
+        _ => {
+            if has_disallowed_executable_header(bytes) {
+                return Err(format!(
+                    "live file {path:?} contains an executable, script shebang, or compiled bytecode header"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn has_disallowed_executable_header(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\x1bLua")
+        || bytes.starts_with(b"\x1bLJ")
+        || bytes.starts_with(b"\x7fELF")
+        || bytes.starts_with(b"#!")
+    {
+        return true;
+    }
+    if bytes.len() >= 4 {
+        let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        if matches!(
+            magic,
+            [0xFE, 0xED, 0xFA, 0xCE]
+                | [0xCE, 0xFA, 0xED, 0xFE]
+                | [0xFE, 0xED, 0xFA, 0xCF]
+                | [0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE]
+                | [0xBE, 0xBA, 0xFE, 0xCA]
+        ) {
+            return true;
+        }
+    }
+    // Windows PE / COFF executables & DLLs (`MZ` + `e_lfanew` -> `PE\0\0` or DOS stub marker).
+    if bytes.len() >= 64 && bytes.starts_with(b"MZ") {
+        let pe_off = u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]) as usize;
+        if let Some(sig) = bytes.get(pe_off..pe_off.saturating_add(4)) {
+            if sig == b"PE\0\0" {
+                return true;
+            }
+        }
+        if bytes
+            .windows(b"This program cannot be run in DOS mode".len())
+            .any(|w| w == b"This program cannot be run in DOS mode")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_valid_discord_snowflake(s: &str) -> bool {
@@ -564,6 +720,8 @@ pub fn data_signing_payload(info: &AddonInfo) -> Vec<u8> {
     struct DataPayload<'a> {
         id: &'a str,
         data_release: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        data_expires_at: Option<&'a str>,
         files: Vec<(&'a str, &'a str, u64, String)>,
     }
     let mut files: Vec<(&str, &str, u64, String)> = info
@@ -576,6 +734,7 @@ pub fn data_signing_payload(info: &AddonInfo) -> Vec<u8> {
     let payload = DataPayload {
         id: &info.id,
         data_release: info.data_release,
+        data_expires_at: info.data_expires_at.as_deref().filter(|s| !s.is_empty()),
         files,
     };
     let mut out = b"addon-manager data v1\n".to_vec();
@@ -588,6 +747,23 @@ pub fn sign_data(info: &AddonInfo, data_key: &SigningKey) -> String {
 }
 
 pub fn verify_data(info: &AddonInfo, data_key: &VerifyingKey) -> Result<(), SignatureProblem> {
+    verify_data_inner(info, data_key, None)
+}
+
+/// Like [`verify_data`], additionally enforcing `data_expires_at` against `now_unix_secs`.
+pub fn verify_data_at(
+    info: &AddonInfo,
+    data_key: &VerifyingKey,
+    now_unix_secs: i64,
+) -> Result<(), SignatureProblem> {
+    verify_data_inner(info, data_key, Some(now_unix_secs))
+}
+
+fn verify_data_inner(
+    info: &AddonInfo,
+    data_key: &VerifyingKey,
+    now_unix_secs: Option<i64>,
+) -> Result<(), SignatureProblem> {
     if !has_live_sync(info) {
         return Ok(());
     }
@@ -602,8 +778,23 @@ pub fn verify_data(info: &AddonInfo, data_key: &VerifyingKey) -> Result<(), Sign
     data_key
         .verify_strict(&data_signing_payload(info), &signature)
         .map_err(|_| SignatureProblem::Invalid)?;
-    if !info.data_release.is_some_and(|r| r > 0) {
+    let Some(data_release) = info.data_release.filter(|&r| r > 0) else {
         return Err(SignatureProblem::NoRelease);
+    };
+    if let Some(floor) = info.min_data_release.filter(|&r| r > 0) {
+        if data_release < floor {
+            return Err(SignatureProblem::Invalid);
+        }
+    }
+    if let Some(raw_exp) = info.data_expires_at.as_deref().filter(|s| !s.is_empty()) {
+        let Some(exp_ts) = parse_utc_timestamp_secs(raw_exp) else {
+            return Err(SignatureProblem::Malformed);
+        };
+        if let Some(now) = now_unix_secs {
+            if now >= exp_ts {
+                return Err(SignatureProblem::Expired);
+            }
+        }
     }
     Ok(())
 }
@@ -618,6 +809,7 @@ pub enum SignatureProblem {
     Malformed,
     Invalid,
     NoRelease,
+    Expired,
 }
 
 impl std::fmt::Display for SignatureProblem {
@@ -627,6 +819,7 @@ impl std::fmt::Display for SignatureProblem {
             SignatureProblem::Malformed => "its signature is unreadable",
             SignatureProblem::Invalid => "its signature does not match the publisher's key",
             SignatureProblem::NoRelease => "it has no release number",
+            SignatureProblem::Expired => "its signature has expired",
         })
     }
 }
@@ -1053,12 +1246,16 @@ mod tests {
         assert_eq!(verify(&swapped, &main_key.verifying_key()), Err(SignatureProblem::Invalid));
 
         assert!(!is_safe_live_data_path("Hello/main.lua"));
+        assert!(!is_safe_live_data_path("Hello/MAIN.LUA"));
         assert!(!is_safe_live_data_path("Hello/payload.DLL"));
+        assert!(!is_safe_live_data_path("Hello/Foo.app/prices.json"));
+        assert!(!is_safe_live_data_path("Hello/CON.json"));
         assert!(is_safe_live_data_path("Hello/prices.json"));
+        assert!(is_safe_live_data_path("Hello/away.lua"));
 
         let cfg = config::parse_config(
             &format!(
-                "path \"Hello\"\ndata-key \"{data_pub}\"\nrequire-roles \"123456789012345678\"\nsync {{\n  file \"prices.json\" to=\"Hello/prices.json\" live=#true\n}}\n"
+                "path \"Hello\"\ndata-key \"{data_pub}\"\nrequire-roles \"123456789012345678\"\nsync {{\n  file \"prices.json\" to=\"Hello/prices.json\" live=#true\n  file \"away.lua\" to=\"Hello/away.lua\" live=#true\n}}\n"
             ),
             "hello",
         )
@@ -1066,11 +1263,130 @@ mod tests {
         assert!(cfg.require_auth);
         assert_eq!(cfg.require_roles, vec!["123456789012345678"]);
         assert!(cfg.sync[0].live);
+        assert!(cfg.sync[1].live);
         assert!(config::parse_config(
-            "path \"Hello\"\nsync {\n  file \"evil.lua\" to=\"Hello/evil.lua\" live=#true\n}\n",
+            "path \"Hello\"\nsync {\n  file \"main.lua\" to=\"Hello/main.lua\" live=#true\n}\n",
+            "hello"
+        )
+        .is_err());
+        assert!(config::parse_config(
+            "path \"Hello\"\nsync {\n  file \"evil.exe\" to=\"Hello/evil.exe\" live=#true\n}\n",
+            "hello"
+        )
+        .is_err());
+        assert!(config::parse_config(
+            "path \"Hello\"\nsync {\n  file \"evil.ps1\" to=\"Hello/evil.ps1\" live=#true\n}\n",
+            "hello"
+        )
+        .is_err());
+        assert!(config::parse_config(
+            "path \"Hello\"\nsync {\n  file \"a.json\" to=\"Hello/Prices.json\" live=#true\n  file \"b.json\" to=\"Hello/prices.json\" live=#true\n}\n",
             "hello"
         )
         .is_err());
         assert!(config::parse_config("require-roles \"not-a-snowflake\"\n", "hello").is_err());
+
+        // `min_data_release` prevents pairing a newer release with older live data,
+        // and `data_expires_at` prevents freezing clients on stale live data.
+        let mut floored = info.clone();
+        floored.min_data_release = Some(5);
+        floored.signature = Some(sign(&floored, &main_key));
+        assert_eq!(verify(&floored, &main_key.verifying_key()), Ok(()));
+        // data_release is 2 < min_data_release (5) -> rejected!
+        assert_eq!(verify_data(&floored, &data_key.verifying_key()), Err(SignatureProblem::Invalid));
+
+        floored.data_release = Some(5);
+        floored.data_expires_at = Some("2026-01-01T00:00:00Z".into());
+        floored.data_signature = Some(sign_data(&floored, &data_key));
+        let before = parse_utc_timestamp_secs("2025-12-31T23:59:59Z").unwrap();
+        let after = parse_utc_timestamp_secs("2026-01-01T00:00:01Z").unwrap();
+        assert_eq!(verify_data_at(&floored, &data_key.verifying_key(), before), Ok(()));
+        assert_eq!(
+            verify_data_at(&floored, &data_key.verifying_key(), after),
+            Err(SignatureProblem::Expired)
+        );
+        let mut tampered_exp = floored.clone();
+        tampered_exp.data_expires_at = Some("2099-01-01T00:00:00Z".into());
+        assert_eq!(
+            verify_data_at(&tampered_exp, &data_key.verifying_key(), after),
+            Err(SignatureProblem::Invalid)
+        );
+
+        let sig_kdl = config::format_data_signature_file_with_expiry(
+            5,
+            floored.data_signature.as_deref().unwrap(),
+            Some("2026-01-01T00:00:00Z"),
+        );
+        let parsed_sig = config::parse_data_signature_file(&sig_kdl).unwrap();
+        assert_eq!(parsed_sig.release, 5);
+        assert_eq!(parsed_sig.expires_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn live_data_literal_lua_and_binary_validation() {
+        // Bare Lua table expression (like Notify's away.lua) and `return { ... }` pure literals.
+        assert!(validate_live_data_bytes(
+            "Notify/away.lua",
+            br#"{ enabled = true, cooldown = -5, ratio = 2.5, ["afk msg"] = "BRB", [1] = false, [2] = nil, nested = { "a", "b" } }"#
+        )
+        .is_ok());
+        assert!(validate_live_data_bytes(
+            "Notify/data.lua",
+            b"return { version = 1, items = { { id = 100, price = 42.5 } } }"
+        )
+        .is_ok());
+
+        // `main.lua` is never allowed as a live data file even if it's a pure literal table.
+        assert!(validate_live_data_bytes("Notify/main.lua", b"return {}").is_err());
+        assert!(validate_live_data_bytes("Notify/MAIN.LUA", b"{}").is_err());
+
+        // Executable Lua constructs, variables, calls, expressions, statements, and bytecode must fail.
+        for bad in [
+            b"return { OnLoad = function() end }".as_slice(),
+            b"os.execute('calc')\nreturn {}".as_slice(),
+            b"local x = 1\nreturn { x = x }".as_slice(),
+            b"return { a = some_global }".as_slice(),
+            b"return { a = 'x' .. 'y' }".as_slice(),
+            b"return { [foo()] = 1 }".as_slice(),
+            b"return { a = 1 + 2 }".as_slice(),
+            b"\x1bLuaQ\x00".as_slice(),
+            b"\x1bLJ\x01\x02".as_slice(),
+            b"".as_slice(),
+            b"   -- just a comment".as_slice(),
+        ] {
+            assert!(
+                validate_live_data_bytes("Notify/away.lua", bad).is_err(),
+                "expected rejection for {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Strict extension allowlist and executable magic headers inside data files.
+        assert!(validate_live_data_bytes("Notify/prices.json", br#"{"gold":100}"#).is_ok());
+        assert!(validate_live_data_bytes("Notify/notes.txt", b"hello world\n").is_ok());
+        assert!(validate_live_data_bytes("Notify/icon.png", b"\x89PNG\r\n\x1a\nfake").is_ok());
+        assert!(validate_live_data_bytes("Notify/icon.png", b"not a png").is_err());
+
+        let mut pe_sample = vec![0u8; 68];
+        pe_sample[0..2].copy_from_slice(b"MZ");
+        pe_sample[60..64].copy_from_slice(&64u32.to_le_bytes());
+        pe_sample[64..68].copy_from_slice(b"PE\0\0");
+
+        for bad_magic in [
+            b"\x7fELF\x02\x01\x01\x00".as_slice(),
+            b"#!/bin/sh\necho hi".as_slice(),
+            b"\x1bLJ\x01\x02".as_slice(),
+            b"\x1bLuaQ\x00".as_slice(),
+            b"\xcf\xfa\xed\xfe\x07\x00\x00\x01".as_slice(),
+            pe_sample.as_slice(),
+        ] {
+            assert!(
+                validate_live_data_bytes("Notify/notes.txt", bad_magic).is_err(),
+                "expected magic-header rejection"
+            );
+        }
+        assert!(validate_live_data_bytes("Notify/script.ps1", b"Write-Host hi").is_err());
+        assert!(validate_live_data_bytes("Notify/page.html", b"<html></html>").is_err());
+        assert!(validate_live_data_bytes("Notify/Evil.app/prices.json", b"{}").is_err());
     }
 }

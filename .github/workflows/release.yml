@@ -179,7 +179,35 @@ jobs:
           cp artifacts/add-on-me-windows-x86_64.exe staging/client/
           cp artifacts/add-on-me-linux-x86_64 staging/client/
           python3 - <<'PY'
-          import json, os
+          import os
+
+          def kdl_quote(s: str) -> str:
+              out = ['"']
+              for ch in s:
+                  cp = ord(ch)
+                  if ch == "\\":
+                      out.append("\\\\")
+                  elif ch == '"':
+                      out.append('\\"')
+                  elif ch == "\n":
+                      out.append("\\n")
+                  elif ch == "\r":
+                      out.append("\\r")
+                  elif ch == "\t":
+                      out.append("\\t")
+                  elif (
+                      cp <= 0x1F
+                      or cp == 0x7F
+                      or cp == 0x85
+                      or cp in (0x200E, 0x200F, 0x2028, 0x2029, 0xFEFF)
+                      or (0x202A <= cp <= 0x202E)
+                      or (0x2066 <= cp <= 0x2069)
+                  ):
+                      out.append(f"\\u{{{cp:x}}}")
+                  else:
+                      out.append(ch)
+              out.append('"')
+              return "".join(out)
 
           version = os.environ["VERSION"]
           release = os.environ["ADDON_MANAGER_RELEASE"]
@@ -193,11 +221,11 @@ jobs:
               notes = notes[:1997].rstrip() + "..."
 
           lines = [
-              f"version {json.dumps(version, ensure_ascii=False)}",
+              f"version {kdl_quote(version)}",
               f"release {release}",
           ]
           if notes:
-              lines.append(f"notes {json.dumps(notes, ensure_ascii=False)}")
+              lines.append(f"notes {kdl_quote(notes)}")
           lines.extend([
               'target "windows-x86_64" "add-on-me-windows-x86_64.exe"',
               'target "linux-x86_64" "add-on-me-linux-x86_64"',

@@ -12,7 +12,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use crate::{
     api, app, markdown, settings, AddonRow, AppWindow, ChangelogItem, Fact, FileEntry, ListItem, MarkdownBlock,
     PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishSubmissionItem,
-    SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
+    PublishSyncFileItem, SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
 };
 
 thread_local! {
@@ -189,20 +189,36 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
                 .into_iter()
                 .map(map_collab_req)
                 .collect();
+            let sync_files: Vec<PublishSyncFileItem> = a
+                .sync_files
+                .into_iter()
+                .map(|sf| PublishSyncFileItem {
+                    target: sf.target.into(),
+                    size: app::human_size(sf.size).into(),
+                    live: sf.live,
+                })
+                .collect();
             PublishAddonItem {
                 id: a.id.into(),
                 name: a.name.into(),
                 version: a.version.into(),
                 release: a.release as i32,
                 path: a.path.into(),
+                author: a.author.into(),
                 description: a.description.into(),
                 repo: a.repo.into(),
                 branch: a.branch.into(),
                 tags_csv: a.tags.join(", ").into(),
+                keywords_csv: a.keywords.join(", ").into(),
+                dependencies_csv: a.dependencies.join(", ").into(),
+                library: a.library,
+                kofi: a.kofi.into(),
                 owner_name: a.owner_name.into(),
                 is_owner: a.is_owner,
+                is_collaborator: a.is_collaborator,
                 collaborators: ModelRc::from(Rc::new(VecModel::from(collaborators))),
                 pending_collaborators: ModelRc::from(Rc::new(VecModel::from(pending_collaborators))),
+                sync_files: ModelRc::from(Rc::new(VecModel::from(sync_files))),
             }
         })
         .collect();

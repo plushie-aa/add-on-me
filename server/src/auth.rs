@@ -201,6 +201,8 @@ struct PendingLogin {
 
 pub struct DiscordAuth {
     config: DiscordAuthConfig,
+    /// When `Some`, local development auth bypasses Discord OAuth/Bot APIs (strictly loopback + `--dev-http`).
+    dev_member: Option<VerifiedMember>,
     trusted_proxies: Vec<IpAddr>,
     http: reqwest::Client,
     members: Mutex<HashMap<String, CachedMember>>,
@@ -226,6 +228,7 @@ impl DiscordAuth {
             .context("initializing Discord HTTP client")?;
         Ok(DiscordAuth {
             config,
+            dev_member: None,
             trusted_proxies: Vec::new(),
             http,
             members: Mutex::default(),
@@ -237,6 +240,70 @@ impl DiscordAuth {
             cache_misses: AtomicU64::new(0),
             discord_429_total: AtomicU64::new(0),
         })
+    }
+
+    /// Creates a development-only local auth provider that authenticates every request as `user` with `roles`
+    /// without contacting Discord. Callers MUST restrict this to loopback `--dev-http` listeners.
+    pub fn new_dev(user: AuthUser, roles: Vec<String>) -> anyhow::Result<Self> {
+        if !is_valid_discord_snowflake(&user.id) {
+            bail!("dev user ID {:?} must be a 15-22 digit numeric ID", user.id);
+        }
+        let username = sanitize_username(&user.username);
+        if username.is_empty() {
+            bail!("dev username must not be empty");
+        }
+        for r in &roles {
+            if !is_valid_discord_snowflake(r) {
+                bail!("dev role ID {r:?} must be a 15-22 digit numeric ID");
+            }
+        }
+        let mut session_secret = vec![0u8; 32];
+        getrandom::fill(&mut session_secret).map_err(|e| anyhow::anyhow!("CSPRNG error: {e}"))?;
+        let cfg = DiscordAuthConfig {
+            guild_id: "000000000000000001".into(),
+            required_roles: Vec::new(),
+            require_auth_all: false,
+            auth_client_updates: false,
+            client_id: "dev".into(),
+            client_secret: "dev".into(),
+            bot_token: "dev".into(),
+            session_secret,
+            public_url: "http://127.0.0.1:3000".into(),
+            role_cache_ttl: Duration::from_secs(300),
+            outage_grace_ttl: Duration::from_secs(3600),
+            session_ttl: Duration::from_secs(30 * 86_400),
+            discord_api_base: "http://127.0.0.1:1".into(),
+            discord_authorize_base: "http://127.0.0.1:1".into(),
+        };
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(8))
+            .build()
+            .context("initializing HTTP client")?;
+        Ok(DiscordAuth {
+            config: cfg,
+            dev_member: Some(VerifiedMember {
+                user: AuthUser {
+                    id: user.id,
+                    username,
+                },
+                roles,
+            }),
+            trusted_proxies: Vec::new(),
+            http,
+            members: Mutex::default(),
+            member_locks: tokio::sync::Mutex::default(),
+            discord_backoff_until: Mutex::default(),
+            pending: Mutex::default(),
+            rate_limits: Mutex::default(),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            discord_429_total: AtomicU64::new(0),
+        })
+    }
+
+    pub fn dev_member(&self) -> Option<&VerifiedMember> {
+        self.dev_member.as_ref()
     }
 
     pub fn metrics_snapshot(&self) -> crate::metrics::AuthMetricsSnapshot {
@@ -604,6 +671,16 @@ impl DiscordAuth {
 
     /// Returns auth discovery status, distinguishing unauthorized, forbidden, and unavailable.
     pub async fn auth_info(&self, headers: &HeaderMap) -> AuthInfo {
+        if let Some(ref dev) = self.dev_member {
+            return AuthInfo {
+                enabled: true,
+                provider: Some("dev".into()),
+                required: false,
+                user: Some(dev.user.clone()),
+                status: Some("ok".into()),
+                ..AuthInfo::default()
+            };
+        }
         let Some(raw) = headers.get(axum::http::header::AUTHORIZATION) else {
             return AuthInfo {
                 enabled: true,
@@ -701,6 +778,9 @@ impl DiscordAuth {
         headers: &HeaderMap,
         allow_grace: bool,
     ) -> Result<Option<VerifiedMember>, AuthFailure> {
+        if let Some(ref dev) = self.dev_member {
+            return Ok(Some(dev.clone()));
+        }
         let Some(raw) = headers.get(axum::http::header::AUTHORIZATION) else {
             return Ok(None);
         };
@@ -731,6 +811,13 @@ impl DiscordAuth {
 
     /// Queries the Discord Bot API to verify guild membership and return the member's authoritative username.
     pub async fn lookup_guild_member_username(&self, user_id: &str) -> Result<Option<String>, AuthFailure> {
+        if let Some(ref dev) = self.dev_member {
+            if user_id == dev.user.id {
+                return Ok(Some(dev.user.username.clone()));
+            }
+            let suffix = &user_id[user_id.len().saturating_sub(4)..];
+            return Ok(Some(format!("dev-user-{suffix}")));
+        }
         #[derive(Deserialize)]
         struct MemberUser {
             #[serde(default)]

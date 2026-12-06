@@ -17,6 +17,7 @@ pub struct SyncConfigEntry {
 pub struct DataSignatureFile {
     pub release: u64,
     pub signature: String,
+    pub expires_at: Option<String>,
 }
 
 /// Parsed and validated `<id>.kdl` configuration.
@@ -48,6 +49,8 @@ pub struct Config {
     pub votes: Option<u64>,
     /// Authorized Ed25519 key for `live=#true` files (defaults to `dir/data.pub` when signing).
     pub data_key: Option<String>,
+    /// Publisher-signed floor for `data_release` (prevents pairing a newer release with older live data).
+    pub min_data_release: Option<u64>,
     pub require_auth: bool,
     /// Allowed Discord role IDs (implies `require_auth = true`).
     pub require_roles: Vec<String>,
@@ -284,6 +287,8 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
         None => None,
     };
 
+    let min_data_release = u64_field("min-data-release", "5")?.filter(|&r| r > 0);
+
     let mut require_auth = match doc.get("require-auth") {
         None => false,
         Some(node) => node
@@ -348,13 +353,16 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
             }
             if live && (!is_safe_live_data_path(&file) || !is_safe_live_data_path(&target)) {
                 anyhow::bail!(
-                    "live synced file {target:?} cannot use a code or executable file extension (.lua, .dll, .exe, etc.); only data files may use live=#true"
+                    "live synced file {target:?} must use an allowed data extension (.json, .txt, .csv, .xml, .toml, .yaml, .ini, .cfg, .dat, .md, .png/.jpg/.webp, or a pure-data .lua table other than main.lua)"
                 );
             }
+            let target_lower = target.to_ascii_lowercase();
+            let target_prefix = format!("{target_lower}/");
             if let Some(other) = sync.iter().find(|e| {
-                e.target == target
-                    || e.target.starts_with(&format!("{target}/"))
-                    || target.starts_with(&format!("{}/", e.target))
+                let ol = e.target.to_ascii_lowercase();
+                ol == target_lower
+                    || ol.starts_with(&target_prefix)
+                    || target_lower.starts_with(&format!("{ol}/"))
             }) {
                 anyhow::bail!(
                     "sync entries {} and {target} overlap (the same file, or one inside the other)",
@@ -394,6 +402,7 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
         like_percentage,
         votes,
         data_key,
+        min_data_release,
         require_auth,
         require_roles,
         sync,
@@ -417,11 +426,45 @@ pub fn parse_data_signature_file(text: &str) -> anyhow::Result<DataSignatureFile
         .filter(|s| !s.is_empty())
         .context("data signature file must include signature \"<base64>\"")?
         .to_string();
-    Ok(DataSignatureFile { release, signature })
+    let expires_at = match doc
+        .get("expires-at")
+        .and_then(|n| n.get(0))
+        .and_then(KdlValue::as_string)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ts) => {
+            if crate::parse_utc_timestamp_secs(ts).is_none() {
+                anyhow::bail!(
+                    "expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\""
+                );
+            }
+            Some(ts.to_string())
+        }
+        None => None,
+    };
+    Ok(DataSignatureFile {
+        release,
+        signature,
+        expires_at,
+    })
 }
 
 pub fn format_data_signature_file(release: u64, signature: &str) -> String {
-    format!("release {release}\nsignature \"{signature}\"\n")
+    format_data_signature_file_with_expiry(release, signature, None)
+}
+
+pub fn format_data_signature_file_with_expiry(
+    release: u64,
+    signature: &str,
+    expires_at: Option<&str>,
+) -> String {
+    let mut out = format!("release {release}\n");
+    if let Some(exp) = expires_at.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("expires-at {}\n", crate::kdl_quote(exp)));
+    }
+    out.push_str(&format!("signature {}\n", crate::kdl_quote(signature)));
+    out
 }
 
 fn value_to_string(v: &KdlValue) -> Option<String> {
@@ -520,4 +563,145 @@ pub fn parse_client_release_config(text: &str) -> anyhow::Result<ClientReleaseCo
         expires_at,
         targets,
     })
+}
+
+/// Extracts an optional top-level `id "..."` string from KDL text without failing on ID mismatches.
+pub fn extract_kdl_declared_id(text: &str) -> Option<String> {
+    let doc: KdlDocument = text.parse().ok()?;
+    let raw = doc.get_arg("id")?.as_string()?.trim();
+    (!raw.is_empty() && crate::is_valid_id(raw)).then(|| raw.to_string())
+}
+
+/// Replaces the first top-level node named `key` (or appends `replacement` if absent) using `kdl::KdlDocument`.
+pub fn set_kdl_top_level_node(text: &str, key: &str, replacement: &str) -> String {
+    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let Ok(mut doc) = text.parse::<KdlDocument>() else {
+        let mut fallback = text.to_string();
+        if !fallback.is_empty() && !fallback.ends_with('\n') {
+            fallback.push_str(line_ending);
+        }
+        fallback.push_str(replacement);
+        fallback.push_str(line_ending);
+        return fallback;
+    };
+    let Ok(rep_doc) = format!("{replacement}{line_ending}").parse::<KdlDocument>() else {
+        return text.to_string();
+    };
+    let Some(mut new_node) = rep_doc.into_iter().next() else {
+        return text.to_string();
+    };
+
+    if let Some(pos) = doc.nodes().iter().position(|n| n.name().value() == key) {
+        let existing = &mut doc.nodes_mut()[pos];
+        if let Some(old_fmt) = existing.format().cloned() {
+            let mut fmt = new_node.format().cloned().unwrap_or_default();
+            fmt.leading = old_fmt.leading;
+            if !old_fmt.after_ty_name.is_empty() {
+                fmt.after_ty_name = old_fmt.after_ty_name;
+            }
+            if !old_fmt.trailing.is_empty() {
+                fmt.trailing = old_fmt.trailing;
+            }
+            fmt.terminator = old_fmt.terminator;
+            new_node.set_format(fmt);
+        }
+        *existing = new_node;
+    } else {
+        if !doc.nodes().is_empty() && !doc.to_string().ends_with('\n') {
+            let mut fmt = new_node.format().cloned().unwrap_or_default();
+            if !fmt.leading.starts_with('\n') && !fmt.leading.starts_with("\r\n") {
+                fmt.leading = format!("{line_ending}{}", fmt.leading);
+            }
+            new_node.set_format(fmt);
+        }
+        doc.nodes_mut().push(new_node);
+    }
+
+    let mut out = doc.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(line_ending);
+    }
+    out
+}
+
+/// Replaces (or removes when `entries` is empty) all top-level `sync` blocks in KDL text using `kdl::KdlDocument`.
+pub fn set_kdl_sync_block(text: &str, entries: &[SyncConfigEntry]) -> String {
+    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let Ok(mut doc) = text.parse::<KdlDocument>() else {
+        return text.to_string();
+    };
+    doc.nodes_mut().retain(|n| n.name().value() != "sync");
+    if !entries.is_empty() {
+        let mut block = String::from("sync {\n");
+        for entry in entries {
+            block.push_str(&format!("    file {}", crate::kdl_quote(&entry.path)));
+            if entry.target != entry.path {
+                block.push_str(&format!(" to={}", crate::kdl_quote(&entry.target)));
+            }
+            if entry.live {
+                block.push_str(" live=#true");
+            }
+            block.push('\n');
+        }
+        block.push_str("}\n");
+        if let Ok(sync_doc) = block.parse::<KdlDocument>() {
+            if let Some(mut sync_node) = sync_doc.into_iter().next() {
+                if !doc.nodes().is_empty() && !doc.to_string().ends_with('\n') {
+                    let mut fmt = sync_node.format().cloned().unwrap_or_default();
+                    fmt.leading = format!("{line_ending}{}", fmt.leading);
+                    sync_node.set_format(fmt);
+                }
+                doc.nodes_mut().push(sync_node);
+            }
+        }
+    }
+    let mut out = doc.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(line_ending);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kdl_editing_handles_raw_strings_quoted_nodes_and_semicolons() {
+        let raw = r##"id "custom-addon"
+path "Addon"
+description #"line with } and sync { file "fake" }"#
+"release" 2; "version" "1.0.0"
+"sync" {
+    file "old.txt" to="Addon/old.txt"
+}
+"##;
+        assert_eq!(extract_kdl_declared_id(raw).as_deref(), Some("custom-addon"));
+
+        let updated_rel = set_kdl_top_level_node(raw, "release", "release 3");
+        let parsed = parse_config(&updated_rel, "custom-addon").expect("valid kdl after release update");
+        assert_eq!(parsed.release, Some(3));
+        assert_eq!(parsed.version.as_deref(), Some("1.0.0"));
+        assert!(parsed.description.as_deref().unwrap().contains("sync {"));
+
+        let with_sync = set_kdl_sync_block(
+            &updated_rel,
+            &[SyncConfigEntry {
+                path: "prices.json".into(),
+                target: "Addon/.data/prices.json".into(),
+                live: true,
+            }],
+        );
+        let parsed2 = parse_config(&with_sync, "custom-addon").expect("valid kdl after sync replace");
+        assert_eq!(parsed2.sync.len(), 1);
+        assert_eq!(parsed2.sync[0].path, "prices.json");
+        assert_eq!(parsed2.sync[0].target, "Addon/.data/prices.json");
+        assert!(parsed2.sync[0].live);
+        assert!(parsed2.description.as_deref().unwrap().contains("sync {"));
+
+        let cleared = set_kdl_sync_block(&with_sync, &[]);
+        let parsed3 = parse_config(&cleared, "custom-addon").expect("valid kdl after sync removal");
+        assert!(parsed3.sync.is_empty());
+        assert_eq!(parsed3.release, Some(3));
+    }
 }

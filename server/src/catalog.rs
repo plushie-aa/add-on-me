@@ -9,10 +9,12 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use addon_shared::config::{parse_client_release_config, parse_config, parse_data_signature_file, Config};
+use addon_shared::config::{
+    parse_client_release_config, parse_config, parse_data_signature_file, Config, DataSignatureFile,
+};
 use addon_shared::{
     clean_rel_path, has_live_sync, icon_path, is_valid_id, parse_public_key, verify, verify_client_release,
-    verify_data, AddonInfo, ClientRelease, ClientTarget, SyncFile,
+    verify_data_at, AddonInfo, ClientRelease, ClientTarget, SyncFile,
 };
 use anyhow::Context;
 use sha2::{Digest, Sha256};
@@ -94,6 +96,31 @@ impl AppState {
         if warned.insert(key) {
             eprintln!("{}", message());
         }
+    }
+
+    /// Clears the cached catalog listing and evicts any mutated file paths from the SHA-256 cache.
+    pub(crate) fn invalidate_catalog_cache(&self, mutated_paths: &[PathBuf]) {
+        if !mutated_paths.is_empty() {
+            let mut hashes = self.hashes.lock().unwrap();
+            for path in mutated_paths {
+                hashes.remove(path);
+            }
+        }
+        *self.listing_cache.lock().unwrap() = None;
+    }
+
+    /// Clears both the catalog listing cache and all cached hashes under `prefix` (e.g. an addon's sync dir).
+    pub(crate) fn invalidate_catalog_cache_with_prefix(&self, mutated_paths: &[PathBuf], dir_prefix: Option<&Path>) {
+        {
+            let mut hashes = self.hashes.lock().unwrap();
+            for path in mutated_paths {
+                hashes.remove(path);
+            }
+            if let Some(prefix) = dir_prefix {
+                hashes.retain(|p, _| !p.starts_with(prefix));
+            }
+        }
+        *self.listing_cache.lock().unwrap() = None;
     }
 }
 
@@ -507,9 +534,12 @@ pub(crate) async fn check_signatures(state: &AppState, addons: &[AddonInfo]) {
             });
         }
         if has_live_sync(info) {
+            let now_unix = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
             let data_err = match info.data_key.as_deref().and_then(parse_public_key) {
                 None => Some("missing data-key for live synced files".to_string()),
-                Some(dk) => verify_data(info, &dk).err().map(|p| p.to_string()),
+                Some(dk) => verify_data_at(info, &dk, now_unix).err().map(|p| p.to_string()),
             };
             if let Some(problem) = data_err {
                 let digest = hex::encode(Sha256::digest(addon_shared::data_signing_payload(info)));
@@ -567,14 +597,14 @@ async fn read_signature(zip_path: &Path) -> anyhow::Result<Option<String>> {
         .filter(|t| !t.is_empty()))
 }
 
-async fn read_data_signature(zip_path: &Path) -> anyhow::Result<Option<(u64, String)>> {
+async fn read_data_signature(zip_path: &Path) -> anyhow::Result<Option<DataSignatureFile>> {
     let sig_path = zip_path.with_extension("data.sig");
     let Some(text) = read_bounded_text(&sig_path, MAX_SIG_BYTES, "addon data signature").await? else {
         return Ok(None);
     };
     let parsed = parse_data_signature_file(&text)
         .with_context(|| format!("in {}", sig_path.display()))?;
-    Ok(Some((parsed.release, parsed.signature)))
+    Ok(Some(parsed))
 }
 
 async fn load_info(
@@ -632,13 +662,13 @@ pub(crate) async fn load_info_with_policy(
     } else {
         config.data_key
     };
-    let (data_release, data_signature) = if has_live {
+    let (data_release, data_expires_at, data_signature) = if has_live {
         match read_data_signature(path).await? {
-            Some((rel, sig)) => (Some(rel), Some(sig)),
-            None => (None, None),
+            Some(sig) => (Some(sig.release), sig.expires_at, Some(sig.signature)),
+            None => (None, None, None),
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
     let long_description = match config.long_description {
         Some(text) => text,
@@ -680,7 +710,9 @@ pub(crate) async fn load_info_with_policy(
             sha256,
             sync,
             data_key,
+            min_data_release: config.min_data_release,
             data_release,
+            data_expires_at,
             data_signature,
             restricted: false,
             signature: read_signature(path).await?,

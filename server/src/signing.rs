@@ -7,10 +7,12 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use addon_shared::config::{format_data_signature_file, parse_client_release_config, parse_config};
+use addon_shared::config::{
+    format_data_signature_file_with_expiry, parse_client_release_config, parse_config,
+};
 use addon_shared::{
-    has_live_sync, is_valid_id, kdl_quote, parse_public_key, verify, verify_client_release, verify_data, AddonInfo,
-    ClientRelease,
+    has_live_sync, is_valid_id, kdl_quote, parse_public_key, parse_utc_timestamp_secs, verify,
+    verify_client_release, verify_data, verify_data_at, AddonInfo, ClientRelease,
 };
 use anyhow::Context;
 
@@ -111,9 +113,10 @@ pub async fn verify_dir_with_publish(dir: &Path, publish_dir: Option<&Path>) -> 
                 let status = match verify(&info, &key) {
                     Ok(()) => {
                         if has_live_sync(&info) {
+                            let now_unix = now_unix_secs();
                             match info.data_key.as_deref().and_then(parse_public_key) {
                                 None => VerifyStatus::Invalid("missing data-key for live synced files".into()),
-                                Some(dk) => match verify_data(&info, &dk) {
+                                Some(dk) => match verify_data_at(&info, &dk, now_unix) {
                                     Ok(()) => VerifyStatus::Ok,
                                     Err(addon_shared::SignatureProblem::Missing) => {
                                         VerifyStatus::Invalid("live data is not signed (run addon-server sign-data)".into())
@@ -344,9 +347,21 @@ pub async fn sign_addons_with_options(
 
     let mut signed = Vec::new();
     for (mut info, new_release, new_version) in work {
-        if new_release.is_some() || new_version.is_some() {
+        let new_min_data_release = if new_release.is_some() {
+            info.data_release
+                .filter(|&dr| dr > info.min_data_release.unwrap_or(0))
+        } else {
+            None
+        };
+        if new_release.is_some() || new_version.is_some() || new_min_data_release.is_some() {
             let kdl_path = dir.join(format!("{}.kdl", info.id));
-            update_addon_kdl(&kdl_path, &info.id, new_release, new_version.as_deref())?;
+            update_addon_kdl(
+                &kdl_path,
+                &info.id,
+                new_release,
+                new_version.as_deref(),
+                new_min_data_release,
+            )?;
             info = read_addon(dir, &info.id)
                 .await?
                 .with_context(|| format!("re-reading {} after updating {}", info.id, kdl_path.display()))?;
@@ -378,9 +393,44 @@ pub async fn sign_data_addons(
     replace_key: bool,
     force: bool,
 ) -> anyhow::Result<SignDataReport> {
+    sign_data_addons_with_expiry(dir, key, ids, replace_key, force, None).await
+}
+
+/// Like [`sign_data_addons`], with optional UTC expiration (`expires_at`) for anti-freeze protection.
+/// Holds a cross-process lock on `<dir>/.data-sign.lock` and verifies live files did not change mid-hash.
+pub async fn sign_data_addons_with_expiry(
+    dir: &Path,
+    key: &ed25519_dalek::SigningKey,
+    ids: &[String],
+    replace_key: bool,
+    force: bool,
+    expires_at: Option<&str>,
+) -> anyhow::Result<SignDataReport> {
+    let expires_clean = match expires_at.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ts) => {
+            if parse_utc_timestamp_secs(ts).is_none() {
+                anyhow::bail!(
+                    "expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\""
+                );
+            }
+            Some(ts.to_string())
+        }
+        None => None,
+    };
+
+    // Acquire a cross-process exclusive lock so concurrent `watch-data` / `sign-data` / `PublishService`
+    // writers cannot race on `<id>.data.sig` release counters or `data.pub`.
+    let lock_dir = dir.to_path_buf();
+    let _process_lock = tokio::task::spawn_blocking(move || acquire_data_sign_lock(&lock_dir))
+        .await
+        .context("acquiring live-data signing lock task failed")??;
+
     let public = addon_shared::format_public_key(&key.verifying_key());
     let verifying = key.verifying_key();
     let key_path = dir.join(DATA_KEY_FILE);
+    let now_unix = now_unix_secs();
+
+    let pre_snap = snapshot_live_files(dir).await;
 
     let mut candidates: Vec<(String, anyhow::Result<AddonInfo>)> = Vec::new();
     if ids.is_empty() {
@@ -440,7 +490,10 @@ pub async fn sign_data_addons(
                         continue;
                     }
                 }
-                if !force && verify_data(&info, &verifying).is_ok() {
+                if !force
+                    && info.data_expires_at.as_deref() == expires_clean.as_deref()
+                    && verify_data_at(&info, &verifying, now_unix).is_ok()
+                {
                     skipped.push(info.id);
                     continue;
                 }
@@ -453,13 +506,66 @@ pub async fn sign_data_addons(
         anyhow::bail!("nothing was signed:\n  {}", problems.join("\n  "));
     }
 
+    // Validate live file contents (strict Lua data-literal AST / data-file safety checks)
+    // BEFORE checking `post_snap`, so any concurrent file modification invalidates the sign run.
+    if !work.is_empty() {
+        let mut content_problems = Vec::new();
+        for info in &work {
+            let sync_root = dir.join(&info.id);
+            for f in info.sync.iter().filter(|f| f.live) {
+                match check_no_symlinks_under(&sync_root, &f.path).await {
+                    Ok(file_path) => {
+                        let target_name = f.target.clone();
+                        let res = tokio::task::spawn_blocking(move || validate_live_file_on_disk(&file_path, &target_name))
+                            .await
+                            .context("validating live file task failed")?;
+                        if let Err(why) = res {
+                            content_problems.push(format!("{} ({}): {why}", info.id, f.target));
+                        }
+                    }
+                    Err(e) => content_problems.push(format!("{} ({}): {e:#}", info.id, f.target)),
+                }
+            }
+        }
+        if !content_problems.is_empty() {
+            anyhow::bail!(
+                "refusing to sign invalid live data files:\n  {}",
+                content_problems.join("\n  ")
+            );
+        }
+    }
+
+    // Verify none of the live files we are about to sign mutated mid-hash (prevents signing torn writes).
+    if !work.is_empty() {
+        let post_snap = snapshot_live_files(dir).await;
+        for info in &work {
+            let sync_root = dir.join(&info.id);
+            for f in info.sync.iter().filter(|f| f.live) {
+                let p = sync_root.join(&f.path);
+                if pre_snap.get(&p) != post_snap.get(&p) {
+                    anyhow::bail!(
+                        "live file {} changed while hashing for {}; aborting to avoid signing a partial write",
+                        p.display(),
+                        info.id
+                    );
+                }
+            }
+        }
+    }
+
     let mut signed = Vec::new();
     for mut info in work {
-        let next_release = info.data_release.map_or(1, |r| r.saturating_add(1).max(1));
+        let prev_high = info
+            .data_release
+            .unwrap_or(0)
+            .max(info.min_data_release.unwrap_or(0));
+        let next_release = prev_high.saturating_add(1).max(1);
         info.data_release = Some(next_release);
+        info.data_expires_at = expires_clean.clone();
         info.data_signature = None;
         let signature = addon_shared::sign_data(&info, key);
-        let content = format_data_signature_file(next_release, &signature);
+        let content =
+            format_data_signature_file_with_expiry(next_release, &signature, expires_clean.as_deref());
         write_replacing(&dir.join(format!("{}.data.sig", info.id)), content.as_bytes())?;
         info.data_signature = Some(signature);
         debug_assert_eq!(verify_data(&info, &verifying), Ok(()));
@@ -469,6 +575,60 @@ pub async fn sign_data_addons(
         write_replacing(&key_path, format!("{public}\n").as_bytes())?;
     }
     Ok(SignDataReport { signed, skipped })
+}
+
+fn validate_live_file_on_disk(file_path: &Path, target: &str) -> Result<(), String> {
+    const MAX_LIVE_DATA_SIGN_BYTES: u64 = 16 * 1024 * 1024;
+    let meta = std::fs::symlink_metadata(file_path)
+        .map_err(|e| format!("reading metadata for {}: {e}", file_path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("{} is not a regular file", file_path.display()));
+    }
+    if meta.len() > MAX_LIVE_DATA_SIGN_BYTES {
+        return Err(format!(
+            "exceeds maximum live data file size ({} MiB)",
+            MAX_LIVE_DATA_SIGN_BYTES / (1024 * 1024)
+        ));
+    }
+    use std::io::Read;
+    let file = std::fs::File::open(file_path)
+        .map_err(|e| format!("opening {}: {e}", file_path.display()))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_LIVE_DATA_SIGN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("reading {}: {e}", file_path.display()))?;
+    if bytes.len() as u64 > MAX_LIVE_DATA_SIGN_BYTES {
+        return Err(format!(
+            "exceeds maximum live data file size ({} MiB)",
+            MAX_LIVE_DATA_SIGN_BYTES / (1024 * 1024)
+        ));
+    }
+    addon_shared::validate_live_data_bytes(target, &bytes)
+}
+
+fn acquire_data_sign_lock(dir: &Path) -> anyhow::Result<std::fs::File> {
+    let lock_path = dir.join(".data-sign.lock");
+    if let Ok(m) = std::fs::symlink_metadata(&lock_path) {
+        if m.file_type().is_symlink() {
+            anyhow::bail!("refusing to lock symlink {}", lock_path.display());
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", lock_path.display()))?;
+    Ok(file)
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Snapshots `(size, mtime)` of `live=#true` files to detect active writes.
@@ -606,6 +766,7 @@ fn update_addon_kdl(
     id: &str,
     new_release: Option<u64>,
     new_version: Option<&str>,
+    new_min_data_release: Option<u64>,
 ) -> anyhow::Result<()> {
     let existing = match std::fs::read_to_string(kdl_path) {
         Ok(text) => text,
@@ -619,6 +780,9 @@ fn update_addon_kdl(
     }
     if let Some(rel) = new_release {
         updated = set_top_level_kdl_node(&updated, "release", &format!("release {rel}"));
+    }
+    if let Some(min_dr) = new_min_data_release.filter(|&r| r > 0) {
+        updated = set_top_level_kdl_node(&updated, "min-data-release", &format!("min-data-release {min_dr}"));
     }
     parse_config(&updated, id).with_context(|| format!("validating updated {}", kdl_path.display()))?;
     write_replacing(kdl_path, updated.as_bytes())
@@ -648,153 +812,17 @@ fn update_client_release_kdl(
     write_replacing(kdl_path, updated.as_bytes())
 }
 
-/// Replaces the first top-level `key` line (preserving comments/indent) or appends `replacement`.
+/// Replaces the first top-level `key` node (preserving comments/formatting) or appends `replacement`.
 pub(crate) fn set_top_level_kdl_node(text: &str, key: &str, replacement: &str) -> String {
-    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut out = Vec::new();
-    let mut state = KdlLineState::default();
-    let mut replaced = false;
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim_start();
-        let indent = &raw_line[..raw_line.len() - trimmed.len()];
-        let is_match = !replaced
-            && state.is_top_level()
-            && trimmed
-                .strip_prefix(key)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']));
-        if is_match {
-            let comment = find_inline_comment(trimmed).unwrap_or("");
-            if comment.is_empty() {
-                out.push(format!("{indent}{replacement}"));
-            } else {
-                out.push(format!("{indent}{replacement} {comment}"));
-            }
-            replaced = true;
-            state.advance(replacement);
-        } else {
-            out.push(raw_line.to_string());
-            state.advance(trimmed);
-        }
-    }
-    if !replaced {
-        out.push(replacement.to_string());
-    }
-    let mut joined = out.join(line_ending);
-    if !joined.is_empty() && !joined.ends_with('\n') {
-        joined.push_str(line_ending);
-    }
-    joined
+    addon_shared::config::set_kdl_top_level_node(text, key, replacement)
 }
 
-#[derive(Default)]
-struct KdlLineState {
-    depth: i32,
-    block_comment_depth: usize,
-    in_multiline_string: bool,
-}
-
-impl KdlLineState {
-    fn is_top_level(&self) -> bool {
-        self.depth == 0 && self.block_comment_depth == 0 && !self.in_multiline_string
-    }
-
-    fn advance(&mut self, line: &str) {
-        let b = line.as_bytes();
-        let mut i = 0;
-        let mut in_quotes = false;
-        let mut escaped = false;
-        while i < b.len() {
-            if self.in_multiline_string {
-                if escaped {
-                    escaped = false;
-                    i += 1;
-                    continue;
-                }
-                if b[i] == b'\\' {
-                    escaped = true;
-                    i += 1;
-                    continue;
-                }
-                if b.get(i..i + 3) == Some(b"\"\"\"") {
-                    self.in_multiline_string = false;
-                    i += 3;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            if self.block_comment_depth > 0 {
-                if b.get(i..i + 2) == Some(b"/*") {
-                    self.block_comment_depth += 1;
-                    i += 2;
-                } else if b.get(i..i + 2) == Some(b"*/") {
-                    self.block_comment_depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_quotes {
-                if escaped {
-                    escaped = false;
-                } else if b[i] == b'\\' {
-                    escaped = true;
-                } else if b[i] == b'"' {
-                    in_quotes = false;
-                }
-                i += 1;
-                continue;
-            }
-            if b.get(i..i + 2) == Some(b"//") {
-                break;
-            }
-            if b.get(i..i + 2) == Some(b"/*") {
-                self.block_comment_depth += 1;
-                i += 2;
-                continue;
-            }
-            if b.get(i..i + 3) == Some(b"\"\"\"") {
-                self.in_multiline_string = true;
-                i += 3;
-                continue;
-            }
-            match b[i] {
-                b'"' => in_quotes = true,
-                b'{' => self.depth += 1,
-                b'}' => self.depth = (self.depth - 1).max(0),
-                _ => {}
-            }
-            i += 1;
-        }
-    }
-}
-
-fn find_inline_comment(line: &str) -> Option<&str> {
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let bytes = line.as_bytes();
-    for i in 0..bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_quotes {
-            if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_quotes = false;
-            }
-            continue;
-        }
-        if b == b'"' {
-            in_quotes = true;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            return Some(&line[i..]);
-        }
-    }
-    None
+/// Replaces (or removes when `entries` is empty) all top-level `sync` blocks in KDL text.
+pub(crate) fn set_top_level_kdl_sync_block(
+    text: &str,
+    entries: &[addon_shared::config::SyncConfigEntry],
+) -> String {
+    addon_shared::config::set_kdl_sync_block(text, entries)
 }
 
 /// Atomically writes `path` via a unique sibling temp file (`sync_all` + `persist`), refusing symlinks.

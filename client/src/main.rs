@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
 };
@@ -38,8 +38,9 @@ use crate::{
     api::Api,
     app::{App, Shared},
     os_dialogs::{
-        choose_file, file_chooser, open_external_url, open_local_folder, validate_dropped_zip_path,
-        FileDialogSpec, ICON_DIALOG, OPEN_PROFILE_DIALOG, SAVE_PROFILE_DIALOG, ZIP_DIALOG,
+        choose_file, choose_folder, file_chooser, open_external_url, open_local_folder,
+        validate_dropped_publish_path, validate_dropped_zip_path, FileDialogSpec, ICON_DIALOG,
+        OPEN_PROFILE_DIALOG, SAVE_PROFILE_DIALOG, SYNC_FILE_DIALOG, ZIP_DIALOG,
     },
     view_model::{
         apply, apply_changelog, apply_publish, grid_columns_for_width, set_status, sync_update_preview_ui,
@@ -73,6 +74,7 @@ struct Ctx {
     window_size: Arc<Mutex<Option<(u32, u32)>>>,
     notified_updates: Arc<Mutex<HashSet<String>>>,
     publish_server: Arc<Mutex<String>>,
+    publish_inspect_seq: Arc<AtomicU64>,
     changelog_cache: Arc<Mutex<ChangelogCache>>,
     loading_changelog: Arc<AtomicBool>,
 }
@@ -200,6 +202,7 @@ fn main() -> Result<()> {
         window_size: Arc::default(),
         notified_updates: Arc::default(),
         publish_server: Arc::default(),
+        publish_inspect_seq: Arc::new(AtomicU64::new(0)),
         changelog_cache: Arc::default(),
         loading_changelog: Arc::new(AtomicBool::new(false)),
     };
@@ -1323,6 +1326,20 @@ fn open_window(ctx: &Ctx) {
         move |url| {
             let url = url.to_string();
             *ctx.publish_server.lock().unwrap() = url.clone();
+            ctx.with_ui(|ui| {
+                ui.set_publish_collab_addon_id("".into());
+                ui.set_publish_collab_discord_id("".into());
+                ui.set_publish_collab_name("".into());
+                ui.set_publish_sync_addon_id("".into());
+                ui.set_publish_sync_file_path("".into());
+                ui.set_publish_sync_target_path("".into());
+                ui.set_publish_sync_live(false);
+                ui.set_publish_review_note("".into());
+                if ui.get_publish_draft_is_update() {
+                    ui.set_publish_draft_is_update(false);
+                    clear_publish_draft(&ui);
+                }
+            });
             sync_publish_view(&ctx);
             if !url.is_empty() {
                 spawn_publish_status_refresh(&ctx, url);
@@ -1364,43 +1381,24 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, ZIP_DIALOG, |ctx, picked| {
-                let path = PathBuf::from(&picked);
-                let meta = app::publish::inspect_draft_zip(&path);
-                ctx.with_ui(move |ui| {
-                    ui.set_publish_draft_zip(picked.into());
-                    match meta {
-                        Ok(m) => {
-                            let is_update = ui.get_publish_draft_is_update();
-                            if !is_update || ui.get_publish_draft_id().trim().is_empty() {
-                                ui.set_publish_draft_id(m.suggested_id.into());
-                            }
-                            if !is_update || ui.get_publish_draft_path().trim().is_empty() {
-                                ui.set_publish_draft_path(m.path.into());
-                            }
-                            if !is_update || ui.get_publish_draft_name().trim().is_empty() {
-                                ui.set_publish_draft_name(m.name.into());
-                            }
-                            if !m.version.is_empty() {
-                                ui.set_publish_draft_version(m.version.into());
-                            }
-                            if (!is_update || ui.get_publish_draft_author().trim().is_empty()) && !m.author.is_empty() {
-                                ui.set_publish_draft_author(m.author.into());
-                            }
-                            if (!is_update || ui.get_publish_draft_description().trim().is_empty())
-                                && !m.description.is_empty()
-                            {
-                                ui.set_publish_draft_description(m.description.into());
-                            }
-                            ui.set_publish_draft_warnings(m.warnings.join(" • ").into());
-                            set_status(&ui, "Addon zip validated and metadata filled from main.lua.", false);
-                        }
-                        Err(e) => {
-                            ui.set_publish_draft_warnings("".into());
-                            set_status(&ui, &format!("{e:#}"), true);
-                        }
-                    }
-                });
+                inspect_publish_source_async(&ctx, picked, true, true);
             });
+        }
+    });
+
+    ui.on_publish_browse_folder({
+        let ctx = ctx.clone();
+        move || {
+            spawn_folder_dialog(&ctx, "Choose an addon folder", |ctx, picked| {
+                inspect_publish_source_async(&ctx, picked, true, true);
+            });
+        }
+    });
+
+    ui.on_publish_source_changed({
+        let ctx = ctx.clone();
+        move |raw, explicit| {
+            inspect_publish_source_async(&ctx, raw.to_string(), false, explicit);
         }
     });
 
@@ -1408,8 +1406,64 @@ fn open_window(ctx: &Ctx) {
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, ICON_DIALOG, |ctx, picked| {
-                ctx.with_ui(move |ui| ui.set_publish_draft_icon(picked.into()));
+                let preview_bytes = app::publish::read_icon_preview_bytes(&picked, "");
+                ctx.with_ui(move |ui| {
+                    ui.set_publish_draft_icon(picked.into());
+                    set_publish_icon_preview(&ui, preview_bytes.as_deref());
+                });
             });
+        }
+    });
+
+    ui.on_publish_icon_changed({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move |raw| {
+            let raw_str = raw.to_string();
+            let cleaned = app::publish::clean_user_path(&raw_str);
+            if cleaned.is_empty() {
+                ctx.with_ui(|ui| set_publish_icon_preview(&ui, None));
+                return;
+            }
+            let zip_path = weak
+                .upgrade()
+                .map(|ui| ui.get_publish_draft_zip().to_string())
+                .unwrap_or_default();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let preview_bytes = app::publish::read_icon_preview_bytes(&cleaned, &zip_path);
+                ctx.with_ui(move |ui| {
+                    if app::publish::clean_user_path(ui.get_publish_draft_icon().as_str()) == cleaned
+                        && ui.get_publish_draft_zip().as_str() == zip_path
+                    {
+                        set_publish_icon_preview(&ui, preview_bytes.as_deref());
+                    }
+                });
+            });
+        }
+    });
+
+    ui.on_publish_toggle_tag({
+        let weak = ui.as_weak();
+        move |tag| {
+            let Some(ui) = weak.upgrade() else { return };
+            toggle_publish_tag(&ui, tag.as_str());
+        }
+    });
+
+    ui.on_publish_tags_changed({
+        let weak = ui.as_weak();
+        move |csv| {
+            let Some(ui) = weak.upgrade() else { return };
+            sync_publish_tag_flags(&ui, csv.as_str());
+        }
+    });
+
+    ui.on_publish_reset_draft({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            clear_publish_draft(&ui);
         }
     });
 
@@ -1423,12 +1477,12 @@ fn open_window(ctx: &Ctx) {
                 set_status(&ui, "Choose a publishing-enabled server first.", true);
                 return;
             }
-            let tags: Vec<String> = ui
-                .get_publish_draft_tags()
-                .split(',')
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-                .collect();
+            let split_csv = |s: SharedString| -> Vec<String> {
+                s.split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect()
+            };
             let draft = app::publish::PublishDraft {
                 id: ui.get_publish_draft_id().to_string(),
                 name: ui.get_publish_draft_name().to_string(),
@@ -1438,7 +1492,11 @@ fn open_window(ctx: &Ctx) {
                 author: ui.get_publish_draft_author().to_string(),
                 repo: ui.get_publish_draft_repo().to_string(),
                 branch: ui.get_publish_draft_branch().to_string(),
-                tags,
+                tags: split_csv(ui.get_publish_draft_tags()),
+                keywords: split_csv(ui.get_publish_draft_keywords()),
+                dependencies: split_csv(ui.get_publish_draft_dependencies()),
+                library: ui.get_publish_draft_library(),
+                kofi: ui.get_publish_draft_kofi().to_string(),
                 notes: ui.get_publish_draft_notes().to_string(),
                 zip_path: ui.get_publish_draft_zip().to_string(),
                 icon_path: ui.get_publish_draft_icon().to_string(),
@@ -1452,10 +1510,8 @@ fn open_window(ctx: &Ctx) {
             run(&ctx, label, move |c| async move {
                 let resp = app::publish::submit_addon(&c.shared, &c.api, &url, draft).await?;
                 c.with_ui(|ui| {
-                    ui.set_publish_draft_zip("".into());
-                    ui.set_publish_draft_icon("".into());
-                    ui.set_publish_draft_notes("".into());
-                    ui.set_publish_draft_warnings("".into());
+                    ui.set_publish_draft_is_update(false);
+                    clear_publish_draft(&ui);
                 });
                 sync_publish_view(&c);
                 Ok(resp.message)
@@ -1504,6 +1560,79 @@ fn open_window(ctx: &Ctx) {
             run(&ctx, "Removing collaborator…".into(), move |c| async move {
                 let msg =
                     app::publish::remove_collaborator(&c.shared, &c.api, &url, &addon_id, &collab_id).await?;
+                sync_publish_view(&c);
+                Ok(msg)
+            });
+        }
+    });
+
+    ui.on_publish_browse_sync_file({
+        let ctx = ctx.clone();
+        move |addon_folder| {
+            let folder = addon_folder.to_string();
+            spawn_file_dialog(&ctx, SYNC_FILE_DIALOG, move |ctx, picked| {
+                let suggested = Path::new(&picked)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|fname| format!("{folder}/{fname}"))
+                    .unwrap_or_default();
+                ctx.with_ui(move |ui| {
+                    ui.set_publish_sync_file_path(picked.into());
+                    if ui.get_publish_sync_target_path().trim().is_empty() && !suggested.is_empty() {
+                        ui.set_publish_sync_target_path(suggested.into());
+                    }
+                });
+            });
+        }
+    });
+
+    ui.on_publish_upsert_sync_file({
+        let ctx = ctx.clone();
+        move |addon_id, addon_folder, local_file, target, live| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (addon_id, addon_folder, local_file, target) = (
+                addon_id.to_string(),
+                addon_folder.to_string(),
+                local_file.to_string(),
+                target.to_string(),
+            );
+            run(&ctx, "Uploading server-synced file…".into(), move |c| async move {
+                let msg = app::publish::upsert_sync_file(
+                    &c.shared,
+                    &c.api,
+                    &url,
+                    &addon_id,
+                    &addon_folder,
+                    &local_file,
+                    &target,
+                    live,
+                )
+                .await?;
+                c.with_ui(|ui| {
+                    ui.set_publish_sync_file_path("".into());
+                    ui.set_publish_sync_target_path("".into());
+                    ui.set_publish_sync_live(false);
+                    ui.set_publish_sync_addon_id("".into());
+                });
+                sync_publish_view(&c);
+                Ok(msg)
+            });
+        }
+    });
+
+    ui.on_publish_remove_sync_file({
+        let ctx = ctx.clone();
+        move |addon_id, target| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (addon_id, target) = (addon_id.to_string(), target.to_string());
+            run(&ctx, format!("Removing synced file {target}…"), move |c| async move {
+                let msg = app::publish::remove_sync_file(&c.shared, &c.api, &url, &addon_id, &target).await?;
                 sync_publish_view(&c);
                 Ok(msg)
             });
@@ -1666,7 +1795,28 @@ fn open_window(ctx: &Ctx) {
                     if ui.get_busy()
                         || ui.get_show_bundled_prompt()
                         || ui.get_show_autostart_prompt()
+                        || ui.get_show_profile_import()
+                        || ui.get_show_update_preview()
+                        || ui.get_show_readme()
                     {
+                        return EventResult::Propagate;
+                    }
+                    if ui.get_show_publish() && !ui.get_show_settings() && !ui.get_show_local() {
+                        if !ui.get_publish_server_enabled() || !ui.get_publish_server_signed_in() {
+                            set_status(
+                                &ui,
+                                "Sign in to a publishing-enabled server before dropping an addon to publish.",
+                                true,
+                            );
+                            return EventResult::Propagate;
+                        }
+                        match validate_dropped_publish_path(path) {
+                            Ok(picked) => {
+                                ui.set_publish_tab(0);
+                                inspect_publish_source_async(&ctx, picked, true, true);
+                            }
+                            Err(msg) => set_status(&ui, &msg, true),
+                        }
                         return EventResult::Propagate;
                     }
                     let dialog_open = ui.get_show_local();
@@ -1739,6 +1889,267 @@ fn spawn_file_dialog(ctx: &Ctx, spec: FileDialogSpec, on_picked: impl FnOnce(Ctx
         if let Some(path) = picked {
             on_picked(ctx, path);
         }
+    });
+}
+
+fn spawn_folder_dialog(
+    ctx: &Ctx,
+    title: &'static str,
+    on_picked: impl FnOnce(Ctx, String) + Send + 'static,
+) {
+    if ctx
+        .file_dialog_open
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let picked = choose_folder(title);
+        ctx.file_dialog_open.store(false, Ordering::SeqCst);
+        if let Some(path) = picked {
+            on_picked(ctx, path);
+        }
+    });
+}
+
+const PUBLISH_PRESET_TAGS: [&str; 15] = [
+    "automation",
+    "chat",
+    "combat",
+    "economy",
+    "fishing",
+    "inventory",
+    "library",
+    "map",
+    "other",
+    "pve",
+    "pvp",
+    "qol",
+    "raid",
+    "social",
+    "ui",
+];
+
+fn sync_publish_tag_flags(ui: &AppWindow, tags_csv: &str) {
+    let active: HashSet<String> = tags_csv
+        .split(',')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let flags: Vec<bool> = PUBLISH_PRESET_TAGS
+        .iter()
+        .map(|tag| active.contains(*tag))
+        .collect();
+    ui.set_publish_draft_tag_active(ModelRc::new(VecModel::from(flags)));
+}
+
+fn toggle_publish_tag(ui: &AppWindow, tag: &str) {
+    let needle = tag.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return;
+    }
+    let mut tags: Vec<String> = ui
+        .get_publish_draft_tags()
+        .split(',')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tags.iter().any(|t| t.eq_ignore_ascii_case(&needle)) {
+        tags.retain(|t| !t.eq_ignore_ascii_case(&needle));
+    } else {
+        tags.push(needle);
+    }
+    let joined = tags.join(", ");
+    ui.set_publish_draft_tags(joined.clone().into());
+    sync_publish_tag_flags(ui, &joined);
+}
+
+fn clear_publish_draft(ui: &AppWindow) {
+    ui.set_publish_draft_id("".into());
+    ui.set_publish_draft_name("".into());
+    ui.set_publish_draft_version("".into());
+    ui.set_publish_draft_path("".into());
+    ui.set_publish_draft_author("".into());
+    ui.set_publish_draft_description("".into());
+    ui.set_publish_draft_repo("".into());
+    ui.set_publish_draft_branch("".into());
+    ui.set_publish_draft_tags("".into());
+    sync_publish_tag_flags(ui, "");
+    ui.set_publish_draft_keywords("".into());
+    ui.set_publish_draft_library(false);
+    ui.set_publish_draft_dependencies("".into());
+    ui.set_publish_draft_kofi("".into());
+    ui.set_publish_draft_notes("".into());
+    ui.set_publish_draft_zip("".into());
+    ui.set_publish_draft_icon("".into());
+    set_publish_icon_preview(ui, None);
+    ui.set_publish_draft_warnings("".into());
+}
+
+fn set_publish_icon_preview(ui: &AppWindow, bytes: Option<&[u8]>) {
+    if let Some(img) = bytes.and_then(markdown::decode_icon).map(|img| {
+        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+            &img.rgba, img.width, img.height,
+        );
+        slint::Image::from_rgba8(buf)
+    }) {
+        ui.set_publish_draft_icon_preview(img);
+        ui.set_publish_draft_has_icon_preview(true);
+    } else {
+        ui.set_publish_draft_icon_preview(slint::Image::default());
+        ui.set_publish_draft_has_icon_preview(false);
+    }
+}
+
+fn apply_publish_draft_meta(ui: &AppWindow, m: app::publish::DraftZipMeta) {
+    let is_update = ui.get_publish_draft_is_update();
+    if !is_update {
+        ui.set_publish_draft_id(m.suggested_id.into());
+        ui.set_publish_draft_path(m.path.into());
+        ui.set_publish_draft_name(m.name.into());
+        ui.set_publish_draft_version(m.version.into());
+        ui.set_publish_draft_author(m.author.into());
+        ui.set_publish_draft_description(m.description.into());
+        let joined_tags = m.tags.join(", ");
+        ui.set_publish_draft_tags(joined_tags.clone().into());
+        sync_publish_tag_flags(ui, &joined_tags);
+        ui.set_publish_draft_keywords(m.keywords.join(", ").into());
+        ui.set_publish_draft_dependencies(m.dependencies.join(", ").into());
+        ui.set_publish_draft_library(m.library);
+        ui.set_publish_draft_kofi(m.kofi.into());
+        ui.set_publish_draft_repo(m.repo.into());
+        ui.set_publish_draft_branch(m.branch.into());
+        ui.set_publish_draft_icon(m.icon_path.into());
+        set_publish_icon_preview(ui, m.icon_bytes.as_deref());
+    } else {
+        if ui.get_publish_draft_id().trim().is_empty() {
+            ui.set_publish_draft_id(m.suggested_id.into());
+        }
+        if ui.get_publish_draft_path().trim().is_empty() {
+            ui.set_publish_draft_path(m.path.into());
+        }
+        if ui.get_publish_draft_name().trim().is_empty() {
+            ui.set_publish_draft_name(m.name.into());
+        }
+        if !m.version.is_empty() {
+            ui.set_publish_draft_version(m.version.into());
+        }
+        if ui.get_publish_draft_author().trim().is_empty() && !m.author.is_empty() {
+            ui.set_publish_draft_author(m.author.into());
+        }
+        if ui.get_publish_draft_description().trim().is_empty() && !m.description.is_empty() {
+            ui.set_publish_draft_description(m.description.into());
+        }
+        if ui.get_publish_draft_tags().trim().is_empty() && !m.tags.is_empty() {
+            let joined = m.tags.join(", ");
+            ui.set_publish_draft_tags(joined.clone().into());
+            sync_publish_tag_flags(ui, &joined);
+        }
+        if ui.get_publish_draft_keywords().trim().is_empty() && !m.keywords.is_empty() {
+            ui.set_publish_draft_keywords(m.keywords.join(", ").into());
+        }
+        if ui.get_publish_draft_dependencies().trim().is_empty() && !m.dependencies.is_empty() {
+            ui.set_publish_draft_dependencies(m.dependencies.join(", ").into());
+        }
+        if !ui.get_publish_draft_library() && m.library {
+            ui.set_publish_draft_library(true);
+        }
+        if ui.get_publish_draft_kofi().trim().is_empty() && !m.kofi.is_empty() {
+            ui.set_publish_draft_kofi(m.kofi.into());
+        }
+        if ui.get_publish_draft_repo().trim().is_empty() && !m.repo.is_empty() {
+            ui.set_publish_draft_repo(m.repo.into());
+        }
+        if ui.get_publish_draft_branch().trim().is_empty() && !m.branch.is_empty() {
+            ui.set_publish_draft_branch(m.branch.into());
+        }
+        if ui.get_publish_draft_icon().trim().is_empty() {
+            if !m.icon_path.is_empty() {
+                ui.set_publish_draft_icon(m.icon_path.into());
+                set_publish_icon_preview(ui, m.icon_bytes.as_deref());
+            }
+        } else if ui.get_publish_draft_icon().trim().starts_with("zip:") {
+            if !m.icon_path.is_empty() {
+                ui.set_publish_draft_icon(m.icon_path.into());
+                set_publish_icon_preview(ui, m.icon_bytes.as_deref());
+            } else {
+                ui.set_publish_draft_icon("".into());
+                set_publish_icon_preview(ui, None);
+            }
+        }
+    }
+    ui.set_publish_draft_warnings(m.warnings.join(" • ").into());
+
+    let kind = if m.is_folder {
+        "Addon folder validated (will be zipped automatically)"
+    } else {
+        "Addon zip validated"
+    };
+    let status = if m.metadata_sources.is_empty() {
+        format!("{kind}.")
+    } else {
+        format!("{kind} and metadata filled from {}.", m.metadata_sources.join(", "))
+    };
+    set_status(ui, &status, false);
+}
+
+fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_field: bool, report_missing: bool) {
+    let seq = ctx.publish_inspect_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let cleaned = app::publish::clean_user_path(&raw_path);
+    if cleaned.is_empty() {
+        ctx.with_ui(move |ui| {
+            if set_field {
+                ui.set_publish_draft_zip("".into());
+            }
+            ui.set_publish_draft_warnings("".into());
+            if ui.get_publish_draft_icon().trim().starts_with("zip:") {
+                ui.set_publish_draft_icon("".into());
+                set_publish_icon_preview(&ui, None);
+            }
+        });
+        return;
+    }
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let path = PathBuf::from(&cleaned);
+        if !report_missing {
+            let valid = std::fs::symlink_metadata(&path).ok().is_some_and(|meta| {
+                meta.is_dir()
+                    || (meta.is_file()
+                        && path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("zip")))
+            });
+            if !valid {
+                let seq_ref = ctx.publish_inspect_seq.clone();
+                ctx.with_ui(move |ui| {
+                    if seq_ref.load(Ordering::SeqCst) == seq {
+                        ui.set_publish_draft_warnings("".into());
+                    }
+                });
+                return;
+            }
+        }
+        let inspected = app::publish::inspect_draft_source(&path);
+        let seq_ref = ctx.publish_inspect_seq.clone();
+        ctx.with_ui(move |ui| {
+            if seq_ref.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            if set_field {
+                ui.set_publish_draft_zip(cleaned.into());
+            }
+            match inspected {
+                Ok(m) => apply_publish_draft_meta(&ui, m),
+                Err(e) => {
+                    ui.set_publish_draft_warnings("".into());
+                    set_status(&ui, &format!("{e:#}"), true);
+                }
+            }
+        });
     });
 }
 
@@ -2053,7 +2464,8 @@ fn sync_publish_view(ctx: &Ctx) {
             .and_then(|a| a.user.as_ref())
             .map(|u| u.username.clone())
             .unwrap_or_default();
-        let signed_in = !auth_user.is_empty() && app.credentials.get(&url).is_some();
+        let signed_in = !auth_user.is_empty()
+            && (app.credentials.get(&url).is_some() || app::publish::is_dev_auth_session(&app, &url));
         let local_key = app
             .credentials
             .get_author_key(&url)
@@ -2087,7 +2499,10 @@ fn sync_publish_view(ctx: &Ctx) {
 fn spawn_publish_status_refresh(ctx: &Ctx, url: String) {
     let ctx = ctx.clone();
     ctx.runtime.clone().spawn(async move {
-        let signed_in = ctx.shared.lock().unwrap().credentials.get(&url).is_some();
+        let signed_in = {
+            let app = ctx.shared.lock().unwrap();
+            app.credentials.get(&url).is_some() || app::publish::is_dev_auth_session(&app, &url)
+        };
         if !signed_in {
             sync_publish_view(&ctx);
             return;
@@ -2095,7 +2510,9 @@ fn spawn_publish_status_refresh(ctx: &Ctx, url: String) {
         let res = app::publish::fetch_publish_status(&ctx.shared, &ctx.api, &url).await;
         sync_publish_view(&ctx);
         if let Err(e) = res {
-            show_result(&ctx, Err(e));
+            if resolve_publish_server(&ctx) == url {
+                show_result(&ctx, Err(e));
+            }
         }
     });
 }
