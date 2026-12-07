@@ -621,6 +621,20 @@ pub fn set_kdl_top_level_node(text: &str, key: &str, replacement: &str) -> Strin
     out
 }
 
+/// Removes all top-level nodes named `key` from KDL text while preserving formatting/comments.
+pub fn remove_kdl_top_level_nodes(text: &str, key: &str) -> String {
+    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let Ok(mut doc) = text.parse::<KdlDocument>() else {
+        return text.to_string();
+    };
+    doc.nodes_mut().retain(|n| n.name().value() != key);
+    let mut out = doc.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(line_ending);
+    }
+    out
+}
+
 /// Replaces (or removes when `entries` is empty) all top-level `sync` blocks in KDL text using `kdl::KdlDocument`.
 pub fn set_kdl_sync_block(text: &str, entries: &[SyncConfigEntry]) -> String {
     let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };

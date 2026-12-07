@@ -347,6 +347,28 @@ impl Api {
         .await
     }
 
+    /// Updates per-addon access gating and warning policy (`POST /api/publish/addon/policy`).
+    pub async fn publish_update_addon_policy(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::UpdateAddonPolicyRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_POLICY_PATH,
+                auth_token,
+                allow_http,
+                what: "addon access & policy",
+                timeout: Duration::from_secs(30),
+            },
+            req,
+        )
+        .await
+    }
+
     pub async fn publish_sync_file_upsert(
         &self,
         base_url: &str,

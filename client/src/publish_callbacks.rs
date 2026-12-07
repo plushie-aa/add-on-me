@@ -8,6 +8,23 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move || {
             let url = resolve_publish_server(&ctx);
+            let has_pending = {
+                let app = ctx.shared.read_or_recover();
+                app.source_auth
+                    .get(&url)
+                    .is_some_and(|a| a.is_reviewer && a.pending_reviews > 0)
+                    || app.publish_status.get(&url).is_some_and(|s| {
+                        s.is_reviewer && (!s.pending_reviews.is_empty() || !s.pending_collaborator_reviews.is_empty())
+                    })
+            };
+            if has_pending {
+                ctx.with_ui(|ui| {
+                    let ps = ui.global::<PublishState>();
+                    if ps.get_draft_zip().is_empty() && ps.get_draft_id().is_empty() {
+                        ps.set_publish_tab(3);
+                    }
+                });
+            }
             sync_publish_view(&ctx);
             if !url.is_empty() {
                 spawn_publish_status_refresh(&ctx, url);
@@ -38,6 +55,10 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 ui.global::<PublishState>().set_transfer_user_id("".into());
                 ui.global::<PublishState>().set_manage_reason("".into());
                 ui.global::<PublishState>().set_unpublish_confirm_id("".into());
+                ui.global::<PublishState>().set_policy_addon_id("".into());
+                ui.global::<PublishState>().set_policy_require_auth(false);
+                ui.global::<PublishState>().set_policy_roles_csv("".into());
+                ui.global::<PublishState>().set_policy_warning("".into());
                 if ui.global::<PublishState>().get_draft_is_update() {
                     ui.global::<PublishState>().set_draft_is_update(false);
                     clear_publish_draft(&ui);
@@ -551,6 +572,100 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             });
         }
     });
+
+    ui.global::<PublishState>().on_toggle_policy_role({
+        let weak = ui.as_weak();
+        move |role_id| {
+            if let Some(ui) = weak.upgrade() {
+                toggle_policy_role(&ui, &role_id);
+            }
+        }
+    });
+
+    ui.global::<PublishState>().on_policy_roles_text_changed({
+        let weak = ui.as_weak();
+        move |csv| {
+            if let Some(ui) = weak.upgrade() {
+                sync_policy_role_flags(&ui, &csv);
+            }
+        }
+    });
+
+    ui.global::<PublishState>().on_save_addon_policy({
+        let ctx = ctx.clone();
+        move |addon_id, require_auth, roles_csv, warning| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (addon_id, roles_csv, warning) = (addon_id.to_string(), roles_csv.to_string(), warning.to_string());
+            run(
+                &ctx,
+                format!("Saving access & policy for {addon_id}…"),
+                move |c| async move {
+                    let msg = app::publish::update_addon_policy(
+                        &c.shared,
+                        &c.api,
+                        &url,
+                        &addon_id,
+                        require_auth,
+                        &roles_csv,
+                        &warning,
+                    )
+                    .await?;
+                    c.with_ui(|ui| {
+                        ui.global::<PublishState>().set_policy_addon_id("".into());
+                    });
+                    sync_publish_view(&c);
+                    Ok(msg)
+                },
+            );
+        }
+    });
+}
+
+fn sync_policy_role_flags(ui: &AppWindow, roles_csv: &str) {
+    use slint::Model;
+    let active: HashSet<String> = roles_csv
+        .split([',', ' ', '\n', '\r', '\t'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let ps = ui.global::<PublishState>();
+    let existing = ps.get_guild_roles();
+    let mut updated = Vec::with_capacity(existing.row_count());
+    for i in 0..existing.row_count() {
+        if let Some(mut item) = existing.row_data(i) {
+            item.selected = active.contains(item.id.as_str());
+            updated.push(item);
+        }
+    }
+    ps.set_guild_roles(ModelRc::new(VecModel::from(updated)));
+    if !active.is_empty() {
+        ps.set_policy_require_auth(true);
+    }
+}
+
+fn toggle_policy_role(ui: &AppWindow, role_id: &str) {
+    let needle = role_id.trim();
+    if needle.is_empty() {
+        return;
+    }
+    let ps = ui.global::<PublishState>();
+    let mut roles: Vec<String> = ps
+        .get_policy_roles_csv()
+        .split([',', ' ', '\n', '\r', '\t'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if roles.iter().any(|r| r == needle) {
+        roles.retain(|r| r != needle);
+    } else {
+        roles.push(needle.to_string());
+    }
+    let joined = roles.join(", ");
+    ps.set_policy_roles_csv(joined.clone().into());
+    sync_policy_role_flags(ui, &joined);
 }
 
 const PUBLISH_PRESET_TAGS: [&str; 15] = [
@@ -900,7 +1015,21 @@ fn resolve_publish_server(ctx: &Ctx) -> String {
         .sources
         .iter()
         .find(|s| {
-            s.kind == settings::SourceKind::Signed && app.source_auth.get(&s.url).is_some_and(|a| a.publish_enabled)
+            s.kind == settings::SourceKind::Signed
+                && app
+                    .source_auth
+                    .get(&s.url)
+                    .is_some_and(|a| a.is_reviewer && a.pending_reviews > 0)
+        })
+        .or_else(|| {
+            app.settings.sources.iter().find(|s| {
+                s.kind == settings::SourceKind::Signed && app.source_auth.get(&s.url).is_some_and(|a| a.is_reviewer)
+            })
+        })
+        .or_else(|| {
+            app.settings.sources.iter().find(|s| {
+                s.kind == settings::SourceKind::Signed && app.source_auth.get(&s.url).is_some_and(|a| a.publish_enabled)
+            })
         })
         .or_else(|| {
             app.settings
@@ -944,7 +1073,9 @@ pub(crate) fn sync_publish_view(ctx: &Ctx) {
             .as_ref()
             .map_or_else(|| auth.is_some_and(|a| a.publish_enabled), |s| s.enabled);
         let server_review_updates = status.as_ref().is_some_and(|s| s.review_updates);
-        let is_reviewer = status.as_ref().is_some_and(|s| s.is_reviewer);
+        let is_reviewer = status
+            .as_ref()
+            .map_or_else(|| auth.is_some_and(|a| a.is_reviewer), |s| s.is_reviewer);
         PublishViewData {
             server_url: url,
             server_name: src.map(|s| s.name.clone()).unwrap_or_default(),
@@ -964,6 +1095,23 @@ pub(crate) fn sync_publish_view(ctx: &Ctx) {
 fn spawn_publish_status_refresh(ctx: &Ctx, url: String) {
     let ctx = ctx.clone();
     ctx.runtime.clone().spawn(async move {
+        let (source_opt, url_allowed, token, allow_http) = {
+            let app = ctx.shared.read_or_recover();
+            (
+                app.source_by_url(&url).cloned(),
+                app.check_url_allowed(&url).is_ok(),
+                app.credentials.get(&url),
+                app.settings.allow_http,
+            )
+        };
+        if url_allowed {
+            if let Some(src) = source_opt {
+                if let Ok(info) = ctx.api.auth_info(&url, token.as_deref(), allow_http).await {
+                    ctx.shared.write_or_recover().apply_auth_info(&src, Some(info));
+                    refresh_view(&ctx);
+                }
+            }
+        }
         let signed_in = {
             let app = ctx.shared.read_or_recover();
             app.credentials.get(&url).is_some() || app::publish::is_dev_auth_session(&app, &url)
@@ -973,6 +1121,7 @@ fn spawn_publish_status_refresh(ctx: &Ctx, url: String) {
             return;
         }
         let res = app::publish::fetch_publish_status(&ctx.shared, &ctx.api, &url).await;
+        refresh_view(&ctx);
         sync_publish_view(&ctx);
         if let Err(e) = res {
             if resolve_publish_server(&ctx) == url {

@@ -209,6 +209,33 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 }
             }
             ctx.runtime.spawn(async move {
+                // If this is a loopback `--dev-auth` dev server, connect via `/api/auth/info`
+                // directly instead of starting a Discord OAuth browser flow.
+                let dev_probe = {
+                    let app = c.shared.read_or_recover();
+                    (
+                        app.settings.allow_http
+                            && reqwest::Url::parse(&source_url).ok().is_some_and(|u| {
+                                u.scheme() == "http" && u.host_str().is_some_and(addon_shared::is_loopback_host)
+                            }),
+                        app.source_by_url(&source_url).cloned(),
+                    )
+                };
+                if let (true, Some(src)) = dev_probe {
+                    if let Ok(info) = c.api.auth_info(&source_url, None, true).await {
+                        if info.enabled && info.provider.as_deref() == Some("dev") {
+                            if let Some(user) = info.user.clone() {
+                                c.shared.write_or_recover().apply_auth_info(&src, Some(info));
+                                clear_signing_in(&c, &source_url, attempt);
+                                let _ = app::publish::fetch_publish_status(&c.shared, &c.api, &source_url).await;
+                                sync_publish_view(&c);
+                                show_result(&c, Ok(format!("Connected via --dev-auth as @{}.", user.username)));
+                                return;
+                            }
+                        }
+                    }
+                }
+
                 let (login_id, verifier, auth_url) =
                     match app::begin_discord_login(&c.shared, &c.api, &source_url).await {
                         Ok(v) => v,

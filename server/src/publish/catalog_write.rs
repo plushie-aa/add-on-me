@@ -51,6 +51,28 @@ pub(super) fn verify_publisher_key_matches(
     Ok(())
 }
 
+pub(super) struct CatalogAddonOverlay {
+    pub(super) sync_files: Vec<PublishedSyncFileSummary>,
+    pub(super) require_auth: bool,
+    pub(super) require_roles: Vec<String>,
+    pub(super) warning: String,
+}
+
+pub(super) fn read_catalog_addon_overlay(catalog_dir: &Path, addon_id: &str) -> Option<CatalogAddonOverlay> {
+    let kdl_path = catalog_dir.join(format!("{addon_id}.kdl"));
+    let text = match read_no_symlink(&kdl_path) {
+        Ok(Some(b)) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b).ok()?,
+        _ => return None,
+    };
+    let cfg = addon_shared::config::parse_config(&text, addon_id).ok()?;
+    Some(CatalogAddonOverlay {
+        sync_files: sync_summaries_from_config(catalog_dir, addon_id, &cfg.sync),
+        require_auth: cfg.require_auth || !cfg.require_roles.is_empty(),
+        require_roles: cfg.require_roles,
+        warning: cfg.warning.unwrap_or_default(),
+    })
+}
+
 pub(super) fn scan_untracked_catalog_addons(
     catalog_dir: &Path,
     seen_ids: &HashSet<String>,
@@ -85,6 +107,7 @@ pub(super) fn scan_untracked_catalog_addons(
             continue;
         };
         let sync_files = sync_summaries_from_config(catalog_dir, id, &cfg.sync);
+        let require_auth = cfg.require_auth || !cfg.require_roles.is_empty();
         out.push(PublishedAddonSummary {
             id: id.to_string(),
             name: cfg.name.unwrap_or_else(|| id.to_string()),
@@ -107,6 +130,9 @@ pub(super) fn scan_untracked_catalog_addons(
             collaborators: Vec::new(),
             pending_collaborators: Vec::new(),
             sync_files,
+            require_auth,
+            require_roles: cfg.require_roles,
+            warning: cfg.warning.unwrap_or_default(),
         });
     }
     out

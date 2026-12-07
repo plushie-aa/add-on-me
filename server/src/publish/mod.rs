@@ -30,8 +30,8 @@ use addon_shared::{
         PublishSyncFileUpsertRequest, PublishedAddonSummary, PublishedSyncFileSummary, RegisterKeyRequest,
         RegisterKeyResponse, ReviewDecisionRequest, ReviewDecisionResponse, RollbackAddonRequest, SubmissionDiffLine,
         SubmissionDiffSummary, SubmissionFileEntry, SubmissionFilesResponse, SubmissionSummary, SubmitVerifyInput,
-        SyncFileUpsertVerifyInput, TransferOwnerRequest, UnpublishAddonRequest, MAX_PUBLISH_ICON_BYTES,
-        MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES, PUBLISH_TIMESTAMP_WINDOW_SECS,
+        SyncFileUpsertVerifyInput, TransferOwnerRequest, UnpublishAddonRequest, UpdateAddonPolicyRequest,
+        MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES, PUBLISH_TIMESTAMP_WINDOW_SECS,
     },
 };
 use anyhow::{bail, Context};
@@ -574,6 +574,35 @@ impl PublishService {
         !self.config.reviewer_roles.is_empty() && member.roles.iter().any(|r| self.config.reviewer_roles.contains(r))
     }
 
+    /// Number of non-expired pending addon submissions and collaborator requests awaiting review.
+    pub async fn pending_review_count(&self) -> usize {
+        let st = self.state.read().await;
+        let ttl_secs = self.quotas.pending_ttl.as_secs() as i64;
+        let cutoff = (ttl_secs > 0).then(|| now_unix_secs().saturating_sub(ttl_secs));
+        let subs = st
+            .submissions
+            .iter()
+            .filter(|s| {
+                if s.status != "pending" {
+                    return false;
+                }
+                if let Some(cutoff) = cutoff {
+                    let created = addon_shared::parse_utc_timestamp_secs(&s.created_at).unwrap_or(0);
+                    if created > 0 && created <= cutoff {
+                        return false;
+                    }
+                }
+                true
+            })
+            .count();
+        let collabs = st
+            .collaborator_requests
+            .iter()
+            .filter(|c| c.status == "pending")
+            .count();
+        subs + collabs
+    }
+
     fn check_can_submit(&self, member: &VerifiedMember) -> Result<(), PublishError> {
         if self.config.allowed_roles.is_empty()
             || self.is_reviewer(member)
@@ -873,6 +902,9 @@ impl PublishService {
                     collaborators: addon.collaborators.clone(),
                     pending_collaborators,
                     sync_files: Vec::new(),
+                    require_auth: false,
+                    require_roles: Vec::new(),
+                    warning: String::new(),
                 });
             }
 
@@ -918,12 +950,11 @@ impl PublishService {
         if let Some(s) = app_state {
             let dir = (*s.dir).clone();
             let tracked_ids: Vec<String> = my_addons.iter().map(|a| a.id.clone()).collect();
-            if let Ok((sync_map, extra)) = tokio::task::spawn_blocking(move || {
-                let mut map: HashMap<String, Vec<PublishedSyncFileSummary>> = HashMap::new();
+            if let Ok((meta_map, extra)) = tokio::task::spawn_blocking(move || {
+                let mut map: HashMap<String, CatalogAddonOverlay> = HashMap::new();
                 for aid in tracked_ids {
-                    let files = read_catalog_sync_files(&dir, &aid);
-                    if !files.is_empty() {
-                        map.insert(aid, files);
+                    if let Some(overlay) = read_catalog_addon_overlay(&dir, &aid) {
+                        map.insert(aid, overlay);
                     }
                 }
                 let extra = if is_reviewer {
@@ -936,14 +967,27 @@ impl PublishService {
             .await
             {
                 for addon in &mut my_addons {
-                    if let Some(files) = sync_map.get(&addon.id) {
-                        addon.sync_files = files.clone();
+                    if let Some(overlay) = meta_map.get(&addon.id) {
+                        addon.sync_files = overlay.sync_files.clone();
+                        addon.require_auth = overlay.require_auth;
+                        addon.require_roles = overlay.require_roles.clone();
+                        addon.warning = overlay.warning.clone();
                     }
                 }
                 my_addons.extend(extra);
             }
         }
         my_addons.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let guild_roles = if is_reviewer {
+            if let Some(auth) = app_state.and_then(|s| s.auth.as_deref()) {
+                auth.list_guild_roles().await
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
         Ok(PublishStatus {
             enabled: true,
@@ -954,6 +998,7 @@ impl PublishService {
             my_submissions,
             pending_reviews,
             pending_collaborator_reviews,
+            guild_roles,
         })
     }
 

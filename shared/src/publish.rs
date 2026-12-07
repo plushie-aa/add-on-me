@@ -17,6 +17,7 @@ pub const PUBLISH_REVIEW_COLLAB_PATH: &str = "/api/publish/review/collaborator";
 pub const PUBLISH_UNPUBLISH_PATH: &str = "/api/publish/addon/unpublish";
 pub const PUBLISH_TRANSFER_PATH: &str = "/api/publish/addon/transfer";
 pub const PUBLISH_ROLLBACK_PATH: &str = "/api/publish/addon/rollback";
+pub const PUBLISH_POLICY_PATH: &str = "/api/publish/addon/policy";
 pub const PUBLISH_SYNC_UPSERT_PATH: &str = "/api/publish/addon/sync/upsert";
 pub const PUBLISH_SYNC_REMOVE_PATH: &str = "/api/publish/addon/sync/remove";
 
@@ -75,6 +76,23 @@ pub struct PublishedSyncFileSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuildRoleInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAddonPolicyRequest {
+    pub addon_id: String,
+    #[serde(default)]
+    pub require_auth: bool,
+    #[serde(default)]
+    pub require_roles: Vec<String>,
+    #[serde(default)]
+    pub warning: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedAddonSummary {
     pub id: String,
     pub name: String,
@@ -110,6 +128,12 @@ pub struct PublishedAddonSummary {
     pub pending_collaborators: Vec<CollaboratorRequestInfo>,
     #[serde(default)]
     pub sync_files: Vec<PublishedSyncFileSummary>,
+    #[serde(default)]
+    pub require_auth: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_roles: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub warning: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,6 +184,9 @@ pub struct PublishStatus {
     pub pending_reviews: Vec<SubmissionSummary>,
     #[serde(default)]
     pub pending_collaborator_reviews: Vec<CollaboratorRequestInfo>,
+    /// Discord guild roles cached by the server for reviewers (empty when unavailable or in `--dev-auth`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guild_roles: Vec<GuildRoleInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -16,8 +16,8 @@ use addon_shared::{
         sign_submit, sign_sync_file_remove, sign_sync_file_upsert, AddonHistoryResponse, CollaboratorActionRequest,
         PublishStatus, PublishSubmitRequest, PublishSubmitResponse, PublishSyncFileRemoveRequest,
         PublishSyncFileUpsertRequest, RegisterKeyRequest, ReviewDecisionRequest, RollbackAddonRequest,
-        SubmissionFilesResponse, TransferOwnerRequest, UnpublishAddonRequest, MAX_PUBLISH_ICON_BYTES,
-        MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES,
+        SubmissionFilesResponse, TransferOwnerRequest, UnpublishAddonRequest, UpdateAddonPolicyRequest,
+        MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES,
     },
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -1037,10 +1037,14 @@ fn valid_icon_extension(path: &Path) -> Option<String> {
 pub async fn fetch_publish_status(shared: &Shared, api: &Api, source_url: &str) -> Result<PublishStatus> {
     let (token, allow_http) = auth_context(shared, source_url)?;
     let status = api.publish_status(source_url, &token, allow_http).await?;
-    shared
-        .write_or_recover()
-        .publish_status
-        .insert(source_url.to_string(), status.clone());
+    let pending_count = status.pending_reviews.len() + status.pending_collaborator_reviews.len();
+    let mut app = shared.write_or_recover();
+    if let Some(auth) = app.source_auth.get_mut(source_url) {
+        auth.publish_enabled = status.enabled;
+        auth.is_reviewer = status.is_reviewer;
+        auth.pending_reviews = if status.is_reviewer { pending_count } else { 0 };
+    }
+    app.publish_status.insert(source_url.to_string(), status.clone());
     Ok(status)
 }
 
@@ -1662,7 +1666,7 @@ pub async fn rollback_addon(
     Ok(resp.message)
 }
 
-/// Owner/reviewer action: transfer ownership of a published addon to another Discord user.
+/// Owner/reviewer action: transfer ownership of a published addon (or adopt a disk-only addon) to another Discord user.
 pub async fn transfer_addon_owner(
     shared: &Shared,
     api: &Api,
@@ -1674,9 +1678,20 @@ pub async fn transfer_addon_owner(
     if !is_valid_discord_snowflake(new_owner_id) {
         bail!("New owner Discord User ID must be a 15–22 digit number.");
     }
-    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
-    let timestamp = now_unix_secs();
-    let signature = sign_addon_manage_action("transfer", &discord_id, addon_id, new_owner_id, timestamp, &signing_key);
+    let is_reviewer = {
+        let app = shared.read_or_recover();
+        app.publish_status.get(source_url).is_some_and(|s| s.is_reviewer)
+            || app.source_auth.get(source_url).is_some_and(|a| a.is_reviewer)
+    };
+    let (token, allow_http, timestamp, signature) = if is_reviewer {
+        let (tok, http) = auth_context(shared, source_url)?;
+        (tok, http, 0, String::new())
+    } else {
+        let (tok, http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
+        let ts = now_unix_secs();
+        let sig = sign_addon_manage_action("transfer", &discord_id, addon_id, new_owner_id, ts, &signing_key);
+        (tok, http, ts, sig)
+    };
     let resp = api
         .publish_transfer_owner(
             source_url,
@@ -1702,9 +1717,20 @@ pub async fn unpublish_addon(
     addon_id: &str,
     reason: &str,
 ) -> Result<String> {
-    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
-    let timestamp = now_unix_secs();
-    let signature = sign_addon_manage_action("unpublish", &discord_id, addon_id, "", timestamp, &signing_key);
+    let is_reviewer = {
+        let app = shared.read_or_recover();
+        app.publish_status.get(source_url).is_some_and(|s| s.is_reviewer)
+            || app.source_auth.get(source_url).is_some_and(|a| a.is_reviewer)
+    };
+    let (token, allow_http, timestamp, signature) = if is_reviewer {
+        let (tok, http) = auth_context(shared, source_url)?;
+        (tok, http, 0, String::new())
+    } else {
+        let (tok, http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
+        let ts = now_unix_secs();
+        let sig = sign_addon_manage_action("unpublish", &discord_id, addon_id, "", ts, &signing_key);
+        (tok, http, ts, sig)
+    };
     let resp = api
         .publish_unpublish_addon(
             source_url,
@@ -1715,6 +1741,48 @@ pub async fn unpublish_addon(
                 reason: reason.trim().to_string(),
                 timestamp,
                 signature,
+            },
+        )
+        .await?;
+    let _ = fetch_publish_status(shared, api, source_url).await;
+    let _ = refresh_source(shared, api, source_url).await;
+    Ok(resp.message)
+}
+
+/// Reviewer action: update per-addon access gating (`require-auth`, `require-roles`) and operator `warning`.
+pub async fn update_addon_policy(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    addon_id: &str,
+    require_auth: bool,
+    roles_csv: &str,
+    warning: &str,
+) -> Result<String> {
+    let mut require_roles = Vec::new();
+    for part in roles_csv.split([',', ' ', '\n', '\r', '\t']) {
+        let role = part.trim();
+        if role.is_empty() {
+            continue;
+        }
+        if !is_valid_discord_snowflake(role) {
+            bail!("Discord role ID {role:?} must be a 15–22 digit number.");
+        }
+        if !require_roles.iter().any(|r| r == role) {
+            require_roles.push(role.to_string());
+        }
+    }
+    let (token, allow_http) = auth_context(shared, source_url)?;
+    let resp = api
+        .publish_update_addon_policy(
+            source_url,
+            &token,
+            allow_http,
+            &UpdateAddonPolicyRequest {
+                addon_id: addon_id.trim().to_string(),
+                require_auth: require_auth || !require_roles.is_empty(),
+                require_roles,
+                warning: warning.trim().to_string(),
             },
         )
         .await?;

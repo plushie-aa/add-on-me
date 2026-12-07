@@ -869,23 +869,6 @@ pub(super) fn sync_summaries_from_config(
         .collect()
 }
 
-pub(super) fn read_catalog_sync_files(catalog_dir: &Path, addon_id: &str) -> Vec<PublishedSyncFileSummary> {
-    let kdl_path = catalog_dir.join(format!("{addon_id}.kdl"));
-    let Ok(Some(bytes)) = read_no_symlink(&kdl_path) else {
-        return Vec::new();
-    };
-    if bytes.len() > crate::MAX_KDL_BYTES as usize {
-        return Vec::new();
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Vec::new();
-    };
-    let Ok(cfg) = addon_shared::config::parse_config(text, addon_id) else {
-        return Vec::new();
-    };
-    sync_summaries_from_config(catalog_dir, addon_id, &cfg.sync)
-}
-
 fn write_sync_file_no_symlink(sync_root: &Path, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
     // Reject symlinks on sync_root and every path component down to the target file.
     if let Ok(m) = std::fs::symlink_metadata(sync_root) {

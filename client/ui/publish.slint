@@ -188,6 +188,7 @@ export component PublishPage inherits Rectangle {
                                                     border-radius: 3px;
                                                     background: !src.auth-enabled ? Colors.muted
                                                         : src.auth-user == "" ? Colors.attention
+                                                        : src.pending-reviews > 0 ? Colors.attention
                                                         : src.publish-enabled ? Colors.ok
                                                         : Colors.muted;
                                                 }
@@ -195,9 +196,12 @@ export component PublishPage inherits Rectangle {
                                             Text {
                                                 text: !src.auth-enabled ? "No Discord auth"
                                                     : src.auth-user == "" ? "Sign in required"
-                                                    : src.publish-enabled ? "@" + src.auth-user
-                                                    : "Publishing off";
-                                                color: src.auth-user != "" && src.publish-enabled ? Colors.ok : Colors.muted;
+                                                    : !src.publish-enabled ? "Publishing off"
+                                                    : src.pending-reviews > 0 ? "@" + src.auth-user + " · " + src.pending-reviews + " to review"
+                                                    : src.is-reviewer ? "@" + src.auth-user + " · Reviewer"
+                                                    : "@" + src.auth-user;
+                                                color: src.pending-reviews > 0 ? Colors.attention
+                                                    : (src.auth-user != "" && src.publish-enabled ? Colors.ok : Colors.muted);
                                                 font-size: 10.5px;
                                                 overflow: elide;
                                             }
@@ -222,7 +226,7 @@ export component PublishPage inherits Rectangle {
                             padding-top: 6px;
                             padding-bottom: 2px;
                             Text {
-                                text: "STUDIO";
+                                text: PublishState.is-reviewer ? "PUBLISH & REVIEW" : "PUBLISHING";
                                 color: Colors.muted;
                                 font-size: 10px;
                                 font-weight: 700;
@@ -236,14 +240,14 @@ export component PublishPage inherits Rectangle {
                             clicked => { PublishState.publish-tab = 0; }
                         }
                         SettingsTab {
-                            text: "My Addons";
-                            hint: "Owned, shared & collaborators";
+                            text: PublishState.is-reviewer ? "Server & My Addons" : "My Addons";
+                            hint: PublishState.is-reviewer ? "Access gating, sync & releases" : "Owned, shared & collaborators";
                             active: PublishState.publish-tab == 1;
                             clicked => { PublishState.publish-tab = 1; }
                         }
                         SettingsTab {
                             text: "Author Key";
-                            hint: "Ed25519 key linked to Discord";
+                            hint: "Ed25519 key for uploading";
                             active: PublishState.publish-tab == 2;
                             clicked => { PublishState.publish-tab = 2; }
                         }
@@ -251,7 +255,7 @@ export component PublishPage inherits Rectangle {
                             text: PublishState.pending-review-total > 0
                                 ? "Review Queue (" + PublishState.pending-review-total + ")"
                                 : "Review Queue";
-                            hint: "Approve addons & collaborators";
+                            hint: "Inspect diffs & approve submissions";
                             active: PublishState.publish-tab == 3;
                             clicked => { PublishState.publish-tab = 3; }
                         }
@@ -283,7 +287,7 @@ export component PublishPage inherits Rectangle {
                             Text {
                                 text: PublishState.selected-server-name != ""
                                     ? PublishState.selected-server-name
-                                    : "Publish Addons";
+                                    : "Publish & Review Addons";
                                 color: Colors.text;
                                 font-size: 19px;
                                 font-weight: 700;
@@ -294,6 +298,15 @@ export component PublishPage inherits Rectangle {
                                 Badge {
                                     text: "Publishing enabled";
                                     tint: Colors.ok;
+                                }
+                            }
+                            if root.publish-ready && PublishState.is-reviewer: VerticalLayout {
+                                alignment: center;
+                                Badge {
+                                    text: PublishState.pending-review-total > 0
+                                        ? "Reviewer · " + PublishState.pending-review-total + " pending"
+                                        : "Reviewer";
+                                    tint: PublishState.pending-review-total > 0 ? Colors.attention : Colors.members;
                                 }
                             }
                             if PublishState.selected-server-url != "" && PublishState.server-signed-in && !PublishState.server-publish-enabled: VerticalLayout {
@@ -315,7 +328,7 @@ export component PublishPage inherits Rectangle {
                             overflow: elide;
                         }
                     }
-                    if PublishState.selected-server-url != "" && PublishState.server-signed-in: VerticalLayout {
+                    if PublishState.selected-server-url != "": VerticalLayout {
                         alignment: center;
                         SoftButton {
                             text: "Refresh";
@@ -327,13 +340,44 @@ export component PublishPage inherits Rectangle {
                     }
                 }
 
+                // Pending review callout banner when a reviewer is viewing another tab
+                if root.publish-ready && PublishState.is-reviewer && PublishState.pending-review-total > 0 && PublishState.publish-tab != 3: Rectangle {
+                    background: Colors.attention.with-alpha(0.12);
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Colors.attention.with-alpha(0.4);
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 12px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: PublishState.pending-review-total == 1
+                                ? "1 item is waiting in the moderator Review Queue."
+                                : PublishState.pending-review-total + " items are waiting in the moderator Review Queue.";
+                            color: Colors.text;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        AccentButton {
+                            text: "Open Review Queue →";
+                            height: 28px;
+                            clicked => { PublishState.publish-tab = 3; }
+                        }
+                    }
+                }
+
                 // Gate 1: No signed server selected
                 if PublishState.selected-server-url == "": Card {
                     title: "No signed server configured";
-                    hint: "Addon publishing is per-server and requires a signed addon server with Discord login.";
+                    hint: "Publish addons or review pending submissions per server on a signed addon server with Discord login.";
 
                     Text {
-                        text: "Open Settings → Sources to add a signed server first, then return here to link your author key and submit addons.";
+                        text: "Open Settings → Sources to add a signed server first, then return here to upload addons or review moderator queue submissions.";
                         color: Colors.text-soft;
                         font-size: 12.5px;
                         wrap: word-wrap;
@@ -342,11 +386,11 @@ export component PublishPage inherits Rectangle {
 
                 // Gate 2: Not signed in with Discord
                 if PublishState.selected-server-url != "" && !PublishState.server-signed-in: Card {
-                    title: "Sign in with Discord";
-                    hint: "Required to publish addons, manage collaborators, or review submissions on " + PublishState.selected-server-name + ".";
+                    title: "Sign in with Discord to publish or review";
+                    hint: "Required to upload addons, manage collaborators, or review pending submissions on " + PublishState.selected-server-name + ".";
 
                     Text {
-                        text: "Once signed in, add on me automatically generates a local Ed25519 signing key in your OS credential store and binds its public half to your Discord account on this server.";
+                        text: "Reviewers can inspect diffs and approve or reject submissions immediately after signing in. If you upload addons, add on me also generates a local Ed25519 signing key in your OS credential store and links its public half to your Discord account.";
                         color: Colors.text-soft;
                         font-size: 12.5px;
                         wrap: word-wrap;
@@ -853,8 +897,10 @@ export component PublishPage inherits Rectangle {
                         spacing: 14px;
 
                         Card {
-                            title: "My Published Addons";
-                            hint: "Addons you own or collaborate on for " + PublishState.selected-server-name + ".";
+                            title: PublishState.is-reviewer ? "Published & Server Addons" : "My Published Addons";
+                            hint: PublishState.is-reviewer
+                                ? "Addons you own, collaborate on, or moderate on " + PublishState.selected-server-name + " (including catalog addons placed on disk)."
+                                : "Addons you own or collaborate on for " + PublishState.selected-server-name + ".";
 
                             if PublishState.my-addons.length == 0: Text {
                                 text: "No published addons yet. Submit a new addon from the Submit / Update tab.";
@@ -889,7 +935,8 @@ export component PublishPage inherits Rectangle {
                                                     alignment: center;
                                                     Badge {
                                                         text: addon.is-owner ? "Owner"
-                                                            : (addon.is-collaborator ? "Collaborator" : "Catalog");
+                                                            : (addon.is-collaborator ? "Collaborator"
+                                                                : (addon.is-server-catalog ? "Server disk" : "Catalog"));
                                                         tint: addon.is-owner ? Theme.accent
                                                             : (addon.is-collaborator ? Colors.members : Colors.muted);
                                                     }
@@ -901,10 +948,27 @@ export component PublishPage inherits Rectangle {
                                                         tint: Colors.muted;
                                                     }
                                                 }
+                                                if addon.require-roles-count > 0 || addon.require-auth || PublishState.is-reviewer: VerticalLayout {
+                                                    alignment: center;
+                                                    Badge {
+                                                        text: addon.require-roles-count > 0
+                                                            ? (addon.require-roles-count == 1 ? "1 role" : addon.require-roles-count + " roles")
+                                                            : (addon.require-auth ? "Members only" : "Public");
+                                                        tint: addon.require-roles-count > 0
+                                                            ? Colors.attention
+                                                            : (addon.require-auth ? Colors.members : Colors.muted);
+                                                    }
+                                                }
                                             }
                                             Text {
                                                 text: "ID: " + addon.id + "  ·  Folder: " + addon.path + "  ·  Owner: " + addon.owner-name;
                                                 color: Colors.muted;
+                                                font-size: 11px;
+                                                wrap: word-wrap;
+                                            }
+                                            if addon.warning != "": Text {
+                                                text: "Warning: " + addon.warning;
+                                                color: Colors.attention;
                                                 font-size: 11px;
                                                 wrap: word-wrap;
                                             }
@@ -1095,8 +1159,27 @@ export component PublishPage inherits Rectangle {
                                                 }
                                             }
                                         }
+                                        if PublishState.is-reviewer: SoftButton {
+                                            text: PublishState.policy-addon-id == addon.id ? "Hide access" : "Access & Policy";
+                                            height: 28px;
+                                            text-size: 12px;
+                                            pad-x: 10px;
+                                            clicked => {
+                                                if PublishState.policy-addon-id == addon.id {
+                                                    PublishState.policy-addon-id = "";
+                                                } else {
+                                                    PublishState.policy-addon-id = addon.id;
+                                                    PublishState.policy-require-auth = addon.require-auth;
+                                                    PublishState.policy-roles-csv = addon.require-roles-csv;
+                                                    PublishState.policy-warning = addon.warning;
+                                                    PublishState.policy-roles-text-changed(addon.require-roles-csv);
+                                                }
+                                            }
+                                        }
                                         if addon.is-owner || PublishState.is-reviewer: SoftButton {
-                                            text: PublishState.manage-addon-id == addon.id ? "Hide manage" : "Transfer / Unpublish";
+                                            text: PublishState.manage-addon-id == addon.id
+                                                ? "Hide manage"
+                                                : (addon.is-server-catalog ? "Assign / Unpublish" : "Transfer / Unpublish");
                                             height: 28px;
                                             text-size: 12px;
                                             pad-x: 10px;
@@ -1109,6 +1192,121 @@ export component PublishPage inherits Rectangle {
                                                     PublishState.transfer-user-id = "";
                                                     PublishState.manage-reason = "";
                                                     PublishState.unpublish-confirm-id = "";
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if PublishState.is-reviewer && PublishState.policy-addon-id == addon.id: Rectangle {
+                                        background: Colors.card;
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Colors.border;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 10px;
+                                            FieldLabel { text: "Access & Policy (" + addon.id + ")"; }
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                Switch {
+                                                    text: "Require Discord sign-in (hide from public)";
+                                                    checked <=> PublishState.policy-require-auth;
+                                                }
+                                                FieldHint {
+                                                    text: "When enabled, only signed-in guild members (or the specific Discord roles below) can see or download this addon.";
+                                                }
+                                            }
+                                            if PublishState.guild-roles.length > 0: VerticalLayout {
+                                                spacing: 4px;
+                                                FieldLabel { text: "Restrict to Discord roles (click to toggle)"; }
+                                                ScrollView {
+                                                    height: min(124px, PublishState.guild-roles.length * 28px + 4px);
+                                                    horizontal-scrollbar-policy: always-off;
+                                                    viewport-width: self.width;
+                                                    VerticalLayout {
+                                                        spacing: 2px;
+                                                        for role in PublishState.guild-roles: Rectangle {
+                                                            height: 26px;
+                                                            border-radius: 5px;
+                                                            background: role.selected
+                                                                ? Theme.accent.with-alpha(0.20)
+                                                                : (role-ta.has-hover ? #ffffff0e : transparent);
+                                                            HorizontalLayout {
+                                                                padding-left: 8px;
+                                                                padding-right: 8px;
+                                                                spacing: 8px;
+                                                                Text {
+                                                                    width: 14px;
+                                                                    text: role.selected ? "✓" : "";
+                                                                    color: Theme.accent;
+                                                                    font-size: 12px;
+                                                                    font-weight: 700;
+                                                                    vertical-alignment: center;
+                                                                    horizontal-alignment: center;
+                                                                }
+                                                                Text {
+                                                                    horizontal-stretch: 1;
+                                                                    text: "@" + role.name;
+                                                                    color: role.selected ? Colors.text : Colors.text-soft;
+                                                                    font-size: 12px;
+                                                                    font-weight: role.selected ? 600 : 400;
+                                                                    vertical-alignment: center;
+                                                                    overflow: elide;
+                                                                }
+                                                                Text {
+                                                                    text: role.id;
+                                                                    color: Colors.muted;
+                                                                    font-family: "monospace";
+                                                                    font-size: 10.5px;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                            role-ta := TouchArea {
+                                                                mouse-cursor: pointer;
+                                                                clicked => { PublishState.toggle-policy-role(role.id); }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                FieldLabel { text: "Allowed Discord Role IDs (optional, comma-separated)"; }
+                                                LineEdit {
+                                                    placeholder-text: "e.g. 111111111111111111, 222222222222222222 (empty = any guild member when sign-in required)";
+                                                    text <=> PublishState.policy-roles-csv;
+                                                    edited(t) => { PublishState.policy-roles-text-changed(t); }
+                                                }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 4px;
+                                                FieldLabel { text: "Operator warning banner (optional)"; }
+                                                LineEdit {
+                                                    placeholder-text: "Optional caution notice displayed to users on this addon card";
+                                                    text <=> PublishState.policy-warning;
+                                                }
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Rectangle { horizontal-stretch: 1; }
+                                                SoftButton {
+                                                    text: "Cancel";
+                                                    height: 28px;
+                                                    text-size: 12px;
+                                                    clicked => { PublishState.policy-addon-id = ""; }
+                                                }
+                                                AccentButton {
+                                                    text: "Save access & policy";
+                                                    height: 28px;
+                                                    text-size: 12px;
+                                                    enabled: !root.busy;
+                                                    clicked => {
+                                                        PublishState.save-addon-policy(
+                                                            addon.id,
+                                                            PublishState.policy-require-auth,
+                                                            PublishState.policy-roles-csv,
+                                                            PublishState.policy-warning,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -1274,23 +1472,31 @@ export component PublishPage inherits Rectangle {
                                             spacing: 12px;
                                             VerticalLayout {
                                                 spacing: 6px;
-                                                FieldLabel { text: "Transfer ownership"; }
+                                                FieldLabel {
+                                                    text: addon.is-server-catalog
+                                                        ? "Assign owner (adopt into in-app publishing)"
+                                                        : "Transfer ownership";
+                                                }
                                                 HorizontalLayout {
                                                     spacing: 6px;
                                                     LineEdit {
                                                         horizontal-stretch: 1;
-                                                        placeholder-text: "New owner Discord User ID (15–22 digits)";
+                                                        placeholder-text: "Owner Discord User ID (15–22 digits)";
                                                         text <=> PublishState.transfer-user-id;
                                                     }
                                                     SoftButton {
-                                                        text: "Transfer";
+                                                        text: addon.is-server-catalog ? "Assign owner" : "Transfer";
                                                         height: 30px;
                                                         text-size: 12px;
-                                                        enabled: !root.busy && !PublishState.author-key-mismatch;
+                                                        enabled: !root.busy && (PublishState.is-reviewer || !PublishState.author-key-mismatch);
                                                         clicked => { PublishState.transfer-addon-owner(addon.id, PublishState.transfer-user-id); }
                                                     }
                                                 }
-                                                FieldHint { text: "Transfers catalog ownership of this addon (signed with your Ed25519 key)."; }
+                                                FieldHint {
+                                                    text: addon.is-server-catalog
+                                                        ? "Imports this disk-only catalog addon into in-app publishing so the owner can push updates and manage collaborators."
+                                                        : "Transfers catalog ownership of this addon to another verified Discord guild member.";
+                                                }
                                             }
                                             Rectangle { height: 1px; background: Colors.border; }
                                             VerticalLayout {
@@ -1308,7 +1514,7 @@ export component PublishPage inherits Rectangle {
                                                         danger: true;
                                                         height: 30px;
                                                         text-size: 12px;
-                                                        enabled: !root.busy && !PublishState.author-key-mismatch;
+                                                        enabled: !root.busy && (PublishState.is-reviewer || !PublishState.author-key-mismatch);
                                                         clicked => { PublishState.unpublish-confirm-id = addon.id; }
                                                     }
                                                     if PublishState.unpublish-confirm-id == addon.id: SoftButton {
@@ -1322,7 +1528,7 @@ export component PublishPage inherits Rectangle {
                                                         danger: true;
                                                         height: 30px;
                                                         text-size: 12px;
-                                                        enabled: !root.busy && !PublishState.author-key-mismatch;
+                                                        enabled: !root.busy && (PublishState.is-reviewer || !PublishState.author-key-mismatch);
                                                         clicked => {
                                                             PublishState.unpublish-confirm-id = "";
                                                             PublishState.unpublish-addon(addon.id, PublishState.manage-reason);
@@ -1393,6 +1599,13 @@ export component PublishPage inherits Rectangle {
                     if PublishState.publish-tab == 2: Card {
                         title: "Author Signing Key";
                         hint: "Per-server Ed25519 key stored locally in your OS credential store — the private key never leaves this device.";
+
+                        if PublishState.is-reviewer && !PublishState.author-key-linked: Text {
+                            text: "Reviewers don't need an author key to inspect or approve items in the Review Queue — a key is only needed when uploading or managing your own addons.";
+                            color: Colors.text-soft;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
 
                         HorizontalLayout {
                             alignment: start;

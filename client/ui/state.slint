@@ -2,7 +2,8 @@
 
 import {
     MarkdownBlock, ChangelogItem, PublishAddonItem, PublishSubmissionItem,
-    PublishCollabRequestItem, PublishSubmissionFileItem, PublishHistoryItem
+    PublishCollabRequestItem, PublishSubmissionFileItem, PublishHistoryItem,
+    PublishGuildRoleItem
 } from "theme.slint";
 
 export global SettingsState {
@@ -141,6 +142,13 @@ export global PublishState {
     in-out property <string> manage-reason;
     in-out property <string> unpublish-confirm-id;
 
+    // Reviewer access & policy editor state.
+    in property <[PublishGuildRoleItem]> guild-roles;
+    in-out property <string> policy-addon-id;
+    in-out property <bool> policy-require-auth: false;
+    in-out property <string> policy-roles-csv;
+    in-out property <string> policy-warning;
+
     callback select-server(string);
     callback refresh-publish();
     callback link-author-key(bool);
@@ -165,4 +173,7 @@ export global PublishState {
     callback rollback-addon(string, int, string);
     callback transfer-addon-owner(string, string);
     callback unpublish-addon(string, string);
+    callback toggle-policy-role(string);
+    callback policy-roles-text-changed(string);
+    callback save-addon-policy(string, bool, string, string);
 }

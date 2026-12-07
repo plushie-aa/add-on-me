@@ -6,10 +6,10 @@ use addon_shared::config::parse_client_release_config;
 use addon_shared::publish::{
     CollaboratorActionRequest, PublishSubmitRequest, PublishSyncFileRemoveRequest, PublishSyncFileUpsertRequest,
     RegisterKeyRequest, ReviewDecisionRequest, RollbackAddonRequest, TransferOwnerRequest, UnpublishAddonRequest,
-    PUBLISH_COLLAB_REMOVE_PATH, PUBLISH_COLLAB_REQUEST_PATH, PUBLISH_KEY_CHALLENGE_PATH, PUBLISH_KEY_REGISTER_PATH,
-    PUBLISH_REVIEW_COLLAB_PATH, PUBLISH_REVIEW_SUBMISSION_PATH, PUBLISH_ROLLBACK_PATH, PUBLISH_STATUS_PATH,
-    PUBLISH_SUBMIT_PATH, PUBLISH_SYNC_REMOVE_PATH, PUBLISH_SYNC_UPSERT_PATH, PUBLISH_TRANSFER_PATH,
-    PUBLISH_UNPUBLISH_PATH,
+    UpdateAddonPolicyRequest, PUBLISH_COLLAB_REMOVE_PATH, PUBLISH_COLLAB_REQUEST_PATH, PUBLISH_KEY_CHALLENGE_PATH,
+    PUBLISH_KEY_REGISTER_PATH, PUBLISH_POLICY_PATH, PUBLISH_REVIEW_COLLAB_PATH, PUBLISH_REVIEW_SUBMISSION_PATH,
+    PUBLISH_ROLLBACK_PATH, PUBLISH_STATUS_PATH, PUBLISH_SUBMIT_PATH, PUBLISH_SYNC_REMOVE_PATH,
+    PUBLISH_SYNC_UPSERT_PATH, PUBLISH_TRANSFER_PATH, PUBLISH_UNPUBLISH_PATH,
 };
 use addon_shared::{
     clean_rel_path, is_valid_target, AddonInfo, AuthInfo, DiscordPollRequest, DiscordStartRequest,
@@ -150,6 +150,10 @@ pub fn router_with_metrics(
             .route(
                 PUBLISH_ROLLBACK_PATH,
                 post(publish_addon_rollback).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+            )
+            .route(
+                PUBLISH_POLICY_PATH,
+                post(publish_addon_policy).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
             )
             .route(
                 PUBLISH_SYNC_UPSERT_PATH,
@@ -373,8 +377,14 @@ fn check_addon_policy(
 async fn auth_info(State(state): State<AppState>, headers: HeaderMap) -> Json<AuthInfo> {
     match &state.auth {
         Some(auth) => {
-            let mut info = auth.auth_info(&headers).await;
+            let (mut info, member) = auth.auth_info_with_member(&headers).await;
             info.publish_enabled = state.publish.is_some();
+            if let (Some(publish), Some(member)) = (&state.publish, &member) {
+                if publish.is_reviewer(member) {
+                    info.is_reviewer = true;
+                    info.pending_reviews = publish.pending_review_count().await;
+                }
+            }
             Json(info)
         }
         None => Json(AuthInfo::default()),
@@ -493,7 +503,15 @@ async fn publish_addon_transfer(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<TransferOwnerRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    Ok(Json(publish.transfer_owner(state.auth.as_deref(), &member, req).await?))
+    Ok(Json(publish.transfer_owner(&state, &member, req).await?))
+}
+
+async fn publish_addon_policy(
+    State(state): State<AppState>,
+    PublishFreshMember(publish, member): PublishFreshMember,
+    Json(req): Json<UpdateAddonPolicyRequest>,
+) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
+    Ok(Json(publish.update_addon_policy(&state, &member, req).await?))
 }
 
 async fn publish_addon_history(
@@ -536,6 +554,13 @@ async fn auth_discord_start(
     let Some(ref auth) = state.auth else {
         return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
     };
+    if auth.dev_member().is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "This server is running with --dev-auth (automatic loopback login); refresh the source instead of signing in with Discord.",
+        )
+            .into_response();
+    }
     let peer_ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
     let ip = auth.resolve_client_ip(peer_ip, &headers);
     if let Err(st) = auth.check_ip_rate_limit("start", ip) {
@@ -563,6 +588,13 @@ async fn auth_discord_callback(
     let Some(ref auth) = state.auth else {
         return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
     };
+    if auth.dev_member().is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "This server is running with --dev-auth (automatic loopback login); refresh the source instead of signing in with Discord.",
+        )
+            .into_response();
+    }
     let peer_ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
     let ip = auth.resolve_client_ip(peer_ip, &headers);
     if let Err(st) = auth.check_ip_rate_limit("callback", ip) {
@@ -594,6 +626,13 @@ async fn auth_discord_poll(
     let Some(ref auth) = state.auth else {
         return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
     };
+    if auth.dev_member().is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "This server is running with --dev-auth (automatic loopback login); refresh the source instead of signing in with Discord.",
+        )
+            .into_response();
+    }
     let peer_ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
     let ip = auth.resolve_client_ip(peer_ip, &headers);
     if let Err(st) = auth.check_poll_rate_limit_for_ip(&req.login_id, ip) {

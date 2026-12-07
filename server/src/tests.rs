@@ -2323,3 +2323,304 @@ async fn compression_and_publish_webhook_validation_and_delivery() {
     assert_eq!(hooks[0]["allowed_mentions"]["parse"], serde_json::json!([]));
     assert_eq!(hooks[0]["embeds"][0]["title"], "New addon submission pending review");
 }
+
+#[tokio::test]
+async fn reviewer_access_policy_and_disk_only_addon_management() {
+    use addon_shared::publish::{
+        AddonHistoryResponse, PublishStatus, TransferOwnerRequest, UnpublishAddonRequest, UpdateAddonPolicyRequest,
+        PUBLISH_POLICY_PATH, PUBLISH_STATUS_PATH, PUBLISH_TRANSFER_PATH, PUBLISH_UNPUBLISH_PATH,
+    };
+
+    let guild_id = "111111111111111111";
+    let reviewer_role = "222222222222222222";
+    let officer_role = "333333333333333333";
+    let raider_role = "444444444444444444";
+
+    let mod_id = "900000000000000001";
+    let officer_id = "900000000000000002";
+    let member_id = "900000000000000003";
+
+    let mock_discord = Router::new()
+        .route(
+            "/guilds/111111111111111111/members/{uid}",
+            axum::routing::get(move |UrlPath(uid): UrlPath<String>| async move {
+                let roles: Vec<&str> = match uid.as_str() {
+                    "900000000000000001" => vec![reviewer_role, officer_role],
+                    "900000000000000002" => vec![officer_role],
+                    "900000000000000003" => vec![raider_role],
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                };
+                Json(serde_json::json!({ "roles": roles })).into_response()
+            }),
+        )
+        .route(
+            "/guilds/111111111111111111/roles",
+            axum::routing::get(move || async move {
+                Json(serde_json::json!([
+                    { "id": guild_id, "name": "@everyone", "position": 0 },
+                    { "id": raider_role, "name": "Raider", "position": 5 },
+                    { "id": officer_role, "name": "Officer", "position": 10 },
+                    { "id": reviewer_role, "name": "Reviewer", "position": 20 }
+                ]))
+            }),
+        );
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    let mock_task = tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_discord).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog_dir = tmp.path().join("catalog");
+    std::fs::create_dir_all(&catalog_dir).unwrap();
+
+    // Place two signed disk-only addons (never uploaded in-app) directly in the served folder.
+    let make_zip = |folder: &str| {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file(format!("{folder}/main.lua"), opts).unwrap();
+            std::io::Write::write_all(&mut w, b"return { name = 'Disk', version = '1.0.0' }").unwrap();
+            w.finish().unwrap();
+        }
+        buf.into_inner()
+    };
+    std::fs::write(catalog_dir.join("disk-addon.zip"), make_zip("DiskAddon")).unwrap();
+    std::fs::write(
+        catalog_dir.join("disk-addon.kdl"),
+        "name \"Disk Addon\"\nversion \"1.0.0\"\nrelease 1\npath \"DiskAddon\"\n",
+    )
+    .unwrap();
+    std::fs::write(catalog_dir.join("drop-addon.zip"), make_zip("DropAddon")).unwrap();
+    std::fs::write(
+        catalog_dir.join("drop-addon.kdl"),
+        "name \"Drop Addon\"\nversion \"1.0.0\"\nrelease 1\npath \"DropAddon\"\n",
+    )
+    .unwrap();
+
+    let server_key = SigningKey::from_bytes(&[91u8; 32]);
+    sign_addons(&catalog_dir, &server_key, &[], false).await.unwrap();
+
+    let auth = Arc::new(
+        DiscordAuth::new(DiscordAuthConfig {
+            guild_id: guild_id.into(),
+            required_roles: vec![],
+            require_auth_all: false,
+            auth_client_updates: false,
+            client_id: "cid".into(),
+            client_secret: "csec".into(),
+            bot_token: "bot".into(),
+            session_secret: b"0123456789abcdef0123456789abcdef".to_vec(),
+            public_url: "http://127.0.0.1:3000".into(),
+            role_cache_ttl: Duration::from_secs(60),
+            outage_grace_ttl: Duration::from_secs(60),
+            session_ttl: Duration::from_secs(3600),
+            discord_api_base: format!("http://{mock_addr}"),
+            discord_authorize_base: format!("http://{mock_addr}/oauth2/authorize"),
+        })
+        .unwrap(),
+    );
+    let mod_tok = auth.sign_session_token(&addon_shared::AuthUser {
+        id: mod_id.into(),
+        username: "mod".into(),
+    });
+    let officer_tok = auth.sign_session_token(&addon_shared::AuthUser {
+        id: officer_id.into(),
+        username: "officer".into(),
+    });
+    let member_tok = auth.sign_session_token(&addon_shared::AuthUser {
+        id: member_id.into(),
+        username: "member".into(),
+    });
+
+    let publish = Arc::new(
+        PublishService::new(PublishConfig {
+            signing_key: server_key.clone(),
+            data_signing_key: None,
+            reviewer_roles: vec![reviewer_role.into()],
+            allowed_roles: vec![],
+            review_updates: false,
+            state_dir: tmp.path().join("publish"),
+        })
+        .unwrap(),
+    );
+    let app = router_with_options(catalog_dir.clone(), Some(auth), Some(publish));
+
+    let post_json = |uri: &'static str, tok: &str, body: serde_json::Value| {
+        let app = app.clone();
+        let tok = tok.to_string();
+        async move {
+            let res = app
+                .oneshot(
+                    Request::post(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let st = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+            (st, bytes)
+        }
+    };
+    let get_tok = |uri: &str, tok: &str| {
+        let app = app.clone();
+        let uri = uri.to_string();
+        let tok = tok.to_string();
+        async move {
+            let res = app
+                .oneshot(
+                    Request::get(&uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let st = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+            (st, bytes)
+        }
+    };
+
+    // 1. Reviewer sees disk-only addons + sorted guild roles (skipping @everyone).
+    let (st, body) = get_tok(PUBLISH_STATUS_PATH, &mod_tok).await;
+    assert_eq!(st, StatusCode::OK);
+    let status: PublishStatus = serde_json::from_slice(&body).unwrap();
+    assert!(status.is_reviewer);
+    assert_eq!(
+        status.guild_roles.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        vec!["Reviewer", "Officer", "Raider"]
+    );
+    let disk_entry = status
+        .my_addons
+        .iter()
+        .find(|a| a.id == "disk-addon")
+        .expect("reviewer should see disk-only addon");
+    assert!(disk_entry.owner_id.is_empty());
+    assert!(!disk_entry.require_auth);
+    assert!(disk_entry.require_roles.is_empty());
+
+    // 2. Non-reviewer cannot update addon policy.
+    let (st, _) = post_json(
+        PUBLISH_POLICY_PATH,
+        &member_tok,
+        serde_json::to_value(UpdateAddonPolicyRequest {
+            addon_id: "disk-addon".into(),
+            require_auth: true,
+            require_roles: vec![officer_role.into()],
+            warning: "Nope".into(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. Reviewer gates disk-addon to Officer role and sets a warning banner.
+    let (st, _) = post_json(
+        PUBLISH_POLICY_PATH,
+        &mod_tok,
+        serde_json::to_value(UpdateAddonPolicyRequest {
+            addon_id: "disk-addon".into(),
+            require_auth: true,
+            require_roles: vec![officer_role.into()],
+            warning: "Officers only".into(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Unauthenticated user cannot see or download disk-addon.
+    let anon_list = list(&app).await;
+    assert!(
+        !anon_list.iter().any(|a| a.id == "disk-addon"),
+        "gated addon must be hidden from unauthenticated catalog"
+    );
+    assert_eq!(
+        get(&app, "/api/addons/disk-addon/download").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Regular guild member without Officer role cannot see or download disk-addon.
+    let (st, body) = get_tok("/api/addons", &member_tok).await;
+    assert_eq!(st, StatusCode::OK);
+    let member_list: Vec<AddonInfo> = serde_json::from_slice(&body).unwrap();
+    assert!(!member_list.iter().any(|a| a.id == "disk-addon"));
+    assert_eq!(
+        get_tok("/api/addons/disk-addon/download", &member_tok).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Officer sees disk-addon with the updated warning AND a valid re-signed Ed25519 signature.
+    let (st, body) = get_tok("/api/addons", &officer_tok).await;
+    assert_eq!(st, StatusCode::OK);
+    let officer_list: Vec<AddonInfo> = serde_json::from_slice(&body).unwrap();
+    let gated = officer_list
+        .iter()
+        .find(|a| a.id == "disk-addon")
+        .expect("officer must see officer-gated addon");
+    assert_eq!(gated.warning.as_deref(), Some("Officers only"));
+    verify(gated, &server_key.verifying_key()).expect("warning update must re-sign .sig cleanly");
+    assert_eq!(
+        get_tok("/api/addons/disk-addon/download", &officer_tok).await.0,
+        StatusCode::OK
+    );
+
+    // 4. Reviewer can inspect history of a disk-only addon without 404.
+    let (st, body) = get_tok("/api/publish/addon/disk-addon/history", &mod_tok).await;
+    assert_eq!(st, StatusCode::OK);
+    let hist: AddonHistoryResponse = serde_json::from_slice(&body).unwrap();
+    assert!(hist.history.is_empty());
+
+    // 5. Reviewer adopts disk-addon by assigning an owner, keeping its policy intact.
+    let (st, body) = post_json(
+        PUBLISH_TRANSFER_PATH,
+        &mod_tok,
+        serde_json::to_value(TransferOwnerRequest {
+            addon_id: "disk-addon".into(),
+            new_owner_id: officer_id.into(),
+            timestamp: 0,
+            signature: String::new(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let xfer_val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(xfer_val["status"], "adopted");
+
+    let (st, body) = get_tok(PUBLISH_STATUS_PATH, &mod_tok).await;
+    assert_eq!(st, StatusCode::OK);
+    let status_after: PublishStatus = serde_json::from_slice(&body).unwrap();
+    let adopted = status_after.my_addons.iter().find(|a| a.id == "disk-addon").unwrap();
+    assert_eq!(adopted.owner_id, officer_id);
+    assert!(adopted.require_auth);
+    assert_eq!(adopted.require_roles, vec![officer_role.to_string()]);
+    assert_eq!(adopted.warning, "Officers only");
+
+    // 6. Reviewer can unpublish a still-untracked disk-only addon directly.
+    let (st, body) = post_json(
+        PUBLISH_UNPUBLISH_PATH,
+        &mod_tok,
+        serde_json::to_value(UnpublishAddonRequest {
+            addon_id: "drop-addon".into(),
+            reason: "retired".into(),
+            timestamp: 0,
+            signature: String::new(),
+        })
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let unpub_val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(unpub_val["status"], "unpublished");
+    assert!(!catalog_dir.join("drop-addon.zip").exists());
+    assert!(!catalog_dir.join("drop-addon.kdl").exists());
+    assert!(!catalog_dir.join("drop-addon.sig").exists());
+
+    mock_task.abort();
+}

@@ -5,7 +5,7 @@ import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
-    PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem
+    PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem, PublishGuildRoleItem
 } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
 import {
@@ -24,7 +24,7 @@ export {
     Theme, SettingsState, PublishState, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
-    PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem
+    PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem, PublishGuildRoleItem
 }
 
 export component AppWindow inherits Window {
@@ -106,6 +106,7 @@ export component AppWindow inherits Window {
     in-out property <[MarkdownBlock]> readme-dialog-blocks;
     in-out property <bool> show-settings: false;
     in-out property <bool> show-publish: false;
+    in property <int> total-pending-reviews: 0;
     property <string> confirm-remove-id;
     in-out property <string> expanded-key;
     in-out property <length> expanded-row-y: -1px;
@@ -313,7 +314,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     Text {
-                        text: root.show-settings ? "Settings" : (root.show-publish ? "Publish" : "Addons");
+                        text: root.show-settings ? "Settings" : (root.show-publish ? "Publish & Review" : "Addons");
                         font-size: 18px;
                         font-weight: 700;
                         color: Colors.text;
@@ -517,7 +518,7 @@ export component AppWindow inherits Window {
                         items: root.sidebar-sources;
                         has-servers: root.sidebar-has-servers;
                         has-local-group: root.sidebar-has-local;
-                        pending-review-count: PublishState.pending-review-total;
+                        pending-review-count: max(root.total-pending-reviews, PublishState.pending-review-total);
                         select-source(key) => { root.select-source(key); }
                         open-publish => {
                             root.confirm-remove-id = "";

@@ -919,8 +919,13 @@ export component SourcesSidebar inherits Rectangle {
         }
 
         Rectangle { height: 1px; background: Colors.border; }
-        SoftButton {
-            text: root.pending-review-count > 0 ? "Publish (" + root.pending-review-count + ")" : "Publish addon";
+        if root.pending-review-count > 0: AccentButton {
+            text: "Publish & Review (" + root.pending-review-count + ")";
+            height: 30px;
+            clicked => { root.open-publish(); }
+        }
+        if root.pending-review-count == 0: SoftButton {
+            text: "Publish & Review";
             height: 30px;
             clicked => { root.open-publish(); }
         }

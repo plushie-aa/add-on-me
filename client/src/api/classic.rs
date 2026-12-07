@@ -225,9 +225,13 @@ impl Api {
                     other => bail!("download for {name} redirected to unsupported scheme {other:?}"),
                 }
                 let next_host = next.host_str().unwrap_or("");
-                let is_test_loopback =
-                    cfg!(test) && base.host_str().is_some_and(is_loopback_host) && is_loopback_host(next_host);
-                if !same_origin(&next, &base) && !is_allowed_github_download_host(next_host) && !is_test_loopback {
+                let base_host = base.host_str().unwrap_or("");
+                let is_test_loopback = cfg!(test) && is_loopback_host(base_host) && is_loopback_host(next_host);
+                if !same_origin(&next, &base)
+                    && !is_allowed_github_download_host(next_host)
+                    && !is_allowed_classic_asset_host(base_host, next_host)
+                    && !is_test_loopback
+                {
                     bail!("download for {name} redirected to disallowed host {next_host:?}");
                 }
                 url = next;
@@ -252,5 +256,28 @@ impl Api {
             return Ok(bytes);
         }
         bail!("too many redirects while downloading {name}")
+    }
+}
+
+/// Companion CDN/asset hosts used by known Classic Addon Manager catalogs for zip downloads.
+pub(crate) fn is_allowed_classic_asset_host(base_host: &str, next_host: &str) -> bool {
+    base_host.eq_ignore_ascii_case("aac.gaijin.dev")
+        && matches!(
+            next_host.to_ascii_lowercase().as_str(),
+            "assets.gaijin.dev" | "cdn.gaijin.dev"
+        )
+}
+
+#[cfg(test)]
+mod classic_redirect_tests {
+    use super::is_allowed_classic_asset_host;
+
+    #[test]
+    fn allows_gaijin_asset_hosts_only_for_aac_catalog() {
+        assert!(is_allowed_classic_asset_host("aac.gaijin.dev", "assets.gaijin.dev"));
+        assert!(is_allowed_classic_asset_host("AAC.GAIJIN.DEV", "ASSETS.GAIJIN.DEV"));
+        assert!(is_allowed_classic_asset_host("aac.gaijin.dev", "cdn.gaijin.dev"));
+        assert!(!is_allowed_classic_asset_host("aac.gaijin.dev", "evil.example"));
+        assert!(!is_allowed_classic_asset_host("other.example", "assets.gaijin.dev"));
     }
 }

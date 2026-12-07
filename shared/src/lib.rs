@@ -134,6 +134,14 @@ pub struct AuthInfo {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub publish_enabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_reviewer: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pending_reviews: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

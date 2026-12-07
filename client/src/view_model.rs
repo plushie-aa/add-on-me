@@ -11,8 +11,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
     api, app, markdown, settings, AddonRow, AppWindow, ChangelogItem, Fact, FileEntry, ListItem, MarkdownBlock,
-    PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishState, PublishSubmissionItem,
-    PublishSyncFileItem, SettingsState, SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
+    PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishGuildRoleItem, PublishState,
+    PublishSubmissionItem, PublishSyncFileItem, SettingsState, SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
 };
 
 thread_local! {
@@ -197,6 +197,9 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
                     live: sf.live,
                 })
                 .collect();
+            let is_server_catalog = a.owner_id.is_empty();
+            let require_roles_count = a.require_roles.len().min(i32::MAX as usize) as i32;
+            let require_roles_csv = a.require_roles.join(", ");
             PublishAddonItem {
                 id: a.id.into(),
                 name: a.name.into(),
@@ -215,6 +218,11 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
                 owner_name: a.owner_name.into(),
                 is_owner: a.is_owner,
                 is_collaborator: a.is_collaborator,
+                is_server_catalog,
+                require_auth: a.require_auth || require_roles_count > 0,
+                require_roles_csv: require_roles_csv.into(),
+                require_roles_count,
+                warning: a.warning.into(),
                 collaborators: ModelRc::from(Rc::new(VecModel::from(collaborators))),
                 pending_collaborators: ModelRc::from(Rc::new(VecModel::from(pending_collaborators))),
                 sync_files: ModelRc::from(Rc::new(VecModel::from(sync_files))),
@@ -229,12 +237,31 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
         .map(map_collab_req)
         .collect();
     let total_reviews = (pending_reviews.len() + pending_collabs.len()) as i32;
+    let active_policy_roles: HashSet<String> = ps
+        .get_policy_roles_csv()
+        .split([',', ' ', '\n', '\r', '\t'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let guild_roles: Vec<PublishGuildRoleItem> = st
+        .guild_roles
+        .into_iter()
+        .map(|r| {
+            let selected = active_policy_roles.contains(&r.id);
+            PublishGuildRoleItem {
+                id: r.id.into(),
+                name: r.name.into(),
+                selected,
+            }
+        })
+        .collect();
 
     ps.set_my_addons(ModelRc::from(Rc::new(VecModel::from(my_addons))));
     ps.set_my_submissions(ModelRc::from(Rc::new(VecModel::from(my_submissions))));
     ps.set_pending_reviews(ModelRc::from(Rc::new(VecModel::from(pending_reviews))));
     ps.set_pending_collab_reviews(ModelRc::from(Rc::new(VecModel::from(pending_collabs))));
     ps.set_pending_review_total(total_reviews);
+    ps.set_guild_roles(ModelRc::from(Rc::new(VecModel::from(guild_roles))));
 }
 
 pub fn apply_changelog(ui: &AppWindow, repo_url: &str, releases: &[api::ChangelogRelease], current_version: &str) {
@@ -401,6 +428,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         ui.set_expanded_base_viewport_h(0.0);
     }
     sync_list_items(ui, items);
+    let mut total_pending_reviews: usize = 0;
     let sources: Vec<SourceItem> = s
         .sources
         .iter()
@@ -413,6 +441,13 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
                     ""
                 }
             });
+            let is_reviewer = auth.is_some_and(|a| a.is_reviewer);
+            let pending_reviews = if is_reviewer {
+                auth.map_or(0, |a| a.pending_reviews)
+            } else {
+                0
+            };
+            total_pending_reviews = total_pending_reviews.saturating_add(pending_reviews);
             SourceItem {
                 name: src.name.clone().into(),
                 url: src.url.clone().into(),
@@ -428,11 +463,14 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
                 auth_status: auth_status.into(),
                 signing_in: signing_in.contains(&src.url),
                 publish_enabled: auth.is_some_and(|a| a.publish_enabled),
+                is_reviewer,
+                pending_reviews: pending_reviews.min(i32::MAX as usize) as i32,
                 auto_update: src.auto_update,
             }
         })
         .collect();
     ui.set_sources(ModelRc::from(Rc::new(VecModel::from(sources))));
+    ui.set_total_pending_reviews(total_pending_reviews.min(i32::MAX as usize) as i32);
     ui.set_busy(s.busy);
     ss.set_settings_path(s.settings_path.into());
     ss.set_auto_detect_install_dir(s.auto_detect_install_dir);

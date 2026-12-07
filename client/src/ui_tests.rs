@@ -14,8 +14,8 @@ use std::{
 
 use addon_shared::{
     publish::{
-        PublishStatus, PublishedAddonSummary, SubmissionDiffLine, SubmissionDiffSummary, SubmissionFileEntry,
-        SubmissionFilesResponse, SubmissionSummary,
+        GuildRoleInfo, PublishStatus, PublishedAddonSummary, SubmissionDiffLine, SubmissionDiffSummary,
+        SubmissionFileEntry, SubmissionFilesResponse, SubmissionSummary,
     },
     AddonInfo, AuthInfo, AuthUser,
 };
@@ -402,6 +402,8 @@ fn publish_studio_tabs_tags_and_server_switch_reset() {
                     AuthInfo {
                         enabled: true,
                         publish_enabled: true,
+                        is_reviewer: url == &server_b,
+                        pending_reviews: usize::from(url == &server_b) * 2,
                         user: Some(AuthUser {
                             id: "123456789012345678".into(),
                             username: "Tester".into(),
@@ -412,7 +414,15 @@ fn publish_studio_tabs_tags_and_server_switch_reset() {
             }
         });
 
+        assert_eq!(h.ui.get_total_pending_reviews(), 2);
         h.ui.set_show_publish(true);
+        h.ui.invoke_open_publish();
+        h.pump_and_render();
+        assert_eq!(
+            h.ui.global::<PublishState>().get_selected_server_url().as_str(),
+            server_b
+        );
+        assert_eq!(h.ui.global::<PublishState>().get_publish_tab(), 3);
         apply_publish(
             &h.ui,
             PublishViewData {
@@ -452,6 +462,9 @@ fn publish_studio_tabs_tags_and_server_switch_reset() {
                         collaborators: Vec::new(),
                         pending_collaborators: Vec::new(),
                         sync_files: Vec::new(),
+                        require_auth: false,
+                        require_roles: Vec::new(),
+                        warning: String::new(),
                     }],
                     my_submissions: Vec::new(),
                     pending_reviews: vec![SubmissionSummary {
@@ -476,6 +489,7 @@ fn publish_studio_tabs_tags_and_server_switch_reset() {
                         created_at: "2026-01-01T00:00:00Z".into(),
                     }],
                     pending_collaborator_reviews: Vec::new(),
+                    guild_roles: Vec::new(),
                 }),
             },
         );
@@ -556,6 +570,7 @@ fn review_queue_diff_viewer_renders_update_and_toggles() {
                         created_at: "2026-01-01T00:00:00Z".into(),
                     }],
                     pending_collaborator_reviews: Vec::new(),
+                    guild_roles: Vec::new(),
                 }),
             },
         );
@@ -705,5 +720,137 @@ fn coalesced_refresh_batches_rapid_background_updates() {
         let events_ran = h.pump_and_render();
         assert_eq!(events_ran, 1, "expected rapid refreshes to coalesce into 1 UI update");
         assert_eq!(h.ui.get_addon_count(), 1);
+    });
+}
+
+#[test]
+fn publish_access_policy_panel_and_role_picker_work() {
+    run_on_ui_thread(|| {
+        let server_a = "https://guild-a.example".to_string();
+        let server_b = "https://guild-b.example".to_string();
+        let h = HeadlessHarness::new(|app| {
+            app.settings.sources.push(Source {
+                name: "Guild A".into(),
+                url: server_a.clone(),
+                key: None,
+                kind: SourceKind::Signed,
+                auto_update: true,
+            });
+            app.settings.sources.push(Source {
+                name: "Guild B".into(),
+                url: server_b.clone(),
+                key: None,
+                kind: SourceKind::Signed,
+                auto_update: true,
+            });
+        });
+
+        h.ui.set_show_publish(true);
+        apply_publish(
+            &h.ui,
+            PublishViewData {
+                server_url: server_a.clone(),
+                server_name: "Guild A".into(),
+                server_publish_enabled: true,
+                server_review_updates: false,
+                signed_in: true,
+                auth_user: "Officer".into(),
+                is_reviewer: true,
+                local_key: String::new(),
+                registered_key: String::new(),
+                status: Some(PublishStatus {
+                    enabled: true,
+                    review_updates: false,
+                    is_reviewer: true,
+                    registered_key: None,
+                    my_addons: vec![PublishedAddonSummary {
+                        id: "disk_addon".into(),
+                        name: "Disk Addon".into(),
+                        version: "2.0.0".into(),
+                        release: 1,
+                        path: "DiskAddon".into(),
+                        description: "Pre-existing addon".into(),
+                        author: "Guild".into(),
+                        repo: String::new(),
+                        branch: String::new(),
+                        tags: Vec::new(),
+                        dependencies: Vec::new(),
+                        keywords: Vec::new(),
+                        library: false,
+                        kofi: String::new(),
+                        owner_id: String::new(),
+                        owner_name: "Server catalog".into(),
+                        is_owner: false,
+                        is_collaborator: false,
+                        collaborators: Vec::new(),
+                        pending_collaborators: Vec::new(),
+                        sync_files: Vec::new(),
+                        require_auth: true,
+                        require_roles: vec!["111111111111111111".into()],
+                        warning: "Officers only".into(),
+                    }],
+                    my_submissions: Vec::new(),
+                    pending_reviews: Vec::new(),
+                    pending_collaborator_reviews: Vec::new(),
+                    guild_roles: vec![
+                        GuildRoleInfo {
+                            id: "111111111111111111".into(),
+                            name: "Officer".into(),
+                        },
+                        GuildRoleInfo {
+                            id: "222222222222222222".into(),
+                            name: "Raider".into(),
+                        },
+                    ],
+                }),
+            },
+        );
+
+        let ps = h.ui.global::<PublishState>();
+        ps.set_publish_tab(1);
+        let addons_model = ps.get_my_addons();
+        assert_eq!(addons_model.row_count(), 1);
+        let item = addons_model.row_data(0).unwrap();
+        assert!(item.is_server_catalog);
+        assert!(item.require_auth);
+        assert_eq!(item.require_roles_csv.as_str(), "111111111111111111");
+        assert_eq!(item.require_roles_count, 1);
+        assert_eq!(item.warning.as_str(), "Officers only");
+
+        // Open the inline Access & Policy panel and toggle Discord role pills.
+        ps.set_policy_addon_id("disk_addon".into());
+        ps.set_policy_require_auth(false);
+        ps.set_policy_roles_csv("".into());
+        ps.set_policy_warning("Officers only".into());
+        ps.invoke_policy_roles_text_changed("".into());
+        h.pump_and_render();
+
+        ps.invoke_toggle_policy_role("111111111111111111".into());
+        assert_eq!(ps.get_policy_roles_csv().as_str(), "111111111111111111");
+        assert!(ps.get_policy_require_auth(), "selecting a role should auto-enable auth");
+        assert!(ps.get_guild_roles().row_data(0).unwrap().selected);
+        assert!(!ps.get_guild_roles().row_data(1).unwrap().selected);
+
+        ps.invoke_toggle_policy_role("222222222222222222".into());
+        assert_eq!(
+            ps.get_policy_roles_csv().as_str(),
+            "111111111111111111, 222222222222222222"
+        );
+        assert!(ps.get_guild_roles().row_data(1).unwrap().selected);
+        h.pump_and_render();
+
+        // Removing a role updates CSV and pill selection cleanly.
+        ps.invoke_toggle_policy_role("111111111111111111".into());
+        assert_eq!(ps.get_policy_roles_csv().as_str(), "222222222222222222");
+        assert!(!ps.get_guild_roles().row_data(0).unwrap().selected);
+        assert!(ps.get_guild_roles().row_data(1).unwrap().selected);
+
+        // Switching servers clears policy editor state cleanly.
+        ps.invoke_select_server(server_b.into());
+        h.pump_and_render();
+        assert_eq!(ps.get_policy_addon_id().as_str(), "");
+        assert!(!ps.get_policy_require_auth());
+        assert_eq!(ps.get_policy_roles_csv().as_str(), "");
+        assert_eq!(ps.get_policy_warning().as_str(), "");
     });
 }

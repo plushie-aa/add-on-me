@@ -818,6 +818,9 @@ impl App {
         push(&self.github_raw_url);
         for src in &self.settings.sources {
             push(&src.url);
+            if markdown::host_from_url(&src.url).is_some_and(|h| h.eq_ignore_ascii_case("aac.gaijin.dev")) {
+                push("https://assets.gaijin.dev");
+            }
         }
         hosts
     }

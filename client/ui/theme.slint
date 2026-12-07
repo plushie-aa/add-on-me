@@ -146,6 +146,8 @@ export struct SourceItem {
     auth-status: string,
     signing-in: bool,
     publish-enabled: bool,
+    is-reviewer: bool,
+    pending-reviews: int,
     auto-update: bool,
 }
 
@@ -173,6 +175,12 @@ export struct PublishSyncFileItem {
     live: bool,
 }
 
+export struct PublishGuildRoleItem {
+    id: string,
+    name: string,
+    selected: bool,
+}
+
 export struct PublishAddonItem {
     id: string,
     name: string,
@@ -191,6 +199,11 @@ export struct PublishAddonItem {
     owner-name: string,
     is-owner: bool,
     is-collaborator: bool,
+    is-server-catalog: bool,
+    require-auth: bool,
+    require-roles-csv: string,
+    require-roles-count: int,
+    warning: string,
     collaborators: [PublishCollaboratorItem],
     pending-collaborators: [PublishCollabRequestItem],
     sync-files: [PublishSyncFileItem],

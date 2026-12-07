@@ -215,6 +215,7 @@ pub struct DiscordAuth {
     discord_backoff_until: Mutex<Option<Instant>>,
     pending: Mutex<HashMap<String, PendingLogin>>,
     rate_limits: Mutex<HashMap<String, (Instant, usize)>>,
+    guild_roles: Mutex<Option<(Instant, Vec<addon_shared::publish::GuildRoleInfo>)>>,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     discord_429_total: AtomicU64,
@@ -239,6 +240,7 @@ impl DiscordAuth {
             discord_backoff_until: Mutex::default(),
             pending: Mutex::default(),
             rate_limits: Mutex::default(),
+            guild_roles: Mutex::default(),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             discord_429_total: AtomicU64::new(0),
@@ -296,6 +298,7 @@ impl DiscordAuth {
             discord_backoff_until: Mutex::default(),
             pending: Mutex::default(),
             rate_limits: Mutex::default(),
+            guild_roles: Mutex::default(),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             discord_429_total: AtomicU64::new(0),
@@ -304,6 +307,88 @@ impl DiscordAuth {
 
     pub fn dev_member(&self) -> Option<&VerifiedMember> {
         self.dev_member.as_ref()
+    }
+
+    /// Best-effort cached fetch of Discord guild roles (`GET /guilds/{id}/roles`) for reviewer UI pickers.
+    /// Returns an empty list in `--dev-auth` mode or if the Discord API is temporarily unavailable.
+    pub async fn list_guild_roles(&self) -> Vec<addon_shared::publish::GuildRoleInfo> {
+        if self.dev_member.is_some() {
+            return Vec::new();
+        }
+        let ttl = self.config.role_cache_ttl.max(Duration::from_secs(60));
+        if let Some((fetched_at, roles)) = self.guild_roles.lock().unwrap().as_ref() {
+            if fetched_at.elapsed() < ttl {
+                return roles.clone();
+            }
+        }
+        if let Some(until) = *self.discord_backoff_until.lock().unwrap() {
+            if Instant::now() < until {
+                return self
+                    .guild_roles
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or_default();
+            }
+        }
+        let url = format!(
+            "{}/guilds/{}/roles",
+            self.config.discord_api_base.trim_end_matches('/'),
+            self.config.guild_id
+        );
+        #[derive(Deserialize)]
+        struct DiscordGuildRole {
+            id: String,
+            name: String,
+            #[serde(default)]
+            position: i32,
+        }
+        let Ok(res) = self
+            .http
+            .get(&url)
+            .header(reqwest::header::AUTHORIZATION, format!("Bot {}", self.config.bot_token))
+            .send()
+            .await
+        else {
+            return self
+                .guild_roles
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default();
+        };
+        if !res.status().is_success() {
+            return self
+                .guild_roles
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default();
+        }
+        if res.content_length().is_some_and(|n| n > 2 * 1024 * 1024) {
+            return Vec::new();
+        }
+        let Ok(mut parsed) = res.json::<Vec<DiscordGuildRole>>().await else {
+            return Vec::new();
+        };
+        // Skip @everyone (whose role ID equals the guild ID) and managed/empty names; sort highest position first.
+        parsed
+            .retain(|r| r.id != self.config.guild_id && is_valid_discord_snowflake(&r.id) && !r.name.trim().is_empty());
+        parsed.sort_by(|a, b| b.position.cmp(&a.position).then_with(|| a.name.cmp(&b.name)));
+        let roles: Vec<addon_shared::publish::GuildRoleInfo> = parsed
+            .into_iter()
+            .take(250)
+            .map(|r| addon_shared::publish::GuildRoleInfo {
+                id: r.id,
+                name: sanitize_username(&r.name),
+            })
+            .filter(|r| !r.name.is_empty())
+            .collect();
+        *self.guild_roles.lock().unwrap() = Some((Instant::now(), roles.clone()));
+        roles
     }
 
     pub fn metrics_snapshot(&self) -> crate::metrics::AuthMetricsSnapshot {
@@ -676,24 +761,35 @@ impl DiscordAuth {
     }
 
     /// Returns auth discovery status, distinguishing unauthorized, forbidden, and unavailable.
+    #[cfg(test)]
     pub async fn auth_info(&self, headers: &HeaderMap) -> AuthInfo {
+        self.auth_info_with_member(headers).await.0
+    }
+
+    pub async fn auth_info_with_member(&self, headers: &HeaderMap) -> (AuthInfo, Option<VerifiedMember>) {
         if let Some(ref dev) = self.dev_member {
-            return AuthInfo {
-                enabled: true,
-                provider: Some("dev".into()),
-                required: false,
-                user: Some(dev.user.clone()),
-                status: Some("ok".into()),
-                ..AuthInfo::default()
-            };
+            return (
+                AuthInfo {
+                    enabled: true,
+                    provider: Some("dev".into()),
+                    required: false,
+                    user: Some(dev.user.clone()),
+                    status: Some("ok".into()),
+                    ..AuthInfo::default()
+                },
+                Some(dev.clone()),
+            );
         }
         let Some(raw) = headers.get(axum::http::header::AUTHORIZATION) else {
-            return AuthInfo {
-                enabled: true,
-                provider: Some("discord".into()),
-                required: self.config.require_auth_all,
-                ..AuthInfo::default()
-            };
+            return (
+                AuthInfo {
+                    enabled: true,
+                    provider: Some("discord".into()),
+                    required: self.config.require_auth_all,
+                    ..AuthInfo::default()
+                },
+                None,
+            );
         };
         let Some(claims) = raw
             .to_str()
@@ -701,14 +797,17 @@ impl DiscordAuth {
             .and_then(|v| v.strip_prefix("Bearer ").map(str::trim))
             .and_then(|t| self.verify_session_token(t))
         else {
-            return AuthInfo {
-                enabled: true,
-                provider: Some("discord".into()),
-                required: self.config.require_auth_all,
-                status: Some("unauthorized".into()),
-                message: Some("invalid or expired session token".into()),
-                ..AuthInfo::default()
-            };
+            return (
+                AuthInfo {
+                    enabled: true,
+                    provider: Some("discord".into()),
+                    required: self.config.require_auth_all,
+                    status: Some("unauthorized".into()),
+                    message: Some("invalid or expired session token".into()),
+                    ..AuthInfo::default()
+                },
+                None,
+            );
         };
         let user = AuthUser {
             id: claims.sub.clone(),
@@ -719,52 +818,71 @@ impl DiscordAuth {
                 if !self.config.required_roles.is_empty()
                     && !roles.iter().any(|r| self.config.required_roles.contains(r))
                 {
-                    AuthInfo {
-                        enabled: true,
-                        provider: Some("discord".into()),
-                        required: self.config.require_auth_all,
-                        user: Some(user),
-                        status: Some("forbidden".into()),
-                        message: Some("missing required Discord role".into()),
-                        ..AuthInfo::default()
-                    }
+                    (
+                        AuthInfo {
+                            enabled: true,
+                            provider: Some("discord".into()),
+                            required: self.config.require_auth_all,
+                            user: Some(user),
+                            status: Some("forbidden".into()),
+                            message: Some("missing required Discord role".into()),
+                            ..AuthInfo::default()
+                        },
+                        None,
+                    )
                 } else {
-                    AuthInfo {
-                        enabled: true,
-                        provider: Some("discord".into()),
-                        required: self.config.require_auth_all,
-                        user: Some(user),
-                        status: Some("ok".into()),
-                        ..AuthInfo::default()
-                    }
+                    let member = VerifiedMember {
+                        user: user.clone(),
+                        roles,
+                    };
+                    (
+                        AuthInfo {
+                            enabled: true,
+                            provider: Some("discord".into()),
+                            required: self.config.require_auth_all,
+                            user: Some(user),
+                            status: Some("ok".into()),
+                            ..AuthInfo::default()
+                        },
+                        Some(member),
+                    )
                 }
             }
-            Err(AuthFailure::Forbidden(msg)) => AuthInfo {
-                enabled: true,
-                provider: Some("discord".into()),
-                required: self.config.require_auth_all,
-                user: Some(user),
-                status: Some("forbidden".into()),
-                message: Some(msg.into()),
-                ..AuthInfo::default()
-            },
-            Err(AuthFailure::Unavailable(msg)) => AuthInfo {
-                enabled: true,
-                provider: Some("discord".into()),
-                required: self.config.require_auth_all,
-                user: Some(user),
-                status: Some("unavailable".into()),
-                message: Some(msg.into()),
-                ..AuthInfo::default()
-            },
-            Err(AuthFailure::Unauthorized(msg)) => AuthInfo {
-                enabled: true,
-                provider: Some("discord".into()),
-                required: self.config.require_auth_all,
-                status: Some("unauthorized".into()),
-                message: Some(msg.into()),
-                ..AuthInfo::default()
-            },
+            Err(AuthFailure::Forbidden(msg)) => (
+                AuthInfo {
+                    enabled: true,
+                    provider: Some("discord".into()),
+                    required: self.config.require_auth_all,
+                    user: Some(user),
+                    status: Some("forbidden".into()),
+                    message: Some(msg.into()),
+                    ..AuthInfo::default()
+                },
+                None,
+            ),
+            Err(AuthFailure::Unavailable(msg)) => (
+                AuthInfo {
+                    enabled: true,
+                    provider: Some("discord".into()),
+                    required: self.config.require_auth_all,
+                    user: Some(user),
+                    status: Some("unavailable".into()),
+                    message: Some(msg.into()),
+                    ..AuthInfo::default()
+                },
+                None,
+            ),
+            Err(AuthFailure::Unauthorized(msg)) => (
+                AuthInfo {
+                    enabled: true,
+                    provider: Some("discord".into()),
+                    required: self.config.require_auth_all,
+                    status: Some("unauthorized".into()),
+                    message: Some(msg.into()),
+                    ..AuthInfo::default()
+                },
+                None,
+            ),
         }
     }
 
