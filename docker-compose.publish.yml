@@ -1,0 +1,39 @@
+# Opt-in overlay enabling in-app Publishing Studio & Moderator Review Queue on `addon-server`.
+#
+# Usage:
+#   1. Configure Discord auth in `.env` (DISCORD_GUILD_ID, DISCORD_CLIENT_ID,
+#      DISCORD_CLIENT_SECRET, DISCORD_BOT_TOKEN, AUTH_SESSION_SECRET, ADDON_PUBLIC_URL).
+#   2. Place your publisher signing key at `./keys/publisher.key` (chmod 600) and
+#      create `./publish-state` (holds SQLite state DB, staged zips, and audit log).
+#      On Linux, ensure ownership matches UID/GID 65532 or set PUBLISH_UID=$(id -u)
+#      PUBLISH_GID=$(id -g) in `.env`.
+#   3. Set `PUBLISH_REVIEWER_ROLES=<discord-role-id>` (and optionally
+#      `PUBLISH_ALLOWED_ROLES`, `PUBLISH_REVIEW_UPDATES`, `PUBLISH_WEBHOOK_URL`) in `.env`.
+#   4. Start with:
+#        docker compose -f docker-compose.yml -f docker-compose.publish.yml up -d --build
+#
+# In production, prefer Docker secrets (`*_FILE` env vars) for Discord and session secrets.
+
+services:
+  addon-server:
+    user: "${PUBLISH_UID:-65532}:${PUBLISH_GID:-65532}"
+    mem_limit: 512m
+    environment:
+      ADDON_PUBLISH_SIGNING_KEY: /run/secrets/publisher.key
+      # Optional: mount `./keys/data.key:/run/secrets/data.key:ro` and set this to
+      # keep live-data signing separate from the main publisher key:
+      ADDON_PUBLISH_DATA_SIGNING_KEY: ${ADDON_PUBLISH_DATA_SIGNING_KEY:-}
+      PUBLISH_STATE_DIR: /publish-state
+      PUBLISH_REVIEWER_ROLES: ${PUBLISH_REVIEWER_ROLES:-}
+      PUBLISH_ALLOWED_ROLES: ${PUBLISH_ALLOWED_ROLES:-}
+      PUBLISH_REVIEW_UPDATES: ${PUBLISH_REVIEW_UPDATES:-}
+      PUBLISH_WEBHOOK_URL: ${PUBLISH_WEBHOOK_URL:-}
+      PUBLISH_MAX_ADDONS_PER_USER: ${PUBLISH_MAX_ADDONS_PER_USER:-}
+      PUBLISH_MAX_TOTAL_ADDONS: ${PUBLISH_MAX_TOTAL_ADDONS:-}
+      PUBLISH_MAX_USER_STORAGE_MIB: ${PUBLISH_MAX_USER_STORAGE_MIB:-}
+      PUBLISH_MAX_TOTAL_STORAGE_MIB: ${PUBLISH_MAX_TOTAL_STORAGE_MIB:-}
+      PUBLISH_PENDING_TTL_HOURS: ${PUBLISH_PENDING_TTL_HOURS:-}
+    volumes:
+      - ./addons:/addons
+      - ./publish-state:/publish-state
+      - ./keys/publisher.key:/run/secrets/publisher.key:ro

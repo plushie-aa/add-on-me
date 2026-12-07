@@ -27,13 +27,13 @@ fn app_with(settings_path: PathBuf, url: &str, install_dir: &Path) -> Shared {
     app.settings.allow_unsigned = true;
     app.cam_managed_path = None;
     app.rescan_detected();
-    Arc::new(Mutex::new(app))
+    Arc::new(std::sync::RwLock::new(app))
 }
 
 fn signed_app(settings_path: PathBuf, url: &str, install_dir: &Path, key: &SigningKey) -> Shared {
     let shared = app_with(settings_path, url, install_dir);
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.allow_unsigned = false;
         app.settings.sources[0].key = Some(addon_shared::format_public_key(&key.verifying_key()));
     }
@@ -70,7 +70,7 @@ async fn install_update_remove_against_real_server() {
     let api = Api::new().unwrap();
 
     assert_eq!(refresh(&shared, &api).await.unwrap(), "Test offers 1 addon.");
-    assert_eq!(shared.lock().unwrap().rows()[0].action, "Install");
+    assert_eq!(shared.write_or_recover().rows()[0].action, "Install");
 
     let msg = install(&shared, &api, &url, "cool").await.unwrap();
     assert!(msg.starts_with("Installed Cool Addon 1.0"), "{msg}");
@@ -79,7 +79,7 @@ async fn install_update_remove_against_real_server() {
         "return { v = 1 }"
     );
     assert_eq!(std::fs::read_to_string(addons.join("addons.txt")).unwrap(), "Cool");
-    assert_eq!(shared.lock().unwrap().rows()[0].status, "Up to date");
+    assert_eq!(shared.write_or_recover().rows()[0].status, "Up to date");
 
     write(addons.join("Cool/.data/state.lua"), "keep me");
 
@@ -100,7 +100,7 @@ async fn install_update_remove_against_real_server() {
         "name \"Cool Addon\"\nversion \"2.0\"\npath \"Cool\"\n",
     );
     refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.lock().unwrap().rows()[0].action, "Update");
+    assert_eq!(shared.write_or_recover().rows()[0].action, "Update");
     let msg = install(&shared, &api, &url, "cool").await.unwrap();
     assert_eq!(msg, "Updated Cool Addon from 1.0 to 2.0.");
     assert_eq!(
@@ -145,7 +145,7 @@ async fn signed_releases_are_checked_and_never_go_backwards() {
     let read = |p: &str| std::fs::read_to_string(addons.join(p)).unwrap();
 
     refresh(&shared, &api).await.unwrap();
-    let row = shared.lock().unwrap().rows()[0].clone();
+    let row = shared.write_or_recover().rows()[0].clone();
     assert_eq!((row.action.as_str(), row.unsigned), ("Install", false));
     assert_eq!(row.alias, "CL");
     assert_eq!(row.tags, vec!["fun", "ui"]);
@@ -162,7 +162,7 @@ async fn signed_releases_are_checked_and_never_go_backwards() {
     )
     .unwrap();
     refresh(&shared, &api).await.unwrap();
-    let row = shared.lock().unwrap().rows()[0].clone();
+    let row = shared.write_or_recover().rows()[0].clone();
     assert_eq!((row.status.as_str(), row.action.as_str()), ("Not trusted", ""));
     let err = update_all(&shared, &api).await.unwrap_err().to_string();
     assert!(err.contains("not trusted"), "{err}");
@@ -177,7 +177,7 @@ async fn signed_releases_are_checked_and_never_go_backwards() {
     write(served.join("cool.kdl"), &config(2, "2.0"));
     sign(&served, &key).await;
     refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.lock().unwrap().rows()[0].action, "Update");
+    assert_eq!(shared.write_or_recover().rows()[0].action, "Update");
     assert_eq!(
         update_all(&shared, &api).await.unwrap(),
         "Updated Cool from 1.0 to 2.0, synced 1 file."
@@ -194,7 +194,7 @@ async fn signed_releases_are_checked_and_never_go_backwards() {
     write(served.join("cool.kdl"), &config(1, "1.0"));
     sign(&served, &key).await;
     refresh(&shared, &api).await.unwrap();
-    let row = shared.lock().unwrap().rows()[0].clone();
+    let row = shared.write_or_recover().rows()[0].clone();
     assert_eq!(
         (row.status.as_str(), row.action.as_str()),
         ("Server has an older release", "")
@@ -214,7 +214,10 @@ async fn signed_releases_are_checked_and_never_go_backwards() {
     write(served.join("cool.kdl"), &config(2, "2.0"));
     sign(&served, &key).await;
     refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.lock().unwrap().rows()[0].status, "Changed without a new release");
+    assert_eq!(
+        shared.write_or_recover().rows()[0].status,
+        "Changed without a new release"
+    );
     assert!(update_all(&shared, &api).await.is_err());
     assert_eq!(read("Cool/main.lua"), "return { v = 2 }");
 
@@ -223,7 +226,7 @@ async fn signed_releases_are_checked_and_never_go_backwards() {
     write(served.join("cool.kdl"), &config(3, "3.0"));
     sign(&served, &other).await;
     refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.lock().unwrap().rows()[0].status, "Not trusted");
+    assert_eq!(shared.write_or_recover().rows()[0].status, "Not trusted");
 }
 
 #[tokio::test]
@@ -252,7 +255,7 @@ async fn a_source_with_a_key_never_accepts_unsigned_even_in_development_mode() {
         make_zip(&[("Cool/main.lua", "return { evil = true }")]),
     )
     .unwrap();
-    shared.lock().unwrap().settings.allow_unsigned = true;
+    shared.write_or_recover().settings.allow_unsigned = true;
     assert!(update_all(&shared, &api).await.is_err());
     assert_eq!(
         std::fs::read_to_string(addons.join("Cool/main.lua")).unwrap(),
@@ -278,7 +281,7 @@ async fn no_downgrade_through_another_source_of_the_same_publisher() {
     refresh(&shared, &api).await.unwrap();
     install(&shared, &api, &new_url, "cool").await.unwrap();
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         let mut other = app.settings.sources[0].clone();
         other.name = "Mirror".into();
         other.url = old_url.clone();
@@ -286,8 +289,7 @@ async fn no_downgrade_through_another_source_of_the_same_publisher() {
     }
     refresh(&shared, &api).await.unwrap();
     let row = shared
-        .lock()
-        .unwrap()
+        .write_or_recover()
         .rows()
         .into_iter()
         .find(|r| r.source_url == old_url)
@@ -357,7 +359,7 @@ fn a_signed_release_without_a_folder_is_not_trusted() {
     let tmp = tempfile::tempdir().unwrap();
     let key = SigningKey::from_bytes(&[9; 32]);
     let shared = signed_app(tmp.path().join("s.kdl"), "http://127.0.0.1:9", tmp.path(), &key);
-    let app = shared.lock().unwrap();
+    let app = shared.write_or_recover();
     let mut info = AddonInfo {
         id: "x".into(),
         name: "X".into(),
@@ -386,7 +388,7 @@ async fn https_and_signatures_are_required_unless_development_mode_allows() {
     let api = Api::new().unwrap();
 
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.allow_http = false;
         assert!(app.check_url_allowed("HTTP://127.0.0.1:9").is_err());
         assert!(app.check_url_allowed("ftp://x").is_err());
@@ -401,19 +403,19 @@ async fn https_and_signatures_are_required_unless_development_mode_allows() {
     assert!(err.contains("plain http"), "{err}");
 
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.allow_http = true;
         app.settings.allow_unsigned = false;
     }
     let msg = refresh(&shared, &api).await.unwrap();
     assert!(msg.contains("can't be trusted"), "{msg}");
-    let row = shared.lock().unwrap().rows()[0].clone();
+    let row = shared.write_or_recover().rows()[0].clone();
     assert_eq!((row.status.as_str(), row.action.as_str()), ("Not trusted", ""));
     assert!(install(&shared, &api, &url, "x").await.is_err());
 
-    shared.lock().unwrap().settings.allow_unsigned = true;
+    shared.write_or_recover().settings.allow_unsigned = true;
     refresh(&shared, &api).await.unwrap();
-    let row = shared.lock().unwrap().rows()[0].clone();
+    let row = shared.write_or_recover().rows()[0].clone();
     assert!(row.unsigned);
     install(&shared, &api, &url, "x").await.unwrap();
 }
@@ -430,7 +432,7 @@ async fn adding_a_source_pins_the_servers_key() {
     let url = start_server(served).await;
     let shared = app_with(tmp.path().join("s.kdl"), &url, tmp.path());
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.sources.clear();
         app.settings.allow_unsigned = false;
     }
@@ -439,7 +441,7 @@ async fn adding_a_source_pins_the_servers_key() {
     let msg = add_source(&shared, &api, "Mine", &url, "").await.unwrap();
     assert!(msg.contains(&expected), "{msg}");
     assert_eq!(
-        shared.lock().unwrap().settings.sources[0].key.as_deref(),
+        shared.write_or_recover().settings.sources[0].key.as_deref(),
         Some(expected.as_str())
     );
     let err = add_source(&shared, &api, "Other", "http://127.0.0.1:9", "ed25519:bad")
@@ -465,7 +467,7 @@ fn search_and_installed_first() {
         sha256: "00".into(),
         ..AddonInfo::default()
     };
-    let mut app = shared.lock().unwrap();
+    let mut app = shared.write_or_recover();
     app.remote.insert(
         "http://127.0.0.1:9".into(),
         Ok(vec![
@@ -646,14 +648,14 @@ async fn synced_files_follow_the_server() {
     let read = |p: &str| std::fs::read_to_string(addons.join(p)).unwrap();
 
     refresh(&shared, &api).await.unwrap();
-    assert!(shared.lock().unwrap().rows()[0].note.contains("syncs 2 files"));
+    assert!(shared.write_or_recover().rows()[0].note.contains("syncs 2 files"));
     let msg = install(&shared, &api, &url, "cool").await.unwrap();
     assert!(msg.contains("synced 2 files"), "{msg}");
     assert_eq!(read("Cool/news.txt"), "news 1");
     assert_eq!(read("Cool/data/prices.json"), "{}");
     let saved = Settings::load(&settings_path).unwrap();
     assert_eq!(saved.addon("cool").unwrap().synced.len(), 2);
-    let details = shared.lock().unwrap().rows()[0].details.clone();
+    let details = shared.write_or_recover().rows()[0].details.clone();
     assert_eq!(
         details.files,
         vec![
@@ -669,7 +671,7 @@ async fn synced_files_follow_the_server() {
 
     std::fs::write(served.join("cool/Cool/news.txt"), "news 2").unwrap();
     refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.lock().unwrap().rows()[0].action, "Update");
+    assert_eq!(shared.write_or_recover().rows()[0].action, "Update");
     let msg = update_all(&shared, &api).await.unwrap();
     assert_eq!(msg, "Cool: synced 1 file.");
     assert_eq!(read("Cool/news.txt"), "news 2");
@@ -856,7 +858,7 @@ async fn install_update_and_remove_from_a_local_zip() {
     let settings_path = tmp.path().join("s.kdl");
     let shared = app_with(settings_path.clone(), "http://127.0.0.1:9", &addons);
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.sources.clear();
         app.settings.allow_http = false;
         app.settings.allow_unsigned = false;
@@ -877,8 +879,7 @@ async fn install_update_and_remove_from_a_local_zip() {
     );
     let outline = |shared: &Shared| {
         shared
-            .lock()
-            .unwrap()
+            .write_or_recover()
             .items()
             .into_iter()
             .map(|i| match i {
@@ -916,7 +917,7 @@ async fn install_update_and_remove_from_a_local_zip() {
     assert_eq!(read("Custom/.data/local.txt"), "saved");
     assert_eq!(read("addons.txt"), "Custom");
     assert!(!addons.join("My Addon").exists(), "the old folder is gone");
-    let row = shared.lock().unwrap().rows()[0].clone();
+    let row = shared.write_or_recover().rows()[0].clone();
     assert_eq!(
         (row.name.as_str(), row.alias.as_str(), row.version.as_str()),
         ("Mine", "MA", "3.0")
@@ -937,10 +938,10 @@ async fn install_update_and_remove_from_a_local_zip() {
     );
     refresh(&shared, &api).await.unwrap();
     assert_eq!(outline(&shared)[1], "Mine: Update available / Update");
-    assert_eq!(shared.lock().unwrap().rows()[0].note, "its config file has changed");
+    assert_eq!(shared.write_or_recover().rows()[0].note, "its config file has changed");
     update_all(&shared, &api).await.unwrap();
     assert_eq!(outline(&shared)[1], "Über Mine: Up to date / Reinstall");
-    assert_eq!(shared.lock().unwrap().rows()[0].version, "3.1");
+    assert_eq!(shared.write_or_recover().rows()[0].version, "3.1");
     std::fs::write(&zip, make_zip(&[("MyAddon-v4/main.lua", "return { v = 4 }")])).unwrap();
     update_all(&shared, &api).await.unwrap();
     assert_eq!(read("Custom/main.lua"), "return { v = 4 }");
@@ -1017,7 +1018,7 @@ async fn unreachable_server_and_missing_folder_give_clear_errors() {
     std::fs::write(served.join("x.zip"), make_zip(&[("x.txt", "x")])).unwrap();
     let url = start_server(served).await;
     let shared = app_with(tmp.path().join("s2.kdl"), &url, tmp.path());
-    shared.lock().unwrap().settings.default_install_dir = None;
+    shared.write_or_recover().settings.default_install_dir = None;
     refresh(&shared, &api).await.unwrap();
     let err = install(&shared, &api, &url, "x").await.unwrap_err().to_string();
     assert!(err.contains("Choose an addon folder"), "{err}");
@@ -1027,7 +1028,7 @@ async fn unreachable_server_and_missing_folder_give_clear_errors() {
 async fn remove_keeps_the_record_when_the_folder_is_missing() {
     let tmp = tempfile::tempdir().unwrap();
     let shared = app_with(tmp.path().join("s.kdl"), "http://127.0.0.1:9", tmp.path());
-    shared.lock().unwrap().settings.upsert_addon(ManagedAddon {
+    shared.write_or_recover().settings.upsert_addon(ManagedAddon {
         id: "gone".into(),
         name: "Gone".into(),
         alias: String::new(),
@@ -1069,7 +1070,7 @@ async fn remove_keeps_the_record_when_the_folder_is_missing() {
     });
     let err = remove(&shared, "gone").await.unwrap_err().to_string();
     assert!(err.contains("is not there"), "{err}");
-    assert!(shared.lock().unwrap().settings.addon("gone").is_some());
+    assert!(shared.write_or_recover().settings.addon("gone").is_some());
 }
 
 #[test]
@@ -1090,7 +1091,7 @@ fn broken_settings_are_kept_aside() {
 fn accent_and_development_settings() {
     let tmp = tempfile::tempdir().unwrap();
     let shared = app_with(tmp.path().join("s.kdl"), "http://127.0.0.1:9", tmp.path());
-    let mut app = shared.lock().unwrap();
+    let mut app = shared.write_or_recover();
     app.set_accent("#F80").unwrap();
     assert_eq!(app.settings.accent, "#ff8800");
     assert!(app.set_accent("orange").is_err());
@@ -1259,7 +1260,7 @@ async fn classic_catalog_install_dependencies_sort_and_update() {
     let settings_path = tmp.path().join("s.kdl");
     let shared = app_with(settings_path.clone(), &api_url, &addons);
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.sources.clear();
         app.settings.allow_unsigned = false;
     }
@@ -1269,10 +1270,10 @@ async fn classic_catalog_install_dependencies_sort_and_update() {
         .await
         .unwrap();
     assert!(msg.contains("Classic Addon Manager catalog"), "{msg}");
-    assert_eq!(shared.lock().unwrap().settings.sources[0].kind, SourceKind::Classic);
+    assert_eq!(shared.write_or_recover().settings.sources[0].kind, SourceKind::Classic);
 
     refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.lock().unwrap().rows().len(), 3);
+    assert_eq!(shared.write_or_recover().rows().len(), 3);
 
     let msg = install(&shared, &api, &api_url, "AppAddon").await.unwrap();
     assert!(msg.contains("also installed 2 dependencies"), "{msg}");
@@ -1425,7 +1426,7 @@ async fn detects_manual_and_official_cam_installed_addons_and_files() {
 
     let shared = app_with(tmp.path().join("s.kdl"), &api_url, &addons);
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.sources = vec![Source {
             name: "ArcheAge Classic".into(),
             url: api_url.clone(),
@@ -1438,7 +1439,7 @@ async fn detects_manual_and_official_cam_installed_addons_and_files() {
     let api = Api::new().unwrap();
     refresh(&shared, &api).await.unwrap();
 
-    let rows = shared.lock().unwrap().rows();
+    let rows = shared.write_or_recover().rows();
     let private = rows.iter().find(|r| r.id == "Private_Addon").unwrap();
     assert!(private.installed);
     assert_eq!(private.status, "Installed manually");
@@ -1488,7 +1489,7 @@ async fn detects_manual_and_official_cam_installed_addons_and_files() {
         std::fs::read_to_string(addons.join("CamAddon/.data/prefs.lua")).unwrap(),
         "keep me"
     );
-    assert!(shared.lock().unwrap().settings.addon("CamAddon").is_some());
+    assert!(shared.write_or_recover().settings.addon("CamAddon").is_some());
 
     assert_eq!(
         remove(&shared, "Private_Addon").await.unwrap(),
@@ -1498,7 +1499,7 @@ async fn detects_manual_and_official_cam_installed_addons_and_files() {
     assert!(!std::fs::read_to_string(addons.join("addons.txt"))
         .unwrap()
         .contains("Private_Addon"));
-    assert!(shared.lock().unwrap().rows().iter().all(|r| r.id != "Private_Addon"));
+    assert!(shared.write_or_recover().rows().iter().all(|r| r.id != "Private_Addon"));
 }
 
 #[tokio::test]
@@ -1532,11 +1533,11 @@ async fn self_update_verifies_applies_and_rejects_rollbacks() {
 
     let msg = configure_self_update(&shared, &api, &url, "").await.unwrap();
     assert!(msg.contains("ed25519:"), "{msg}");
-    assert!(shared.lock().unwrap().app_update_check_due_with(&api));
+    assert!(shared.write_or_recover().app_update_check_due_with(&api));
 
     let msg = check_app_update(&shared, &api).await.unwrap();
     assert!(msg.contains("9.9.9"), "{msg}");
-    let snap = shared.lock().unwrap().snapshot();
+    let snap = shared.write_or_recover().snapshot();
     assert!(snap.app_update_banner);
     assert_eq!(snap.app_update_version, "9.9.9");
     assert_eq!(snap.app_update_notes, "Self-update works!");
@@ -1547,7 +1548,7 @@ async fn self_update_verifies_applies_and_rejects_rollbacks() {
     assert!(apply_msg.contains("9.9.9"), "{apply_msg}");
     assert_eq!(std::fs::read(&replaced).unwrap(), new_bin_bytes);
     self_update::verify_on_disk_sha256(&replaced, &expected_sha).unwrap();
-    assert_eq!(shared.lock().unwrap().settings.self_update.min_release, 5);
+    assert_eq!(shared.write_or_recover().settings.self_update.min_release, 5);
 
     let err = check_app_update(&shared, &api).await.unwrap_err().to_string();
     assert!(err.contains("rollback"), "{err}");
@@ -1600,8 +1601,8 @@ async fn self_update_hardening_baked_keys_https_only_expiry_and_binary_header() 
         .to_string();
     assert!(http_err.contains("https://"), "{http_err}");
 
-    shared.lock().unwrap().baked_update_keys = vec![client_pub.clone()];
-    assert!(shared.lock().unwrap().snapshot().app_update_key_locked);
+    shared.write_or_recover().baked_update_keys = vec![client_pub.clone()];
+    assert!(shared.write_or_recover().snapshot().app_update_key_locked);
     let lock_err = configure_self_update(&shared, &api, &url, &attacker_pub)
         .await
         .unwrap_err()
@@ -1610,7 +1611,7 @@ async fn self_update_hardening_baked_keys_https_only_expiry_and_binary_header() 
 
     configure_self_update(&shared, &api, &url, "").await.unwrap();
     assert_eq!(
-        shared.lock().unwrap().effective_self_update_keys(),
+        shared.write_or_recover().effective_self_update_keys(),
         vec![client_pub.clone()]
     );
 
@@ -1707,12 +1708,12 @@ async fn loads_github_and_local_readmes_for_details() {
     }];
     app.github_raw_url = base_url.clone();
     app.cam_managed_path = None;
-    let shared = Arc::new(Mutex::new(app));
+    let shared = Arc::new(std::sync::RwLock::new(app));
     let api = Api::new().unwrap();
 
     refresh(&shared, &api).await.unwrap();
 
-    let rows = shared.lock().unwrap().rows();
+    let rows = shared.write_or_recover().rows();
     let local = rows.iter().find(|r| r.id == "LocalReadme").unwrap();
     assert_eq!(local.details.readme_source, "Local README.md");
     assert_eq!(local.details.readme_blocks[0].kind, "h1");
@@ -1721,8 +1722,7 @@ async fn loads_github_and_local_readmes_for_details() {
     assert_eq!(local_imgs.len(), 1);
     finish_image_fetch(&shared, &api, local_imgs[0].clone()).await;
     let local = shared
-        .lock()
-        .unwrap()
+        .write_or_recover()
         .rows()
         .into_iter()
         .find(|r| r.id == "LocalReadme")
@@ -1738,8 +1738,7 @@ async fn loads_github_and_local_readmes_for_details() {
         begin_readme_fetch(&shared, &remote.details.readme_repo, &remote.details.readme_branch).unwrap();
     assert!(
         shared
-            .lock()
-            .unwrap()
+            .write_or_recover()
             .rows()
             .iter()
             .find(|r| r.id == "RemoteAddon")
@@ -1750,7 +1749,7 @@ async fn loads_github_and_local_readmes_for_details() {
     assert!(begin_readme_fetch(&shared, &repo, &branch).is_none());
 
     finish_readme_fetch(&shared, &api, &raw, &repo, &branch).await;
-    let rows = shared.lock().unwrap().rows();
+    let rows = shared.write_or_recover().rows();
     let remote = rows.iter().find(|r| r.id == "RemoteAddon").unwrap();
     assert!(!remote.details.readme_loading);
     assert_eq!(remote.details.readme_source, "README.md · author/remote-addon");
@@ -1761,8 +1760,7 @@ async fn loads_github_and_local_readmes_for_details() {
     assert_eq!(remote_imgs.len(), 1);
     finish_image_fetch(&shared, &api, remote_imgs[0].clone()).await;
     let remote = shared
-        .lock()
-        .unwrap()
+        .write_or_recover()
         .rows()
         .into_iter()
         .find(|r| r.id == "RemoteAddon")
@@ -1794,13 +1792,12 @@ async fn removes_manual_addon_when_catalog_id_differs_from_folder() {
     std::fs::write(addons.join("addons.txt"), "HelloWorld\n").unwrap();
 
     let shared = app_with(tmp.path().join("settings.kdl"), &url, &addons);
-    shared.lock().unwrap().cam_managed_path = None;
+    shared.write_or_recover().cam_managed_path = None;
     let api = Api::new().unwrap();
     refresh(&shared, &api).await.unwrap();
 
     let row = shared
-        .lock()
-        .unwrap()
+        .write_or_recover()
         .rows()
         .into_iter()
         .find(|r| r.id == "hello-world")
@@ -1887,13 +1884,13 @@ async fn signed_kdl_full_aac_metadata_dependencies_search_and_icon() {
     let url = start_server(served).await;
     let settings_path = tmp.path().join("settings.kdl");
     let shared = signed_app(settings_path.clone(), &url, &addons, &key);
-    shared.lock().unwrap().cam_managed_path = None;
+    shared.write_or_recover().cam_managed_path = None;
     let api = Api::new().unwrap();
 
     refresh(&shared, &api).await.unwrap();
 
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         let hud = app.rows().into_iter().find(|r| r.id == "hud-pro").unwrap();
         assert_eq!(hud.author, "JaneDev");
         assert_eq!(hud.warning, "Requires CoreLib 1.0+");
@@ -1956,8 +1953,7 @@ async fn signed_kdl_full_aac_metadata_dependencies_search_and_icon() {
     let jobs = begin_image_fetches(&shared, targets);
     finish_image_fetch(&shared, &api, jobs[0].clone()).await;
     let hud = shared
-        .lock()
-        .unwrap()
+        .write_or_recover()
         .rows()
         .into_iter()
         .find(|r| r.id == "hud-pro")
@@ -2022,13 +2018,13 @@ async fn disable_enable_dependents_update_preview_and_extra_sorts() {
     let url = start_server(served.clone()).await;
     let settings_path = tmp.path().join("settings.kdl");
     let shared = signed_app(settings_path, &url, &addons, &key);
-    shared.lock().unwrap().cam_managed_path = None;
+    shared.write_or_recover().cam_managed_path = None;
     let api = Api::new().unwrap();
 
     refresh(&shared, &api).await.unwrap();
 
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.installed_first = false;
         for sort in [SortBy::Downloads, SortBy::Rating, SortBy::Added] {
             app.settings.sort = sort;
@@ -2045,8 +2041,7 @@ async fn disable_enable_dependents_update_preview_and_extra_sorts() {
 
     install(&shared, &api, &url, "hud-pro").await.unwrap();
     let lib_row = shared
-        .lock()
-        .unwrap()
+        .write_or_recover()
         .rows()
         .into_iter()
         .find(|r| r.id == "core-lib")
@@ -2060,8 +2055,7 @@ async fn disable_enable_dependents_update_preview_and_extra_sorts() {
     assert_eq!(addons_txt::list(&addons).unwrap(), vec!["HudPro"]);
     assert!(
         shared
-            .lock()
-            .unwrap()
+            .write_or_recover()
             .rows()
             .into_iter()
             .find(|r| r.id == "core-lib")
@@ -2098,14 +2092,13 @@ async fn disable_enable_dependents_update_preview_and_extra_sorts() {
         "return { v = 2 }"
     );
     assert_eq!(addons_txt::list(&addons).unwrap(), vec!["HudPro"]);
-    assert!(shared.lock().unwrap().settings.addon("core-lib").unwrap().disabled);
+    assert!(shared.write_or_recover().settings.addon("core-lib").unwrap().disabled);
 
     set_enabled(&shared, "core-lib", true).await.unwrap();
     assert_eq!(addons_txt::list(&addons).unwrap(), vec!["CoreLib", "HudPro"]);
     assert!(
         !shared
-            .lock()
-            .unwrap()
+            .write_or_recover()
             .rows()
             .into_iter()
             .find(|r| r.id == "core-lib")
@@ -2148,14 +2141,14 @@ return addon
 
     let shared = app_with(tmp.path().join("settings.kdl"), "http://127.0.0.1:9", &addons);
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.sources.clear();
         app.cam_managed_path = None;
         app.rescan_detected();
     }
     let api = Api::new().unwrap();
 
-    let rows = shared.lock().unwrap().rows();
+    let rows = shared.write_or_recover().rows();
     let hand = rows.iter().find(|r| r.id == "HandCrafted").unwrap();
     assert_eq!(hand.name, "Hand Crafted");
     assert_eq!(hand.alias, "HandCrafted");
@@ -2226,7 +2219,7 @@ return pack
     .unwrap();
     let msg = install_local(&shared, &api, good_zip.to_str().unwrap()).await.unwrap();
     assert!(msg.contains("Custom Pack 2.4.0"), "{msg}");
-    let m = shared.lock().unwrap().settings.addon("custom_pack").unwrap().clone();
+    let m = shared.write_or_recover().settings.addon("custom_pack").unwrap().clone();
     assert_eq!(m.name, "Custom Pack");
     assert_eq!(m.author, "ZipAuthor");
     assert_eq!(m.version, "2.4.0");
@@ -2273,7 +2266,7 @@ async fn per_file_sync_configuration() {
         .await
         .unwrap();
     assert!(msg.contains("Will skip syncing Cool/data/prices.json"), "{msg}");
-    let row = shared.lock().unwrap().rows()[0].clone();
+    let row = shared.write_or_recover().rows()[0].clone();
     assert!(row.note.contains("syncs 1 of 2 files"), "{}", row.note);
     assert_eq!(
         row.details.files,
@@ -2295,7 +2288,7 @@ async fn per_file_sync_configuration() {
 
     std::fs::write(served.join("cool/prices.json"), "{\"v\":2}").unwrap();
     refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.lock().unwrap().rows()[0].status, "Up to date");
+    assert_eq!(shared.write_or_recover().rows()[0].status, "Up to date");
     assert_eq!(update_all(&shared, &api).await.unwrap(), "Everything is up to date.");
     assert!(!addons.join("Cool/data/prices.json").exists());
 
@@ -2306,7 +2299,7 @@ async fn per_file_sync_configuration() {
     std::fs::write(addons.join("Cool/news.txt"), "my custom news").unwrap();
     std::fs::write(served.join("cool/Cool/news.txt"), "news 2").unwrap();
     refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.lock().unwrap().rows()[0].status, "Up to date");
+    assert_eq!(shared.write_or_recover().rows()[0].status, "Up to date");
     assert_eq!(update_all(&shared, &api).await.unwrap(), "Everything is up to date.");
     assert_eq!(
         read("Cool/news.txt"),
@@ -2558,7 +2551,7 @@ async fn quick_filter_pills_counts_and_profile_export_import() {
     set_enabled(&shared1, "alpha", false).await.unwrap();
 
     {
-        let mut app = shared1.lock().unwrap();
+        let mut app = shared1.write_or_recover();
         let snap = app.snapshot();
         assert_eq!(snap.filter_counts.all, 2);
         assert_eq!(snap.filter_counts.installed, 1);
@@ -2578,7 +2571,7 @@ async fn quick_filter_pills_counts_and_profile_export_import() {
     }
 
     let profile_path = tmp.path().join("my-profile.kdl");
-    let exp = shared1.lock().unwrap().export_profile(&profile_path).unwrap();
+    let exp = shared1.write_or_recover().export_profile(&profile_path).unwrap();
     assert!(exp.contains("1 source, 1 addon"), "{exp}");
 
     let (mut app2, _) = App::open(tmp.path().join("pc2/settings.kdl"));
@@ -2586,11 +2579,11 @@ async fn quick_filter_pills_counts_and_profile_export_import() {
     app2.settings.default_install_dir = Some(addons2.clone());
     app2.settings.allow_http = true;
     app2.settings.allow_unsigned = true;
-    let shared2 = Arc::new(Mutex::new(app2));
+    let shared2 = Arc::new(std::sync::RwLock::new(app2));
 
     let imp = import_profile(&shared2, &api, profile_path).await.unwrap();
     assert!(imp.contains("added 1 source, installed 1 addon"), "{imp}");
-    let m2 = shared2.lock().unwrap().settings.addon("alpha").unwrap().clone();
+    let m2 = shared2.write_or_recover().settings.addon("alpha").unwrap().clone();
     assert!(m2.disabled, "disabled state restored");
     assert_eq!(
         m2.sync_disabled,
@@ -2613,7 +2606,7 @@ async fn quick_filter_pills_counts_and_profile_export_import() {
     );
     refresh(&shared1, &api).await.unwrap();
     {
-        let mut app = shared1.lock().unwrap();
+        let mut app = shared1.write_or_recover();
         assert_eq!(app.snapshot().pending_update_count, 1);
         app.query = "beta".into();
         let snap = app.snapshot();
@@ -2685,7 +2678,7 @@ async fn live_data_sync_only_update_and_discord_pkce_client_flow() {
     let pub_key = addon_shared::format_public_key(&main_key.verifying_key());
     app.add_source_with_kind("Guild", &url, SourceKind::Signed, Some(pub_key))
         .unwrap();
-    let shared = Arc::new(Mutex::new(app));
+    let shared = Arc::new(std::sync::RwLock::new(app));
     let api = Api::new().unwrap();
 
     refresh(&shared, &api).await.unwrap();
@@ -2695,7 +2688,7 @@ async fn live_data_sync_only_update_and_discord_pkce_client_flow() {
         r#"{"a":1}"#
     );
     assert_eq!(
-        shared.lock().unwrap().settings.addon("prices").unwrap().data_release,
+        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
         Some(1)
     );
 
@@ -2709,7 +2702,7 @@ async fn live_data_sync_only_update_and_discord_pkce_client_flow() {
     assert_eq!(pending[0].size, r#"{"a":999}"#.len() as u64);
     assert_eq!(pending[0].summary, "Live data updated");
     {
-        let app = shared.lock().unwrap();
+        let app = shared.write_or_recover();
         let row = app.rows().into_iter().find(|r| r.id == "prices").unwrap();
         assert_eq!(row.status, "Update available", "live data update must stay trusted");
     }
@@ -2723,7 +2716,7 @@ async fn live_data_sync_only_update_and_discord_pkce_client_flow() {
         r#"{"a":999}"#
     );
     assert_eq!(
-        shared.lock().unwrap().settings.addon("prices").unwrap().data_release,
+        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
         Some(2)
     );
 
@@ -2736,7 +2729,7 @@ async fn live_data_sync_only_update_and_discord_pkce_client_flow() {
         .unwrap();
     refresh(&shared, &api).await.unwrap();
     {
-        let app = shared.lock().unwrap();
+        let app = shared.write_or_recover();
         let row = app.rows().into_iter().find(|r| r.id == "prices").unwrap();
         assert_eq!(
             row.status, "Up to date",
@@ -2747,12 +2740,12 @@ async fn live_data_sync_only_update_and_discord_pkce_client_flow() {
         .await
         .unwrap();
     assert_eq!(
-        shared.lock().unwrap().settings.addon("prices").unwrap().data_release,
+        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
         Some(3)
     );
 
     {
-        let app = shared.lock().unwrap();
+        let app = shared.write_or_recover();
         app.credentials.set(&url, "aom1.secret.token").unwrap();
         assert_eq!(app.credentials.get(&url).as_deref(), Some("aom1.secret.token"));
         let prof_path = tmp.path().join("exported.kdl");
@@ -2762,8 +2755,8 @@ async fn live_data_sync_only_update_and_discord_pkce_client_flow() {
         assert!(!prof.contains("aom1.secret.token"));
         assert!(!settings_txt.contains("aom1.secret.token"));
     }
-    shared.lock().unwrap().sign_out_source(&url).unwrap();
-    assert!(shared.lock().unwrap().credentials.get(&url).is_none());
+    shared.write_or_recover().sign_out_source(&url).unwrap();
+    assert!(shared.write_or_recover().credentials.get(&url).is_none());
 }
 
 #[tokio::test]
@@ -2842,14 +2835,14 @@ async fn transient_discord_outage_keeps_token_and_pre_sync_survives_failed_insta
     );
     assert!(app.credentials.get(&url).is_none());
 
-    let shared = Arc::new(Mutex::new(app));
+    let shared = Arc::new(std::sync::RwLock::new(app));
     let api = Api::new().unwrap();
     refresh(&shared, &api).await.unwrap();
     set_file_sync(&shared, &api, &url, "demo", "Demo/opt.txt", false)
         .await
         .unwrap();
     assert!(install(&shared, &api, &url, "demo").await.is_err());
-    shared.lock().unwrap().settings.default_install_dir = Some(addons_dir.clone());
+    shared.write_or_recover().settings.default_install_dir = Some(addons_dir.clone());
     install(&shared, &api, &url, "demo").await.unwrap();
     assert!(
         !addons_dir.join("Demo/opt.txt").exists(),
@@ -2889,7 +2882,7 @@ async fn update_selected_and_lazy_markdown_expansion() {
     install(&shared, &api, &url, "beta").await.unwrap();
 
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.set_expanded_key(String::new());
         let rows = app.rows();
         assert!(rows.iter().all(|r| r.details.readme_blocks.is_empty()));
@@ -3016,7 +3009,10 @@ async fn concurrent_sync_files_partial_failure_commits_good_files_and_retries() 
         );
     }
     assert!(!addons.join("Multi/f4.txt").exists());
-    assert_eq!(shared.lock().unwrap().settings.addon("multi").unwrap().synced.len(), 3);
+    assert_eq!(
+        shared.write_or_recover().settings.addon("multi").unwrap().synced.len(),
+        3
+    );
 
     fail_fourth.store(false, std::sync::atomic::Ordering::SeqCst);
     let msg = update_all(&shared, &api).await.unwrap();
@@ -3025,7 +3021,10 @@ async fn concurrent_sync_files_partial_failure_commits_good_files_and_retries() 
         std::fs::read_to_string(addons.join("Multi/f4.txt")).unwrap(),
         "content-4"
     );
-    assert_eq!(shared.lock().unwrap().settings.addon("multi").unwrap().synced.len(), 4);
+    assert_eq!(
+        shared.write_or_recover().settings.addon("multi").unwrap().synced.len(),
+        4
+    );
 }
 
 #[tokio::test]
@@ -3082,7 +3081,7 @@ async fn install_github_direct_preserves_data_and_reinstalls() {
     app.settings.default_install_dir = Some(addons.clone());
     app.github_web_url = format!("http://{addr}");
     app.cam_managed_path = None;
-    let shared = Arc::new(Mutex::new(app));
+    let shared = Arc::new(std::sync::RwLock::new(app));
     let api = Api::new().unwrap();
 
     let msg = install_github(&shared, &api, "https://github.com/Plushie/CoolRepo", "", "")
@@ -3096,7 +3095,7 @@ async fn install_github_direct_preserves_data_and_reinstalls() {
     );
 
     {
-        let app = shared.lock().unwrap();
+        let app = shared.write_or_recover();
         let items = app.items();
         assert!(items
             .iter()
@@ -3122,7 +3121,7 @@ async fn install_github_direct_preserves_data_and_reinstalls() {
         "existing .data must be preserved whole on GitHub reinstall"
     );
     assert_eq!(
-        shared.lock().unwrap().settings.addon("coolrepo").unwrap().version,
+        shared.write_or_recover().settings.addon("coolrepo").unwrap().version,
         "1.1.0"
     );
 
@@ -3165,7 +3164,7 @@ async fn sidebar_selection_source_reorder_rename_and_single_source_refresh() {
     let settings_path = tmp.path().join("settings.kdl");
     let shared = app_with(settings_path.clone(), &url_a, &addons);
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.sources[0].name = "Server A".into();
         app.settings.sources.push(Source {
             name: "Server B".into(),
@@ -3181,7 +3180,7 @@ async fn sidebar_selection_source_reorder_rename_and_single_source_refresh() {
     install(&shared, &api, &url_b, "b1").await.unwrap();
 
     {
-        let snap = shared.lock().unwrap().snapshot();
+        let snap = shared.write_or_recover().snapshot();
         assert!(snap.sidebar_open);
         assert_eq!(snap.selected_source, ALL_SOURCES_KEY);
         let names: Vec<&str> = snap.sidebar_sources.iter().map(|s| s.name.as_str()).collect();
@@ -3190,7 +3189,7 @@ async fn sidebar_selection_source_reorder_rename_and_single_source_refresh() {
     }
 
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.move_source(1, -1).unwrap();
         assert_eq!(app.settings.sources[0].name, "Server B");
         assert_eq!(app.settings.sources[1].name, "Server A");
@@ -3207,7 +3206,7 @@ async fn sidebar_selection_source_reorder_rename_and_single_source_refresh() {
     }
 
     {
-        let snap = shared.lock().unwrap().snapshot();
+        let snap = shared.write_or_recover().snapshot();
         assert!(!snap.sidebar_open);
         assert_eq!(snap.selected_source, url_b);
         assert_eq!(snap.filter_counts.all, 1);
@@ -3242,7 +3241,7 @@ async fn sidebar_selection_source_reorder_rename_and_single_source_refresh() {
     assert!(msg.contains("Server A offers 2 addons"), "{msg}");
 
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.remove_source(0).unwrap();
         assert_eq!(app.settings.selected_source, None);
         assert_eq!(app.snapshot().selected_source, ALL_SOURCES_KEY);
@@ -3274,7 +3273,7 @@ async fn polite_background_polling_throttles_classic_and_github_and_skips_unsubs
         auto_update: false,
     };
 
-    let mut app = shared.lock().unwrap();
+    let mut app = shared.write_or_recover();
     app.cam_managed_path = None;
     app.detected.clear();
     app.settings.update_interval_minutes = 5;
@@ -3402,7 +3401,7 @@ async fn per_server_auto_update_and_always_sync_files() {
     let settings_path = tmp.path().join("settings.kdl");
     let shared = signed_app(settings_path.clone(), &url_a, &addons, &key_a);
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.write_or_recover();
         app.settings.sources[0].name = "Server A".into();
         app.settings.sources.push(Source {
             name: "Server B".into(),
@@ -3475,17 +3474,17 @@ async fn per_server_auto_update_and_always_sync_files() {
     .unwrap();
 
     // Force both sources due for background poll.
-    shared.lock().unwrap().source_last_fetched.clear();
+    shared.write_or_recover().source_last_fetched.clear();
     background_update_check(&shared, &api).await.unwrap();
 
     // Server B (auto_update=true) auto-installed zip v2 without prompting.
-    assert_eq!(shared.lock().unwrap().settings.addon("b1").unwrap().version, "2.0");
+    assert_eq!(shared.write_or_recover().settings.addon("b1").unwrap().version, "2.0");
     assert!(std::fs::read_to_string(addons.join("AddonB/main.lua"))
         .unwrap()
         .contains("2.0"));
 
     // Server A (auto_update=false) did NOT auto-install zip v2, BUT DID silently sync live prices.json!
-    assert_eq!(shared.lock().unwrap().settings.addon("a1").unwrap().version, "1.0");
+    assert_eq!(shared.write_or_recover().settings.addon("a1").unwrap().version, "1.0");
     assert!(std::fs::read_to_string(addons.join("AddonA/main.lua"))
         .unwrap()
         .contains("1.0"));
@@ -3496,7 +3495,7 @@ async fn per_server_auto_update_and_always_sync_files() {
 
     // Now install a1 v2 explicitly, then change ONLY static news.txt (same zip sha256) on Server A.
     update_selected(&shared, &api, None).await.unwrap();
-    assert_eq!(shared.lock().unwrap().settings.addon("a1").unwrap().version, "2.0");
+    assert_eq!(shared.write_or_recover().settings.addon("a1").unwrap().version, "2.0");
     write(served_a.join("a1/news.txt"), "news v2");
     addon_server::sign_addons_with_options(
         &served_a,

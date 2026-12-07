@@ -30,6 +30,16 @@ pub struct Tray {
 }
 
 impl Tray {
+    /// No-op tray handle for headless unit/UI tests (avoids spawning an OS tray icon).
+    #[cfg(test)]
+    pub fn noop() -> Tray {
+        Tray {
+            available: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            shutdown: None,
+        }
+    }
+
     /// True once docked in a system tray (otherwise closing the window quits).
     pub fn available(&self) -> bool {
         self.available.load(Ordering::Relaxed)

@@ -9,7 +9,7 @@ use crate::{
     api::{Api, RemoteAddon},
     installer,
     settings::{ManagedAddon, Source},
-    MutexExt,
+    RwLockExt,
 };
 
 use super::ops::{apply_from, rescan_detected_async};
@@ -231,7 +231,7 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
         .context("reading the zip failed")??;
     let source = Source::local(&path);
     {
-        let mut app = shared.lock_or_recover();
+        let mut app = shared.write_or_recover();
         if let Some(m) = app.settings.addon(&info.id).filter(|m| m.source.url != source.url) {
             let from = match m.source.local_path() {
                 Some(zip) => zip.display().to_string(),
@@ -249,8 +249,7 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
     let outcome = apply_from(shared, api, &source, &remote, true, Some(bytes), Some(scanned)).await?;
     rescan_detected_async(shared).await;
     let dest = shared
-        .lock()
-        .unwrap()
+        .read_or_recover()
         .settings
         .addon(&info.id)
         .map(|m| m.install_dir.clone())
@@ -307,7 +306,7 @@ pub async fn install_github(
 
     let source = Source::github(target.canonical_url());
     let github_web_url = {
-        let app = shared.lock_or_recover();
+        let app = shared.read_or_recover();
         if app.settings.default_install_dir.is_none() {
             bail!("Choose an addon folder under Settings before installing addons.");
         }
@@ -382,8 +381,7 @@ pub async fn install_github(
     let outcome = apply_from(shared, api, &source, &remote, true, Some(bytes), Some(scanned)).await?;
     rescan_detected_async(shared).await;
     let dest = shared
-        .lock()
-        .unwrap()
+        .read_or_recover()
         .settings
         .addon(&info.id)
         .map(|m| m.install_dir.clone())
@@ -396,8 +394,7 @@ pub(crate) async fn refresh_local(
     shared: &Shared,
 ) -> Vec<(ManagedAddon, Result<(AddonInfo, Option<Vec<u8>>), String>)> {
     let locals: Vec<ManagedAddon> = shared
-        .lock()
-        .unwrap()
+        .read_or_recover()
         .settings
         .addons
         .iter()
@@ -420,7 +417,7 @@ pub(crate) async fn refresh_local(
                 Err(format!("the zip now holds a different addon ({})", info.id))
             }
         });
-        shared.lock().unwrap().local.insert(
+        shared.write_or_recover().local.insert(
             record.id.clone(),
             read.as_ref().map(|(info, _)| info.clone()).map_err(Clone::clone),
         );

@@ -11,7 +11,7 @@ mod self_update_ops;
 #[cfg(test)]
 mod tests;
 
-use crate::MutexExt;
+use crate::{MutexExt, RwLockExt};
 #[cfg(test)]
 use local::read_local_zip;
 pub use local::{install_github, install_local};
@@ -38,7 +38,7 @@ pub use self_update_ops::{apply_app_update, check_app_update, configure_self_upd
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use addon_shared::{is_loopback_host, parse_public_key, verify, AddonInfo, SignatureProblem};
@@ -57,7 +57,25 @@ use crate::{
 
 use local::expand_tilde;
 use ops::{live_sync_out_of_date, static_sync_out_of_date};
-pub type Shared = Arc<Mutex<App>>;
+/// Separate cache for fetched READMEs and decoded icons/images so background
+/// media completions never need a write lock on [`App`].
+#[derive(Default)]
+pub struct MediaCache {
+    pub readmes: HashMap<(String, String), ReadmeState>,
+    pub images: HashMap<ImageSource, ImageState>,
+}
+
+impl MediaCache {
+    /// Clears cached READMEs and evicts failed image entries so a refresh retries them,
+    /// while preserving in-flight and successfully decoded icons/images.
+    pub fn clear_on_refresh(&mut self) {
+        self.readmes.clear();
+        self.images
+            .retain(|_, state| matches!(state, ImageState::Loading | ImageState::Loaded(Some(_))));
+    }
+}
+
+pub type Shared = Arc<RwLock<App>>;
 
 /// Min background poll interval for Classic catalogs (startup/manual refreshes bypass).
 pub const CLASSIC_BACKGROUND_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
@@ -191,8 +209,7 @@ pub struct App {
     pub app_update_dismissed: bool,
     pub app_update_status: String,
     pub last_app_update_check: Option<std::time::Instant>,
-    pub readmes: HashMap<(String, String), ReadmeState>,
-    pub images: HashMap<ImageSource, ImageState>,
+    pub media: Arc<RwLock<MediaCache>>,
     pub github_raw_url: String,
     pub github_web_url: String,
     /// Pre-install per-file sync opt-outs, keyed by addon id.
@@ -680,8 +697,7 @@ impl App {
             app_update_dismissed: false,
             app_update_status: String::new(),
             last_app_update_check: None,
-            readmes: HashMap::new(),
-            images: HashMap::new(),
+            media: Arc::default(),
             github_raw_url: GITHUB_RAW_URL.into(),
             github_web_url: GITHUB_WEB_URL.into(),
             pre_sync_disabled: HashMap::new(),

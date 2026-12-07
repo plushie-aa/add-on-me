@@ -11,8 +11,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
     api, app, markdown, settings, AddonRow, AppWindow, ChangelogItem, Fact, FileEntry, ListItem, MarkdownBlock,
-    PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishSubmissionItem, PublishSyncFileItem,
-    SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
+    PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishState, PublishSubmissionItem,
+    PublishSyncFileItem, SettingsState, SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
 };
 
 thread_local! {
@@ -154,22 +154,23 @@ pub struct PublishViewData {
 
 /// Pushes the per-server Publish Studio & Review Queue data into the Slint window.
 pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
+    let ps = ui.global::<PublishState>();
     let key_linked = !data.local_key.is_empty() && data.local_key == data.registered_key;
     let key_mismatch = !data.registered_key.is_empty() && data.local_key != data.registered_key;
-    ui.set_publish_server_url(data.server_url.into());
-    ui.set_publish_server_name(data.server_name.into());
-    ui.set_publish_server_enabled(data.server_publish_enabled);
-    ui.set_publish_server_review_updates(data.server_review_updates);
-    ui.set_publish_server_signed_in(data.signed_in);
-    ui.set_publish_server_auth_user(data.auth_user.into());
-    ui.set_publish_is_reviewer(data.is_reviewer);
-    if !data.is_reviewer && ui.get_publish_tab() == 3 {
-        ui.set_publish_tab(0);
+    ps.set_selected_server_url(data.server_url.into());
+    ps.set_selected_server_name(data.server_name.into());
+    ps.set_server_publish_enabled(data.server_publish_enabled);
+    ps.set_server_review_updates(data.server_review_updates);
+    ps.set_server_signed_in(data.signed_in);
+    ps.set_server_auth_user(data.auth_user.into());
+    ps.set_is_reviewer(data.is_reviewer);
+    if !data.is_reviewer && ps.get_publish_tab() == 3 {
+        ps.set_publish_tab(0);
     }
-    ui.set_publish_local_key(data.local_key.into());
-    ui.set_publish_registered_key(data.registered_key.into());
-    ui.set_publish_key_linked(key_linked);
-    ui.set_publish_key_mismatch(key_mismatch);
+    ps.set_local_author_key(data.local_key.into());
+    ps.set_server_registered_key(data.registered_key.into());
+    ps.set_author_key_linked(key_linked);
+    ps.set_author_key_mismatch(key_mismatch);
 
     let st = data.status.unwrap_or_default();
     let my_addons: Vec<PublishAddonItem> = st
@@ -229,11 +230,11 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
         .collect();
     let total_reviews = (pending_reviews.len() + pending_collabs.len()) as i32;
 
-    ui.set_publish_my_addons(ModelRc::from(Rc::new(VecModel::from(my_addons))));
-    ui.set_publish_my_submissions(ModelRc::from(Rc::new(VecModel::from(my_submissions))));
-    ui.set_publish_pending_reviews(ModelRc::from(Rc::new(VecModel::from(pending_reviews))));
-    ui.set_publish_pending_collab_reviews(ModelRc::from(Rc::new(VecModel::from(pending_collabs))));
-    ui.set_publish_pending_review_total(total_reviews);
+    ps.set_my_addons(ModelRc::from(Rc::new(VecModel::from(my_addons))));
+    ps.set_my_submissions(ModelRc::from(Rc::new(VecModel::from(my_submissions))));
+    ps.set_pending_reviews(ModelRc::from(Rc::new(VecModel::from(pending_reviews))));
+    ps.set_pending_collab_reviews(ModelRc::from(Rc::new(VecModel::from(pending_collabs))));
+    ps.set_pending_review_total(total_reviews);
 }
 
 pub fn apply_changelog(ui: &AppWindow, repo_url: &str, releases: &[api::ChangelogRelease], current_version: &str) {
@@ -261,10 +262,11 @@ pub fn apply_changelog(ui: &AppWindow, repo_url: &str, releases: &[api::Changelo
             }
         })
         .collect();
-    ui.set_changelog_repo_url(repo_url.into());
-    ui.set_changelog_items(ModelRc::from(Rc::new(VecModel::from(items))));
-    ui.set_changelog_loading(false);
-    ui.set_changelog_error("".into());
+    let ss = ui.global::<SettingsState>();
+    ss.set_changelog_repo_url(repo_url.into());
+    ss.set_changelog_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    ss.set_changelog_loading(false);
+    ss.set_changelog_error("".into());
 }
 
 fn map_collab_req(r: addon_shared::publish::CollaboratorRequestInfo) -> PublishCollabRequestItem {
@@ -326,9 +328,10 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
             slint::Color::from_rgb_u8(255, 255, 255)
         });
     }
-    ui.set_allow_http(s.allow_http);
-    ui.set_allow_unsigned(s.allow_unsigned);
-    ui.set_use_gpu(s.renderer == settings::Renderer::OpenGl);
+    let ss = ui.global::<SettingsState>();
+    ss.set_allow_http(s.allow_http);
+    ss.set_allow_unsigned(s.allow_unsigned);
+    ss.set_use_gpu(s.renderer == settings::Renderer::OpenGl);
     ui.set_sort_index(settings::SortBy::ALL.iter().position(|x| *x == s.sort).unwrap_or(0) as i32);
     ui.set_sort_descending(s.descending);
     ui.set_installed_first(s.installed_first);
@@ -364,12 +367,12 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     ui.set_count_disabled(s.filter_counts.disabled as i32);
     ui.set_count_warnings(s.filter_counts.warnings as i32);
     ui.set_pending_update_count(s.pending_update_count as i32);
-    ui.set_autostart_supported(s.autostart_supported);
-    ui.set_autostart_enabled(s.autostart_enabled);
+    ss.set_autostart_supported(s.autostart_supported);
+    ss.set_autostart_enabled(s.autostart_enabled);
     ui.set_show_autostart_prompt(s.show_autostart_prompt);
     ui.set_last_refreshed_label(s.last_refreshed_label.into());
     ui.set_has_sources(!s.sources.is_empty());
-    ui.set_has_classic_catalog(s.sources.iter().any(|src| src.url == api::CLASSIC_CATALOG_URL));
+    ss.set_has_classic_catalog(s.sources.iter().any(|src| src.url == api::CLASSIC_CATALOG_URL));
     ui.set_addon_count(s.shown_addon_count as i32);
     let items: Vec<ListItem> = build_list_items(s.items, s.view_mode, grid_columns, signing_in);
     if ui.get_show_readme() {
@@ -430,21 +433,21 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         })
         .collect();
     ui.set_sources(ModelRc::from(Rc::new(VecModel::from(sources))));
-    ui.set_settings_path(s.settings_path.into());
     ui.set_busy(s.busy);
-    ui.set_auto_detect_install_dir(s.auto_detect_install_dir);
-    ui.set_auto_update(s.auto_update);
-    ui.set_update_interval(s.update_interval_minutes as i32);
-    ui.set_tray_notifications(s.tray_notifications);
-    ui.set_app_version(s.app_version.into());
-    ui.set_self_update_enabled(s.self_update_enabled);
-    ui.set_app_update_pinned_key(s.self_update_key.into());
-    ui.set_app_update_key_locked(s.app_update_key_locked);
-    ui.set_app_update_status(s.app_update_status.into());
-    ui.set_app_update_version(s.app_update_version.into());
-    ui.set_app_update_notes_blocks(markdown_text_blocks(&s.app_update_notes));
-    ui.set_app_update_notes(s.app_update_notes.into());
-    ui.set_app_update_banner(s.app_update_banner);
+    ss.set_settings_path(s.settings_path.into());
+    ss.set_auto_detect_install_dir(s.auto_detect_install_dir);
+    ss.set_auto_update(s.auto_update);
+    ss.set_update_interval(s.update_interval_minutes as i32);
+    ss.set_tray_notifications(s.tray_notifications);
+    ss.set_app_version(s.app_version.into());
+    ss.set_self_update_enabled(s.self_update_enabled);
+    ss.set_app_update_pinned_key(s.self_update_key.into());
+    ss.set_app_update_key_locked(s.app_update_key_locked);
+    ss.set_app_update_status(s.app_update_status.into());
+    ss.set_app_update_version(s.app_update_version.into());
+    ss.set_app_update_notes_blocks(markdown_text_blocks(&s.app_update_notes));
+    ss.set_app_update_notes(s.app_update_notes.into());
+    ss.set_app_update_banner(s.app_update_banner);
     if let Some(prompt) = s.bundled_prompt {
         ui.set_bundled_prompt_path(prompt.path.into());
         ui.set_bundled_prompt_items(ModelRc::from(Rc::new(VecModel::from(
@@ -929,103 +932,86 @@ mod tests {
 
     #[test]
     fn app_window_renders_list_grid_and_expanded_without_recursion() {
-        use slint::platform::{
-            software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel},
-            Platform, WindowAdapter,
-        };
+        crate::ui_tests::run_on_ui_thread(|| {
+            use slint::platform::software_renderer::Rgb565Pixel;
 
-        thread_local! {
-            static LAST_WIN: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
-        }
-        struct HeadlessPlatform;
-        impl Platform for HeadlessPlatform {
-            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-                let win = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
-                LAST_WIN.with(|slot| *slot.borrow_mut() = Some(win.clone()));
-                Ok(win)
-            }
-        }
-        let _ = slint::platform::set_platform(Box::new(HeadlessPlatform));
+            let (ui, win) = crate::ui_tests::create_headless_window();
+            win.set_size(slint::PhysicalSize::new(900, 640));
 
-        let ui = AppWindow::new().expect("AppWindow::new should not panic");
-        let win = LAST_WIN
-            .with(|slot| slot.borrow().clone())
-            .expect("window adapter should be created");
-        win.set_size(slint::PhysicalSize::new(900, 640));
+            let mut buf = vec![Rgb565Pixel(0); 900 * 640];
+            let mut render = || {
+                slint::platform::update_timers_and_animations();
+                win.draw_if_needed(|renderer| {
+                    renderer.render(&mut buf, 900);
+                });
+            };
 
-        let mut buf = vec![Rgb565Pixel(0); 900 * 640];
-        let mut render = || {
-            slint::platform::update_timers_and_animations();
-            win.draw_if_needed(|renderer| {
-                renderer.render(&mut buf, 900);
-            });
-        };
+            // 1. Empty initial render.
+            render();
 
-        // 1. Empty initial render.
-        render();
+            // 2. List mode with source heading + two addons (and expand one).
+            let sample_addon = |id: &str| AddonRow {
+                source_url: "https://example.test".into(),
+                id: id.into(),
+                name: format!("Addon {id}").into(),
+                description: "Sample addon".into(),
+                release_notes: "## Changes\n- Added feature\n- Fixed bug".into(),
+                release_notes_blocks: markdown_text_blocks("## Changes\n- Added feature\n- Fixed bug"),
+                ..AddonRow::default()
+            };
+            let list_items = vec![
+                ListItem {
+                    kind: "source".into(),
+                    title: "Test Server".into(),
+                    key: "https://example.test".into(),
+                    section: "server".into(),
+                    section_has_body: true,
+                    count: 2,
+                    ..empty_list_item()
+                },
+                ListItem {
+                    kind: "addon".into(),
+                    addon: sample_addon("a1"),
+                    section_first: true,
+                    ..empty_list_item()
+                },
+                ListItem {
+                    kind: "addon".into(),
+                    addon: sample_addon("a2"),
+                    section_last: true,
+                    ..empty_list_item()
+                },
+            ];
+            sync_list_items(&ui, list_items.clone());
+            render();
 
-        // 2. List mode with source heading + two addons (and expand one).
-        let sample_addon = |id: &str| AddonRow {
-            source_url: "https://example.test".into(),
-            id: id.into(),
-            name: format!("Addon {id}").into(),
-            description: "Sample addon".into(),
-            release_notes: "## Changes\n- Added feature\n- Fixed bug".into(),
-            release_notes_blocks: markdown_text_blocks("## Changes\n- Added feature\n- Fixed bug"),
-            ..AddonRow::default()
-        };
-        let list_items = vec![
-            ListItem {
-                kind: "source".into(),
-                title: "Test Server".into(),
-                key: "https://example.test".into(),
-                section: "server".into(),
-                section_has_body: true,
-                count: 2,
-                ..empty_list_item()
-            },
-            ListItem {
-                kind: "addon".into(),
-                addon: sample_addon("a1"),
-                section_first: true,
-                ..empty_list_item()
-            },
-            ListItem {
-                kind: "addon".into(),
-                addon: sample_addon("a2"),
-                section_last: true,
-                ..empty_list_item()
-            },
-        ];
-        sync_list_items(&ui, list_items.clone());
-        render();
+            ui.set_expanded_key("https://example.test|a1".into());
+            sync_list_items(&ui, list_items);
+            render();
 
-        ui.set_expanded_key("https://example.test|a1".into());
-        sync_list_items(&ui, list_items);
-        render();
-
-        // 3. Grid mode with expanded card.
-        let grid_items = vec![
-            ListItem {
-                kind: "source".into(),
-                title: "Test Server".into(),
-                key: "https://example.test".into(),
-                section: "server".into(),
-                section_has_body: true,
-                count: 2,
-                ..empty_list_item()
-            },
-            ListItem {
-                kind: "addon-grid-row".into(),
-                grid_cols: 2,
-                section_first: true,
-                section_last: true,
-                grid_cards: ModelRc::from(Rc::new(VecModel::from(vec![sample_addon("a1"), sample_addon("a2")]))),
-                ..empty_list_item()
-            },
-        ];
-        ui.set_grid_view(true);
-        sync_list_items(&ui, grid_items);
-        render();
+            // 3. Grid mode with expanded card.
+            let grid_items = vec![
+                ListItem {
+                    kind: "source".into(),
+                    title: "Test Server".into(),
+                    key: "https://example.test".into(),
+                    section: "server".into(),
+                    section_has_body: true,
+                    count: 2,
+                    ..empty_list_item()
+                },
+                ListItem {
+                    kind: "addon-grid-row".into(),
+                    grid_cols: 2,
+                    section_first: true,
+                    section_last: true,
+                    grid_cards: ModelRc::from(Rc::new(VecModel::from(vec![sample_addon("a1"), sample_addon("a2")]))),
+                    ..empty_list_item()
+                },
+            ];
+            ui.set_grid_view(true);
+            sync_list_items(&ui, grid_items);
+            render();
+        });
     }
 }

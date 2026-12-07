@@ -11,6 +11,7 @@ use crate::{
     addons_txt,
     api::{Api, RemoteAddon},
     settings::Source,
+    RwLockExt,
 };
 
 use super::ops::apply_remote;
@@ -82,8 +83,7 @@ pub fn resolve_missing_dependencies(
 
 async fn installed_names_in(shared: &Shared, dest: &Path) -> HashSet<String> {
     let mut set: HashSet<String> = shared
-        .lock()
-        .unwrap()
+        .read_or_recover()
         .settings
         .addons
         .iter()
@@ -101,8 +101,7 @@ async fn installed_names_in(shared: &Shared, dest: &Path) -> HashSet<String> {
 /// Best-effort topological sort of `dest/addons.txt` (logs errors without failing installs).
 pub(crate) async fn sort_addons_txt_for(shared: &Shared, dest: &Path) {
     let deps_by_name: HashMap<String, Vec<String>> = shared
-        .lock()
-        .unwrap()
+        .read_or_recover()
         .settings
         .addons
         .iter()

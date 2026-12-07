@@ -183,6 +183,27 @@ pub struct RegisterKeyRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionDiffLine {
+    /// `"hunk"`, `"ctx"`, `"add"`, or `"del"`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubmissionDiffSummary {
+    pub files_added: usize,
+    pub files_modified: usize,
+    pub files_removed: usize,
+    pub files_unchanged: usize,
+    pub lines_added: usize,
+    pub lines_removed: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionFileEntry {
     pub path: String,
     pub size: u64,
@@ -191,6 +212,15 @@ pub struct SubmissionFileEntry {
     pub preview: Option<String>,
     #[serde(default)]
     pub truncated: bool,
+    /// Change vs. live addon when inspecting an update: `"added"`, `"modified"`, `"removed"`, `"unchanged"`, or `""`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub change: String,
+    /// Unified-style diff lines (populated for modified text files on update submissions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diff: Vec<SubmissionDiffLine>,
+    /// True when the diff was omitted or capped due to size, line budget, or timeout.
+    #[serde(default)]
+    pub diff_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +229,14 @@ pub struct SubmissionFilesResponse {
     pub addon_id: String,
     pub zip_sha256: String,
     pub files: Vec<SubmissionFileEntry>,
+    #[serde(default)]
+    pub is_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_release: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<SubmissionDiffSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

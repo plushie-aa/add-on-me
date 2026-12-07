@@ -215,6 +215,13 @@ export struct PublishSubmissionItem {
     review-note: string,
 }
 
+export struct PublishDiffLineItem {
+    kind: string,
+    old-line: string,
+    new-line: string,
+    text: string,
+}
+
 export struct PublishSubmissionFileItem {
     path: string,
     size: string,
@@ -222,6 +229,10 @@ export struct PublishSubmissionFileItem {
     preview: string,
     has-preview: bool,
     truncated: bool,
+    change: string,
+    diff: [PublishDiffLineItem],
+    has-diff: bool,
+    diff-truncated: bool,
 }
 
 export struct PublishHistoryItem {

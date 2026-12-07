@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use crate::{api::Api, settings::SourceKind, MutexExt};
+use crate::{api::Api, settings::SourceKind, RwLockExt};
 
 use super::ops::{add_classic_source, add_source, install, refresh, set_enabled};
 use super::Shared;
@@ -25,7 +25,7 @@ pub async fn preview_import_profile(shared: &Shared, path: PathBuf) -> Result<Pr
         .await
         .context("reading the addon profile failed")??;
 
-    let app = shared.lock_or_recover();
+    let app = shared.read_or_recover();
     let mut items = Vec::new();
     let mut has_unpinned_sources = false;
 
@@ -152,8 +152,7 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
     let mut notes = Vec::new();
     for src in &profile.sources {
         let already = shared
-            .lock()
-            .unwrap()
+            .read_or_recover()
             .settings
             .sources
             .iter()
@@ -161,7 +160,7 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
         if already {
             continue;
         }
-        let check = shared.lock_or_recover().check_url_allowed(&src.url);
+        let check = shared.read_or_recover().check_url_allowed(&src.url);
         if let Err(e) = check {
             notes.push(format!("skipped source {}: {e:#}", src.name));
             continue;
@@ -179,7 +178,7 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
         }
     }
 
-    if !shared.lock_or_recover().settings.sources.is_empty() {
+    if !shared.read_or_recover().settings.sources.is_empty() {
         let _ = refresh(shared, api).await;
     }
 
@@ -187,7 +186,7 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
     let mut updated_state = 0usize;
     for entry in &profile.addons {
         {
-            let mut app = shared.lock_or_recover();
+            let mut app = shared.write_or_recover();
             if let Some(existing) = app.settings.addons.iter_mut().find(|a| a.id == entry.id) {
                 if existing.sync_disabled != entry.sync_disabled {
                     existing.sync_disabled = entry.sync_disabled.clone();
@@ -204,7 +203,7 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
         }
 
         let (already_installed, resolved_source_url) = {
-            let app = shared.lock_or_recover();
+            let app = shared.read_or_recover();
             let resolved = app
                 .settings
                 .sources
@@ -224,7 +223,7 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
             }
         }
 
-        let current_disabled = shared.lock().unwrap().settings.addon(&entry.id).map(|m| m.disabled);
+        let current_disabled = shared.read_or_recover().settings.addon(&entry.id).map(|m| m.disabled);
         if let Some(cur) = current_disabled {
             if cur != entry.disabled {
                 if let Err(e) = set_enabled(shared, &entry.id, !entry.disabled).await {

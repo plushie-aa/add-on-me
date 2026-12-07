@@ -1,0 +1,168 @@
+// Shared Slint global state singletons for Settings and Publish Studio.
+
+import {
+    MarkdownBlock, ChangelogItem, PublishAddonItem, PublishSubmissionItem,
+    PublishCollabRequestItem, PublishSubmissionFileItem, PublishHistoryItem
+} from "theme.slint";
+
+export global SettingsState {
+    in-out property <int> settings-tab: 0;
+    in property <string> settings-path;
+    in-out property <string> install-dir;
+    in-out property <bool> auto-detect-install-dir;
+    in-out property <bool> auto-update;
+    in-out property <int> update-interval;
+    in-out property <bool> tray-notifications;
+    in-out property <bool> allow-http;
+    in-out property <bool> allow-unsigned;
+    in-out property <string> accent-text;
+    in property <bool> autostart-supported;
+    in-out property <bool> autostart-enabled;
+    in-out property <string> new-source-name;
+    in-out property <string> new-source-url;
+    in-out property <string> new-source-key;
+    in-out property <bool> use-gpu;
+    in property <bool> running-gpu;
+    in property <bool> renderer-forced;
+    in property <bool> has-classic-catalog;
+    in property <string> app-version;
+    in-out property <bool> self-update-enabled;
+    in-out property <string> self-update-url;
+    in-out property <string> self-update-key;
+    in property <string> app-update-pinned-key;
+    in property <bool> app-update-key-locked;
+    in property <string> app-update-status;
+    in property <string> app-update-version;
+    in property <string> app-update-notes;
+    in property <[MarkdownBlock]> app-update-notes-blocks;
+    in property <bool> app-update-banner;
+    in property <[ChangelogItem]> changelog-items;
+    in property <bool> changelog-loading;
+    in property <string> changelog-error;
+    in property <string> changelog-repo-url;
+
+    callback add-source();
+    callback add-classic-catalog();
+    callback remove-source(int);
+    callback move-source(int, int);
+    callback rename-source(int, string);
+    callback set-source-auto-update(int, bool);
+    callback set-install-dir(string);
+    callback set-auto-detect-install-dir(bool);
+    callback set-auto-update(bool, int);
+    callback set-tray-notifications(bool);
+    callback set-autostart(bool);
+    callback export-profile();
+    callback import-profile();
+    callback set-self-update-enabled(bool);
+    callback save-self-update();
+    callback check-app-update();
+    callback apply-app-update();
+    callback dismiss-app-update();
+    callback set-accent(string);
+    callback set-development(bool, bool);
+    callback set-renderer(bool);
+    callback load-changelog(bool);
+}
+
+export global PublishState {
+    in-out property <int> publish-tab: 0;
+    in-out property <string> selected-server-url;
+    in property <string> selected-server-name;
+    in property <bool> server-publish-enabled;
+    in property <bool> server-review-updates;
+    in property <bool> server-signed-in;
+    in property <string> server-auth-user;
+    in property <bool> is-reviewer;
+    in property <string> local-author-key;
+    in property <string> server-registered-key;
+    in property <bool> author-key-linked;
+    in property <bool> author-key-mismatch;
+    in property <[PublishAddonItem]> my-addons;
+    in property <[PublishSubmissionItem]> my-submissions;
+    in property <[PublishSubmissionItem]> pending-reviews;
+    in property <[PublishCollabRequestItem]> pending-collab-reviews;
+    in property <int> pending-review-total;
+
+    // Submit / Update draft fields.
+    in-out property <bool> draft-is-update: false;
+    in-out property <string> draft-id;
+    in-out property <string> draft-name;
+    in-out property <string> draft-version;
+    in-out property <string> draft-path;
+    in-out property <string> draft-author;
+    in-out property <string> draft-description;
+    in-out property <string> draft-repo;
+    in-out property <string> draft-branch;
+    in-out property <string> draft-tags;
+    in property <[bool]> draft-tag-active: [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false];
+    in-out property <string> draft-keywords;
+    in-out property <bool> draft-library: false;
+    in-out property <string> draft-dependencies;
+    in-out property <string> draft-kofi;
+    in-out property <string> draft-notes;
+    in-out property <string> draft-zip;
+    in-out property <string> draft-icon;
+    in property <image> draft-icon-preview;
+    in property <bool> draft-has-icon-preview: false;
+    in-out property <string> draft-warnings;
+
+    // Collaborator request inputs.
+    in-out property <string> collab-addon-id;
+    in-out property <string> collab-discord-id;
+    in-out property <string> collab-name;
+
+    // Server-synced file upload inputs.
+    in-out property <string> sync-addon-id;
+    in-out property <string> sync-file-path;
+    in-out property <string> sync-target-path;
+    in-out property <bool> sync-live: false;
+
+    // Reviewer note input (shared across queue actions).
+    in-out property <string> review-note;
+
+    // Review Queue submission file & code inspector state.
+    in-out property <string> inspect-submission-id;
+    in property <[PublishSubmissionFileItem]> inspect-files;
+    in-out property <int> inspect-selected: 0;
+    in property <bool> inspect-loading: false;
+    in property <bool> inspect-is-update: false;
+    in property <string> inspect-diff-summary;
+    in property <int> inspect-changed-count: 0;
+    in-out property <bool> inspect-changed-only: true;
+    in-out property <bool> inspect-show-diff: true;
+
+    // My Addons release history / rollback & management state.
+    in-out property <string> history-addon-id;
+    in property <[PublishHistoryItem]> history-entries;
+    in property <bool> history-loading: false;
+    in-out property <string> manage-addon-id;
+    in-out property <string> transfer-user-id;
+    in-out property <string> manage-reason;
+    in-out property <string> unpublish-confirm-id;
+
+    callback select-server(string);
+    callback refresh-publish();
+    callback link-author-key(bool);
+    callback browse-zip();
+    callback browse-folder();
+    callback source-path-changed(string, bool);
+    callback browse-icon();
+    callback icon-path-changed(string);
+    callback toggle-tag(string);
+    callback tags-text-changed(string);
+    callback reset-draft();
+    callback submit-addon();
+    callback request-collaborator(string, string, string);
+    callback remove-collaborator(string, string);
+    callback browse-sync-file(string);
+    callback upsert-sync-file(string, string, string, string, bool);
+    callback remove-sync-file(string, string);
+    callback review-submission(string, bool, string);
+    callback review-collaborator(string, bool, string);
+    callback inspect-submission(string);
+    callback load-addon-history(string);
+    callback rollback-addon(string, int, string);
+    callback transfer-addon-owner(string, string);
+    callback unpublish-addon(string, string);
+}

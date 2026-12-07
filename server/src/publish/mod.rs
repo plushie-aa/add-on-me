@@ -28,10 +28,10 @@ use addon_shared::{
         CollaboratorActionRequest, CollaboratorActionResponse, CollaboratorInfo, CollaboratorRequestInfo,
         KeyChallengeResponse, PublishStatus, PublishSubmitRequest, PublishSubmitResponse, PublishSyncFileRemoveRequest,
         PublishSyncFileUpsertRequest, PublishedAddonSummary, PublishedSyncFileSummary, RegisterKeyRequest,
-        RegisterKeyResponse, ReviewDecisionRequest, ReviewDecisionResponse, RollbackAddonRequest, SubmissionFileEntry,
-        SubmissionFilesResponse, SubmissionSummary, SubmitVerifyInput, SyncFileUpsertVerifyInput, TransferOwnerRequest,
-        UnpublishAddonRequest, MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES,
-        PUBLISH_TIMESTAMP_WINDOW_SECS,
+        RegisterKeyResponse, ReviewDecisionRequest, ReviewDecisionResponse, RollbackAddonRequest, SubmissionDiffLine,
+        SubmissionDiffSummary, SubmissionFileEntry, SubmissionFilesResponse, SubmissionSummary, SubmitVerifyInput,
+        SyncFileUpsertVerifyInput, TransferOwnerRequest, UnpublishAddonRequest, MAX_PUBLISH_ICON_BYTES,
+        MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES, PUBLISH_TIMESTAMP_WINDOW_SECS,
     },
 };
 use anyhow::{bail, Context};

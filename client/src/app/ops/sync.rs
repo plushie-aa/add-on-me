@@ -283,7 +283,7 @@ pub(super) async fn sync_files_only(
         return Ok(Outcome::default());
     }
     let (mut record, owned_by_others, other_paths, allow_http, auth_token) = {
-        let app = shared.lock_or_recover();
+        let app = shared.read_or_recover();
         app.check_url_allowed(&source.url)?;
         if let Trust::Rejected(why) = app.trust_uncached(source, info) {
             bail!("{} is {why}", info.name);
@@ -331,7 +331,7 @@ pub(super) async fn sync_files_only(
         }
         record.source = source.clone();
         let changed_meta = outcome.changed()
-            || shared.lock_or_recover().settings.addon(&record.id).is_some_and(|cur| {
+            || shared.read_or_recover().settings.addon(&record.id).is_some_and(|cur| {
                 cur.release != record.release || cur.data_release != record.data_release || cur.synced != record.synced
             });
         if changed_meta {
@@ -463,7 +463,7 @@ pub(super) async fn sync_files_only(
     }
     let changed_meta = outcome.changed()
         || shared
-            .lock_or_recover()
+            .read_or_recover()
             .settings
             .addon(&record.id)
             .is_some_and(|cur| cur.data_release != record.data_release || cur.synced != record.synced);
@@ -476,7 +476,7 @@ pub(super) async fn sync_files_only(
 /// Silently syncs all changed synced files across currently fetched signed sources without prompting.
 pub async fn sync_all_changed_files(shared: &Shared, api: &Api) -> (Vec<String>, Vec<String>) {
     let jobs: Vec<(Source, RemoteAddon, ManagedAddon)> = {
-        let app = shared.lock_or_recover();
+        let app = shared.read_or_recover();
         app.settings
             .addons
             .iter()
@@ -520,7 +520,7 @@ pub async fn set_file_sync(
     enabled: bool,
 ) -> Result<String> {
     let sync_job = {
-        let mut app = shared.lock_or_recover();
+        let mut app = shared.write_or_recover();
         let Some(mut m) = app.settings.addon(id).cloned() else {
             let entry = app.pre_sync_disabled.entry(id.to_string()).or_default();
             if enabled {
@@ -673,7 +673,7 @@ pub async fn set_file_sync(
     }
 
     {
-        let mut app = shared.lock_or_recover();
+        let mut app = shared.write_or_recover();
         if let Some(record) = app.settings.addons.iter_mut().find(|a| a.id == id) {
             record.set_sync_disabled(target, false);
             record.synced.retain(|s| !s.target.eq_ignore_ascii_case(target));

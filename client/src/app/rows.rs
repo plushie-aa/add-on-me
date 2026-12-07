@@ -570,10 +570,30 @@ impl App {
         pending
     }
 
+    fn collect_card_readme_targets(
+        &self,
+        long_description: &str,
+        icon_lookup: &IconLookup<'_>,
+        readme_lookup: &ReadmeLookup<'_>,
+    ) -> (String, String, Vec<ImageSource>) {
+        let icon_source = self.resolve_icon_with(icon_lookup).1;
+        let mut details = Details {
+            long_description: long_description.to_string(),
+            ..Details::default()
+        };
+        self.populate_readme_with(&mut details, readme_lookup);
+        let mut images = details.readme_images;
+        if let Some(icon) = icon_source {
+            if !images.contains(&icon) {
+                images.push(icon);
+            }
+        }
+        (details.readme_repo, details.readme_branch, images)
+    }
+
     pub(crate) fn single_card_readme_targets(&self, source_url: &str, id: &str) -> (String, String, Vec<ImageSource>) {
         let allowed_hosts = self.allowed_image_hosts();
         let allow_http = self.allow_http_images();
-        let mut details = Details::default();
 
         // 1. Remote source card (the common case).
         if let Some(source) = self.source_by_url(source_url) {
@@ -596,17 +616,6 @@ impl App {
                         .as_deref()
                         .or_else(|| installed.and_then(|m| crate::detected::local_icon_rel(&m.files, &m.path)))
                         .or_else(|| on_disk.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
-                    let icon_source = self
-                        .resolve_icon_with(&IconLookup {
-                            icon: icon_ref,
-                            source_base: Some(source.url.as_str()),
-                            repo: &info.repo,
-                            branch: &info.branch,
-                            local_dir: local_dir.as_deref(),
-                            allowed_hosts: &allowed_hosts,
-                            allow_http,
-                        })
-                        .1;
                     let (repo, branch, long_desc) = match (installed, detected) {
                         (Some(m), _) if m.source.url == source.url => {
                             let (r, b) = if !info.repo.is_empty() {
@@ -641,9 +650,17 @@ impl App {
                         }
                         (None, None) => (info.repo.as_str(), info.branch.as_str(), info.long_description.as_str()),
                     };
-                    details.long_description = long_desc.to_string();
-                    self.populate_readme_with(
-                        &mut details,
+                    return self.collect_card_readme_targets(
+                        long_desc,
+                        &IconLookup {
+                            icon: icon_ref,
+                            source_base: Some(source.url.as_str()),
+                            repo: &info.repo,
+                            branch: &info.branch,
+                            local_dir: local_dir.as_deref(),
+                            allowed_hosts: &allowed_hosts,
+                            allow_http,
+                        },
                         &ReadmeLookup {
                             repo,
                             branch,
@@ -654,13 +671,6 @@ impl App {
                             allow_http,
                         },
                     );
-                    let mut images = details.readme_images;
-                    if let Some(icon) = icon_source {
-                        if !images.contains(&icon) {
-                            images.push(icon);
-                        }
-                    }
-                    return (details.readme_repo, details.readme_branch, images);
                 }
             }
         }
@@ -674,8 +684,9 @@ impl App {
                 .as_deref()
                 .or_else(|| crate::detected::local_icon_rel(&m.files, &m.path))
                 .or_else(|| detected.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
-            let icon_source = self
-                .resolve_icon_with(&IconLookup {
+            return self.collect_card_readme_targets(
+                &m.long_description,
+                &IconLookup {
                     icon: icon_ref,
                     source_base: Some(m.source.url.as_str()),
                     repo: &m.repo,
@@ -683,11 +694,7 @@ impl App {
                     local_dir: local_dir.as_deref(),
                     allowed_hosts: &allowed_hosts,
                     allow_http,
-                })
-                .1;
-            details.long_description = m.long_description.clone();
-            self.populate_readme_with(
-                &mut details,
+                },
                 &ReadmeLookup {
                     repo: &m.repo,
                     branch: &m.branch,
@@ -698,13 +705,6 @@ impl App {
                     allow_http,
                 },
             );
-            let mut images = details.readme_images;
-            if let Some(icon) = icon_source {
-                if !images.contains(&icon) {
-                    images.push(icon);
-                }
-            }
-            return (details.readme_repo, details.readme_branch, images);
         }
 
         // 3. Unmatched detected addon (`source_url == ""`).
@@ -718,8 +718,9 @@ impl App {
                     DetectedOrigin::Manual => (None, "", ""),
                 };
                 let icon_ref = cam_icon.or_else(|| crate::detected::local_icon_rel(&d.files, &d.folder));
-                let icon_source = self
-                    .resolve_icon_with(&IconLookup {
+                return self.collect_card_readme_targets(
+                    "",
+                    &IconLookup {
                         icon: icon_ref,
                         source_base: None,
                         repo: cam_repo,
@@ -727,10 +728,7 @@ impl App {
                         local_dir: Some(&local_dir),
                         allowed_hosts: &allowed_hosts,
                         allow_http,
-                    })
-                    .1;
-                self.populate_readme_with(
-                    &mut details,
+                    },
                     &ReadmeLookup {
                         repo: cam_repo,
                         branch: cam_branch,
@@ -741,13 +739,6 @@ impl App {
                         allow_http,
                     },
                 );
-                let mut images = details.readme_images;
-                if let Some(icon) = icon_source {
-                    if !images.contains(&icon) {
-                        images.push(icon);
-                    }
-                }
-                return (details.readme_repo, details.readme_branch, images);
             }
         }
 
@@ -972,7 +963,7 @@ impl App {
         let Some(src) = src else {
             return (None, None);
         };
-        let img = match self.images.get(&src) {
+        let img = match self.media.read_or_recover().images.get(&src) {
             Some(ImageState::Loaded(img)) => img.clone(),
             _ => None,
         };
@@ -1129,6 +1120,7 @@ impl App {
     }
 
     fn populate_readme_with(&self, details: &mut Details, q: &ReadmeLookup<'_>) {
+        let media = self.media.read_or_recover();
         let repo = q.repo.trim().trim_matches('/');
         let branch = q.branch.trim();
         let has_repo = !repo.is_empty() && is_valid_github_repo(repo);
@@ -1137,7 +1129,7 @@ impl App {
             details.readme_repo = repo.to_string();
             details.readme_branch = branch.to_string();
             let key = readme_cache_key(repo, branch);
-            match self.readmes.get(&key) {
+            match media.readmes.get(&key) {
                 Some(ReadmeState::Loading) => {
                     details.readme_loading = true;
                 }
@@ -1192,7 +1184,7 @@ impl App {
                         if !details.readme_images.contains(&src) {
                             details.readme_images.push(src.clone());
                         }
-                        match self.images.get(&src) {
+                        match media.images.get(&src) {
                             Some(ImageState::Loading) => (None, true),
                             Some(ImageState::Loaded(img)) => (img.clone(), false),
                             None => (None, false),
@@ -2012,15 +2004,17 @@ impl App {
             self.items_with_counts();
         let mut icon_targets = Vec::new();
         let mut seen_icons: HashSet<&ImageSource> = HashSet::new();
+        let media = self.media.read_or_recover();
         for item in &items {
             if let Item::Addon(r) = item {
                 if let Some(src) = r.icon_source.as_ref() {
-                    if !self.images.contains_key(src) && seen_icons.insert(src) {
+                    if !media.images.contains_key(src) && seen_icons.insert(src) {
                         icon_targets.push(src.clone());
                     }
                 }
             }
         }
+        drop(media);
         let autostart_supported = crate::autostart::is_supported();
         let autostart_enabled = autostart_supported && self.autostart_enabled_cached;
         // Autostart prompt must appear only after any bundled config consent modal.

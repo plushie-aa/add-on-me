@@ -26,7 +26,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::{api::Api, installer, MutexExt};
+use crate::{api::Api, installer, RwLockExt};
 
 use super::{ops::refresh_source, Shared};
 
@@ -1038,8 +1038,7 @@ pub async fn fetch_publish_status(shared: &Shared, api: &Api, source_url: &str) 
     let (token, allow_http) = auth_context(shared, source_url)?;
     let status = api.publish_status(source_url, &token, allow_http).await?;
     shared
-        .lock()
-        .unwrap()
+        .write_or_recover()
         .publish_status
         .insert(source_url.to_string(), status.clone());
     Ok(status)
@@ -1075,7 +1074,7 @@ fn resolve_publish_token(app: &super::App, source_url: &str) -> Result<String> {
 /// Links a local Ed25519 author key via challenge-response; when `replace`, persists only after server confirmation.
 pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, replace: bool) -> Result<String> {
     let (token, allow_http, discord_id, signing_key, public_key, old_key, persist_after) = {
-        let app = shared.lock_or_recover();
+        let app = shared.read_or_recover();
         app.check_url_allowed(source_url)?;
         let token = resolve_publish_token(&app, source_url)?;
         let discord_id = app
@@ -1129,8 +1128,7 @@ pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, repla
         .await?;
     if persist_after {
         shared
-            .lock()
-            .unwrap()
+            .write_or_recover()
             .credentials
             .set_author_key(source_url, &signing_key)?;
     }
@@ -1726,7 +1724,7 @@ pub async fn unpublish_addon(
 }
 
 fn auth_context(shared: &Shared, source_url: &str) -> Result<(String, bool)> {
-    let app = shared.lock_or_recover();
+    let app = shared.read_or_recover();
     app.check_url_allowed(source_url)?;
     let token = resolve_publish_token(&app, source_url)?;
     Ok((token, app.settings.allow_http))
@@ -1739,7 +1737,7 @@ async fn ensure_ready_signing_key(
     source_url: &str,
 ) -> Result<(String, bool, String, ed25519_dalek::SigningKey)> {
     let (token, allow_http, discord_id, signing_key, local_pub, cached_server_key) = {
-        let app = shared.lock_or_recover();
+        let app = shared.read_or_recover();
         app.check_url_allowed(source_url)?;
         let token = resolve_publish_token(&app, source_url)?;
         let discord_id = app
@@ -1762,8 +1760,7 @@ async fn ensure_ready_signing_key(
             let fresh = api.publish_status(source_url, &token, allow_http).await?;
             let rk = fresh.registered_key.clone();
             shared
-                .lock()
-                .unwrap()
+                .write_or_recover()
                 .publish_status
                 .insert(source_url.to_string(), fresh);
             rk

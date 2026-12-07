@@ -19,6 +19,7 @@ use crate::{
     api::Api,
     app::{self, App, Shared},
     installer::tests::make_zip,
+    RwLockExt,
 };
 
 async fn start_http_server(dir: PathBuf) -> String {
@@ -37,7 +38,7 @@ fn new_signed_client(settings_path: PathBuf, addons_dir: &Path, allow_http: bool
     app.settings.allow_unsigned = false;
     app.cam_managed_path = None;
     app.rescan_detected();
-    Arc::new(Mutex::new(app))
+    Arc::new(std::sync::RwLock::new(app))
 }
 
 fn write_file(path: PathBuf, content: &str) {
@@ -73,7 +74,7 @@ async fn example_addons_server_round_trip() {
 
     let list_msg = app::refresh(&shared, &api).await.unwrap();
     assert_eq!(list_msg, "Examples offers 2 addons.");
-    let rows = shared.lock().unwrap().rows();
+    let rows = shared.write_or_recover().rows();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r.action == "Install" && !r.unsigned));
 
@@ -355,7 +356,7 @@ async fn https_custom_ca_addon_install_and_client_self_update() {
     assert!(apply_msg.contains("9.9.0"), "{apply_msg}");
     assert_eq!(std::fs::read(&replaced).unwrap(), new_binary);
     crate::self_update::verify_on_disk_sha256(&replaced, &expected_sha).unwrap();
-    assert_eq!(shared.lock().unwrap().settings.self_update.min_release, 2);
+    assert_eq!(shared.write_or_recover().settings.self_update.min_release, 2);
 
     stop.shutdown();
 }
@@ -504,11 +505,10 @@ async fn discord_role_gated_server_and_client_lifecycle() {
     app::add_source(&shared, &api, "Guild", &server_url, "").await.unwrap();
 
     app::refresh(&shared, &api).await.unwrap();
-    let ids: Vec<String> = shared.lock().unwrap().rows().into_iter().map(|r| r.id).collect();
+    let ids: Vec<String> = shared.write_or_recover().rows().into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec!["pub-addon"]);
     assert!(shared
-        .lock()
-        .unwrap()
+        .write_or_recover()
         .source_auth
         .get(&server_url)
         .is_some_and(|a| a.enabled));
@@ -535,7 +535,7 @@ async fn discord_role_gated_server_and_client_lifecycle() {
     assert_eq!(user.username, "raider");
 
     app::refresh(&shared, &api).await.unwrap();
-    let rows = shared.lock().unwrap().rows();
+    let rows = shared.write_or_recover().rows();
     let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     assert!(ids.contains(&"pub-addon") && ids.contains(&"member-addon"), "{ids:?}");
     assert!(!ids.contains(&"officer-addon"), "officer addon must remain hidden");
@@ -553,8 +553,7 @@ async fn discord_role_gated_server_and_client_lifecycle() {
     tokio::time::sleep(Duration::from_millis(80)).await;
     app::refresh(&shared, &api).await.unwrap();
     let remote_ids: Vec<String> = shared
-        .lock()
-        .unwrap()
+        .write_or_recover()
         .remote
         .get(&server_url)
         .unwrap()
@@ -565,8 +564,8 @@ async fn discord_role_gated_server_and_client_lifecycle() {
         .collect();
     assert_eq!(remote_ids, vec!["pub-addon"]);
 
-    shared.lock().unwrap().sign_out_source(&server_url).unwrap();
-    assert!(shared.lock().unwrap().credentials.get(&server_url).is_none());
+    shared.write_or_recover().sign_out_source(&server_url).unwrap();
+    assert!(shared.write_or_recover().credentials.get(&server_url).is_none());
 
     stop.shutdown();
 }
@@ -623,11 +622,11 @@ async fn live_data_key_delegation_update_tamper_rollback_and_key_rotation() {
         r#"{"gold":100}"#
     );
     assert_eq!(
-        shared.lock().unwrap().settings.addon("prices").unwrap().release,
+        shared.write_or_recover().settings.addon("prices").unwrap().release,
         Some(1)
     );
     assert_eq!(
-        shared.lock().unwrap().settings.addon("prices").unwrap().data_release,
+        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
         Some(1)
     );
 
@@ -643,11 +642,11 @@ async fn live_data_key_delegation_update_tamper_rollback_and_key_rotation() {
         r#"{"gold":250}"#
     );
     assert_eq!(
-        shared.lock().unwrap().settings.addon("prices").unwrap().release,
+        shared.write_or_recover().settings.addon("prices").unwrap().release,
         Some(1)
     );
     assert_eq!(
-        shared.lock().unwrap().settings.addon("prices").unwrap().data_release,
+        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
         Some(2)
     );
 
@@ -695,11 +694,11 @@ async fn live_data_key_delegation_update_tamper_rollback_and_key_rotation() {
         r#"{"gold":500}"#
     );
     assert_eq!(
-        shared.lock().unwrap().settings.addon("prices").unwrap().release,
+        shared.write_or_recover().settings.addon("prices").unwrap().release,
         Some(2)
     );
     assert_eq!(
-        shared.lock().unwrap().settings.addon("prices").unwrap().data_release,
+        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
         Some(3)
     );
 }
@@ -753,13 +752,17 @@ async fn multi_source_parallel_preview_and_selective_update_with_unreachable_ser
     app::install(&shared, &api, &url_a, "addon-a").await.unwrap();
     app::install(&shared, &api, &url_b, "addon-b").await.unwrap();
 
-    shared.lock().unwrap().settings.sources.push(crate::settings::Source {
-        name: "Dead Server".into(),
-        url: "http://127.0.0.1:9".into(),
-        key: None,
-        kind: crate::settings::SourceKind::Signed,
-        auto_update: false,
-    });
+    shared
+        .write_or_recover()
+        .settings
+        .sources
+        .push(crate::settings::Source {
+            name: "Dead Server".into(),
+            url: "http://127.0.0.1:9".into(),
+            key: None,
+            kind: crate::settings::SourceKind::Signed,
+            auto_update: false,
+        });
 
     std::fs::write(
         served_a.join("addon-a.zip"),
@@ -862,7 +865,7 @@ async fn profile_export_and_import_across_clean_client_with_real_server() {
     app::set_enabled(&client_1, "core-lib", false).await.unwrap();
 
     let profile_path = tmp.path().join("exported-profile.kdl");
-    client_1.lock().unwrap().export_profile(&profile_path).unwrap();
+    client_1.write_or_recover().export_profile(&profile_path).unwrap();
 
     let client_2 = new_signed_client(tmp.path().join("client2.kdl"), &addons_2, true);
     let preview = app::preview_import_profile(&client_2, profile_path.clone())
@@ -875,7 +878,7 @@ async fn profile_export_and_import_across_clean_client_with_real_server() {
         .any(|s| s.contains("Add signed source") && s.contains(&url)));
     assert!(preview.items.iter().any(|s| s.contains("Install addon: my-hud")));
     assert!(
-        client_2.lock().unwrap().settings.sources.is_empty(),
+        client_2.write_or_recover().settings.sources.is_empty(),
         "preview must not modify settings"
     );
     std::fs::write(&profile_path, "source \"Evil\" \"https://evil.example.invalid\"\n").unwrap();
@@ -896,7 +899,7 @@ async fn profile_export_and_import_across_clean_client_with_real_server() {
         !addons_2.join("MyHud/opt.json").exists(),
         "opt-out synced file must remain skipped"
     );
-    let c2 = client_2.lock().unwrap();
+    let c2 = client_2.write_or_recover();
     assert_eq!(c2.settings.sources.len(), 1);
     assert!(c2.settings.sources[0].key.is_some());
     assert!(c2.settings.addon("core-lib").unwrap().disabled);
@@ -1016,7 +1019,7 @@ async fn github_releases_signed_self_update_round_trip() {
 
     let addons = tmp.path().join("AddOns");
     let shared = new_signed_client(tmp.path().join("settings.kdl"), &addons, false);
-    shared.lock().unwrap().github_web_url = mock_gh;
+    shared.write_or_recover().github_web_url = mock_gh;
     let api = Api::new().unwrap();
 
     let saved_msg = app::configure_self_update(
@@ -1032,18 +1035,18 @@ async fn github_releases_signed_self_update_round_trip() {
         "{saved_msg}"
     );
     assert_eq!(
-        shared.lock().unwrap().settings.self_update.url.as_deref(),
+        shared.write_or_recover().settings.self_update.url.as_deref(),
         Some("https://github.com/plushie-aa/add-on-me")
     );
     assert_eq!(
-        shared.lock().unwrap().settings.self_update.key.as_deref(),
+        shared.write_or_recover().settings.self_update.key.as_deref(),
         Some(pub_key_text.trim())
     );
 
     let check_msg = app::check_app_update(&shared, &api).await.unwrap();
     assert!(check_msg.contains("v9.9.9"), "{check_msg}");
     assert_eq!(
-        shared.lock().unwrap().available_app_update.as_ref().unwrap().notes,
+        shared.write_or_recover().available_app_update.as_ref().unwrap().notes,
         "Signed GitHub release"
     );
 
@@ -1055,17 +1058,17 @@ async fn github_releases_signed_self_update_round_trip() {
     assert!(apply_msg.contains("v9.9.9"), "{apply_msg}");
     assert_eq!(std::fs::read(&replaced).unwrap(), new_binary);
     crate::self_update::verify_on_disk_sha256(&replaced, &expected_sha).unwrap();
-    assert_eq!(shared.lock().unwrap().settings.self_update.min_release, 42);
+    assert_eq!(shared.write_or_recover().settings.self_update.min_release, 42);
 
-    shared.lock().unwrap().settings.self_update.url = Some("https://github.com/plushie-aa/tampered".into());
+    shared.write_or_recover().settings.self_update.url = Some("https://github.com/plushie-aa/tampered".into());
     let err = app::check_app_update(&shared, &api).await.unwrap_err().to_string();
     assert!(err.contains("signature") || err.contains("refused"), "{err}");
 
-    shared.lock().unwrap().settings.self_update.url = Some("https://github.com/plushie-aa/evil-redir".into());
+    shared.write_or_recover().settings.self_update.url = Some("https://github.com/plushie-aa/evil-redir".into());
     let err = app::check_app_update(&shared, &api).await.unwrap_err().to_string();
     assert!(err.contains("off-origin"), "{err}");
 
-    shared.lock().unwrap().settings.self_update.url = Some("https://github.com/plushie-aa/empty".into());
+    shared.write_or_recover().settings.self_update.url = Some("https://github.com/plushie-aa/empty".into());
     let msg = app::check_app_update(&shared, &api).await.unwrap();
     assert!(msg.contains("up to date"), "{msg}");
 }
@@ -1272,12 +1275,16 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
     assert_eq!(sub_resp.status, "pending_review");
     let submission_id = sub_resp.submission_id.expect("pending submission id");
     assert!(
-        alice.lock().unwrap().credentials.get_author_key(&server_url).is_some(),
+        alice
+            .write_or_recover()
+            .credentials
+            .get_author_key(&server_url)
+            .is_some(),
         "local author Ed25519 key must be saved in CredentialStore"
     );
 
     app::refresh(&alice, &api).await.unwrap();
-    assert!(alice.lock().unwrap().rows().is_empty());
+    assert!(alice.write_or_recover().rows().is_empty());
 
     assert!(
         app::publish::review_submission(&alice, &api, &server_url, &submission_id, true, "self")
@@ -1293,8 +1300,8 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
     assert_eq!(mod_status.pending_reviews[0].submission_id, submission_id);
 
     // Improvement #1: reviewer code inspection endpoints (non-reviewer rejected, moderator gets file previews + zip).
-    let alice_tok = alice.lock().unwrap().credentials.get(&server_url).unwrap();
-    let mod_tok = moderator.lock().unwrap().credentials.get(&server_url).unwrap();
+    let alice_tok = alice.write_or_recover().credentials.get(&server_url).unwrap();
+    let mod_tok = moderator.write_or_recover().credentials.get(&server_url).unwrap();
     assert!(
         api.publish_inspect_submission_files(&server_url, &alice_tok, true, &submission_id)
             .await
@@ -1333,7 +1340,7 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
     }
 
     app::refresh(&bob, &api).await.unwrap();
-    let bob_rows = bob.lock().unwrap().rows();
+    let bob_rows = bob.write_or_recover().rows();
     assert_eq!(bob_rows.len(), 1);
     assert_eq!(bob_rows[0].id, "cool-addon");
     assert_eq!(bob_rows[0].version, "1.0.0");
@@ -1568,7 +1575,7 @@ async fn local_dev_auth_publishing_without_discord() {
     app_state.settings.allow_http = true;
     app_state.settings.default_install_dir = Some(addons_dir.clone());
     app_state.cam_managed_path = None;
-    let shared = Arc::new(Mutex::new(app_state));
+    let shared = Arc::new(std::sync::RwLock::new(app_state));
     let api = Api::new().unwrap();
 
     app::add_source(&shared, &api, "Local Dev", &server_url, "")
@@ -1578,7 +1585,7 @@ async fn local_dev_auth_publishing_without_discord() {
 
     // No Discord sign-in or stored bearer token — dev auth session is active automatically.
     {
-        let app_guard = shared.lock().unwrap();
+        let app_guard = shared.write_or_recover();
         assert!(app_guard.credentials.get(&server_url).is_none());
         assert!(app::publish::is_dev_auth_session(&app_guard, &server_url));
     }
@@ -1681,7 +1688,7 @@ async fn local_dev_auth_publishing_without_discord() {
 
     app::refresh(&shared, &api).await.unwrap();
     {
-        let app_guard = shared.lock().unwrap();
+        let app_guard = shared.write_or_recover();
         let entry = &app_guard
             .remote
             .get(&server_url)
@@ -1882,7 +1889,7 @@ async fn local_dev_auth_publishing_without_discord() {
     app::refresh(&shared, &api).await.unwrap();
     app::install(&shared, &api, &server_url, "notify").await.unwrap();
     assert_eq!(
-        shared.lock().unwrap().settings.addon("notify").unwrap().data_release,
+        shared.write_or_recover().settings.addon("notify").unwrap().data_release,
         Some(before_remove_data_rel)
     );
     // Re-add the live file: server must advance past `before_remove_data_rel` (not restart at 1).
@@ -1900,7 +1907,7 @@ async fn local_dev_auth_publishing_without_discord() {
     app::refresh(&shared, &api).await.unwrap();
     app::install(&shared, &api, &server_url, "notify").await.unwrap();
     assert_eq!(
-        shared.lock().unwrap().settings.addon("notify").unwrap().data_release,
+        shared.write_or_recover().settings.addon("notify").unwrap().data_release,
         Some(after_readd_data_rel)
     );
 
@@ -2046,7 +2053,7 @@ async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolati
     assert!(verify_dir(&served).await.unwrap().all_ok());
 
     // Clear fetch throttle so background_update_check polls immediately.
-    shared.lock().unwrap().source_last_fetched.clear();
+    shared.write_or_recover().source_last_fetched.clear();
     app::background_update_check(&shared, &api).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(),
@@ -2119,7 +2126,7 @@ async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolati
     );
     write_file(served.join("prices.data.sig"), &sig_kdl);
 
-    shared.lock().unwrap().source_last_fetched.clear();
+    shared.write_or_recover().source_last_fetched.clear();
     let _ = app::background_update_check(&shared, &api).await;
     assert_eq!(
         std::fs::read_to_string(addons.join("Prices/table.lua")).unwrap(),

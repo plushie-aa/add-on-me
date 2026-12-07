@@ -17,7 +17,15 @@
 #     # DISCORD_REQUIRED_ROLES=111111111111111111
 #     # ADDON_REQUIRE_AUTH=true
 #     # ADDON_AUTH_CLIENT_UPDATES=false
+#     # ADDON_METRICS_TOKEN=<random-token>
+#     # RUST_LOG=info,addon_server=info
 #   (In production, prefer Docker secrets via *_FILE env vars.)
+#
+# Optional self-service Publishing Studio & Moderator Review Queue:
+#   By default `addon-server` mounts ./addons read-only with zero private keys.
+#   To enable in-app publishing, layer `docker-compose.publish.yml`:
+#     docker compose -f docker-compose.yml -f docker-compose.publish.yml up -d --build
+#   See `docker-compose.publish.yml` for required ./keys/publisher.key & PUBLISH_* vars.
 #
 # Optional automatic live-data signing sidecar:
 #   Run with `--profile data-signer` after placing your data-only secret key at
@@ -59,6 +67,8 @@ services:
       DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
       DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
       AUTH_SESSION_SECRET: ${AUTH_SESSION_SECRET:-}
+      ADDON_METRICS_TOKEN: ${ADDON_METRICS_TOKEN:-}
+      RUST_LOG: ${RUST_LOG:-}
     volumes:
       - ./addons:/addons:ro
     command:

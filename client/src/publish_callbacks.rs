@@ -15,32 +15,31 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_select_server({
+    ui.global::<PublishState>().on_select_server({
         let ctx = ctx.clone();
         move |url| {
             let url = url.to_string();
             *ctx.publish_server.lock_or_recover() = url.clone();
             ctx.with_ui(|ui| {
-                ui.set_publish_collab_addon_id("".into());
-                ui.set_publish_collab_discord_id("".into());
-                ui.set_publish_collab_name("".into());
-                ui.set_publish_sync_addon_id("".into());
-                ui.set_publish_sync_file_path("".into());
-                ui.set_publish_sync_target_path("".into());
-                ui.set_publish_sync_live(false);
-                ui.set_publish_review_note("".into());
-                ui.set_publish_inspect_submission_id("".into());
-                ui.set_publish_inspect_files(ModelRc::new(VecModel::<PublishSubmissionFileItem>::default()));
-                ui.set_publish_inspect_loading(false);
-                ui.set_publish_history_addon_id("".into());
-                ui.set_publish_history_entries(ModelRc::new(VecModel::<PublishHistoryItem>::default()));
-                ui.set_publish_history_loading(false);
-                ui.set_publish_manage_addon_id("".into());
-                ui.set_publish_transfer_user_id("".into());
-                ui.set_publish_manage_reason("".into());
-                ui.set_publish_unpublish_confirm_id("".into());
-                if ui.get_publish_draft_is_update() {
-                    ui.set_publish_draft_is_update(false);
+                ui.global::<PublishState>().set_collab_addon_id("".into());
+                ui.global::<PublishState>().set_collab_discord_id("".into());
+                ui.global::<PublishState>().set_collab_name("".into());
+                ui.global::<PublishState>().set_sync_addon_id("".into());
+                ui.global::<PublishState>().set_sync_file_path("".into());
+                ui.global::<PublishState>().set_sync_target_path("".into());
+                ui.global::<PublishState>().set_sync_live(false);
+                ui.global::<PublishState>().set_review_note("".into());
+                clear_inspect_state(&ui);
+                ui.global::<PublishState>().set_history_addon_id("".into());
+                ui.global::<PublishState>()
+                    .set_history_entries(ModelRc::new(VecModel::<PublishHistoryItem>::default()));
+                ui.global::<PublishState>().set_history_loading(false);
+                ui.global::<PublishState>().set_manage_addon_id("".into());
+                ui.global::<PublishState>().set_transfer_user_id("".into());
+                ui.global::<PublishState>().set_manage_reason("".into());
+                ui.global::<PublishState>().set_unpublish_confirm_id("".into());
+                if ui.global::<PublishState>().get_draft_is_update() {
+                    ui.global::<PublishState>().set_draft_is_update(false);
                     clear_publish_draft(&ui);
                 }
             });
@@ -51,7 +50,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_refresh({
+    ui.global::<PublishState>().on_refresh_publish({
         let ctx = ctx.clone();
         move || {
             let url = resolve_publish_server(&ctx);
@@ -61,7 +60,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_link_key({
+    ui.global::<PublishState>().on_link_author_key({
         let ctx = ctx.clone();
         move |replace| {
             let url = resolve_publish_server(&ctx);
@@ -81,7 +80,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_browse_zip({
+    ui.global::<PublishState>().on_browse_zip({
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, ZIP_DIALOG, |ctx, picked| {
@@ -90,7 +89,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_browse_folder({
+    ui.global::<PublishState>().on_browse_folder({
         let ctx = ctx.clone();
         move || {
             spawn_folder_dialog(&ctx, "Choose an addon folder", |ctx, picked| {
@@ -99,27 +98,27 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_source_changed({
+    ui.global::<PublishState>().on_source_path_changed({
         let ctx = ctx.clone();
         move |raw, explicit| {
             inspect_publish_source_async(&ctx, raw.to_string(), false, explicit);
         }
     });
 
-    ui.on_publish_browse_icon({
+    ui.global::<PublishState>().on_browse_icon({
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, ICON_DIALOG, |ctx, picked| {
                 let preview_bytes = app::publish::read_icon_preview_bytes(&picked, "");
                 ctx.with_ui(move |ui| {
-                    ui.set_publish_draft_icon(picked.into());
+                    ui.global::<PublishState>().set_draft_icon(picked.into());
                     set_publish_icon_preview(&ui, preview_bytes.as_deref());
                 });
             });
         }
     });
 
-    ui.on_publish_icon_changed({
+    ui.global::<PublishState>().on_icon_path_changed({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         move |raw| {
@@ -131,14 +130,14 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             }
             let zip_path = weak
                 .upgrade()
-                .map(|ui| ui.get_publish_draft_zip().to_string())
+                .map(|ui| ui.global::<PublishState>().get_draft_zip().to_string())
                 .unwrap_or_default();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
                 let preview_bytes = app::publish::read_icon_preview_bytes(&cleaned, &zip_path);
                 ctx.with_ui(move |ui| {
-                    if app::publish::clean_user_path(ui.get_publish_draft_icon().as_str()) == cleaned
-                        && ui.get_publish_draft_zip().as_str() == zip_path
+                    if app::publish::clean_user_path(ui.global::<PublishState>().get_draft_icon().as_str()) == cleaned
+                        && ui.global::<PublishState>().get_draft_zip().as_str() == zip_path
                     {
                         set_publish_icon_preview(&ui, preview_bytes.as_deref());
                     }
@@ -147,7 +146,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_toggle_tag({
+    ui.global::<PublishState>().on_toggle_tag({
         let weak = ui.as_weak();
         move |tag| {
             let Some(ui) = weak.upgrade() else { return };
@@ -155,7 +154,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_tags_changed({
+    ui.global::<PublishState>().on_tags_text_changed({
         let weak = ui.as_weak();
         move |csv| {
             let Some(ui) = weak.upgrade() else { return };
@@ -163,7 +162,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_reset_draft({
+    ui.global::<PublishState>().on_reset_draft({
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -171,7 +170,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_submit({
+    ui.global::<PublishState>().on_submit_addon({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         move || {
@@ -188,24 +187,24 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     .collect()
             };
             let draft = app::publish::PublishDraft {
-                id: ui.get_publish_draft_id().to_string(),
-                name: ui.get_publish_draft_name().to_string(),
-                version: ui.get_publish_draft_version().to_string(),
-                path: ui.get_publish_draft_path().to_string(),
-                description: ui.get_publish_draft_description().to_string(),
-                author: ui.get_publish_draft_author().to_string(),
-                repo: ui.get_publish_draft_repo().to_string(),
-                branch: ui.get_publish_draft_branch().to_string(),
-                tags: split_csv(ui.get_publish_draft_tags()),
-                keywords: split_csv(ui.get_publish_draft_keywords()),
-                dependencies: split_csv(ui.get_publish_draft_dependencies()),
-                library: ui.get_publish_draft_library(),
-                kofi: ui.get_publish_draft_kofi().to_string(),
-                notes: ui.get_publish_draft_notes().to_string(),
-                zip_path: ui.get_publish_draft_zip().to_string(),
-                icon_path: ui.get_publish_draft_icon().to_string(),
+                id: ui.global::<PublishState>().get_draft_id().to_string(),
+                name: ui.global::<PublishState>().get_draft_name().to_string(),
+                version: ui.global::<PublishState>().get_draft_version().to_string(),
+                path: ui.global::<PublishState>().get_draft_path().to_string(),
+                description: ui.global::<PublishState>().get_draft_description().to_string(),
+                author: ui.global::<PublishState>().get_draft_author().to_string(),
+                repo: ui.global::<PublishState>().get_draft_repo().to_string(),
+                branch: ui.global::<PublishState>().get_draft_branch().to_string(),
+                tags: split_csv(ui.global::<PublishState>().get_draft_tags()),
+                keywords: split_csv(ui.global::<PublishState>().get_draft_keywords()),
+                dependencies: split_csv(ui.global::<PublishState>().get_draft_dependencies()),
+                library: ui.global::<PublishState>().get_draft_library(),
+                kofi: ui.global::<PublishState>().get_draft_kofi().to_string(),
+                notes: ui.global::<PublishState>().get_draft_notes().to_string(),
+                zip_path: ui.global::<PublishState>().get_draft_zip().to_string(),
+                icon_path: ui.global::<PublishState>().get_draft_icon().to_string(),
             };
-            let is_update = ui.get_publish_draft_is_update();
+            let is_update = ui.global::<PublishState>().get_draft_is_update();
             let label = if is_update {
                 "Signing and pushing addon update…".into()
             } else {
@@ -214,7 +213,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             run(&ctx, label, move |c| async move {
                 let resp = app::publish::submit_addon(&c.shared, &c.api, &url, draft).await?;
                 c.with_ui(|ui| {
-                    ui.set_publish_draft_is_update(false);
+                    ui.global::<PublishState>().set_draft_is_update(false);
                     clear_publish_draft(&ui);
                 });
                 sync_publish_view(&c);
@@ -223,7 +222,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_request_collaborator({
+    ui.global::<PublishState>().on_request_collaborator({
         let ctx = ctx.clone();
         move |addon_id, collab_id, collab_name| {
             let url = resolve_publish_server(&ctx);
@@ -237,9 +236,9 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     app::publish::request_collaborator(&c.shared, &c.api, &url, &addon_id, &collab_id, &collab_name)
                         .await?;
                 c.with_ui(|ui| {
-                    ui.set_publish_collab_discord_id("".into());
-                    ui.set_publish_collab_name("".into());
-                    ui.set_publish_collab_addon_id("".into());
+                    ui.global::<PublishState>().set_collab_discord_id("".into());
+                    ui.global::<PublishState>().set_collab_name("".into());
+                    ui.global::<PublishState>().set_collab_addon_id("".into());
                 });
                 sync_publish_view(&c);
                 Ok(msg)
@@ -247,7 +246,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_remove_collaborator({
+    ui.global::<PublishState>().on_remove_collaborator({
         let ctx = ctx.clone();
         move |addon_id, collab_id| {
             let url = resolve_publish_server(&ctx);
@@ -263,7 +262,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_browse_sync_file({
+    ui.global::<PublishState>().on_browse_sync_file({
         let ctx = ctx.clone();
         move |addon_folder| {
             let folder = addon_folder.to_string();
@@ -274,16 +273,16 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     .map(|fname| format!("{folder}/{fname}"))
                     .unwrap_or_default();
                 ctx.with_ui(move |ui| {
-                    ui.set_publish_sync_file_path(picked.into());
-                    if ui.get_publish_sync_target_path().trim().is_empty() && !suggested.is_empty() {
-                        ui.set_publish_sync_target_path(suggested.into());
+                    ui.global::<PublishState>().set_sync_file_path(picked.into());
+                    if ui.global::<PublishState>().get_sync_target_path().trim().is_empty() && !suggested.is_empty() {
+                        ui.global::<PublishState>().set_sync_target_path(suggested.into());
                     }
                 });
             });
         }
     });
 
-    ui.on_publish_upsert_sync_file({
+    ui.global::<PublishState>().on_upsert_sync_file({
         let ctx = ctx.clone();
         move |addon_id, addon_folder, local_file, target, live| {
             let url = resolve_publish_server(&ctx);
@@ -311,10 +310,10 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 )
                 .await?;
                 c.with_ui(|ui| {
-                    ui.set_publish_sync_file_path("".into());
-                    ui.set_publish_sync_target_path("".into());
-                    ui.set_publish_sync_live(false);
-                    ui.set_publish_sync_addon_id("".into());
+                    ui.global::<PublishState>().set_sync_file_path("".into());
+                    ui.global::<PublishState>().set_sync_target_path("".into());
+                    ui.global::<PublishState>().set_sync_live(false);
+                    ui.global::<PublishState>().set_sync_addon_id("".into());
                 });
                 sync_publish_view(&c);
                 Ok(msg)
@@ -322,7 +321,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_remove_sync_file({
+    ui.global::<PublishState>().on_remove_sync_file({
         let ctx = ctx.clone();
         move |addon_id, target| {
             let url = resolve_publish_server(&ctx);
@@ -338,7 +337,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_review_submission({
+    ui.global::<PublishState>().on_review_submission({
         let ctx = ctx.clone();
         move |sub_id, approve, note| {
             let url = resolve_publish_server(&ctx);
@@ -354,9 +353,8 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             run(&ctx, label, move |c| async move {
                 let msg = app::publish::review_submission(&c.shared, &c.api, &url, &sub_id, approve, &note).await?;
                 c.with_ui(|ui| {
-                    ui.set_publish_review_note("".into());
-                    ui.set_publish_inspect_submission_id("".into());
-                    ui.set_publish_inspect_files(ModelRc::new(VecModel::<PublishSubmissionFileItem>::default()));
+                    ui.global::<PublishState>().set_review_note("".into());
+                    clear_inspect_state(&ui);
                 });
                 sync_publish_view(&c);
                 Ok(msg)
@@ -364,7 +362,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_review_collaborator({
+    ui.global::<PublishState>().on_review_collaborator({
         let ctx = ctx.clone();
         move |req_id, approve, note| {
             let url = resolve_publish_server(&ctx);
@@ -379,14 +377,14 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             };
             run(&ctx, label, move |c| async move {
                 let msg = app::publish::review_collaborator(&c.shared, &c.api, &url, &req_id, approve, &note).await?;
-                c.with_ui(|ui| ui.set_publish_review_note("".into()));
+                c.with_ui(|ui| ui.global::<PublishState>().set_review_note("".into()));
                 sync_publish_view(&c);
                 Ok(msg)
             });
         }
     });
 
-    ui.on_publish_inspect_submission({
+    ui.global::<PublishState>().on_inspect_submission({
         let ctx = ctx.clone();
         move |sub_id| {
             let url = resolve_publish_server(&ctx);
@@ -395,41 +393,33 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 return;
             }
             ctx.with_ui(|ui| {
-                ui.set_publish_inspect_loading(true);
-                ui.set_publish_inspect_selected(0);
-                ui.set_publish_inspect_files(ModelRc::new(VecModel::<PublishSubmissionFileItem>::default()));
+                let ps = ui.global::<PublishState>();
+                ps.set_inspect_loading(true);
+                ps.set_inspect_selected(0);
+                ps.set_inspect_files(ModelRc::new(VecModel::<PublishSubmissionFileItem>::default()));
+                ps.set_inspect_is_update(false);
+                ps.set_inspect_diff_summary("".into());
+                ps.set_inspect_changed_count(0);
+                ps.set_inspect_changed_only(true);
+                ps.set_inspect_show_diff(true);
             });
             let ctx = ctx.clone();
             ctx.runtime.clone().spawn(async move {
                 let res = app::publish::inspect_submission_files(&ctx.shared, &ctx.api, &url, &sub_id).await;
                 match res {
                     Ok(resp) => {
-                        let items: Vec<PublishSubmissionFileItem> = resp
-                            .files
-                            .into_iter()
-                            .map(|f| PublishSubmissionFileItem {
-                                path: f.path.into(),
-                                size: app::human_size(f.size).into(),
-                                sha256: f.sha256.into(),
-                                has_preview: f.preview.is_some(),
-                                preview: f.preview.unwrap_or_default().into(),
-                                truncated: f.truncated,
-                            })
-                            .collect();
                         let sub_id_check = sub_id.clone();
                         ctx.with_ui(move |ui| {
-                            if ui.get_publish_inspect_submission_id() == sub_id_check.as_str() {
-                                ui.set_publish_inspect_files(ModelRc::new(VecModel::from(items)));
-                                ui.set_publish_inspect_selected(0);
-                                ui.set_publish_inspect_loading(false);
+                            if ui.global::<PublishState>().get_inspect_submission_id() == sub_id_check.as_str() {
+                                apply_submission_files_to_ui(&ui, resp);
                             }
                         });
                     }
                     Err(e) => {
                         let sub_id_check = sub_id.clone();
                         ctx.with_ui(move |ui| {
-                            if ui.get_publish_inspect_submission_id() == sub_id_check.as_str() {
-                                ui.set_publish_inspect_loading(false);
+                            if ui.global::<PublishState>().get_inspect_submission_id() == sub_id_check.as_str() {
+                                ui.global::<PublishState>().set_inspect_loading(false);
                             }
                         });
                         show_result(&ctx, Err(e));
@@ -439,7 +429,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_load_history({
+    ui.global::<PublishState>().on_load_addon_history({
         let ctx = ctx.clone();
         move |addon_id| {
             let url = resolve_publish_server(&ctx);
@@ -448,8 +438,9 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 return;
             }
             ctx.with_ui(|ui| {
-                ui.set_publish_history_loading(true);
-                ui.set_publish_history_entries(ModelRc::new(VecModel::<PublishHistoryItem>::default()));
+                ui.global::<PublishState>().set_history_loading(true);
+                ui.global::<PublishState>()
+                    .set_history_entries(ModelRc::new(VecModel::<PublishHistoryItem>::default()));
             });
             let ctx = ctx.clone();
             ctx.runtime.clone().spawn(async move {
@@ -469,17 +460,18 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                             .collect();
                         let addon_id_check = addon_id.clone();
                         ctx.with_ui(move |ui| {
-                            if ui.get_publish_history_addon_id() == addon_id_check.as_str() {
-                                ui.set_publish_history_entries(ModelRc::new(VecModel::from(items)));
-                                ui.set_publish_history_loading(false);
+                            if ui.global::<PublishState>().get_history_addon_id() == addon_id_check.as_str() {
+                                ui.global::<PublishState>()
+                                    .set_history_entries(ModelRc::new(VecModel::from(items)));
+                                ui.global::<PublishState>().set_history_loading(false);
                             }
                         });
                     }
                     Err(e) => {
                         let addon_id_check = addon_id.clone();
                         ctx.with_ui(move |ui| {
-                            if ui.get_publish_history_addon_id() == addon_id_check.as_str() {
-                                ui.set_publish_history_loading(false);
+                            if ui.global::<PublishState>().get_history_addon_id() == addon_id_check.as_str() {
+                                ui.global::<PublishState>().set_history_loading(false);
                             }
                         });
                         show_result(&ctx, Err(e));
@@ -489,7 +481,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_rollback_addon({
+    ui.global::<PublishState>().on_rollback_addon({
         let ctx = ctx.clone();
         move |addon_id, target_release, reason| {
             let url = resolve_publish_server(&ctx);
@@ -504,8 +496,8 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 move |c| async move {
                     let msg = app::publish::rollback_addon(&c.shared, &c.api, &url, &addon_id, target, &reason).await?;
                     c.with_ui(|ui| {
-                        ui.set_publish_history_addon_id("".into());
-                        ui.set_publish_manage_reason("".into());
+                        ui.global::<PublishState>().set_history_addon_id("".into());
+                        ui.global::<PublishState>().set_manage_reason("".into());
                     });
                     sync_publish_view(&c);
                     Ok(msg)
@@ -514,7 +506,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_transfer_owner({
+    ui.global::<PublishState>().on_transfer_addon_owner({
         let ctx = ctx.clone();
         move |addon_id, new_owner_id| {
             let url = resolve_publish_server(&ctx);
@@ -529,8 +521,8 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     let msg =
                         app::publish::transfer_addon_owner(&c.shared, &c.api, &url, &addon_id, &new_owner_id).await?;
                     c.with_ui(|ui| {
-                        ui.set_publish_manage_addon_id("".into());
-                        ui.set_publish_transfer_user_id("".into());
+                        ui.global::<PublishState>().set_manage_addon_id("".into());
+                        ui.global::<PublishState>().set_transfer_user_id("".into());
                     });
                     sync_publish_view(&c);
                     Ok(msg)
@@ -539,7 +531,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_publish_unpublish_addon({
+    ui.global::<PublishState>().on_unpublish_addon({
         let ctx = ctx.clone();
         move |addon_id, reason| {
             let url = resolve_publish_server(&ctx);
@@ -550,9 +542,9 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             run(&ctx, format!("Unpublishing {addon_id}…"), move |c| async move {
                 let msg = app::publish::unpublish_addon(&c.shared, &c.api, &url, &addon_id, &reason).await?;
                 c.with_ui(|ui| {
-                    ui.set_publish_manage_addon_id("".into());
-                    ui.set_publish_manage_reason("".into());
-                    ui.set_publish_unpublish_confirm_id("".into());
+                    ui.global::<PublishState>().set_manage_addon_id("".into());
+                    ui.global::<PublishState>().set_manage_reason("".into());
+                    ui.global::<PublishState>().set_unpublish_confirm_id("".into());
                 });
                 sync_publish_view(&c);
                 Ok(msg)
@@ -586,7 +578,8 @@ fn sync_publish_tag_flags(ui: &AppWindow, tags_csv: &str) {
         .filter(|t| !t.is_empty())
         .collect();
     let flags: Vec<bool> = PUBLISH_PRESET_TAGS.iter().map(|tag| active.contains(*tag)).collect();
-    ui.set_publish_draft_tag_active(ModelRc::new(VecModel::from(flags)));
+    ui.global::<PublishState>()
+        .set_draft_tag_active(ModelRc::new(VecModel::from(flags)));
 }
 
 fn toggle_publish_tag(ui: &AppWindow, tag: &str) {
@@ -595,7 +588,8 @@ fn toggle_publish_tag(ui: &AppWindow, tag: &str) {
         return;
     }
     let mut tags: Vec<String> = ui
-        .get_publish_draft_tags()
+        .global::<PublishState>()
+        .get_draft_tags()
         .split(',')
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
@@ -606,30 +600,30 @@ fn toggle_publish_tag(ui: &AppWindow, tag: &str) {
         tags.push(needle);
     }
     let joined = tags.join(", ");
-    ui.set_publish_draft_tags(joined.clone().into());
+    ui.global::<PublishState>().set_draft_tags(joined.clone().into());
     sync_publish_tag_flags(ui, &joined);
 }
 
 fn clear_publish_draft(ui: &AppWindow) {
-    ui.set_publish_draft_id("".into());
-    ui.set_publish_draft_name("".into());
-    ui.set_publish_draft_version("".into());
-    ui.set_publish_draft_path("".into());
-    ui.set_publish_draft_author("".into());
-    ui.set_publish_draft_description("".into());
-    ui.set_publish_draft_repo("".into());
-    ui.set_publish_draft_branch("".into());
-    ui.set_publish_draft_tags("".into());
+    ui.global::<PublishState>().set_draft_id("".into());
+    ui.global::<PublishState>().set_draft_name("".into());
+    ui.global::<PublishState>().set_draft_version("".into());
+    ui.global::<PublishState>().set_draft_path("".into());
+    ui.global::<PublishState>().set_draft_author("".into());
+    ui.global::<PublishState>().set_draft_description("".into());
+    ui.global::<PublishState>().set_draft_repo("".into());
+    ui.global::<PublishState>().set_draft_branch("".into());
+    ui.global::<PublishState>().set_draft_tags("".into());
     sync_publish_tag_flags(ui, "");
-    ui.set_publish_draft_keywords("".into());
-    ui.set_publish_draft_library(false);
-    ui.set_publish_draft_dependencies("".into());
-    ui.set_publish_draft_kofi("".into());
-    ui.set_publish_draft_notes("".into());
-    ui.set_publish_draft_zip("".into());
-    ui.set_publish_draft_icon("".into());
+    ui.global::<PublishState>().set_draft_keywords("".into());
+    ui.global::<PublishState>().set_draft_library(false);
+    ui.global::<PublishState>().set_draft_dependencies("".into());
+    ui.global::<PublishState>().set_draft_kofi("".into());
+    ui.global::<PublishState>().set_draft_notes("".into());
+    ui.global::<PublishState>().set_draft_zip("".into());
+    ui.global::<PublishState>().set_draft_icon("".into());
     set_publish_icon_preview(ui, None);
-    ui.set_publish_draft_warnings("".into());
+    ui.global::<PublishState>().set_draft_warnings("".into());
 }
 
 fn set_publish_icon_preview(ui: &AppWindow, bytes: Option<&[u8]>) {
@@ -637,92 +631,98 @@ fn set_publish_icon_preview(ui: &AppWindow, bytes: Option<&[u8]>) {
         let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.width, img.height);
         slint::Image::from_rgba8(buf)
     }) {
-        ui.set_publish_draft_icon_preview(img);
-        ui.set_publish_draft_has_icon_preview(true);
+        ui.global::<PublishState>().set_draft_icon_preview(img);
+        ui.global::<PublishState>().set_draft_has_icon_preview(true);
     } else {
-        ui.set_publish_draft_icon_preview(slint::Image::default());
-        ui.set_publish_draft_has_icon_preview(false);
+        ui.global::<PublishState>()
+            .set_draft_icon_preview(slint::Image::default());
+        ui.global::<PublishState>().set_draft_has_icon_preview(false);
     }
 }
 
 fn apply_publish_draft_meta(ui: &AppWindow, m: app::publish::DraftZipMeta) {
-    let is_update = ui.get_publish_draft_is_update();
+    let is_update = ui.global::<PublishState>().get_draft_is_update();
     if !is_update {
-        ui.set_publish_draft_id(m.suggested_id.into());
-        ui.set_publish_draft_path(m.path.into());
-        ui.set_publish_draft_name(m.name.into());
-        ui.set_publish_draft_version(m.version.into());
-        ui.set_publish_draft_author(m.author.into());
-        ui.set_publish_draft_description(m.description.into());
+        ui.global::<PublishState>().set_draft_id(m.suggested_id.into());
+        ui.global::<PublishState>().set_draft_path(m.path.into());
+        ui.global::<PublishState>().set_draft_name(m.name.into());
+        ui.global::<PublishState>().set_draft_version(m.version.into());
+        ui.global::<PublishState>().set_draft_author(m.author.into());
+        ui.global::<PublishState>().set_draft_description(m.description.into());
         let joined_tags = m.tags.join(", ");
-        ui.set_publish_draft_tags(joined_tags.clone().into());
+        ui.global::<PublishState>().set_draft_tags(joined_tags.clone().into());
         sync_publish_tag_flags(ui, &joined_tags);
-        ui.set_publish_draft_keywords(m.keywords.join(", ").into());
-        ui.set_publish_draft_dependencies(m.dependencies.join(", ").into());
-        ui.set_publish_draft_library(m.library);
-        ui.set_publish_draft_kofi(m.kofi.into());
-        ui.set_publish_draft_repo(m.repo.into());
-        ui.set_publish_draft_branch(m.branch.into());
-        ui.set_publish_draft_icon(m.icon_path.into());
+        ui.global::<PublishState>()
+            .set_draft_keywords(m.keywords.join(", ").into());
+        ui.global::<PublishState>()
+            .set_draft_dependencies(m.dependencies.join(", ").into());
+        ui.global::<PublishState>().set_draft_library(m.library);
+        ui.global::<PublishState>().set_draft_kofi(m.kofi.into());
+        ui.global::<PublishState>().set_draft_repo(m.repo.into());
+        ui.global::<PublishState>().set_draft_branch(m.branch.into());
+        ui.global::<PublishState>().set_draft_icon(m.icon_path.into());
         set_publish_icon_preview(ui, m.icon_bytes.as_deref());
     } else {
-        if ui.get_publish_draft_id().trim().is_empty() {
-            ui.set_publish_draft_id(m.suggested_id.into());
+        if ui.global::<PublishState>().get_draft_id().trim().is_empty() {
+            ui.global::<PublishState>().set_draft_id(m.suggested_id.into());
         }
-        if ui.get_publish_draft_path().trim().is_empty() {
-            ui.set_publish_draft_path(m.path.into());
+        if ui.global::<PublishState>().get_draft_path().trim().is_empty() {
+            ui.global::<PublishState>().set_draft_path(m.path.into());
         }
-        if ui.get_publish_draft_name().trim().is_empty() {
-            ui.set_publish_draft_name(m.name.into());
+        if ui.global::<PublishState>().get_draft_name().trim().is_empty() {
+            ui.global::<PublishState>().set_draft_name(m.name.into());
         }
         if !m.version.is_empty() {
-            ui.set_publish_draft_version(m.version.into());
+            ui.global::<PublishState>().set_draft_version(m.version.into());
         }
-        if ui.get_publish_draft_author().trim().is_empty() && !m.author.is_empty() {
-            ui.set_publish_draft_author(m.author.into());
+        if ui.global::<PublishState>().get_draft_author().trim().is_empty() && !m.author.is_empty() {
+            ui.global::<PublishState>().set_draft_author(m.author.into());
         }
-        if ui.get_publish_draft_description().trim().is_empty() && !m.description.is_empty() {
-            ui.set_publish_draft_description(m.description.into());
+        if ui.global::<PublishState>().get_draft_description().trim().is_empty() && !m.description.is_empty() {
+            ui.global::<PublishState>().set_draft_description(m.description.into());
         }
-        if ui.get_publish_draft_tags().trim().is_empty() && !m.tags.is_empty() {
+        if ui.global::<PublishState>().get_draft_tags().trim().is_empty() && !m.tags.is_empty() {
             let joined = m.tags.join(", ");
-            ui.set_publish_draft_tags(joined.clone().into());
+            ui.global::<PublishState>().set_draft_tags(joined.clone().into());
             sync_publish_tag_flags(ui, &joined);
         }
-        if ui.get_publish_draft_keywords().trim().is_empty() && !m.keywords.is_empty() {
-            ui.set_publish_draft_keywords(m.keywords.join(", ").into());
+        if ui.global::<PublishState>().get_draft_keywords().trim().is_empty() && !m.keywords.is_empty() {
+            ui.global::<PublishState>()
+                .set_draft_keywords(m.keywords.join(", ").into());
         }
-        if ui.get_publish_draft_dependencies().trim().is_empty() && !m.dependencies.is_empty() {
-            ui.set_publish_draft_dependencies(m.dependencies.join(", ").into());
+        if ui.global::<PublishState>().get_draft_dependencies().trim().is_empty() && !m.dependencies.is_empty() {
+            ui.global::<PublishState>()
+                .set_draft_dependencies(m.dependencies.join(", ").into());
         }
-        if !ui.get_publish_draft_library() && m.library {
-            ui.set_publish_draft_library(true);
+        if !ui.global::<PublishState>().get_draft_library() && m.library {
+            ui.global::<PublishState>().set_draft_library(true);
         }
-        if ui.get_publish_draft_kofi().trim().is_empty() && !m.kofi.is_empty() {
-            ui.set_publish_draft_kofi(m.kofi.into());
+        if ui.global::<PublishState>().get_draft_kofi().trim().is_empty() && !m.kofi.is_empty() {
+            ui.global::<PublishState>().set_draft_kofi(m.kofi.into());
         }
-        if ui.get_publish_draft_repo().trim().is_empty() && !m.repo.is_empty() {
-            ui.set_publish_draft_repo(m.repo.into());
+        if ui.global::<PublishState>().get_draft_repo().trim().is_empty() && !m.repo.is_empty() {
+            ui.global::<PublishState>().set_draft_repo(m.repo.into());
         }
-        if ui.get_publish_draft_branch().trim().is_empty() && !m.branch.is_empty() {
-            ui.set_publish_draft_branch(m.branch.into());
+        if ui.global::<PublishState>().get_draft_branch().trim().is_empty() && !m.branch.is_empty() {
+            ui.global::<PublishState>().set_draft_branch(m.branch.into());
         }
-        if ui.get_publish_draft_icon().trim().is_empty() {
+        if ui.global::<PublishState>().get_draft_icon().trim().is_empty() {
             if !m.icon_path.is_empty() {
-                ui.set_publish_draft_icon(m.icon_path.into());
+                ui.global::<PublishState>().set_draft_icon(m.icon_path.into());
                 set_publish_icon_preview(ui, m.icon_bytes.as_deref());
             }
-        } else if ui.get_publish_draft_icon().trim().starts_with("zip:") {
+        } else if ui.global::<PublishState>().get_draft_icon().trim().starts_with("zip:") {
             if !m.icon_path.is_empty() {
-                ui.set_publish_draft_icon(m.icon_path.into());
+                ui.global::<PublishState>().set_draft_icon(m.icon_path.into());
                 set_publish_icon_preview(ui, m.icon_bytes.as_deref());
             } else {
-                ui.set_publish_draft_icon("".into());
+                ui.global::<PublishState>().set_draft_icon("".into());
                 set_publish_icon_preview(ui, None);
             }
         }
     }
-    ui.set_publish_draft_warnings(m.warnings.join(" • ").into());
+    ui.global::<PublishState>()
+        .set_draft_warnings(m.warnings.join(" • ").into());
 
     let kind = if m.is_folder {
         "Addon folder validated (will be zipped automatically)"
@@ -743,11 +743,11 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
     if cleaned.is_empty() {
         ctx.with_ui(move |ui| {
             if set_field {
-                ui.set_publish_draft_zip("".into());
+                ui.global::<PublishState>().set_draft_zip("".into());
             }
-            ui.set_publish_draft_warnings("".into());
-            if ui.get_publish_draft_icon().trim().starts_with("zip:") {
-                ui.set_publish_draft_icon("".into());
+            ui.global::<PublishState>().set_draft_warnings("".into());
+            if ui.global::<PublishState>().get_draft_icon().trim().starts_with("zip:") {
+                ui.global::<PublishState>().set_draft_icon("".into());
                 set_publish_icon_preview(&ui, None);
             }
         });
@@ -769,7 +769,7 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
                 let seq_ref = ctx.publish_inspect_seq.clone();
                 ctx.with_ui(move |ui| {
                     if seq_ref.load(Ordering::SeqCst) == seq {
-                        ui.set_publish_draft_warnings("".into());
+                        ui.global::<PublishState>().set_draft_warnings("".into());
                     }
                 });
                 return;
@@ -782,12 +782,12 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
                 return;
             }
             if set_field {
-                ui.set_publish_draft_zip(cleaned.into());
+                ui.global::<PublishState>().set_draft_zip(cleaned.into());
             }
             match inspected {
                 Ok(m) => apply_publish_draft_meta(&ui, m),
                 Err(e) => {
-                    ui.set_publish_draft_warnings("".into());
+                    ui.global::<PublishState>().set_draft_warnings("".into());
                     set_status(&ui, &format!("{e:#}"), true);
                 }
             }
@@ -795,9 +795,97 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
     });
 }
 
+fn clear_inspect_state(ui: &AppWindow) {
+    let ps = ui.global::<PublishState>();
+    ps.set_inspect_submission_id("".into());
+    ps.set_inspect_files(ModelRc::new(VecModel::<PublishSubmissionFileItem>::default()));
+    ps.set_inspect_selected(0);
+    ps.set_inspect_loading(false);
+    ps.set_inspect_is_update(false);
+    ps.set_inspect_diff_summary("".into());
+    ps.set_inspect_changed_count(0);
+    ps.set_inspect_changed_only(true);
+    ps.set_inspect_show_diff(true);
+}
+
+pub(crate) fn apply_submission_files_to_ui(ui: &AppWindow, resp: addon_shared::publish::SubmissionFilesResponse) {
+    let items: Vec<PublishSubmissionFileItem> = resp
+        .files
+        .into_iter()
+        .map(|f| {
+            let has_diff = !f.diff.is_empty();
+            let diff_lines: Vec<PublishDiffLineItem> = f
+                .diff
+                .into_iter()
+                .map(|dl| PublishDiffLineItem {
+                    kind: dl.kind.into(),
+                    old_line: dl.old_line.map(|n| n.to_string()).unwrap_or_default().into(),
+                    new_line: dl.new_line.map(|n| n.to_string()).unwrap_or_default().into(),
+                    text: dl.text.into(),
+                })
+                .collect();
+            PublishSubmissionFileItem {
+                path: f.path.into(),
+                size: app::human_size(f.size).into(),
+                sha256: f.sha256.into(),
+                has_preview: f.preview.is_some(),
+                preview: f.preview.unwrap_or_default().into(),
+                truncated: f.truncated,
+                change: f.change.into(),
+                diff: ModelRc::new(VecModel::from(diff_lines)),
+                has_diff,
+                diff_truncated: f.diff_truncated,
+            }
+        })
+        .collect();
+
+    let (summary_text, changed_count) = match resp.diff_summary {
+        Some(s) => {
+            let changed = s.files_added + s.files_modified + s.files_removed;
+            let mut parts = Vec::new();
+            if s.files_modified > 0 {
+                parts.push(format!("~{} modified", s.files_modified));
+            }
+            if s.files_added > 0 {
+                parts.push(format!("+{} added", s.files_added));
+            }
+            if s.files_removed > 0 {
+                parts.push(format!("−{} removed", s.files_removed));
+            }
+            if parts.is_empty() {
+                parts.push("no file changes".into());
+            }
+            let prefix = match (resp.previous_version.as_deref(), resp.previous_release) {
+                (Some(ver), Some(rel)) if !ver.is_empty() => format!("vs v{} (r{rel}): ", ver.trim_start_matches('v')),
+                (Some(ver), None) if !ver.is_empty() => format!("vs v{}: ", ver.trim_start_matches('v')),
+                (None, Some(rel)) => format!("vs r{rel}: "),
+                _ => "vs live: ".into(),
+            };
+            let line_part = if s.lines_added > 0 || s.lines_removed > 0 {
+                format!("  (+{} / −{} lines)", s.lines_added, s.lines_removed)
+            } else {
+                String::new()
+            };
+            (format!("{prefix}{}{line_part}", parts.join(" · ")), changed)
+        }
+        None => (String::new(), 0),
+    };
+
+    let first_has_diff = items.first().is_some_and(|f| f.has_diff);
+    let ps = ui.global::<PublishState>();
+    ps.set_inspect_files(ModelRc::new(VecModel::from(items)));
+    ps.set_inspect_selected(0);
+    ps.set_inspect_is_update(resp.is_update);
+    ps.set_inspect_diff_summary(summary_text.into());
+    ps.set_inspect_changed_count(changed_count.min(i32::MAX as usize) as i32);
+    ps.set_inspect_changed_only(resp.is_update && changed_count > 0);
+    ps.set_inspect_show_diff(first_has_diff);
+    ps.set_inspect_loading(false);
+}
+
 fn resolve_publish_server(ctx: &Ctx) -> String {
     let current = ctx.publish_server.lock_or_recover().clone();
-    let app = ctx.shared.lock_or_recover();
+    let app = ctx.shared.read_or_recover();
     if !current.is_empty()
         && app
             .settings
@@ -833,7 +921,7 @@ pub(crate) fn sync_publish_view(ctx: &Ctx) {
     }
     let url = resolve_publish_server(ctx);
     let data = {
-        let app = ctx.shared.lock_or_recover();
+        let app = ctx.shared.read_or_recover();
         let src = app.source_by_url(&url);
         let auth = app.source_auth.get(&url);
         let status = app.publish_status.get(&url).cloned();
@@ -877,7 +965,7 @@ fn spawn_publish_status_refresh(ctx: &Ctx, url: String) {
     let ctx = ctx.clone();
     ctx.runtime.clone().spawn(async move {
         let signed_in = {
-            let app = ctx.shared.lock_or_recover();
+            let app = ctx.shared.read_or_recover();
             app.credentials.get(&url).is_some() || app::publish::is_dev_auth_session(&app, &url)
         };
         if !signed_in {

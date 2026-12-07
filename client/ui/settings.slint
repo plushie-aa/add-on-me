@@ -1,74 +1,21 @@
 // Settings page with Sources, Installing, Appearance, Advanced, Changelog, and Credits tabs.
 
 import { LineEdit, ScrollView, SpinBox, Spinner } from "std-widgets.slint";
-import { Theme, Colors, SourceItem, ChangelogItem, MarkdownBlock } from "theme.slint";
+import { Theme, Colors, SourceItem } from "theme.slint";
+import { SettingsState } from "state.slint";
 import { AccentButton, SoftButton, Switch, Badge, Tag, SettingsTab, Card, MarkdownView } from "components.slint";
 
 export component SettingsPage inherits Rectangle {
-    in-out property <int> settings-tab: 0;
     in property <bool> busy;
     in property <[SourceItem]> sources;
-    in property <string> settings-path;
-    in-out property <string> install-dir;
-    in-out property <bool> auto-detect-install-dir;
-    in-out property <bool> auto-update;
-    in-out property <int> update-interval;
-    in-out property <bool> tray-notifications;
-    in-out property <bool> allow-http;
-    in-out property <bool> allow-unsigned;
-    in-out property <string> accent-text;
-    in property <bool> autostart-supported;
-    in-out property <bool> autostart-enabled;
-    in-out property <string> new-source-name;
-    in-out property <string> new-source-url;
-    in-out property <string> new-source-key;
     in property <bool> can-browse;
-    in-out property <bool> use-gpu;
-    in property <bool> running-gpu;
-    in property <bool> renderer-forced;
-    in property <bool> has-classic-catalog;
-    in property <string> app-version;
-    in-out property <bool> self-update-enabled;
-    in-out property <string> self-update-url;
-    in-out property <string> self-update-key;
-    in property <string> app-update-pinned-key;
-    in property <bool> app-update-key-locked;
-    in property <string> app-update-status;
-    in property <string> app-update-version;
-    in property <string> app-update-notes;
-    in property <[MarkdownBlock]> app-update-notes-blocks;
-    in property <[ChangelogItem]> changelog-items;
-    in property <bool> changelog-loading;
-    in property <string> changelog-error;
-    in property <string> changelog-repo-url;
 
-    callback add-source();
-    callback add-classic-catalog();
-    callback remove-source(int);
-    callback move-source(int, int);
-    callback rename-source(int, string);
-    callback set-source-auto-update(int, bool);
     callback discord-sign-in(string);
     callback cancel-discord-sign-in(string);
     callback discord-sign-out(string);
-    callback set-install-dir(string);
-    callback set-auto-detect-install-dir(bool);
     callback open-folder(string);
     callback open-url(string);
-    callback set-auto-update(bool, int);
-    callback set-tray-notifications(bool);
-    callback set-autostart(bool);
-    callback export-profile();
-    callback import-profile();
-    callback set-self-update-enabled(bool);
-    callback save-self-update();
-    callback check-app-update();
-    callback apply-app-update();
-    callback set-accent(string);
-    callback set-development(bool, bool);
-    callback set-renderer(bool);
     callback copy-text(string);
-    callback load-changelog(bool);
 
     property <int> renaming-index: -1;
     property <string> rename-draft;
@@ -104,11 +51,11 @@ export component SettingsPage inherits Rectangle {
                 for tab[i] in root.settings-tabs: SettingsTab {
                     text: tab.label;
                     hint: tab.hint;
-                    active: root.settings-tab == i;
+                    active: SettingsState.settings-tab == i;
                     clicked => {
-                        root.settings-tab = i;
+                        SettingsState.settings-tab = i;
                         if i == 4 {
-                            root.load-changelog(false);
+                            SettingsState.load-changelog(false);
                         }
                     }
                 }
@@ -119,7 +66,7 @@ export component SettingsPage inherits Rectangle {
             horizontal-stretch: 1;
             // Tab 0: Sources
             ScrollView {
-                visible: root.settings-tab == 0;
+                visible: SettingsState.settings-tab == 0;
                 horizontal-scrollbar-policy: always-off;
                 viewport-width: self.width;
                 VerticalLayout {
@@ -152,7 +99,7 @@ export component SettingsPage inherits Rectangle {
                                             text <=> root.rename-draft;
                                             accepted => {
                                                 if !root.busy && root.rename-draft != "" {
-                                                    root.rename-source(i, root.rename-draft);
+                                                    SettingsState.rename-source(i, root.rename-draft);
                                                     root.renaming-index = -1;
                                                 }
                                             }
@@ -162,7 +109,7 @@ export component SettingsPage inherits Rectangle {
                                             height: 28px;
                                             enabled: !root.busy && root.rename-draft != "";
                                             clicked => {
-                                                root.rename-source(i, root.rename-draft);
+                                                SettingsState.rename-source(i, root.rename-draft);
                                                 root.renaming-index = -1;
                                             }
                                         }
@@ -206,7 +153,7 @@ export component SettingsPage inherits Rectangle {
                                             text: "Auto-update addons";
                                             checked: s.auto-update;
                                             enabled: !root.busy;
-                                            toggled => { root.set-source-auto-update(i, self.checked); }
+                                            toggled => { SettingsState.set-source-auto-update(i, self.checked); }
                                         }
                                     }
                                 }
@@ -272,7 +219,7 @@ export component SettingsPage inherits Rectangle {
                                             enabled: !root.busy && i > 0;
                                             clicked => {
                                                 root.renaming-index = -1;
-                                                root.move-source(i, -1);
+                                                SettingsState.move-source(i, -1);
                                             }
                                         }
                                         SoftButton {
@@ -281,7 +228,7 @@ export component SettingsPage inherits Rectangle {
                                             enabled: !root.busy && i + 1 < root.sources.length;
                                             clicked => {
                                                 root.renaming-index = -1;
-                                                root.move-source(i, 1);
+                                                SettingsState.move-source(i, 1);
                                             }
                                         }
                                     }
@@ -306,7 +253,7 @@ export component SettingsPage inherits Rectangle {
                                         enabled: !root.busy;
                                         clicked => {
                                             root.renaming-index = -1;
-                                            root.remove-source(i);
+                                            SettingsState.remove-source(i);
                                         }
                                     }
                                 }
@@ -323,11 +270,11 @@ export component SettingsPage inherits Rectangle {
                         hint: "Paste the key the publisher gave you, or leave it empty to take the one the server offers (then compare it with theirs).";
                         HorizontalLayout {
                             spacing: 8px;
-                            LineEdit { placeholder-text: "Name (optional)"; width: 160px; text <=> root.new-source-name; }
+                            LineEdit { placeholder-text: "Name (optional)"; width: 160px; text <=> SettingsState.new-source-name; }
                             LineEdit {
                                 horizontal-stretch: 1;
                                 placeholder-text: "Address, e.g. https://addons.example.org";
-                                text <=> root.new-source-url;
+                                text <=> SettingsState.new-source-url;
                             }
                         }
                         HorizontalLayout {
@@ -335,13 +282,13 @@ export component SettingsPage inherits Rectangle {
                             LineEdit {
                                 horizontal-stretch: 1;
                                 placeholder-text: "Publisher key (ed25519:…). Leave empty to take the server's.";
-                                text <=> root.new-source-key;
-                                accepted => { if !root.busy && root.new-source-url != "" { root.add-source(); } }
+                                text <=> SettingsState.new-source-key;
+                                accepted => { if !root.busy && SettingsState.new-source-url != "" { SettingsState.add-source(); } }
                             }
                             AccentButton {
                                 text: "Add source";
-                                enabled: !root.busy && root.new-source-url != "";
-                                clicked => { root.add-source(); }
+                                enabled: !root.busy && SettingsState.new-source-url != "";
+                                clicked => { SettingsState.add-source(); }
                             }
                         }
                     }
@@ -353,9 +300,9 @@ export component SettingsPage inherits Rectangle {
                             spacing: 10px;
                             alignment: start;
                             SoftButton {
-                                text: root.has-classic-catalog ? "Already added" : "Add ArcheAge Classic catalog";
-                                enabled: !root.busy && !root.has-classic-catalog;
-                                clicked => { root.add-classic-catalog(); }
+                                text: SettingsState.has-classic-catalog ? "Already added" : "Add ArcheAge Classic catalog";
+                                enabled: !root.busy && !SettingsState.has-classic-catalog;
+                                clicked => { SettingsState.add-classic-catalog(); }
                             }
                         }
                     }
@@ -364,7 +311,7 @@ export component SettingsPage inherits Rectangle {
 
             // Tab 1: Installing
             ScrollView {
-                visible: root.settings-tab == 1;
+                visible: SettingsState.settings-tab == 1;
                 horizontal-scrollbar-policy: always-off;
                 viewport-width: self.width;
                 VerticalLayout {
@@ -376,35 +323,35 @@ export component SettingsPage inherits Rectangle {
                         hint: "Auto-detects the ArcheAge Classic Addon folder on startup (OneDrive\\Documents\\AAClassic\\Addon, Documents\\AAClassic\\Addon, or C:\\AAClassic*\\Documents\\Addon on Windows; Steam/Proton on Linux), or save a custom path below.";
                         Switch {
                             text: "Auto-detect ArcheAge Classic addon folder";
-                            checked <=> root.auto-detect-install-dir;
+                            checked <=> SettingsState.auto-detect-install-dir;
                             enabled: !root.busy;
-                            toggled => { root.set-auto-detect-install-dir(self.checked); }
+                            toggled => { SettingsState.set-auto-detect-install-dir(self.checked); }
                         }
                         HorizontalLayout {
                             spacing: 8px;
                             dir := LineEdit {
                                 horizontal-stretch: 1;
-                                text <=> root.install-dir;
+                                text <=> SettingsState.install-dir;
                                 placeholder-text: "Full path, e.g. /home/you/Games/MyGame/AddOns";
-                                accepted => { if !root.busy { root.set-install-dir(self.text); } }
+                                accepted => { if !root.busy { SettingsState.set-install-dir(self.text); } }
                             }
-                            SoftButton { text: "Save"; enabled: !root.busy; clicked => { root.set-install-dir(dir.text); } }
+                            SoftButton { text: "Save"; enabled: !root.busy; clicked => { SettingsState.set-install-dir(dir.text); } }
                             SoftButton {
                                 text: "Open folder";
-                                enabled: root.install-dir != "";
-                                clicked => { root.open-folder(root.install-dir); }
+                                enabled: SettingsState.install-dir != "";
+                                clicked => { root.open-folder(SettingsState.install-dir); }
                             }
                         }
                     }
 
-                    if root.autostart-supported: Card {
+                    if SettingsState.autostart-supported: Card {
                         title: "Startup";
                         hint: "Starts add on me in the background (system tray) when you log in so addons stay up to date automatically.";
                         Switch {
                             text: "Start at login (minimized to tray)";
-                            checked <=> root.autostart-enabled;
+                            checked <=> SettingsState.autostart-enabled;
                             enabled: !root.busy;
-                            toggled => { root.set-autostart(self.checked); }
+                            toggled => { SettingsState.set-autostart(self.checked); }
                         }
                     }
 
@@ -417,12 +364,12 @@ export component SettingsPage inherits Rectangle {
                             SoftButton {
                                 text: "Export profile…";
                                 enabled: !root.busy && root.can-browse;
-                                clicked => { root.export-profile(); }
+                                clicked => { SettingsState.export-profile(); }
                             }
                             SoftButton {
                                 text: "Import profile…";
                                 enabled: !root.busy && root.can-browse;
-                                clicked => { root.import-profile(); }
+                                clicked => { SettingsState.import-profile(); }
                             }
                         }
                     }
@@ -437,24 +384,24 @@ export component SettingsPage inherits Rectangle {
                                 alignment: center;
                                 Switch {
                                     text: "Check for updates automatically, every";
-                                    checked <=> root.auto-update;
-                                    toggled => { root.set-auto-update(self.checked, root.update-interval); }
+                                    checked <=> SettingsState.auto-update;
+                                    toggled => { SettingsState.set-auto-update(self.checked, SettingsState.update-interval); }
                                 }
                             }
                             SpinBox {
                                 width: 120px;
                                 minimum: 1;
                                 maximum: 10080;
-                                value <=> root.update-interval;
-                                enabled: root.auto-update;
-                                edited(minutes) => { root.set-auto-update(root.auto-update, minutes); }
+                                value <=> SettingsState.update-interval;
+                                enabled: SettingsState.auto-update;
+                                edited(minutes) => { SettingsState.set-auto-update(SettingsState.auto-update, minutes); }
                             }
                             Text { text: "minutes"; color: Colors.text; vertical-alignment: center; }
                         }
                         Switch {
                             text: "Show desktop notifications for updates";
-                            checked <=> root.tray-notifications;
-                            toggled => { root.set-tray-notifications(self.checked); }
+                            checked <=> SettingsState.tray-notifications;
+                            toggled => { SettingsState.set-tray-notifications(self.checked); }
                         }
                     }
 
@@ -465,14 +412,14 @@ export component SettingsPage inherits Rectangle {
                             spacing: 10px;
                             alignment: start;
                             Text {
-                                text: "Current version: " + root.app-version;
+                                text: "Current version: " + SettingsState.app-version;
                                 color: Colors.text;
                                 font-weight: 600;
                                 vertical-alignment: center;
                             }
-                            if root.app-update-status != "": Text {
-                                text: root.app-update-status;
-                                color: root.app-update-version != "" ? Theme.accent : Colors.muted;
+                            if SettingsState.app-update-status != "": Text {
+                                text: SettingsState.app-update-status;
+                                color: SettingsState.app-update-version != "" ? Theme.accent : Colors.muted;
                                 font-size: 12px;
                                 vertical-alignment: center;
                                 wrap: word-wrap;
@@ -481,33 +428,33 @@ export component SettingsPage inherits Rectangle {
                         }
                         Switch {
                             text: "Check for add on me updates automatically";
-                            checked <=> root.self-update-enabled;
+                            checked <=> SettingsState.self-update-enabled;
                             enabled: !root.busy;
-                            toggled => { root.set-self-update-enabled(self.checked); }
+                            toggled => { SettingsState.set-self-update-enabled(self.checked); }
                         }
                         LineEdit {
                             placeholder-text: "GitHub repo or server URL, e.g. https://github.com/plushie-aa/add-on-me";
-                            text <=> root.self-update-url;
-                            accepted => { if !root.busy { root.save-self-update(); } }
+                            text <=> SettingsState.self-update-url;
+                            accepted => { if !root.busy { SettingsState.save-self-update(); } }
                         }
                         LineEdit {
                             placeholder-text: "Publisher key (ed25519:…). Leave empty to pin the server's key.";
-                            text <=> root.self-update-key;
-                            enabled: !root.app-update-key-locked;
-                            accepted => { if !root.busy { root.save-self-update(); } }
+                            text <=> SettingsState.self-update-key;
+                            enabled: !SettingsState.app-update-key-locked;
+                            accepted => { if !root.busy { SettingsState.save-self-update(); } }
                         }
-                        if root.app-update-key-locked: Text {
+                        if SettingsState.app-update-key-locked: Text {
                             text: "Update signing key is built into this binary and locked against settings overrides.";
                             color: Theme.accent;
                             font-size: 11px;
                             wrap: word-wrap;
                         }
-                        if root.app-update-pinned-key != "": HorizontalLayout {
+                        if SettingsState.app-update-pinned-key != "": HorizontalLayout {
                             spacing: 8px;
                             alignment: start;
                             Text {
                                 horizontal-stretch: 1;
-                                text: "Pinned key  " + root.app-update-pinned-key;
+                                text: "Pinned key  " + SettingsState.app-update-pinned-key;
                                 color: Colors.muted;
                                 font-size: 11px;
                                 wrap: char-wrap;
@@ -520,11 +467,11 @@ export component SettingsPage inherits Rectangle {
                                     height: 22px;
                                     text-size: 11px;
                                     pad-x: 8px;
-                                    clicked => { root.copy-text(root.app-update-pinned-key); }
+                                    clicked => { root.copy-text(SettingsState.app-update-pinned-key); }
                                 }
                             }
                         }
-                        if root.app-update-notes-blocks.length > 0: Rectangle {
+                        if SettingsState.app-update-notes-blocks.length > 0: Rectangle {
                             background: Colors.inset;
                             border-radius: 6px;
                             border-width: 1px;
@@ -533,13 +480,13 @@ export component SettingsPage inherits Rectangle {
                                 padding: 10px;
                                 spacing: 4px;
                                 Text {
-                                    text: "Release notes (v" + root.app-update-version + ")";
+                                    text: "Release notes (v" + SettingsState.app-update-version + ")";
                                     color: Theme.accent;
                                     font-size: 11px;
                                     font-weight: 700;
                                 }
                                 MarkdownView {
-                                    blocks: root.app-update-notes-blocks;
+                                    blocks: SettingsState.app-update-notes-blocks;
                                     compact: true;
                                     max-blocks: 12;
                                 }
@@ -551,17 +498,17 @@ export component SettingsPage inherits Rectangle {
                             SoftButton {
                                 text: "Save";
                                 enabled: !root.busy;
-                                clicked => { root.save-self-update(); }
+                                clicked => { SettingsState.save-self-update(); }
                             }
                             SoftButton {
                                 text: "Check now";
-                                enabled: !root.busy && root.app-update-pinned-key != "";
-                                clicked => { root.check-app-update(); }
+                                enabled: !root.busy && SettingsState.app-update-pinned-key != "";
+                                clicked => { SettingsState.check-app-update(); }
                             }
-                            if root.app-update-version != "": AccentButton {
+                            if SettingsState.app-update-version != "": AccentButton {
                                 text: "Update & restart";
                                 enabled: !root.busy;
-                                clicked => { root.apply-app-update(); }
+                                clicked => { SettingsState.apply-app-update(); }
                             }
                         }
                     }
@@ -570,7 +517,7 @@ export component SettingsPage inherits Rectangle {
 
             // Tab 2: Appearance
             ScrollView {
-                visible: root.settings-tab == 2;
+                visible: SettingsState.settings-tab == 2;
                 horizontal-scrollbar-policy: always-off;
                 viewport-width: self.width;
                 VerticalLayout {
@@ -601,18 +548,18 @@ export component SettingsPage inherits Rectangle {
                                     }
                                     TouchArea {
                                         mouse-cursor: pointer;
-                                        clicked => { root.accent-text = sw.hex; root.set-accent(sw.hex); }
+                                        clicked => { SettingsState.accent-text = sw.hex; SettingsState.set-accent(sw.hex); }
                                     }
                                 }
                             }
                             Rectangle { width: 6px; }
                             LineEdit {
                                 width: 110px;
-                                text <=> root.accent-text;
+                                text <=> SettingsState.accent-text;
                                 placeholder-text: "#60cdff";
-                                accepted => { root.set-accent(self.text); }
+                                accepted => { SettingsState.set-accent(self.text); }
                             }
-                            SoftButton { text: "Apply"; clicked => { root.set-accent(root.accent-text); } }
+                            SoftButton { text: "Apply"; clicked => { SettingsState.set-accent(SettingsState.accent-text); } }
                         }
                         Rectangle { height: 1px; background: Colors.border; }
                         HorizontalLayout {
@@ -630,7 +577,7 @@ export component SettingsPage inherits Rectangle {
 
             // Tab 3: Advanced
             ScrollView {
-                visible: root.settings-tab == 3;
+                visible: SettingsState.settings-tab == 3;
                 horizontal-scrollbar-policy: always-off;
                 viewport-width: self.width;
                 VerticalLayout {
@@ -642,16 +589,16 @@ export component SettingsPage inherits Rectangle {
                         hint: "How the window is drawn. The CPU way is light on memory and the quicker one on a computer without a graphics card. With a graphics card, OpenGL can be smoother, but uses more memory.";
                         Switch {
                             text: "Draw with the graphics card (OpenGL)";
-                            checked <=> root.use-gpu;
-                            enabled: !root.renderer-forced;
-                            toggled => { root.set-renderer(self.checked); }
+                            checked <=> SettingsState.use-gpu;
+                            enabled: !SettingsState.renderer-forced;
+                            toggled => { SettingsState.set-renderer(self.checked); }
                         }
                         Text {
-                            text: root.renderer-forced ? "The SLINT_BACKEND variable is set, so it decides and this switch is not used."
-                                : root.use-gpu != root.running-gpu ? "Takes effect the next time the app starts: quit it (tray icon → Quit, or close the window if there is no tray icon), then start it again."
-                                : root.running-gpu ? "In use now: the graphics card. If OpenGL can't be started, the app draws with the CPU instead."
+                            text: SettingsState.renderer-forced ? "The SLINT_BACKEND variable is set, so it decides and this switch is not used."
+                                : SettingsState.use-gpu != SettingsState.running-gpu ? "Takes effect the next time the app starts: quit it (tray icon → Quit, or close the window if there is no tray icon), then start it again."
+                                : SettingsState.running-gpu ? "In use now: the graphics card. If OpenGL can't be started, the app draws with the CPU instead."
                                 : "In use now: the CPU.";
-                            color: root.use-gpu != root.running-gpu && !root.renderer-forced ? Colors.attention : Colors.muted;
+                            color: SettingsState.use-gpu != SettingsState.running-gpu && !SettingsState.renderer-forced ? Colors.attention : Colors.muted;
                             font-size: 12px;
                             wrap: word-wrap;
                         }
@@ -662,13 +609,13 @@ export component SettingsPage inherits Rectangle {
                         hint: "For testing your own server only. These switch off protections: plain http can be read and changed by anyone on the network, and unsigned addons can't be checked.";
                         Switch {
                             text: "Allow plain http:// sources";
-                            checked <=> root.allow-http;
-                            toggled => { root.set-development(root.allow-http, root.allow-unsigned); }
+                            checked <=> SettingsState.allow-http;
+                            toggled => { SettingsState.set-development(SettingsState.allow-http, SettingsState.allow-unsigned); }
                         }
                         Switch {
                             text: "Allow unsigned addons (from sources without a key)";
-                            checked <=> root.allow-unsigned;
-                            toggled => { root.set-development(root.allow-http, root.allow-unsigned); }
+                            checked <=> SettingsState.allow-unsigned;
+                            toggled => { SettingsState.set-development(SettingsState.allow-http, SettingsState.allow-unsigned); }
                         }
                     }
 
@@ -680,19 +627,19 @@ export component SettingsPage inherits Rectangle {
                             alignment: start;
                             Text {
                                 horizontal-stretch: 1;
-                                text: root.settings-path;
+                                text: SettingsState.settings-path;
                                 color: Colors.text-soft;
                                 wrap: word-wrap;
                                 vertical-alignment: center;
                             }
-                            if root.settings-path != "": VerticalLayout {
+                            if SettingsState.settings-path != "": VerticalLayout {
                                 alignment: center;
                                 SoftButton {
                                     text: "Copy";
                                     height: 22px;
                                     text-size: 11px;
                                     pad-x: 8px;
-                                    clicked => { root.copy-text(root.settings-path); }
+                                    clicked => { root.copy-text(SettingsState.settings-path); }
                                 }
                             }
                         }
@@ -702,7 +649,7 @@ export component SettingsPage inherits Rectangle {
 
             // Tab 4: Changelog
             ScrollView {
-                visible: root.settings-tab == 4;
+                visible: SettingsState.settings-tab == 4;
                 horizontal-scrollbar-policy: always-off;
                 viewport-width: self.width;
                 VerticalLayout {
@@ -727,7 +674,7 @@ export component SettingsPage inherits Rectangle {
                                 }
                                 VerticalLayout {
                                     alignment: center;
-                                    Badge { text: "v" + root.app-version; tint: Theme.accent; }
+                                    Badge { text: "v" + SettingsState.app-version; tint: Theme.accent; }
                                 }
                             }
                             Text {
@@ -743,19 +690,19 @@ export component SettingsPage inherits Rectangle {
                                 SoftButton {
                                     text: "Refresh";
                                     height: 30px;
-                                    enabled: !root.changelog-loading;
-                                    clicked => { root.load-changelog(true); }
+                                    enabled: !SettingsState.changelog-loading;
+                                    clicked => { SettingsState.load-changelog(true); }
                                 }
-                                if root.changelog-repo-url != "": SoftButton {
+                                if SettingsState.changelog-repo-url != "": SoftButton {
                                     text: "GitHub ↗";
                                     height: 30px;
-                                    clicked => { root.open-url(root.changelog-repo-url + "/releases"); }
+                                    clicked => { root.open-url(SettingsState.changelog-repo-url + "/releases"); }
                                 }
                             }
                         }
                     }
 
-                    if root.changelog-loading && root.changelog-items.length == 0: Card {
+                    if SettingsState.changelog-loading && SettingsState.changelog-items.length == 0: Card {
                         title: "Loading releases…";
                         HorizontalLayout {
                             spacing: 8px;
@@ -770,26 +717,26 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
 
-                    if root.changelog-error != "": Card {
+                    if SettingsState.changelog-error != "": Card {
                         title: "Could not load changelog";
-                        hint: root.changelog-error;
+                        hint: SettingsState.changelog-error;
                         HorizontalLayout {
                             alignment: start;
                             SoftButton {
                                 text: "Retry";
                                 height: 30px;
-                                enabled: !root.changelog-loading;
-                                clicked => { root.load-changelog(true); }
+                                enabled: !SettingsState.changelog-loading;
+                                clicked => { SettingsState.load-changelog(true); }
                             }
                         }
                     }
 
-                    if !root.changelog-loading && root.changelog-error == "" && root.changelog-items.length == 0: Card {
+                    if !SettingsState.changelog-loading && SettingsState.changelog-error == "" && SettingsState.changelog-items.length == 0: Card {
                         title: "No releases found";
                         hint: "No published GitHub releases were found yet.";
                     }
 
-                    for rel in root.changelog-items: Card {
+                    for rel in SettingsState.changelog-items: Card {
                         title: rel.title;
                         hint: rel.date != "" ? rel.tag + "  ·  " + rel.date : rel.tag;
 
@@ -831,7 +778,7 @@ export component SettingsPage inherits Rectangle {
 
             // Tab 5: Credits
             ScrollView {
-                visible: root.settings-tab == 5;
+                visible: SettingsState.settings-tab == 5;
                 horizontal-scrollbar-policy: always-off;
                 viewport-width: self.width;
                 VerticalLayout {
@@ -845,7 +792,7 @@ export component SettingsPage inherits Rectangle {
                             spacing: 10px;
                             alignment: start;
                             Text { text: "Version"; color: Colors.muted; font-size: 13px; width: 90px; vertical-alignment: center; }
-                            Badge { text: "v" + root.app-version; tint: Theme.accent; }
+                            Badge { text: "v" + SettingsState.app-version; tint: Theme.accent; }
                         }
                         HorizontalLayout {
                             spacing: 10px;

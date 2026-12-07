@@ -33,7 +33,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     ui.on_toggle_section({
         let ctx = ctx.clone();
         move |key| {
-            ctx.shared.lock_or_recover().toggle_section(&key);
+            ctx.shared.write_or_recover().toggle_section(&key);
             refresh_view_and_icons(&ctx);
         }
     });
@@ -42,7 +42,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         move |open| {
-            let result = ctx.shared.lock_or_recover().set_sidebar_open(open);
+            let result = ctx.shared.write_or_recover().set_sidebar_open(open);
             if let Some(ui) = weak.upgrade() {
                 sync_grid_columns(&ctx, &ui, Some(open));
             }
@@ -55,7 +55,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     ui.on_select_source({
         let ctx = ctx.clone();
         move |key| {
-            let result = ctx.shared.lock_or_recover().set_selected_source(&key);
+            let result = ctx.shared.write_or_recover().set_selected_source(&key);
             ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
             refresh_view_and_icons(&ctx);
             if let Err(e) = result {
@@ -75,7 +75,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     .map(|item| item.key.to_string())
             });
             if let Some(key) = key {
-                let result = ctx.shared.lock_or_recover().set_selected_source(&key);
+                let result = ctx.shared.write_or_recover().set_selected_source(&key);
                 ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
                 refresh_view_and_icons(&ctx);
                 if let Err(e) = result {
@@ -85,7 +85,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_add_source({
+    ui.global::<SettingsState>().on_add_source({
         let ctx = ctx.clone();
         move || {
             let Some(ui) = WINDOW
@@ -95,17 +95,17 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 return;
             };
             let (name, url, key) = (
-                ui.get_new_source_name().to_string(),
-                ui.get_new_source_url().to_string(),
-                ui.get_new_source_key().to_string(),
+                ui.global::<SettingsState>().get_new_source_name().to_string(),
+                ui.global::<SettingsState>().get_new_source_url().to_string(),
+                ui.global::<SettingsState>().get_new_source_key().to_string(),
             );
             run(&ctx, "Adding the source…".into(), move |c| async move {
                 let message = app::add_source(&c.shared, &c.api, &name, &url, &key).await?;
                 // Clear the boxes, then show the new source's addons.
                 c.with_ui(|ui| {
-                    ui.set_new_source_name("".into());
-                    ui.set_new_source_url("".into());
-                    ui.set_new_source_key("".into());
+                    ui.global::<SettingsState>().set_new_source_name("".into());
+                    ui.global::<SettingsState>().set_new_source_url("".into());
+                    ui.global::<SettingsState>().set_new_source_key("".into());
                 });
                 let listed = app::refresh(&c.shared, &c.api)
                     .await
@@ -115,7 +115,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_add_classic_catalog({
+    ui.global::<SettingsState>().on_add_classic_catalog({
         let ctx = ctx.clone();
         move || {
             run(
@@ -134,23 +134,22 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_remove_source({
+    ui.global::<SettingsState>().on_remove_source({
         let ctx = ctx.clone();
         move |index| {
-            let result = ctx.shared.lock_or_recover().remove_source(index.max(0) as usize);
+            let result = ctx.shared.write_or_recover().remove_source(index.max(0) as usize);
             refresh_view(&ctx);
             sync_publish_view(&ctx);
             show_result(&ctx, result);
         }
     });
 
-    ui.on_move_source({
+    ui.global::<SettingsState>().on_move_source({
         let ctx = ctx.clone();
         move |index, delta| {
             let result = ctx
                 .shared
-                .lock()
-                .unwrap()
+                .write_or_recover()
                 .move_source(index.max(0) as usize, delta as isize);
             refresh_view(&ctx);
             if let Ok(msg) = &result {
@@ -163,22 +162,24 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_rename_source({
+    ui.global::<SettingsState>().on_rename_source({
         let ctx = ctx.clone();
         move |index, name| {
-            let result = ctx.shared.lock_or_recover().rename_source(index.max(0) as usize, &name);
+            let result = ctx
+                .shared
+                .write_or_recover()
+                .rename_source(index.max(0) as usize, &name);
             refresh_view(&ctx);
             show_result(&ctx, result);
         }
     });
 
-    ui.on_set_source_auto_update({
+    ui.global::<SettingsState>().on_set_source_auto_update({
         let ctx = ctx.clone();
         move |index, enabled| {
             let result = ctx
                 .shared
-                .lock()
-                .unwrap()
+                .write_or_recover()
                 .set_source_auto_update(index.max(0) as usize, enabled);
             refresh_view(&ctx);
             show_result(&ctx, result);
@@ -313,7 +314,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 map.insert(source_url.clone(), next);
             }
             ctx.signing_in.lock_or_recover().remove(&source_url);
-            let res = ctx.shared.lock_or_recover().sign_out_source(&source_url);
+            let res = ctx.shared.write_or_recover().sign_out_source(&source_url);
             refresh_view(&ctx);
             sync_publish_view(&ctx);
             match res {
@@ -328,35 +329,35 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_set_install_dir({
+    ui.global::<SettingsState>().on_set_install_dir({
         let ctx = ctx.clone();
         move |dir| {
             let (result, saved) = {
-                let mut app = ctx.shared.lock_or_recover();
+                let mut app = ctx.shared.write_or_recover();
                 let r = app.set_install_dir(&dir);
                 let s = r.is_ok().then(|| app.install_dir_display());
                 (r, s)
             };
             if let Some(saved) = saved {
                 // Show the folder as saved (e.g. with ~ expanded).
-                ctx.with_ui(move |ui| ui.set_install_dir(saved.into()));
+                ctx.with_ui(move |ui| ui.global::<SettingsState>().set_install_dir(saved.into()));
             }
             refresh_view(&ctx);
             show_result(&ctx, result);
         }
     });
 
-    ui.on_set_auto_detect_install_dir({
+    ui.global::<SettingsState>().on_set_auto_detect_install_dir({
         let ctx = ctx.clone();
         move |on| {
             let (result, saved) = {
-                let mut app = ctx.shared.lock_or_recover();
+                let mut app = ctx.shared.write_or_recover();
                 let r = app.set_auto_detect_install_dir(on);
                 let s = r.is_ok().then(|| app.install_dir_display());
                 (r, s)
             };
             if let Some(saved) = saved {
-                ctx.with_ui(move |ui| ui.set_install_dir(saved.into()));
+                ctx.with_ui(move |ui| ui.global::<SettingsState>().set_install_dir(saved.into()));
             }
             refresh_view(&ctx);
             show_result(&ctx, result);
@@ -478,7 +479,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |url| {
             let url = url.to_string();
-            let allow_http = ctx.shared.lock_or_recover().settings.allow_http;
+            let allow_http = ctx.shared.read_or_recover().settings.allow_http;
             if let Err(e) = open_external_url(&url, allow_http) {
                 show_result(&ctx, Err(e));
             }
@@ -495,27 +496,27 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_set_auto_update({
+    ui.global::<SettingsState>().on_set_auto_update({
         let ctx = ctx.clone();
         move |on, minutes| {
-            let result = ctx.shared.lock_or_recover().set_auto_update(on, minutes.max(1) as u32);
+            let result = ctx.shared.write_or_recover().set_auto_update(on, minutes.max(1) as u32);
             show_result(&ctx, result);
         }
     });
 
-    ui.on_set_tray_notifications({
+    ui.global::<SettingsState>().on_set_tray_notifications({
         let ctx = ctx.clone();
         move |on| {
-            let result = ctx.shared.lock_or_recover().set_tray_notifications(on);
+            let result = ctx.shared.write_or_recover().set_tray_notifications(on);
             refresh_view(&ctx);
             show_result(&ctx, result);
         }
     });
 
-    ui.on_set_autostart({
+    ui.global::<SettingsState>().on_set_autostart({
         let ctx = ctx.clone();
         move |on| {
-            let result = ctx.shared.lock_or_recover().set_autostart(on);
+            let result = ctx.shared.write_or_recover().set_autostart(on);
             refresh_view(&ctx);
             show_result(&ctx, result);
         }
@@ -524,23 +525,23 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     ui.on_respond_autostart_prompt({
         let ctx = ctx.clone();
         move |enable| {
-            let result = ctx.shared.lock_or_recover().respond_autostart_prompt(enable);
+            let result = ctx.shared.write_or_recover().respond_autostart_prompt(enable);
             refresh_view(&ctx);
             show_result(&ctx, result);
         }
     });
 
-    ui.on_export_profile({
+    ui.global::<SettingsState>().on_export_profile({
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, SAVE_PROFILE_DIALOG, |ctx, path| {
-                let result = ctx.shared.lock_or_recover().export_profile(Path::new(&path));
+                let result = ctx.shared.read_or_recover().export_profile(Path::new(&path));
                 show_result(&ctx, result);
             });
         }
     });
 
-    ui.on_import_profile({
+    ui.global::<SettingsState>().on_import_profile({
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, OPEN_PROFILE_DIALOG, |ctx, path| {
@@ -588,19 +589,19 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_set_self_update_enabled({
+    ui.global::<SettingsState>().on_set_self_update_enabled({
         let ctx = ctx.clone();
         move |on| {
-            let result = ctx.shared.lock_or_recover().set_self_update_enabled(on);
+            let result = ctx.shared.write_or_recover().set_self_update_enabled(on);
             refresh_view(&ctx);
             show_result(&ctx, result);
-            if on && ctx.shared.lock_or_recover().app_update_check_due_with(&ctx.api) {
+            if on && ctx.shared.read_or_recover().app_update_check_due_with(&ctx.api) {
                 spawn_background_app_update_check(&ctx);
             }
         }
     });
 
-    ui.on_save_self_update({
+    ui.global::<SettingsState>().on_save_self_update({
         let ctx = ctx.clone();
         move || {
             let Some(ui) = WINDOW
@@ -610,13 +611,13 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 return;
             };
             let (url, key) = (
-                ui.get_self_update_url().to_string(),
-                ui.get_self_update_key().to_string(),
+                ui.global::<SettingsState>().get_self_update_url().to_string(),
+                ui.global::<SettingsState>().get_self_update_key().to_string(),
             );
             run(&ctx, "Saving app update server…".into(), move |c| async move {
                 let message = app::configure_self_update(&c.shared, &c.api, &url, &key).await?;
                 let (saved_url, saved_key) = {
-                    let app = c.shared.lock_or_recover();
+                    let app = c.shared.read_or_recover();
                     (
                         app.settings.self_update.url.clone().unwrap_or_default(),
                         app.settings.self_update.key.clone().unwrap_or_default(),
@@ -624,8 +625,8 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 };
                 let check_now = !saved_url.is_empty();
                 c.with_ui(move |ui| {
-                    ui.set_self_update_url(saved_url.into());
-                    ui.set_self_update_key(saved_key.into());
+                    ui.global::<SettingsState>().set_self_update_url(saved_url.into());
+                    ui.global::<SettingsState>().set_self_update_key(saved_key.into());
                 });
                 if check_now {
                     let checked = app::check_app_update(&c.shared, &c.api)
@@ -639,7 +640,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_check_app_update({
+    ui.global::<SettingsState>().on_check_app_update({
         let ctx = ctx.clone();
         move || {
             run(&ctx, "Checking for add on me updates…".into(), |c| async move {
@@ -648,7 +649,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_apply_app_update({
+    ui.global::<SettingsState>().on_apply_app_update({
         let ctx = ctx.clone();
         move || {
             run(
@@ -666,10 +667,10 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_dismiss_app_update({
+    ui.global::<SettingsState>().on_dismiss_app_update({
         let ctx = ctx.clone();
         move || {
-            ctx.shared.lock_or_recover().dismiss_app_update();
+            ctx.shared.write_or_recover().dismiss_app_update();
             refresh_view(&ctx);
         }
     });
@@ -770,10 +771,10 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     ui.on_apply_bundled_config({
         let ctx = ctx.clone();
         move || {
-            let result = ctx.shared.lock_or_recover().accept_bundled_config();
+            let result = ctx.shared.write_or_recover().accept_bundled_config();
             if result.is_ok() {
-                let accent = ctx.shared.lock_or_recover().settings.accent.clone();
-                ctx.with_ui(move |ui| ui.set_accent_text(accent.into()));
+                let accent = ctx.shared.read_or_recover().settings.accent.clone();
+                ctx.with_ui(move |ui| ui.global::<SettingsState>().set_accent_text(accent.into()));
             }
             refresh_view(&ctx);
             let ok = result.is_ok();
@@ -787,7 +788,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     ui.on_ignore_bundled_config({
         let ctx = ctx.clone();
         move || {
-            let result = ctx.shared.lock_or_recover().ignore_bundled_config();
+            let result = ctx.shared.write_or_recover().ignore_bundled_config();
             refresh_view(&ctx);
             let ok = result.is_ok();
             show_result(&ctx, result);
@@ -797,20 +798,20 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_set_accent({
+    ui.global::<SettingsState>().on_set_accent({
         let ctx = ctx.clone();
         move |text| {
-            let result = ctx.shared.lock_or_recover().set_accent(&text);
+            let result = ctx.shared.write_or_recover().set_accent(&text);
             if result.is_ok() {
-                let accent = ctx.shared.lock_or_recover().settings.accent.clone();
-                ctx.with_ui(move |ui| ui.set_accent_text(accent.into()));
+                let accent = ctx.shared.read_or_recover().settings.accent.clone();
+                ctx.with_ui(move |ui| ui.global::<SettingsState>().set_accent_text(accent.into()));
             }
             refresh_view(&ctx);
             show_result(&ctx, result);
         }
     });
 
-    ui.on_set_renderer({
+    ui.global::<SettingsState>().on_set_renderer({
         let ctx = ctx.clone();
         move |gpu| {
             let renderer = if gpu {
@@ -818,16 +819,19 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             } else {
                 settings::Renderer::Software
             };
-            let result = ctx.shared.lock_or_recover().set_renderer(renderer);
+            let result = ctx.shared.write_or_recover().set_renderer(renderer);
             refresh_view(&ctx);
             show_result(&ctx, result);
         }
     });
 
-    ui.on_set_development({
+    ui.global::<SettingsState>().on_set_development({
         let ctx = ctx.clone();
         move |allow_http, allow_unsigned| {
-            let result = ctx.shared.lock_or_recover().set_development(allow_http, allow_unsigned);
+            let result = ctx
+                .shared
+                .write_or_recover()
+                .set_development(allow_http, allow_unsigned);
             refresh_view(&ctx);
             show_result(&ctx, result);
         }
@@ -838,7 +842,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         move |index, descending| {
             let sort = settings::SortBy::ALL[(index.max(0) as usize).min(settings::SortBy::ALL.len() - 1)];
             let result = {
-                let mut app = ctx.shared.lock_or_recover();
+                let mut app = ctx.shared.write_or_recover();
                 let installed_first = app.settings.installed_first;
                 app.set_list_order(sort, descending, installed_first)
             };
@@ -854,7 +858,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |installed_first| {
             let result = {
-                let mut app = ctx.shared.lock_or_recover();
+                let mut app = ctx.shared.write_or_recover();
                 let (sort, descending) = (app.settings.sort, app.settings.descending);
                 app.set_list_order(sort, descending, installed_first)
             };
@@ -882,7 +886,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 settings::ViewMode::List
             };
             let result = {
-                let mut app = ctx.shared.lock_or_recover();
+                let mut app = ctx.shared.write_or_recover();
                 app.set_expanded_key(String::new());
                 app.set_view_mode(mode)
             };
@@ -896,7 +900,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     ui.on_set_filter({
         let ctx = ctx.clone();
         move |idx| {
-            ctx.shared.lock_or_recover().filter = app::FilterBy::from_index(idx);
+            ctx.shared.write_or_recover().filter = app::FilterBy::from_index(idx);
             ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
             refresh_view_and_icons(&ctx);
         }
@@ -914,7 +918,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             if q.is_empty() {
                 search_timer.stop();
                 *pending_query.borrow_mut() = String::new();
-                ctx.shared.lock_or_recover().query.clear();
+                ctx.shared.write_or_recover().query.clear();
                 ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
                 refresh_view_and_icons(&ctx);
                 return;
@@ -926,7 +930,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 slint::TimerMode::SingleShot,
                 std::time::Duration::from_millis(80),
                 move || {
-                    ctx.shared.lock_or_recover().query = pending_query.borrow().clone();
+                    ctx.shared.write_or_recover().query = pending_query.borrow().clone();
                     ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
                     refresh_view_and_icons(&ctx);
                 },
@@ -937,7 +941,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     ui.on_expanded_changed({
         let ctx = ctx.clone();
         move |key| {
-            ctx.shared.lock_or_recover().set_expanded_key(key.to_string());
+            ctx.shared.write_or_recover().set_expanded_key(key.to_string());
             refresh_view(&ctx);
         }
     });
@@ -952,11 +956,11 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         move || ctx.with_ui(|ui| set_status(&ui, "", false))
     });
 
-    ui.on_load_changelog({
+    ui.global::<SettingsState>().on_load_changelog({
         let ctx = ctx.clone();
         move |force| {
             let repo = {
-                let app = ctx.shared.lock_or_recover();
+                let app = ctx.shared.read_or_recover();
                 app.settings
                     .self_update
                     .url
@@ -984,9 +988,9 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             }
             let repo_url_ui = repo_url.clone();
             ctx.with_ui(move |ui| {
-                ui.set_changelog_repo_url(repo_url_ui.into());
-                ui.set_changelog_loading(true);
-                ui.set_changelog_error("".into());
+                ui.global::<SettingsState>().set_changelog_repo_url(repo_url_ui.into());
+                ui.global::<SettingsState>().set_changelog_loading(true);
+                ui.global::<SettingsState>().set_changelog_error("".into());
             });
             let ctx = ctx.clone();
             ctx.runtime.clone().spawn(async move {
@@ -1002,8 +1006,8 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     Err(e) => {
                         let msg = format!("{e:#}");
                         ctx.with_ui(move |ui| {
-                            ui.set_changelog_loading(false);
-                            ui.set_changelog_error(msg.into());
+                            ui.global::<SettingsState>().set_changelog_loading(false);
+                            ui.global::<SettingsState>().set_changelog_error(msg.into());
                         });
                     }
                 }
@@ -1032,12 +1036,9 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             ctx.runtime.clone().spawn(async move {
                 let image_jobs = if let Some((raw_base, r, b)) = readme_job {
                     app::finish_readme_fetch(&ctx.shared, &ctx.api, &raw_base, &r, &b).await;
-                    refresh_view(&ctx);
                     let (_, _, images) = app::readme_targets_for(&ctx.shared, &source_url, &id);
                     let jobs = app::begin_image_fetches(&ctx.shared, images);
-                    if !jobs.is_empty() {
-                        refresh_view(&ctx);
-                    }
+                    refresh_view_coalesced(&ctx);
                     jobs
                 } else {
                     initial_image_jobs
@@ -1057,7 +1058,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     });
                 }
                 while tasks.join_next().await.is_some() {
-                    refresh_view(&ctx);
+                    refresh_view_coalesced(&ctx);
                 }
             });
         }

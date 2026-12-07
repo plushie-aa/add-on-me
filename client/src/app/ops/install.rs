@@ -24,7 +24,7 @@ pub(crate) async fn apply_from(
     let info = &remote.info;
     let mut outcome = Outcome::default();
     let (mut record, owned_by_others, other_paths, allow_http, auth_token) = {
-        let app = shared.lock_or_recover();
+        let app = shared.read_or_recover();
         if local_zip.is_none() {
             app.check_url_allowed(&source.url)?;
             if let Trust::Rejected(why) = app.trust_uncached(source, info) {
@@ -366,10 +366,9 @@ pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> 
     if let Some(zip) = source_url.strip_prefix("file://") {
         return install_local(shared, api, zip).await;
     }
-    if source_url.starts_with("https://github.com/") && shared.lock_or_recover().source_by_url(source_url).is_none() {
+    if source_url.starts_with("https://github.com/") && shared.read_or_recover().source_by_url(source_url).is_none() {
         let folder = shared
-            .lock()
-            .unwrap()
+            .read_or_recover()
             .settings
             .addon(id)
             .map(|m| m.path.clone())
@@ -377,7 +376,7 @@ pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> 
         return super::local::install_github(shared, api, source_url, "", &folder).await;
     }
     let (source, catalog, remote, force, target_dir) = {
-        let app = shared.lock_or_recover();
+        let app = shared.read_or_recover();
         let source = app
             .source_by_url(source_url)
             .cloned()
@@ -407,7 +406,7 @@ pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> 
     };
     let outcome = apply_remote(shared, api, &source, &remote, force).await?;
     let dest = shared
-        .lock_or_recover()
+        .read_or_recover()
         .settings
         .addon(id)
         .map(|m| m.install_dir.clone())
@@ -434,32 +433,32 @@ pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> 
 /// Refreshes all sources and local zips and returns pending updates without installing.
 pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingUpdate>, Vec<String>)> {
     let (sources, addons) = {
-        let mut app = shared.lock_or_recover();
-        app.readmes.clear();
+        let app = shared.read_or_recover();
+        app.media.write_or_recover().readmes.clear();
         (collect_sources(&app, true), app.settings.addons.clone())
     };
     let fetched = fetch_all_sources(shared, api, &sources).await?;
-    shared.lock_or_recover().last_refreshed = Some(std::time::Instant::now());
+    shared.write_or_recover().last_refreshed = Some(std::time::Instant::now());
     let mut pending = Vec::new();
     let mut warnings = Vec::new();
     for (source_entry, auth_info, res) in fetched {
         let url = source_entry.url.clone();
-        shared.lock_or_recover().apply_auth_info(&source_entry, auth_info);
+        shared.write_or_recover().apply_auth_info(&source_entry, auth_info);
         let list = match res {
             Ok(list) => list,
             Err(e) => {
-                shared.lock_or_recover().store_remote(&url, Err(e.clone()));
+                shared.write_or_recover().store_remote(&url, Err(e.clone()));
                 warnings.push(format!("{}: {e}", source_entry.name));
                 continue;
             }
         };
-        shared.lock_or_recover().store_remote(&url, Ok(list.clone()));
+        shared.write_or_recover().store_remote(&url, Ok(list.clone()));
         for m in addons.iter().filter(|m| m.source.url == url) {
             let Some(remote) = list.iter().find(|a| a.info.id == m.id) else {
                 continue;
             };
             let (source, trusted) = {
-                let app = shared.lock_or_recover();
+                let app = shared.read_or_recover();
                 let source = app.source_for(&m.source);
                 let trusted = !matches!(app.trust(&source, &remote.info), Trust::Rejected(_));
                 (source, trusted)
@@ -520,7 +519,7 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
         // Also include Classic Addon Manager (CAM) unmanaged addons that have an update available.
         if source_entry.kind == SourceKind::Classic {
             let cam_matches: Vec<(RemoteAddon, String)> = {
-                let app = shared.lock_or_recover();
+                let app = shared.read_or_recover();
                 let source = app.source_for(&source_entry);
                 let unmanaged = app.detected_unmanaged();
                 list.iter()
@@ -646,7 +645,7 @@ async fn update_selected_inner(
     background: bool,
 ) -> Result<String> {
     let (sources, addons) = {
-        let mut app = shared.lock_or_recover();
+        let mut app = shared.write_or_recover();
         let now = std::time::Instant::now();
         app.last_check = Some(now);
         let all_sources = collect_sources(&app, true);
@@ -660,9 +659,7 @@ async fn update_selected_inner(
         };
         if !background || !due_sources.is_empty() {
             app.last_refreshed = Some(now);
-            app.readmes.clear();
-            app.images
-                .retain(|_, state| matches!(state, ImageState::Loading | ImageState::Loaded(Some(_))));
+            app.media.write_or_recover().clear_on_refresh();
         }
         (due_sources, app.settings.addons.clone())
     };
@@ -675,16 +672,16 @@ async fn update_selected_inner(
     let mut errors = Vec::new();
     for (source_entry, auth_info, res) in fetched {
         let url = source_entry.url.clone();
-        shared.lock_or_recover().apply_auth_info(&source_entry, auth_info);
+        shared.write_or_recover().apply_auth_info(&source_entry, auth_info);
         let list = match res {
             Ok(list) => list,
             Err(e) => {
-                shared.lock_or_recover().store_remote(&url, Err(e.clone()));
+                shared.write_or_recover().store_remote(&url, Err(e.clone()));
                 errors.push(e);
                 continue;
             }
         };
-        shared.lock_or_recover().store_remote(&url, Ok(list.clone()));
+        shared.write_or_recover().store_remote(&url, Ok(list.clone()));
         let mut dirs_to_sort: Vec<PathBuf> = Vec::new();
         for m in addons.iter().filter(|m| m.source.url == url) {
             if selected_ids.is_some_and(|ids| !ids.contains(&m.id)) {
@@ -694,7 +691,7 @@ async fn update_selected_inner(
                 continue; // No longer offered: leave it alone.
             };
             // Use the source as it is in Settings now (its key or auto_update flag may have changed).
-            let source = shared.lock_or_recover().source_for(&m.source);
+            let source = shared.read_or_recover().source_for(&m.source);
             if source.kind == SourceKind::Classic && !remote.has_release {
                 continue;
             }
@@ -731,7 +728,7 @@ async fn update_selected_inner(
         // (in background mode, only when auto-update is enabled for the Classic catalog).
         if source_entry.kind == SourceKind::Classic {
             let (source, cam_updates): (Source, Vec<(RemoteAddon, PathBuf)>) = {
-                let app = shared.lock_or_recover();
+                let app = shared.read_or_recover();
                 let source = app.source_for(&source_entry);
                 if background && !source.auto_update {
                     (source, Vec::new())
@@ -818,7 +815,7 @@ async fn update_selected_inner(
 /// Toggles an installed addon in `addons.txt` while keeping its files and `.data/` intact.
 pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<String> {
     let (managed, detected_opt, dependents) = {
-        let app = shared.lock_or_recover();
+        let app = shared.read_or_recover();
         let managed = app.settings.addon(id).cloned();
         let detected = if managed.is_none() {
             app.find_detected_unmanaged(id)
@@ -901,7 +898,7 @@ pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<Str
     .context("the addons.txt update failed")??;
 
     if is_managed {
-        let mut app = shared.lock_or_recover();
+        let mut app = shared.write_or_recover();
         if let Some(m) = app.settings.addons.iter_mut().find(|a| a.id == id) {
             m.disabled = !enabled;
         }
@@ -928,7 +925,7 @@ pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<Str
 /// Removes a managed or detected addon from `addons.txt` and disk.
 pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
     let (managed, detected_opt) = {
-        let app = shared.lock_or_recover();
+        let app = shared.read_or_recover();
         let managed = app.settings.addon(id).cloned();
         let detected = if managed.is_none() {
             app.find_detected_unmanaged(id)
@@ -980,7 +977,7 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
             "The folder {} is not there, so nothing was removed. If it is gone for good, \
              delete the addon {id:?} entry from {} while the app is closed.",
             dir.display(),
-            shared.lock_or_recover().settings_path.display()
+            shared.read_or_recover().settings_path.display()
         );
     }
     if !addon.path.is_empty() {
@@ -995,7 +992,7 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
         .await
         .context("the removal task failed")??;
         {
-            let mut app = shared.lock_or_recover();
+            let mut app = shared.write_or_recover();
             app.settings.remove_addon(id);
             app.save()?;
         }
@@ -1010,7 +1007,7 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
         .context("the removal task failed")?;
     if failed.is_empty() {
         {
-            let mut app = shared.lock_or_recover();
+            let mut app = shared.write_or_recover();
             app.settings.remove_addon(id);
             app.save()?;
         }
@@ -1030,7 +1027,7 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
         remaining.files.retain(|f| left.contains(f));
         remaining.synced.retain(|s| left.contains(&s.target));
         {
-            let mut app = shared.lock_or_recover();
+            let mut app = shared.write_or_recover();
             app.settings.upsert_addon(remaining);
             app.save()?;
         }

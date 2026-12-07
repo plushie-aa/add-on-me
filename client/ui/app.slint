@@ -5,8 +5,9 @@ import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
-    PublishSubmissionFileItem, PublishHistoryItem
+    PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem
 } from "theme.slint";
+import { SettingsState, PublishState } from "state.slint";
 import {
     AccentButton, SoftButton, ViewToggleButton, Switch, FilterPill,
     SidebarToggleButton, SourcesSidebar, MarkdownView
@@ -20,10 +21,10 @@ import {
 } from "dialogs.slint";
 
 export {
-    Theme, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
+    Theme, SettingsState, PublishState, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
-    PublishSubmissionFileItem, PublishHistoryItem
+    PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem
 }
 
 export component AppWindow inherits Window {
@@ -38,8 +39,6 @@ export component AppWindow inherits Window {
 
     in property <[SourceItem]> sources;
     in property <bool> has-sources;
-    in property <string> settings-path;
-    in-out property <string> install-dir;
     in property <[ListItem]> items;
     in property <int> addon-count;
     in property <bool> busy;
@@ -48,13 +47,6 @@ export component AppWindow inherits Window {
     // -1.0 = hidden, 0.0..=1.0 = progress
     in property <float> download-progress: -1.0;
     in property <string> last-refreshed-label;
-    in-out property <bool> auto-detect-install-dir;
-    in-out property <bool> auto-update;
-    in-out property <int> update-interval;
-    in-out property <bool> tray-notifications;
-    in-out property <bool> allow-http;
-    in-out property <bool> allow-unsigned;
-    in-out property <string> accent-text;
     in-out property <string> search;
     in property <[string]> sort-names;
     in-out property <int> sort-index;
@@ -74,8 +66,6 @@ export component AppWindow inherits Window {
     in property <int> count-disabled;
     in property <int> count-warnings;
     in property <int> pending-update-count;
-    in property <bool> autostart-supported;
-    in-out property <bool> autostart-enabled;
     in-out property <bool> show-autostart-prompt: false;
     in-out property <bool> show-update-preview: false;
     changed show-update-preview => {
@@ -94,9 +84,6 @@ export component AppWindow inherits Window {
     in property <string> profile-import-path;
     in property <[string]> profile-import-items;
     in property <bool> profile-import-unpinned: false;
-    in-out property <string> new-source-name;
-    in-out property <string> new-source-url;
-    in-out property <string> new-source-key;
     in-out property <int> local-install-mode: 0;
     in-out property <string> local-zip;
     in-out property <string> github-url;
@@ -117,89 +104,12 @@ export component AppWindow inherits Window {
     in-out property <string> readme-dialog-title;
     in-out property <string> readme-dialog-subtitle;
     in-out property <[MarkdownBlock]> readme-dialog-blocks;
-    in-out property <int> settings-tab: 0;
-    in-out property <bool> use-gpu;
-    in property <bool> running-gpu;
-    in property <bool> renderer-forced;
     in-out property <bool> show-settings: false;
     in-out property <bool> show-publish: false;
-    in-out property <int> publish-tab: 0;
-    in-out property <string> publish-server-url;
-    in property <string> publish-server-name;
-    in property <bool> publish-server-enabled;
-    in property <bool> publish-server-review-updates;
-    in property <bool> publish-server-signed-in;
-    in property <string> publish-server-auth-user;
-    in property <bool> publish-is-reviewer;
-    in property <string> publish-local-key;
-    in property <string> publish-registered-key;
-    in property <bool> publish-key-linked;
-    in property <bool> publish-key-mismatch;
-    in property <[PublishAddonItem]> publish-my-addons;
-    in property <[PublishSubmissionItem]> publish-my-submissions;
-    in property <[PublishSubmissionItem]> publish-pending-reviews;
-    in property <[PublishCollabRequestItem]> publish-pending-collab-reviews;
-    in property <int> publish-pending-review-total;
-    in-out property <bool> publish-draft-is-update: false;
-    in-out property <string> publish-draft-id;
-    in-out property <string> publish-draft-name;
-    in-out property <string> publish-draft-version;
-    in-out property <string> publish-draft-path;
-    in-out property <string> publish-draft-author;
-    in-out property <string> publish-draft-description;
-    in-out property <string> publish-draft-repo;
-    in-out property <string> publish-draft-branch;
-    in-out property <string> publish-draft-tags;
-    in property <[bool]> publish-draft-tag-active: [false, false, false, false, false, false, false, false, false, false, false, false, false, false, false];
-    in-out property <string> publish-draft-keywords;
-    in-out property <bool> publish-draft-library: false;
-    in-out property <string> publish-draft-dependencies;
-    in-out property <string> publish-draft-kofi;
-    in-out property <string> publish-draft-notes;
-    in-out property <string> publish-draft-zip;
-    in-out property <string> publish-draft-icon;
-    in property <image> publish-draft-icon-preview;
-    in property <bool> publish-draft-has-icon-preview: false;
-    in-out property <string> publish-draft-warnings;
-    in-out property <string> publish-collab-addon-id;
-    in-out property <string> publish-collab-discord-id;
-    in-out property <string> publish-collab-name;
-    in-out property <string> publish-sync-addon-id;
-    in-out property <string> publish-sync-file-path;
-    in-out property <string> publish-sync-target-path;
-    in-out property <bool> publish-sync-live: false;
-    in-out property <string> publish-review-note;
-    in-out property <string> publish-inspect-submission-id;
-    in property <[PublishSubmissionFileItem]> publish-inspect-files;
-    in-out property <int> publish-inspect-selected: 0;
-    in property <bool> publish-inspect-loading: false;
-    in-out property <string> publish-history-addon-id;
-    in property <[PublishHistoryItem]> publish-history-entries;
-    in property <bool> publish-history-loading: false;
-    in-out property <string> publish-manage-addon-id;
-    in-out property <string> publish-transfer-user-id;
-    in-out property <string> publish-manage-reason;
-    in-out property <string> publish-unpublish-confirm-id;
     property <string> confirm-remove-id;
     in-out property <string> expanded-key;
     in-out property <length> expanded-row-y: -1px;
     in-out property <length> expanded-base-viewport-h: 0px;
-    in property <bool> has-classic-catalog;
-    in property <string> app-version;
-    in-out property <bool> self-update-enabled;
-    in-out property <string> self-update-url;
-    in-out property <string> self-update-key;
-    in property <string> app-update-pinned-key;
-    in property <bool> app-update-key-locked;
-    in property <string> app-update-status;
-    in property <string> app-update-version;
-    in property <string> app-update-notes;
-    in property <[MarkdownBlock]> app-update-notes-blocks;
-    in property <bool> app-update-banner;
-    in property <[ChangelogItem]> changelog-items;
-    in property <bool> changelog-loading;
-    in property <string> changelog-error;
-    in property <string> changelog-repo-url;
 
     callback refresh();
     callback refresh-source(string);
@@ -207,45 +117,24 @@ export component AppWindow inherits Window {
     callback set-sidebar-open(bool);
     callback select-source(string);
     callback select-source-index(int);
-    callback add-source();
-    callback add-classic-catalog();
-    callback remove-source(int);
-    callback move-source(int, int);
-    callback rename-source(int, string);
-    callback set-source-auto-update(int, bool);
     callback discord-sign-in(string);
     callback cancel-discord-sign-in(string);
     callback discord-sign-out(string);
-    callback set-install-dir(string);
-    callback set-auto-detect-install-dir(bool);
     callback install(string, string);   // source address, addon id
     callback set-enabled(string, bool); // addon id, enabled
     callback toggle-file-sync(string, string, string, bool); // source address, addon id, file path, enabled
     callback remove(string);
     callback open-url(string);
     callback open-folder(string);
-    callback set-auto-update(bool, int);
-    callback set-tray-notifications(bool);
-    callback set-autostart(bool);
     callback respond-autostart-prompt(bool);
-    callback export-profile();
-    callback import-profile();
     callback confirm-import-profile();
     callback cancel-import-profile();
-    callback set-self-update-enabled(bool);
-    callback save-self-update();
-    callback check-app-update();
-    callback apply-app-update();
-    callback dismiss-app-update();
     callback update-all();
     callback toggle-update-preview-item(int);
     callback select-all-update-preview(bool);
     callback confirm-update-all();
     callback apply-bundled-config();
     callback ignore-bundled-config();
-    callback set-accent(string);
-    callback set-development(bool, bool);
-    callback set-renderer(bool);
     callback search-changed(string);
     callback set-filter(int);
     callback set-sort(int, bool);
@@ -258,32 +147,7 @@ export component AppWindow inherits Window {
     callback expanded-changed(string);
     callback copied-to-clipboard();
     callback dismiss-status();
-    callback load-changelog(bool);
     callback open-publish();
-    callback publish-select-server(string);
-    callback publish-refresh();
-    callback publish-link-key(bool);
-    callback publish-browse-zip();
-    callback publish-browse-folder();
-    callback publish-source-changed(string, bool);
-    callback publish-browse-icon();
-    callback publish-icon-changed(string);
-    callback publish-toggle-tag(string);
-    callback publish-tags-changed(string);
-    callback publish-reset-draft();
-    callback publish-submit();
-    callback publish-request-collaborator(string, string, string);
-    callback publish-remove-collaborator(string, string);
-    callback publish-browse-sync-file(string);
-    callback publish-upsert-sync-file(string, string, string, string, bool);
-    callback publish-remove-sync-file(string, string);
-    callback publish-review-submission(string, bool, string);
-    callback publish-review-collaborator(string, bool, string);
-    callback publish-inspect-submission(string);
-    callback publish-load-history(string);
-    callback publish-rollback-addon(string, int, string);
-    callback publish-transfer-owner(string, string);
-    callback publish-unpublish-addon(string, string);
 
     // Off-screen clipboard helper.
     copy-helper := TextInput {
@@ -535,8 +399,8 @@ export component AppWindow inherits Window {
                         clicked => {
                             root.confirm-remove-id = "";
                             root.show-settings = !root.show-settings;
-                            if root.show-settings && root.settings-tab == 4 {
-                                root.load-changelog(false);
+                            if root.show-settings && SettingsState.settings-tab == 4 {
+                                SettingsState.load-changelog(false);
                             }
                         }
                     }
@@ -544,16 +408,16 @@ export component AppWindow inherits Window {
                 Rectangle { y: parent.height - 1px; height: 1px; background: Theme.accent.with-alpha(0.55); }
             }
 
-            if root.allow-http || root.allow-unsigned: Rectangle {
+            if SettingsState.allow-http || SettingsState.allow-unsigned: Rectangle {
                 vertical-stretch: 0;
                 background: Colors.attention.with-alpha(0.13);
                 HorizontalLayout {
                     padding: 6px;
                     padding-left: 16px;
                     Text {
-                        text: "Development mode: " + (root.allow-http ? "plain http allowed" : "")
-                            + (root.allow-http && root.allow-unsigned ? ", " : "")
-                            + (root.allow-unsigned ? "unsigned addons allowed" : "")
+                        text: "Development mode: " + (SettingsState.allow-http ? "plain http allowed" : "")
+                            + (SettingsState.allow-http && SettingsState.allow-unsigned ? ", " : "")
+                            + (SettingsState.allow-unsigned ? "unsigned addons allowed" : "")
                             + ". Turn it off in Settings before real use.";
                         color: Colors.attention;
                         font-size: 12px;
@@ -562,7 +426,7 @@ export component AppWindow inherits Window {
                 }
             }
 
-            if root.app-update-banner: Rectangle {
+            if SettingsState.app-update-banner: Rectangle {
                 vertical-stretch: 0;
                 background: Theme.accent.with-alpha(0.12);
                 // Left accent stripe matching the changelog & sidebar highlights.
@@ -590,7 +454,7 @@ export component AppWindow inherits Window {
                                 padding-top: 3px;
                                 padding-bottom: 3px;
                                 Text {
-                                    text: "v" + root.app-update-version;
+                                    text: "v" + SettingsState.app-update-version;
                                     color: Theme.accent;
                                     font-size: 11px;
                                     font-weight: 700;
@@ -615,9 +479,9 @@ export component AppWindow inherits Window {
                             clicked => {
                                 root.confirm-remove-id = "";
                                 root.show-publish = false;
-                                root.settings-tab = 4;
+                                SettingsState.settings-tab = 4;
                                 root.show-settings = true;
-                                root.load-changelog(false);
+                                SettingsState.load-changelog(false);
                             }
                         }
                     }
@@ -626,7 +490,7 @@ export component AppWindow inherits Window {
                         AccentButton {
                             text: "Update & restart";
                             enabled: !root.busy;
-                            clicked => { root.apply-app-update(); }
+                            clicked => { SettingsState.apply-app-update(); }
                         }
                     }
                     VerticalLayout {
@@ -634,7 +498,7 @@ export component AppWindow inherits Window {
                         SoftButton {
                             text: "Dismiss";
                             enabled: !root.busy;
-                            clicked => { root.dismiss-app-update(); }
+                            clicked => { SettingsState.dismiss-app-update(); }
                         }
                     }
                 }
@@ -653,7 +517,7 @@ export component AppWindow inherits Window {
                         items: root.sidebar-sources;
                         has-servers: root.sidebar-has-servers;
                         has-local-group: root.sidebar-has-local;
-                        pending-review-count: root.publish-pending-review-total;
+                        pending-review-count: PublishState.pending-review-total;
                         select-source(key) => { root.select-source(key); }
                         open-publish => {
                             root.confirm-remove-id = "";
@@ -663,7 +527,7 @@ export component AppWindow inherits Window {
                         }
                         open-add-source => {
                             root.confirm-remove-id = "";
-                            root.settings-tab = 0;
+                            SettingsState.settings-tab = 0;
                             root.show-settings = true;
                         }
                     }
@@ -906,159 +770,24 @@ export component AppWindow inherits Window {
 
                 SettingsPage {
                     visible: root.show-settings;
-                    settings-tab <=> root.settings-tab;
                     busy: root.busy;
                     sources: root.sources;
-                    settings-path: root.settings-path;
-                    install-dir <=> root.install-dir;
-                    auto-detect-install-dir <=> root.auto-detect-install-dir;
-                    auto-update <=> root.auto-update;
-                    update-interval <=> root.update-interval;
-                    tray-notifications <=> root.tray-notifications;
-                    allow-http <=> root.allow-http;
-                    allow-unsigned <=> root.allow-unsigned;
-                    accent-text <=> root.accent-text;
-                    autostart-supported: root.autostart-supported;
-                    autostart-enabled <=> root.autostart-enabled;
-                    new-source-name <=> root.new-source-name;
-                    new-source-url <=> root.new-source-url;
-                    new-source-key <=> root.new-source-key;
                     can-browse: root.can-browse;
-                    use-gpu <=> root.use-gpu;
-                    running-gpu: root.running-gpu;
-                    renderer-forced: root.renderer-forced;
-                    has-classic-catalog: root.has-classic-catalog;
-                    app-version: root.app-version;
-                    self-update-enabled <=> root.self-update-enabled;
-                    self-update-url <=> root.self-update-url;
-                    self-update-key <=> root.self-update-key;
-                    app-update-pinned-key: root.app-update-pinned-key;
-                    app-update-key-locked: root.app-update-key-locked;
-                    app-update-status: root.app-update-status;
-                    app-update-version: root.app-update-version;
-                    app-update-notes: root.app-update-notes;
-                    app-update-notes-blocks: root.app-update-notes-blocks;
-                    changelog-items: root.changelog-items;
-                    changelog-loading: root.changelog-loading;
-                    changelog-error: root.changelog-error;
-                    changelog-repo-url: root.changelog-repo-url;
-                    add-source => { root.add-source(); }
-                    add-classic-catalog => { root.add-classic-catalog(); }
-                    remove-source(i) => { root.remove-source(i); }
-                    move-source(i, delta) => { root.move-source(i, delta); }
-                    rename-source(i, name) => { root.rename-source(i, name); }
-                    set-source-auto-update(i, on) => { root.set-source-auto-update(i, on); }
                     discord-sign-in(url) => { root.discord-sign-in(url); }
                     cancel-discord-sign-in(url) => { root.cancel-discord-sign-in(url); }
                     discord-sign-out(url) => { root.discord-sign-out(url); }
-                    set-install-dir(dir) => { root.set-install-dir(dir); }
-                    set-auto-detect-install-dir(on) => { root.set-auto-detect-install-dir(on); }
                     open-folder(p) => { root.open-folder(p); }
                     open-url(u) => { root.open-url(u); }
-                    set-auto-update(on, mins) => { root.set-auto-update(on, mins); }
-                    set-tray-notifications(on) => { root.set-tray-notifications(on); }
-                    set-autostart(on) => { root.set-autostart(on); }
-                    export-profile => { root.export-profile(); }
-                    import-profile => { root.import-profile(); }
-                    set-self-update-enabled(on) => { root.set-self-update-enabled(on); }
-                    save-self-update => { root.save-self-update(); }
-                    check-app-update => { root.check-app-update(); }
-                    apply-app-update => { root.apply-app-update(); }
-                    set-accent(hex) => { root.set-accent(hex); }
-                    set-development(http, unsigned) => { root.set-development(http, unsigned); }
-                    set-renderer(gpu) => { root.set-renderer(gpu); }
                     copy-text(val) => { root.copy-to-clipboard(val); }
-                    load-changelog(force) => { root.load-changelog(force); }
                 }
 
                 // Publish Studio & Moderator Review Queue page.
                 PublishPage {
                     visible: root.show-publish;
-                    publish-tab <=> root.publish-tab;
                     busy: root.busy;
                     can-browse: root.can-browse;
                     sources: root.sources;
-                    selected-server-url <=> root.publish-server-url;
-                    selected-server-name: root.publish-server-name;
-                    server-publish-enabled: root.publish-server-enabled;
-                    server-review-updates: root.publish-server-review-updates;
-                    server-signed-in: root.publish-server-signed-in;
-                    server-auth-user: root.publish-server-auth-user;
-                    is-reviewer: root.publish-is-reviewer;
-                    local-author-key: root.publish-local-key;
-                    server-registered-key: root.publish-registered-key;
-                    author-key-linked: root.publish-key-linked;
-                    author-key-mismatch: root.publish-key-mismatch;
-                    my-addons: root.publish-my-addons;
-                    my-submissions: root.publish-my-submissions;
-                    pending-reviews: root.publish-pending-reviews;
-                    pending-collab-reviews: root.publish-pending-collab-reviews;
-                    pending-review-total: root.publish-pending-review-total;
-                    draft-is-update <=> root.publish-draft-is-update;
-                    draft-id <=> root.publish-draft-id;
-                    draft-name <=> root.publish-draft-name;
-                    draft-version <=> root.publish-draft-version;
-                    draft-path <=> root.publish-draft-path;
-                    draft-author <=> root.publish-draft-author;
-                    draft-description <=> root.publish-draft-description;
-                    draft-repo <=> root.publish-draft-repo;
-                    draft-branch <=> root.publish-draft-branch;
-                    draft-tags <=> root.publish-draft-tags;
-                    draft-tag-active: root.publish-draft-tag-active;
-                    draft-keywords <=> root.publish-draft-keywords;
-                    draft-library <=> root.publish-draft-library;
-                    draft-dependencies <=> root.publish-draft-dependencies;
-                    draft-kofi <=> root.publish-draft-kofi;
-                    draft-notes <=> root.publish-draft-notes;
-                    draft-zip <=> root.publish-draft-zip;
-                    draft-icon <=> root.publish-draft-icon;
-                    draft-icon-preview: root.publish-draft-icon-preview;
-                    draft-has-icon-preview: root.publish-draft-has-icon-preview;
-                    draft-warnings <=> root.publish-draft-warnings;
-                    collab-addon-id <=> root.publish-collab-addon-id;
-                    collab-discord-id <=> root.publish-collab-discord-id;
-                    collab-name <=> root.publish-collab-name;
-                    sync-addon-id <=> root.publish-sync-addon-id;
-                    sync-file-path <=> root.publish-sync-file-path;
-                    sync-target-path <=> root.publish-sync-target-path;
-                    sync-live <=> root.publish-sync-live;
-                    review-note <=> root.publish-review-note;
-                    inspect-submission-id <=> root.publish-inspect-submission-id;
-                    inspect-files: root.publish-inspect-files;
-                    inspect-selected <=> root.publish-inspect-selected;
-                    inspect-loading: root.publish-inspect-loading;
-                    history-addon-id <=> root.publish-history-addon-id;
-                    history-entries: root.publish-history-entries;
-                    history-loading: root.publish-history-loading;
-                    manage-addon-id <=> root.publish-manage-addon-id;
-                    transfer-user-id <=> root.publish-transfer-user-id;
-                    manage-reason <=> root.publish-manage-reason;
-                    unpublish-confirm-id <=> root.publish-unpublish-confirm-id;
-                    select-server(url) => { root.publish-select-server(url); }
-                    refresh-publish => { root.publish-refresh(); }
                     discord-sign-in(url) => { root.discord-sign-in(url); }
-                    link-author-key(replace) => { root.publish-link-key(replace); }
-                    browse-zip => { root.publish-browse-zip(); }
-                    browse-folder => { root.publish-browse-folder(); }
-                    source-path-changed(val, explicit) => { root.publish-source-changed(val, explicit); }
-                    browse-icon => { root.publish-browse-icon(); }
-                    icon-path-changed(val) => { root.publish-icon-changed(val); }
-                    toggle-tag(tag) => { root.publish-toggle-tag(tag); }
-                    tags-text-changed(val) => { root.publish-tags-changed(val); }
-                    reset-draft => { root.publish-reset-draft(); }
-                    submit-addon => { root.publish-submit(); }
-                    request-collaborator(aid, cid, cname) => { root.publish-request-collaborator(aid, cid, cname); }
-                    remove-collaborator(aid, cid) => { root.publish-remove-collaborator(aid, cid); }
-                    browse-sync-file(folder) => { root.publish-browse-sync-file(folder); }
-                    upsert-sync-file(aid, folder, local, target, live) => { root.publish-upsert-sync-file(aid, folder, local, target, live); }
-                    remove-sync-file(aid, target) => { root.publish-remove-sync-file(aid, target); }
-                    review-submission(sid, ok, note) => { root.publish-review-submission(sid, ok, note); }
-                    review-collaborator(rid, ok, note) => { root.publish-review-collaborator(rid, ok, note); }
-                    inspect-submission(sid) => { root.publish-inspect-submission(sid); }
-                    load-addon-history(aid) => { root.publish-load-history(aid); }
-                    rollback-addon(aid, rel, reason) => { root.publish-rollback-addon(aid, rel, reason); }
-                    transfer-addon-owner(aid, uid) => { root.publish-transfer-owner(aid, uid); }
-                    unpublish-addon(aid, reason) => { root.publish-unpublish-addon(aid, reason); }
                     copy-text(val) => { root.copy-to-clipboard(val); }
                 }
             }

@@ -1,10 +1,8 @@
 // Per-server Addon Publishing Studio & Moderator Review Queue.
 
 import { LineEdit, ScrollView } from "std-widgets.slint";
-import {
-    Theme, Colors, SourceItem, PublishAddonItem, PublishSubmissionItem,
-    PublishCollabRequestItem, PublishSubmissionFileItem, PublishHistoryItem
-} from "theme.slint";
+import { Theme, Colors, SourceItem } from "theme.slint";
+import { PublishState } from "state.slint";
 import {
     AccentButton, SoftButton, Badge, SettingsTab, Card, Switch,
     FieldLabel, FieldHint, FormSection, LabeledInput
@@ -107,109 +105,16 @@ component TagPill inherits Rectangle {
 }
 
 export component PublishPage inherits Rectangle {
-    in-out property <int> publish-tab: 0;
     in property <bool> busy;
     in property <bool> can-browse;
     in property <[SourceItem]> sources;
-    in-out property <string> selected-server-url;
-    in property <string> selected-server-name;
-    in property <bool> server-publish-enabled;
-    in property <bool> server-review-updates;
-    in property <bool> server-signed-in;
-    in property <string> server-auth-user;
-    in property <bool> is-reviewer;
-    in property <string> local-author-key;
-    in property <string> server-registered-key;
-    in property <bool> author-key-linked;
-    in property <bool> author-key-mismatch;
-    in property <[PublishAddonItem]> my-addons;
-    in property <[PublishSubmissionItem]> my-submissions;
-    in property <[PublishSubmissionItem]> pending-reviews;
-    in property <[PublishCollabRequestItem]> pending-collab-reviews;
-    in property <int> pending-review-total;
 
-    // Submit / Update draft fields.
-    in-out property <bool> draft-is-update: false;
-    in-out property <string> draft-id;
-    in-out property <string> draft-name;
-    in-out property <string> draft-version;
-    in-out property <string> draft-path;
-    in-out property <string> draft-author;
-    in-out property <string> draft-description;
-    in-out property <string> draft-repo;
-    in-out property <string> draft-branch;
-    in-out property <string> draft-tags;
-    in property <[bool]> draft-tag-active;
-    in-out property <string> draft-keywords;
-    in-out property <bool> draft-library: false;
-    in-out property <string> draft-dependencies;
-    in-out property <string> draft-kofi;
-    in-out property <string> draft-notes;
-    in-out property <string> draft-zip;
-    in-out property <string> draft-icon;
-    in property <image> draft-icon-preview;
-    in property <bool> draft-has-icon-preview: false;
-    in-out property <string> draft-warnings;
-
-    // Collaborator request inputs.
-    in-out property <string> collab-addon-id;
-    in-out property <string> collab-discord-id;
-    in-out property <string> collab-name;
-
-    // Server-synced file upload inputs.
-    in-out property <string> sync-addon-id;
-    in-out property <string> sync-file-path;
-    in-out property <string> sync-target-path;
-    in-out property <bool> sync-live: false;
-
-    // Reviewer note input (shared across queue actions).
-    in-out property <string> review-note;
-
-    // Review Queue submission file & code inspector state.
-    in-out property <string> inspect-submission-id;
-    in property <[PublishSubmissionFileItem]> inspect-files;
-    in-out property <int> inspect-selected: 0;
-    in property <bool> inspect-loading: false;
-
-    // My Addons release history / rollback & management state.
-    in-out property <string> history-addon-id;
-    in property <[PublishHistoryItem]> history-entries;
-    in property <bool> history-loading: false;
-    in-out property <string> manage-addon-id;
-    in-out property <string> transfer-user-id;
-    in-out property <string> manage-reason;
-    in-out property <string> unpublish-confirm-id;
-
-    callback select-server(string);
-    callback refresh-publish();
     callback discord-sign-in(string);
-    callback link-author-key(bool); // replace
-    callback browse-zip();
-    callback browse-folder();
-    callback source-path-changed(string, bool); // path, explicit_submit
-    callback browse-icon();
-    callback icon-path-changed(string);
-    callback toggle-tag(string);
-    callback tags-text-changed(string);
-    callback reset-draft();
-    callback submit-addon();
-    callback request-collaborator(string, string, string); // addon_id, discord_id, name
-    callback remove-collaborator(string, string);          // addon_id, discord_id
-    callback browse-sync-file(string);                     // addon_folder
-    callback upsert-sync-file(string, string, string, string, bool); // addon_id, addon_folder, local_file, target, live
-    callback remove-sync-file(string, string);             // addon_id, target
-    callback review-submission(string, bool, string);      // submission_id, approve, note
-    callback review-collaborator(string, bool, string);    // request_id, approve, note
-    callback inspect-submission(string);                   // submission_id
-    callback load-addon-history(string);                   // addon_id
-    callback rollback-addon(string, int, string);          // addon_id, target_release, reason
-    callback transfer-addon-owner(string, string);         // addon_id, new_owner_id
-    callback unpublish-addon(string, string);              // addon_id, reason
     callback copy-text(string);
 
-    property <bool> publish-ready: root.selected-server-url != ""
-        && root.server-signed-in
-        && root.server-publish-enabled;
+    property <bool> publish-ready: PublishState.selected-server-url != ""
+        && PublishState.server-signed-in
+        && PublishState.server-publish-enabled;
 
     HorizontalLayout {
         // ---- Left navigation rail: Server picker + Publish tabs
@@ -242,10 +147,10 @@ export component PublishPage inherits Rectangle {
                             if src.kind == "signed": Rectangle {
                                 height: 44px;
                                 border-radius: 8px;
-                                background: src.url == root.selected-server-url
+                                background: src.url == PublishState.selected-server-url
                                     ? Theme.accent.with-alpha(0.16)
                                     : (srv-ta.has-hover ? #ffffff0c : transparent);
-                                border-width: src.url == root.selected-server-url ? 1px : 0px;
+                                border-width: src.url == PublishState.selected-server-url ? 1px : 0px;
                                 border-color: Theme.accent.with-alpha(0.45);
                                 animate background { duration: 90ms; }
                                 HorizontalLayout {
@@ -258,7 +163,7 @@ export component PublishPage inherits Rectangle {
                                             width: 3px;
                                             height: 22px;
                                             border-radius: 1.5px;
-                                            background: src.url == root.selected-server-url ? Theme.accent : transparent;
+                                            background: src.url == PublishState.selected-server-url ? Theme.accent : transparent;
                                         }
                                     }
                                     VerticalLayout {
@@ -267,9 +172,9 @@ export component PublishPage inherits Rectangle {
                                         spacing: 2px;
                                         Text {
                                             text: src.name;
-                                            color: src.url == root.selected-server-url ? Colors.text : Colors.text-soft;
+                                            color: src.url == PublishState.selected-server-url ? Colors.text : Colors.text-soft;
                                             font-size: 12.5px;
-                                            font-weight: src.url == root.selected-server-url ? 600 : 500;
+                                            font-weight: src.url == PublishState.selected-server-url ? 600 : 500;
                                             overflow: elide;
                                         }
                                         HorizontalLayout {
@@ -301,7 +206,7 @@ export component PublishPage inherits Rectangle {
                                 }
                                 srv-ta := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.select-server(src.url); }
+                                    clicked => { PublishState.select-server(src.url); }
                                 }
                             }
                         }
@@ -327,28 +232,28 @@ export component PublishPage inherits Rectangle {
                         SettingsTab {
                             text: "Submit / Update";
                             hint: "Upload an addon or release";
-                            active: root.publish-tab == 0;
-                            clicked => { root.publish-tab = 0; }
+                            active: PublishState.publish-tab == 0;
+                            clicked => { PublishState.publish-tab = 0; }
                         }
                         SettingsTab {
                             text: "My Addons";
                             hint: "Owned, shared & collaborators";
-                            active: root.publish-tab == 1;
-                            clicked => { root.publish-tab = 1; }
+                            active: PublishState.publish-tab == 1;
+                            clicked => { PublishState.publish-tab = 1; }
                         }
                         SettingsTab {
                             text: "Author Key";
                             hint: "Ed25519 key linked to Discord";
-                            active: root.publish-tab == 2;
-                            clicked => { root.publish-tab = 2; }
+                            active: PublishState.publish-tab == 2;
+                            clicked => { PublishState.publish-tab = 2; }
                         }
-                        if root.is-reviewer: SettingsTab {
-                            text: root.pending-review-total > 0
-                                ? "Review Queue (" + root.pending-review-total + ")"
+                        if PublishState.is-reviewer: SettingsTab {
+                            text: PublishState.pending-review-total > 0
+                                ? "Review Queue (" + PublishState.pending-review-total + ")"
                                 : "Review Queue";
                             hint: "Approve addons & collaborators";
-                            active: root.publish-tab == 3;
-                            clicked => { root.publish-tab = 3; }
+                            active: PublishState.publish-tab == 3;
+                            clicked => { PublishState.publish-tab = 3; }
                         }
                     }
                 }
@@ -376,8 +281,8 @@ export component PublishPage inherits Rectangle {
                             spacing: 8px;
                             alignment: start;
                             Text {
-                                text: root.selected-server-name != ""
-                                    ? root.selected-server-name
+                                text: PublishState.selected-server-name != ""
+                                    ? PublishState.selected-server-name
                                     : "Publish Addons";
                                 color: Colors.text;
                                 font-size: 19px;
@@ -391,7 +296,7 @@ export component PublishPage inherits Rectangle {
                                     tint: Colors.ok;
                                 }
                             }
-                            if root.selected-server-url != "" && root.server-signed-in && !root.server-publish-enabled: VerticalLayout {
+                            if PublishState.selected-server-url != "" && PublishState.server-signed-in && !PublishState.server-publish-enabled: VerticalLayout {
                                 alignment: center;
                                 Badge {
                                     text: "Publishing disabled";
@@ -400,30 +305,30 @@ export component PublishPage inherits Rectangle {
                             }
                         }
                         Text {
-                            text: root.selected-server-url != ""
-                                ? (root.server-auth-user != ""
-                                    ? root.selected-server-url + "  ·  Signed in as @" + root.server-auth-user
-                                    : root.selected-server-url)
+                            text: PublishState.selected-server-url != ""
+                                ? (PublishState.server-auth-user != ""
+                                    ? PublishState.selected-server-url + "  ·  Signed in as @" + PublishState.server-auth-user
+                                    : PublishState.selected-server-url)
                                 : "Add a signed addon server with Discord login in Settings → Sources.";
                             color: Colors.muted;
                             font-size: 12px;
                             overflow: elide;
                         }
                     }
-                    if root.selected-server-url != "" && root.server-signed-in: VerticalLayout {
+                    if PublishState.selected-server-url != "" && PublishState.server-signed-in: VerticalLayout {
                         alignment: center;
                         SoftButton {
                             text: "Refresh";
                             height: 30px;
                             pad-x: 12px;
                             enabled: !root.busy;
-                            clicked => { root.refresh-publish(); }
+                            clicked => { PublishState.refresh-publish(); }
                         }
                     }
                 }
 
                 // Gate 1: No signed server selected
-                if root.selected-server-url == "": Card {
+                if PublishState.selected-server-url == "": Card {
                     title: "No signed server configured";
                     hint: "Addon publishing is per-server and requires a signed addon server with Discord login.";
 
@@ -436,9 +341,9 @@ export component PublishPage inherits Rectangle {
                 }
 
                 // Gate 2: Not signed in with Discord
-                if root.selected-server-url != "" && !root.server-signed-in: Card {
+                if PublishState.selected-server-url != "" && !PublishState.server-signed-in: Card {
                     title: "Sign in with Discord";
-                    hint: "Required to publish addons, manage collaborators, or review submissions on " + root.selected-server-name + ".";
+                    hint: "Required to publish addons, manage collaborators, or review submissions on " + PublishState.selected-server-name + ".";
 
                     Text {
                         text: "Once signed in, add on me automatically generates a local Ed25519 signing key in your OS credential store and binds its public half to your Discord account on this server.";
@@ -451,15 +356,15 @@ export component PublishPage inherits Rectangle {
                         AccentButton {
                             text: "Sign in with Discord";
                             enabled: !root.busy;
-                            clicked => { root.discord-sign-in(root.selected-server-url); }
+                            clicked => { root.discord-sign-in(PublishState.selected-server-url); }
                         }
                     }
                 }
 
                 // Gate 3: Signed in, but server doesn't have publishing enabled
-                if root.selected-server-url != "" && root.server-signed-in && !root.server-publish-enabled: Card {
+                if PublishState.selected-server-url != "" && PublishState.server-signed-in && !PublishState.server-publish-enabled: Card {
                     title: "Publishing isn't enabled on this server";
-                    hint: root.selected-server-name + " isn't accepting in-client addon submissions right now.";
+                    hint: PublishState.selected-server-name + " isn't accepting in-client addon submissions right now.";
 
                     Rectangle {
                         background: Colors.inset;
@@ -508,7 +413,7 @@ export component PublishPage inherits Rectangle {
                             text: "Check again";
                             height: 30px;
                             enabled: !root.busy;
-                            clicked => { root.refresh-publish(); }
+                            clicked => { PublishState.refresh-publish(); }
                         }
                     }
                 }
@@ -518,7 +423,7 @@ export component PublishPage inherits Rectangle {
                     spacing: 14px;
 
                     // Compact key mismatch alert banner
-                    if root.author-key-mismatch: Rectangle {
+                    if PublishState.author-key-mismatch: Rectangle {
                         background: Colors.attention.with-alpha(0.11);
                         border-radius: 10px;
                         border-width: 1px;
@@ -548,14 +453,14 @@ export component PublishPage inherits Rectangle {
                                     text: "Rotate & replace key";
                                     height: 30px;
                                     enabled: !root.busy;
-                                    clicked => { root.link-author-key(true); }
+                                    clicked => { PublishState.link-author-key(true); }
                                 }
                             }
                         }
                     }
 
                     // ==== TAB 0: SUBMIT NEW ADDON / PUSH UPDATE ====
-                    if root.publish-tab == 0: VerticalLayout {
+                    if PublishState.publish-tab == 0: VerticalLayout {
                         spacing: 20px;
 
                         // Mode toggle + signing key status
@@ -564,30 +469,30 @@ export component PublishPage inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 10px;
                                 ModeSegment {
-                                    is-update: root.draft-is-update;
+                                    is-update: PublishState.draft-is-update;
                                     select(upd) => {
-                                        if !upd && root.draft-is-update {
-                                            root.reset-draft();
+                                        if !upd && PublishState.draft-is-update {
+                                            PublishState.reset-draft();
                                         }
-                                        root.draft-is-update = upd;
+                                        PublishState.draft-is-update = upd;
                                     }
                                 }
                                 Rectangle { horizontal-stretch: 1; }
                                 VerticalLayout {
                                     alignment: center;
-                                    if root.author-key-linked: Badge {
+                                    if PublishState.author-key-linked: Badge {
                                         text: "Author key linked";
                                         tint: Colors.ok;
                                     }
-                                    if !root.author-key-linked && !root.author-key-mismatch: Badge {
+                                    if !PublishState.author-key-linked && !PublishState.author-key-mismatch: Badge {
                                         text: "Key auto-links on submit";
                                         tint: Colors.muted;
                                     }
                                 }
                             }
                             Text {
-                                text: root.draft-is-update
-                                    ? (root.server-review-updates
+                                text: PublishState.draft-is-update
+                                    ? (PublishState.server-review-updates
                                         ? "Push an update — signed with your Ed25519 key and queued for moderator review."
                                         : "Push an update — signed with your Ed25519 key and published immediately for owners and approved collaborators.")
                                     : "Submit a new addon — validated for LuaJIT syntax, signed locally, and sent to server moderators for review.";
@@ -607,9 +512,9 @@ export component PublishPage inherits Rectangle {
                                 FieldLabel { text: "Addon .zip or folder *"; }
                                 LineEdit {
                                     placeholder-text: "Path to addon .zip or folder (contains main.lua)";
-                                    text <=> root.draft-zip;
-                                    edited(val) => { root.source-path-changed(val, false); }
-                                    accepted(val) => { root.source-path-changed(val, true); }
+                                    text <=> PublishState.draft-zip;
+                                    edited(val) => { PublishState.source-path-changed(val, false); }
+                                    accepted(val) => { PublishState.source-path-changed(val, true); }
                                 }
                                 if root.can-browse: HorizontalLayout {
                                     alignment: start;
@@ -618,13 +523,13 @@ export component PublishPage inherits Rectangle {
                                         text: "Browse .zip…";
                                         height: 30px;
                                         enabled: !root.busy;
-                                        clicked => { root.browse-zip(); }
+                                        clicked => { PublishState.browse-zip(); }
                                     }
                                     SoftButton {
                                         text: "Browse folder…";
                                         height: 30px;
                                         enabled: !root.busy;
-                                        clicked => { root.browse-folder(); }
+                                        clicked => { PublishState.browse-folder(); }
                                     }
                                 }
                                 FieldHint {
@@ -632,7 +537,7 @@ export component PublishPage inherits Rectangle {
                                 }
                             }
 
-                            if root.draft-warnings != "": Rectangle {
+                            if PublishState.draft-warnings != "": Rectangle {
                                 background: Colors.attention.with-alpha(0.11);
                                 border-radius: 8px;
                                 border-width: 1px;
@@ -640,7 +545,7 @@ export component PublishPage inherits Rectangle {
                                 HorizontalLayout {
                                     padding: 12px;
                                     Text {
-                                        text: "Lua check warnings: " + root.draft-warnings;
+                                        text: "Lua check warnings: " + PublishState.draft-warnings;
                                         color: Colors.attention;
                                         font-size: 12px;
                                         wrap: word-wrap;
@@ -662,14 +567,14 @@ export component PublishPage inherits Rectangle {
                                     label: "Addon ID *";
                                     placeholder: "e.g. my-addon";
                                     hint: "Unique catalog slug — no spaces.";
-                                    text <=> root.draft-id;
+                                    text <=> PublishState.draft-id;
                                 }
                                 LabeledInput {
                                     horizontal-stretch: 1;
                                     label: "In-game folder name *";
                                     placeholder: "e.g. MyAddon";
                                     hint: "Folder extracted inside AAClassic/Addon/.";
-                                    text <=> root.draft-path;
+                                    text <=> PublishState.draft-path;
                                 }
                             }
 
@@ -680,13 +585,13 @@ export component PublishPage inherits Rectangle {
                                     horizontal-stretch: 2;
                                     label: "Display name *";
                                     placeholder: "My Awesome Addon";
-                                    text <=> root.draft-name;
+                                    text <=> PublishState.draft-name;
                                 }
                                 LabeledInput {
                                     horizontal-stretch: 1;
                                     label: "Version *";
                                     placeholder: "1.0.0";
-                                    text <=> root.draft-version;
+                                    text <=> PublishState.draft-version;
                                 }
                             }
 
@@ -705,13 +610,13 @@ export component PublishPage inherits Rectangle {
                                         background: Colors.inset;
                                         clip: true;
 
-                                        if root.draft-has-icon-preview: Image {
+                                        if PublishState.draft-has-icon-preview: Image {
                                             width: 100%;
                                             height: 100%;
-                                            source: root.draft-icon-preview;
+                                            source: PublishState.draft-icon-preview;
                                             image-fit: cover;
                                         }
-                                        if !root.draft-has-icon-preview: Path {
+                                        if !PublishState.draft-has-icon-preview: Path {
                                             width: 20px;
                                             height: 20px;
                                             x: 12px;
@@ -740,27 +645,27 @@ export component PublishPage inherits Rectangle {
                                         spacing: 6px;
                                         LineEdit {
                                             placeholder-text: "Path to .png, .webp, or .jpg (optional)";
-                                            text <=> root.draft-icon;
-                                            edited(val) => { root.icon-path-changed(val); }
+                                            text <=> PublishState.draft-icon;
+                                            edited(val) => { PublishState.icon-path-changed(val); }
                                         }
-                                        if root.can-browse || root.draft-icon != "": HorizontalLayout {
+                                        if root.can-browse || PublishState.draft-icon != "": HorizontalLayout {
                                             alignment: start;
                                             spacing: 8px;
                                             if root.can-browse: SoftButton {
-                                                text: root.draft-icon != "" ? "Change icon" : "Choose icon…";
+                                                text: PublishState.draft-icon != "" ? "Change icon" : "Choose icon…";
                                                 height: 28px;
                                                 text-size: 12px;
                                                 enabled: !root.busy;
-                                                clicked => { root.browse-icon(); }
+                                                clicked => { PublishState.browse-icon(); }
                                             }
-                                            if root.draft-icon != "": SoftButton {
+                                            if PublishState.draft-icon != "": SoftButton {
                                                 text: "Clear";
                                                 height: 28px;
                                                 text-size: 12px;
                                                 enabled: !root.busy;
                                                 clicked => {
-                                                    root.draft-icon = "";
-                                                    root.icon-path-changed("");
+                                                    PublishState.draft-icon = "";
+                                                    PublishState.icon-path-changed("");
                                                 }
                                             }
                                         }
@@ -774,14 +679,14 @@ export component PublishPage inherits Rectangle {
                                 label: "Description";
                                 placeholder: "One-line summary shown on the addon card";
                                 hint: "Short summary displayed on addon cards and in search results.";
-                                text <=> root.draft-description;
+                                text <=> PublishState.draft-description;
                             }
 
                             // Author
                             LabeledInput {
                                 label: "Author";
                                 placeholder: "Defaults to main.lua or your Discord name";
-                                text <=> root.draft-author;
+                                text <=> PublishState.draft-author;
                             }
                         }
 
@@ -818,7 +723,7 @@ export component PublishPage inherits Rectangle {
                                         LineEdit {
                                             horizontal-stretch: 1;
                                             placeholder-text: "user/repo";
-                                            text <=> root.draft-repo;
+                                            text <=> PublishState.draft-repo;
                                         }
                                     }
                                     FieldHint { text: "GitHub repository in user/repo form."; }
@@ -828,7 +733,7 @@ export component PublishPage inherits Rectangle {
                                     label: "Branch";
                                     placeholder: "main";
                                     hint: "Optional branch name.";
-                                    text <=> root.draft-branch;
+                                    text <=> PublishState.draft-branch;
                                 }
                             }
                         }
@@ -847,35 +752,35 @@ export component PublishPage inherits Rectangle {
                                     HorizontalLayout {
                                         spacing: 6px;
                                         alignment: start;
-                                        TagPill { label: "Automation"; active: root.draft-tag-active[0]; clicked => { root.toggle-tag("automation"); } }
-                                        TagPill { label: "Chat"; active: root.draft-tag-active[1]; clicked => { root.toggle-tag("chat"); } }
-                                        TagPill { label: "Combat"; active: root.draft-tag-active[2]; clicked => { root.toggle-tag("combat"); } }
-                                        TagPill { label: "Economy"; active: root.draft-tag-active[3]; clicked => { root.toggle-tag("economy"); } }
+                                        TagPill { label: "Automation"; active: PublishState.draft-tag-active[0]; clicked => { PublishState.toggle-tag("automation"); } }
+                                        TagPill { label: "Chat"; active: PublishState.draft-tag-active[1]; clicked => { PublishState.toggle-tag("chat"); } }
+                                        TagPill { label: "Combat"; active: PublishState.draft-tag-active[2]; clicked => { PublishState.toggle-tag("combat"); } }
+                                        TagPill { label: "Economy"; active: PublishState.draft-tag-active[3]; clicked => { PublishState.toggle-tag("economy"); } }
                                     }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         alignment: start;
-                                        TagPill { label: "Fishing"; active: root.draft-tag-active[4]; clicked => { root.toggle-tag("fishing"); } }
-                                        TagPill { label: "Inventory"; active: root.draft-tag-active[5]; clicked => { root.toggle-tag("inventory"); } }
-                                        TagPill { label: "Library"; active: root.draft-tag-active[6]; clicked => { root.toggle-tag("library"); } }
-                                        TagPill { label: "Map"; active: root.draft-tag-active[7]; clicked => { root.toggle-tag("map"); } }
-                                        TagPill { label: "Other"; active: root.draft-tag-active[8]; clicked => { root.toggle-tag("other"); } }
+                                        TagPill { label: "Fishing"; active: PublishState.draft-tag-active[4]; clicked => { PublishState.toggle-tag("fishing"); } }
+                                        TagPill { label: "Inventory"; active: PublishState.draft-tag-active[5]; clicked => { PublishState.toggle-tag("inventory"); } }
+                                        TagPill { label: "Library"; active: PublishState.draft-tag-active[6]; clicked => { PublishState.toggle-tag("library"); } }
+                                        TagPill { label: "Map"; active: PublishState.draft-tag-active[7]; clicked => { PublishState.toggle-tag("map"); } }
+                                        TagPill { label: "Other"; active: PublishState.draft-tag-active[8]; clicked => { PublishState.toggle-tag("other"); } }
                                     }
                                     HorizontalLayout {
                                         spacing: 6px;
                                         alignment: start;
-                                        TagPill { label: "PvE"; active: root.draft-tag-active[9]; clicked => { root.toggle-tag("pve"); } }
-                                        TagPill { label: "PvP"; active: root.draft-tag-active[10]; clicked => { root.toggle-tag("pvp"); } }
-                                        TagPill { label: "QoL"; active: root.draft-tag-active[11]; clicked => { root.toggle-tag("qol"); } }
-                                        TagPill { label: "Raid"; active: root.draft-tag-active[12]; clicked => { root.toggle-tag("raid"); } }
-                                        TagPill { label: "Social"; active: root.draft-tag-active[13]; clicked => { root.toggle-tag("social"); } }
-                                        TagPill { label: "UI"; active: root.draft-tag-active[14]; clicked => { root.toggle-tag("ui"); } }
+                                        TagPill { label: "PvE"; active: PublishState.draft-tag-active[9]; clicked => { PublishState.toggle-tag("pve"); } }
+                                        TagPill { label: "PvP"; active: PublishState.draft-tag-active[10]; clicked => { PublishState.toggle-tag("pvp"); } }
+                                        TagPill { label: "QoL"; active: PublishState.draft-tag-active[11]; clicked => { PublishState.toggle-tag("qol"); } }
+                                        TagPill { label: "Raid"; active: PublishState.draft-tag-active[12]; clicked => { PublishState.toggle-tag("raid"); } }
+                                        TagPill { label: "Social"; active: PublishState.draft-tag-active[13]; clicked => { PublishState.toggle-tag("social"); } }
+                                        TagPill { label: "UI"; active: PublishState.draft-tag-active[14]; clicked => { PublishState.toggle-tag("ui"); } }
                                     }
                                 }
                                 LineEdit {
                                     placeholder-text: "Selected or custom tags (comma-separated, e.g. ui, combat, qol)";
-                                    text <=> root.draft-tags;
-                                    edited(val) => { root.tags-text-changed(val); }
+                                    text <=> PublishState.draft-tags;
+                                    edited(val) => { PublishState.tags-text-changed(val); }
                                 }
                                 FieldHint { text: "Click tags above or type comma-separated tags describing what your addon does."; }
                             }
@@ -885,7 +790,7 @@ export component PublishPage inherits Rectangle {
                                 label: "Keywords";
                                 placeholder: "e.g. buff, timer, alert, dps";
                                 hint: "Optional comma-separated search keywords.";
-                                text <=> root.draft-keywords;
+                                text <=> PublishState.draft-keywords;
                             }
 
                             // Library toggle
@@ -893,7 +798,7 @@ export component PublishPage inherits Rectangle {
                                 spacing: 4px;
                                 Switch {
                                     text: "Library";
-                                    checked <=> root.draft-library;
+                                    checked <=> PublishState.draft-library;
                                 }
                                 FieldHint { text: "This addon is a library other addons depend on, not a standalone addon."; }
                             }
@@ -911,21 +816,21 @@ export component PublishPage inherits Rectangle {
                                     label: "Dependencies";
                                     placeholder: "e.g. core-lib, ui-utils";
                                     hint: "Comma-separated addon IDs installed alongside your addon.";
-                                    text <=> root.draft-dependencies;
+                                    text <=> PublishState.draft-dependencies;
                                 }
                                 LabeledInput {
                                     horizontal-stretch: 1;
                                     label: "Ko-fi username";
                                     placeholder: "yourname";
                                     hint: "Players can support you at ko-fi.com.";
-                                    text <=> root.draft-kofi;
+                                    text <=> PublishState.draft-kofi;
                                 }
                             }
 
                             LabeledInput {
-                                label: root.draft-is-update ? "Release notes" : "Notes for reviewers";
+                                label: PublishState.draft-is-update ? "Release notes" : "Notes for reviewers";
                                 placeholder: "What changed or what reviewers should know";
-                                text <=> root.draft-notes;
+                                text <=> PublishState.draft-notes;
                             }
                         }
 
@@ -934,29 +839,29 @@ export component PublishPage inherits Rectangle {
                             alignment: end;
                             spacing: 8px;
                             AccentButton {
-                                text: root.draft-is-update
-                                    ? (root.server-review-updates ? "Submit update for review" : "Sign & push update")
+                                text: PublishState.draft-is-update
+                                    ? (PublishState.server-review-updates ? "Submit update for review" : "Sign & push update")
                                     : "Sign & submit for review";
-                                enabled: !root.busy && !root.author-key-mismatch;
-                                clicked => { root.submit-addon(); }
+                                enabled: !root.busy && !PublishState.author-key-mismatch;
+                                clicked => { PublishState.submit-addon(); }
                             }
                         }
                     }
 
                     // ==== TAB 1: MY ADDONS, COLLABORATORS & SUBMISSIONS ====
-                    if root.publish-tab == 1: VerticalLayout {
+                    if PublishState.publish-tab == 1: VerticalLayout {
                         spacing: 14px;
 
                         Card {
                             title: "My Published Addons";
-                            hint: "Addons you own or collaborate on for " + root.selected-server-name + ".";
+                            hint: "Addons you own or collaborate on for " + PublishState.selected-server-name + ".";
 
-                            if root.my-addons.length == 0: Text {
+                            if PublishState.my-addons.length == 0: Text {
                                 text: "No published addons yet. Submit a new addon from the Submit / Update tab.";
                                 color: Colors.muted;
                                 font-size: 12.5px;
                             }
-                            for addon in root.my-addons: Rectangle {
+                            for addon in PublishState.my-addons: Rectangle {
                                 background: Colors.inset;
                                 border-radius: 8px;
                                 border-width: 1px;
@@ -1012,27 +917,27 @@ export component PublishPage inherits Rectangle {
                                                 text-size: 12px;
                                                 pad-x: 10px;
                                                 clicked => {
-                                                    root.draft-is-update = true;
-                                                    root.draft-id = addon.id;
-                                                    root.draft-name = addon.name;
-                                                    root.draft-version = addon.version;
-                                                    root.draft-path = addon.path;
-                                                    root.draft-author = addon.author;
-                                                    root.draft-description = addon.description;
-                                                    root.draft-repo = addon.repo;
-                                                    root.draft-branch = addon.branch;
-                                                    root.draft-tags = addon.tags-csv;
-                                                    root.tags-text-changed(addon.tags-csv);
-                                                    root.draft-keywords = addon.keywords-csv;
-                                                    root.draft-library = addon.library;
-                                                    root.draft-dependencies = addon.dependencies-csv;
-                                                    root.draft-kofi = addon.kofi;
-                                                    root.draft-notes = "";
-                                                    root.draft-zip = "";
-                                                    root.draft-icon = "";
-                                                    root.icon-path-changed("");
-                                                    root.draft-warnings = "";
-                                                    root.publish-tab = 0;
+                                                    PublishState.draft-is-update = true;
+                                                    PublishState.draft-id = addon.id;
+                                                    PublishState.draft-name = addon.name;
+                                                    PublishState.draft-version = addon.version;
+                                                    PublishState.draft-path = addon.path;
+                                                    PublishState.draft-author = addon.author;
+                                                    PublishState.draft-description = addon.description;
+                                                    PublishState.draft-repo = addon.repo;
+                                                    PublishState.draft-branch = addon.branch;
+                                                    PublishState.draft-tags = addon.tags-csv;
+                                                    PublishState.tags-text-changed(addon.tags-csv);
+                                                    PublishState.draft-keywords = addon.keywords-csv;
+                                                    PublishState.draft-library = addon.library;
+                                                    PublishState.draft-dependencies = addon.dependencies-csv;
+                                                    PublishState.draft-kofi = addon.kofi;
+                                                    PublishState.draft-notes = "";
+                                                    PublishState.draft-zip = "";
+                                                    PublishState.draft-icon = "";
+                                                    PublishState.icon-path-changed("");
+                                                    PublishState.draft-warnings = "";
+                                                    PublishState.publish-tab = 0;
                                                 }
                                             }
                                         }
@@ -1060,7 +965,7 @@ export component PublishPage inherits Rectangle {
                                                 text-size: 11.5px;
                                                 pad-x: 9px;
                                                 enabled: !root.busy;
-                                                clicked => { root.remove-collaborator(addon.id, c.discord-id); }
+                                                clicked => { PublishState.remove-collaborator(addon.id, c.discord-id); }
                                             }
                                         }
                                     }
@@ -1087,7 +992,7 @@ export component PublishPage inherits Rectangle {
                                                 text-size: 11.5px;
                                                 pad-x: 9px;
                                                 enabled: !root.busy;
-                                                clicked => { root.remove-collaborator(addon.id, pc.collaborator-id); }
+                                                clicked => { PublishState.remove-collaborator(addon.id, pc.collaborator-id); }
                                             }
                                         }
                                     }
@@ -1121,10 +1026,10 @@ export component PublishPage inherits Rectangle {
                                                 pad-x: 9px;
                                                 enabled: !root.busy;
                                                 clicked => {
-                                                    root.sync-addon-id = addon.id;
-                                                    root.sync-file-path = "";
-                                                    root.sync-target-path = sf.target;
-                                                    root.sync-live = sf.live;
+                                                    PublishState.sync-addon-id = addon.id;
+                                                    PublishState.sync-file-path = "";
+                                                    PublishState.sync-target-path = sf.target;
+                                                    PublishState.sync-live = sf.live;
                                                 }
                                             }
                                             SoftButton {
@@ -1134,7 +1039,7 @@ export component PublishPage inherits Rectangle {
                                                 text-size: 11.5px;
                                                 pad-x: 9px;
                                                 enabled: !root.busy;
-                                                clicked => { root.remove-sync-file(addon.id, sf.target); }
+                                                clicked => { PublishState.remove-sync-file(addon.id, sf.target); }
                                             }
                                         }
                                     }
@@ -1144,71 +1049,71 @@ export component PublishPage inherits Rectangle {
                                         alignment: start;
                                         spacing: 8px;
                                         SoftButton {
-                                            text: root.sync-addon-id == addon.id ? "Hide synced file form" : "+ Synced file";
+                                            text: PublishState.sync-addon-id == addon.id ? "Hide synced file form" : "+ Synced file";
                                             height: 28px;
                                             text-size: 12px;
                                             pad-x: 10px;
                                             clicked => {
-                                                if root.sync-addon-id == addon.id {
-                                                    root.sync-addon-id = "";
+                                                if PublishState.sync-addon-id == addon.id {
+                                                    PublishState.sync-addon-id = "";
                                                 } else {
-                                                    root.sync-addon-id = addon.id;
-                                                    root.sync-file-path = "";
-                                                    root.sync-target-path = "";
-                                                    root.sync-live = false;
+                                                    PublishState.sync-addon-id = addon.id;
+                                                    PublishState.sync-file-path = "";
+                                                    PublishState.sync-target-path = "";
+                                                    PublishState.sync-live = false;
                                                 }
                                             }
                                         }
                                         if addon.is-owner: SoftButton {
-                                            text: root.collab-addon-id == addon.id ? "Hide collaborator form" : "+ Request collaborator";
+                                            text: PublishState.collab-addon-id == addon.id ? "Hide collaborator form" : "+ Request collaborator";
                                             height: 28px;
                                             text-size: 12px;
                                             pad-x: 10px;
                                             clicked => {
-                                                if root.collab-addon-id == addon.id {
-                                                    root.collab-addon-id = "";
+                                                if PublishState.collab-addon-id == addon.id {
+                                                    PublishState.collab-addon-id = "";
                                                 } else {
-                                                    root.collab-addon-id = addon.id;
-                                                    root.collab-discord-id = "";
-                                                    root.collab-name = "";
+                                                    PublishState.collab-addon-id = addon.id;
+                                                    PublishState.collab-discord-id = "";
+                                                    PublishState.collab-name = "";
                                                 }
                                             }
                                         }
-                                        if addon.is-owner || root.is-reviewer: SoftButton {
-                                            text: root.history-addon-id == addon.id ? "Hide history" : "History / Rollback";
+                                        if addon.is-owner || PublishState.is-reviewer: SoftButton {
+                                            text: PublishState.history-addon-id == addon.id ? "Hide history" : "History / Rollback";
                                             height: 28px;
                                             text-size: 12px;
                                             pad-x: 10px;
                                             enabled: !root.busy;
                                             clicked => {
-                                                if root.history-addon-id == addon.id {
-                                                    root.history-addon-id = "";
+                                                if PublishState.history-addon-id == addon.id {
+                                                    PublishState.history-addon-id = "";
                                                 } else {
-                                                    root.history-addon-id = addon.id;
-                                                    root.manage-reason = "";
-                                                    root.load-addon-history(addon.id);
+                                                    PublishState.history-addon-id = addon.id;
+                                                    PublishState.manage-reason = "";
+                                                    PublishState.load-addon-history(addon.id);
                                                 }
                                             }
                                         }
-                                        if addon.is-owner || root.is-reviewer: SoftButton {
-                                            text: root.manage-addon-id == addon.id ? "Hide manage" : "Transfer / Unpublish";
+                                        if addon.is-owner || PublishState.is-reviewer: SoftButton {
+                                            text: PublishState.manage-addon-id == addon.id ? "Hide manage" : "Transfer / Unpublish";
                                             height: 28px;
                                             text-size: 12px;
                                             pad-x: 10px;
                                             clicked => {
-                                                if root.manage-addon-id == addon.id {
-                                                    root.manage-addon-id = "";
-                                                    root.unpublish-confirm-id = "";
+                                                if PublishState.manage-addon-id == addon.id {
+                                                    PublishState.manage-addon-id = "";
+                                                    PublishState.unpublish-confirm-id = "";
                                                 } else {
-                                                    root.manage-addon-id = addon.id;
-                                                    root.transfer-user-id = "";
-                                                    root.manage-reason = "";
-                                                    root.unpublish-confirm-id = "";
+                                                    PublishState.manage-addon-id = addon.id;
+                                                    PublishState.transfer-user-id = "";
+                                                    PublishState.manage-reason = "";
+                                                    PublishState.unpublish-confirm-id = "";
                                                 }
                                             }
                                         }
                                     }
-                                    if root.sync-addon-id == addon.id: Rectangle {
+                                    if PublishState.sync-addon-id == addon.id: Rectangle {
                                         background: Colors.card;
                                         border-radius: 8px;
                                         border-width: 1px;
@@ -1224,13 +1129,13 @@ export component PublishPage inherits Rectangle {
                                                     LineEdit {
                                                         horizontal-stretch: 1;
                                                         placeholder-text: "Path to file (max 8 MiB)";
-                                                        text <=> root.sync-file-path;
+                                                        text <=> PublishState.sync-file-path;
                                                     }
                                                     if root.can-browse: SoftButton {
                                                         text: "Browse…";
                                                         height: 30px;
                                                         enabled: !root.busy;
-                                                        clicked => { root.browse-sync-file(addon.path); }
+                                                        clicked => { PublishState.browse-sync-file(addon.path); }
                                                     }
                                                 }
                                             }
@@ -1239,7 +1144,7 @@ export component PublishPage inherits Rectangle {
                                                 FieldLabel { text: "Target path inside " + addon.path + "/"; }
                                                 LineEdit {
                                                     placeholder-text: addon.path + "/data.json (or just data.json / .data/prices.json)";
-                                                    text <=> root.sync-target-path;
+                                                    text <=> PublishState.sync-target-path;
                                                 }
                                                 FieldHint {
                                                     text: "Synced automatically to clients inside " + addon.path + "/. Must not collide with files in the addon .zip.";
@@ -1252,7 +1157,7 @@ export component PublishPage inherits Rectangle {
                                                     spacing: 2px;
                                                     Switch {
                                                         text: "Live data file";
-                                                        checked <=> root.sync-live;
+                                                        checked <=> PublishState.sync-live;
                                                     }
                                                     FieldHint {
                                                         text: "Pure data files only (.json, .txt, .csv, or literal-table .lua like away.lua — no functions/code); updates without bumping the addon release.";
@@ -1264,14 +1169,14 @@ export component PublishPage inherits Rectangle {
                                                         text: "Upload & sync";
                                                         height: 30px;
                                                         text-size: 12px;
-                                                        enabled: !root.busy && !root.author-key-mismatch;
+                                                        enabled: !root.busy && !PublishState.author-key-mismatch;
                                                         clicked => {
-                                                            root.upsert-sync-file(
+                                                            PublishState.upsert-sync-file(
                                                                 addon.id,
                                                                 addon.path,
-                                                                root.sync-file-path,
-                                                                root.sync-target-path,
-                                                                root.sync-live,
+                                                                PublishState.sync-file-path,
+                                                                PublishState.sync-target-path,
+                                                                PublishState.sync-live,
                                                             );
                                                         }
                                                     }
@@ -1279,29 +1184,29 @@ export component PublishPage inherits Rectangle {
                                             }
                                         }
                                     }
-                                    if addon.is-owner && root.collab-addon-id == addon.id: HorizontalLayout {
+                                    if addon.is-owner && PublishState.collab-addon-id == addon.id: HorizontalLayout {
                                         spacing: 6px;
                                         LineEdit {
                                             horizontal-stretch: 2;
                                             placeholder-text: "Collaborator Discord User ID (18 digits)";
-                                            text <=> root.collab-discord-id;
+                                            text <=> PublishState.collab-discord-id;
                                         }
                                         LineEdit {
                                             horizontal-stretch: 1;
                                             placeholder-text: "Label / username (optional)";
-                                            text <=> root.collab-name;
+                                            text <=> PublishState.collab-name;
                                         }
                                         AccentButton {
                                             text: "Request";
                                             height: 30px;
                                             text-size: 12px;
-                                            enabled: !root.busy && !root.author-key-mismatch;
+                                            enabled: !root.busy && !PublishState.author-key-mismatch;
                                             clicked => {
-                                                root.request-collaborator(addon.id, root.collab-discord-id, root.collab-name);
+                                                PublishState.request-collaborator(addon.id, PublishState.collab-discord-id, PublishState.collab-name);
                                             }
                                         }
                                     }
-                                    if (addon.is-owner || root.is-reviewer) && root.history-addon-id == addon.id: Rectangle {
+                                    if (addon.is-owner || PublishState.is-reviewer) && PublishState.history-addon-id == addon.id: Rectangle {
                                         background: Colors.card;
                                         border-radius: 8px;
                                         border-width: 1px;
@@ -1320,25 +1225,25 @@ export component PublishPage inherits Rectangle {
                                                     height: 24px;
                                                     text-size: 11px;
                                                     pad-x: 8px;
-                                                    enabled: !root.busy && !root.history-loading;
-                                                    clicked => { root.load-addon-history(addon.id); }
+                                                    enabled: !root.busy && !PublishState.history-loading;
+                                                    clicked => { PublishState.load-addon-history(addon.id); }
                                                 }
                                             }
                                             LineEdit {
                                                 placeholder-text: "Optional rollback reason (recorded in audit log)";
-                                                text <=> root.manage-reason;
+                                                text <=> PublishState.manage-reason;
                                             }
-                                            if root.history-loading: Text {
+                                            if PublishState.history-loading: Text {
                                                 text: "Loading archived releases…";
                                                 color: Colors.muted;
                                                 font-size: 12px;
                                             }
-                                            if !root.history-loading && root.history-entries.length == 0: Text {
+                                            if !PublishState.history-loading && PublishState.history-entries.length == 0: Text {
                                                 text: "No archived releases available for rollback yet.";
                                                 color: Colors.muted;
                                                 font-size: 12px;
                                             }
-                                            for h in root.history-entries: HorizontalLayout {
+                                            for h in PublishState.history-entries: HorizontalLayout {
                                                 spacing: 8px;
                                                 Text {
                                                     horizontal-stretch: 1;
@@ -1353,13 +1258,13 @@ export component PublishPage inherits Rectangle {
                                                     height: 26px;
                                                     text-size: 11.5px;
                                                     pad-x: 10px;
-                                                    enabled: !root.busy && !root.author-key-mismatch;
-                                                    clicked => { root.rollback-addon(addon.id, h.release, root.manage-reason); }
+                                                    enabled: !root.busy && !PublishState.author-key-mismatch;
+                                                    clicked => { PublishState.rollback-addon(addon.id, h.release, PublishState.manage-reason); }
                                                 }
                                             }
                                         }
                                     }
-                                    if (addon.is-owner || root.is-reviewer) && root.manage-addon-id == addon.id: Rectangle {
+                                    if (addon.is-owner || PublishState.is-reviewer) && PublishState.manage-addon-id == addon.id: Rectangle {
                                         background: Colors.card;
                                         border-radius: 8px;
                                         border-width: 1px;
@@ -1375,14 +1280,14 @@ export component PublishPage inherits Rectangle {
                                                     LineEdit {
                                                         horizontal-stretch: 1;
                                                         placeholder-text: "New owner Discord User ID (15–22 digits)";
-                                                        text <=> root.transfer-user-id;
+                                                        text <=> PublishState.transfer-user-id;
                                                     }
                                                     SoftButton {
                                                         text: "Transfer";
                                                         height: 30px;
                                                         text-size: 12px;
-                                                        enabled: !root.busy && !root.author-key-mismatch;
-                                                        clicked => { root.transfer-addon-owner(addon.id, root.transfer-user-id); }
+                                                        enabled: !root.busy && !PublishState.author-key-mismatch;
+                                                        clicked => { PublishState.transfer-addon-owner(addon.id, PublishState.transfer-user-id); }
                                                     }
                                                 }
                                                 FieldHint { text: "Transfers catalog ownership of this addon (signed with your Ed25519 key)."; }
@@ -1396,31 +1301,31 @@ export component PublishPage inherits Rectangle {
                                                     LineEdit {
                                                         horizontal-stretch: 1;
                                                         placeholder-text: "Optional reason (recorded in audit log)";
-                                                        text <=> root.manage-reason;
+                                                        text <=> PublishState.manage-reason;
                                                     }
-                                                    if root.unpublish-confirm-id != addon.id: SoftButton {
+                                                    if PublishState.unpublish-confirm-id != addon.id: SoftButton {
                                                         text: "Unpublish…";
                                                         danger: true;
                                                         height: 30px;
                                                         text-size: 12px;
-                                                        enabled: !root.busy && !root.author-key-mismatch;
-                                                        clicked => { root.unpublish-confirm-id = addon.id; }
+                                                        enabled: !root.busy && !PublishState.author-key-mismatch;
+                                                        clicked => { PublishState.unpublish-confirm-id = addon.id; }
                                                     }
-                                                    if root.unpublish-confirm-id == addon.id: SoftButton {
+                                                    if PublishState.unpublish-confirm-id == addon.id: SoftButton {
                                                         text: "Cancel";
                                                         height: 30px;
                                                         text-size: 12px;
-                                                        clicked => { root.unpublish-confirm-id = ""; }
+                                                        clicked => { PublishState.unpublish-confirm-id = ""; }
                                                     }
-                                                    if root.unpublish-confirm-id == addon.id: SoftButton {
+                                                    if PublishState.unpublish-confirm-id == addon.id: SoftButton {
                                                         text: "Confirm unpublish";
                                                         danger: true;
                                                         height: 30px;
                                                         text-size: 12px;
-                                                        enabled: !root.busy && !root.author-key-mismatch;
+                                                        enabled: !root.busy && !PublishState.author-key-mismatch;
                                                         clicked => {
-                                                            root.unpublish-confirm-id = "";
-                                                            root.unpublish-addon(addon.id, root.manage-reason);
+                                                            PublishState.unpublish-confirm-id = "";
+                                                            PublishState.unpublish-addon(addon.id, PublishState.manage-reason);
                                                         }
                                                     }
                                                 }
@@ -1437,12 +1342,12 @@ export component PublishPage inherits Rectangle {
                             title: "Submission History";
                             hint: "Recent new-addon and update submissions on this server.";
 
-                            if root.my-submissions.length == 0: Text {
+                            if PublishState.my-submissions.length == 0: Text {
                                 text: "No submissions yet on this server.";
                                 color: Colors.muted;
                                 font-size: 12.5px;
                             }
-                            for sub in root.my-submissions: Rectangle {
+                            for sub in PublishState.my-submissions: Rectangle {
                                 background: Colors.inset;
                                 border-radius: 8px;
                                 border-width: 1px;
@@ -1485,7 +1390,7 @@ export component PublishPage inherits Rectangle {
                     }
 
                     // ==== TAB 2: AUTHOR SIGNING KEY ====
-                    if root.publish-tab == 2: Card {
+                    if PublishState.publish-tab == 2: Card {
                         title: "Author Signing Key";
                         hint: "Per-server Ed25519 key stored locally in your OS credential store — the private key never leaves this device.";
 
@@ -1493,12 +1398,12 @@ export component PublishPage inherits Rectangle {
                             alignment: start;
                             spacing: 8px;
                             Badge {
-                                text: root.author-key-linked
-                                    ? "Linked to @" + root.server-auth-user
-                                    : (root.author-key-mismatch ? "Key mismatch on server" : "Not linked yet");
-                                tint: root.author-key-linked
+                                text: PublishState.author-key-linked
+                                    ? "Linked to @" + PublishState.server-auth-user
+                                    : (PublishState.author-key-mismatch ? "Key mismatch on server" : "Not linked yet");
+                                tint: PublishState.author-key-linked
                                     ? Colors.ok
-                                    : (root.author-key-mismatch ? Colors.attention : Colors.muted);
+                                    : (PublishState.author-key-mismatch ? Colors.attention : Colors.muted);
                             }
                         }
 
@@ -1518,24 +1423,24 @@ export component PublishPage inherits Rectangle {
                                         x: 10px;
                                         width: parent.width - 20px;
                                         height: parent.height;
-                                        text: root.local-author-key != "" ? root.local-author-key : "(Generated automatically when you link or submit)";
-                                        color: root.local-author-key != "" ? Colors.text : Colors.muted;
+                                        text: PublishState.local-author-key != "" ? PublishState.local-author-key : "(Generated automatically when you link or submit)";
+                                        color: PublishState.local-author-key != "" ? Colors.text : Colors.muted;
                                         font-family: "monospace";
                                         font-size: 11.5px;
                                         vertical-alignment: center;
                                         overflow: elide;
                                     }
                                 }
-                                if root.local-author-key != "": SoftButton {
+                                if PublishState.local-author-key != "": SoftButton {
                                     text: "Copy";
-                                    clicked => { root.copy-text(root.local-author-key); }
+                                    clicked => { root.copy-text(PublishState.local-author-key); }
                                 }
                             }
                         }
 
-                        if root.server-registered-key != "": VerticalLayout {
+                        if PublishState.server-registered-key != "": VerticalLayout {
                             spacing: 4px;
-                            FieldLabel { text: "Public key registered on " + root.selected-server-name; }
+                            FieldLabel { text: "Public key registered on " + PublishState.selected-server-name; }
                             Rectangle {
                                 height: 30px;
                                 background: Colors.window;
@@ -1546,7 +1451,7 @@ export component PublishPage inherits Rectangle {
                                     x: 10px;
                                     width: parent.width - 20px;
                                     height: parent.height;
-                                    text: root.server-registered-key;
+                                    text: PublishState.server-registered-key;
                                     color: Colors.text-soft;
                                     font-family: "monospace";
                                     font-size: 11px;
@@ -1559,21 +1464,21 @@ export component PublishPage inherits Rectangle {
                         HorizontalLayout {
                             alignment: start;
                             spacing: 8px;
-                            if !root.author-key-linked && !root.author-key-mismatch: AccentButton {
+                            if !PublishState.author-key-linked && !PublishState.author-key-mismatch: AccentButton {
                                 text: "Generate & Link Key";
                                 enabled: !root.busy;
-                                clicked => { root.link-author-key(false); }
+                                clicked => { PublishState.link-author-key(false); }
                             }
                             SoftButton {
                                 text: "Rotate / Replace Key";
                                 enabled: !root.busy;
-                                clicked => { root.link-author-key(true); }
+                                clicked => { PublishState.link-author-key(true); }
                             }
                         }
                     }
 
                     // ==== TAB 3: MODERATOR REVIEW QUEUE ====
-                    if root.publish-tab == 3 && root.is-reviewer: VerticalLayout {
+                    if PublishState.publish-tab == 3 && PublishState.is-reviewer: VerticalLayout {
                         spacing: 14px;
 
                         Card {
@@ -1582,20 +1487,20 @@ export component PublishPage inherits Rectangle {
 
                             LineEdit {
                                 placeholder-text: "e.g. Verified clean main.lua, or reason for rejection";
-                                text <=> root.review-note;
+                                text <=> PublishState.review-note;
                             }
                         }
 
                         Card {
-                            title: "Pending Addon Submissions (" + root.pending-reviews.length + ")";
+                            title: "Pending Addon Submissions (" + PublishState.pending-reviews.length + ")";
                             hint: "Approving counter-signs the addon with the server key and publishes it live.";
 
-                            if root.pending-reviews.length == 0: Text {
+                            if PublishState.pending-reviews.length == 0: Text {
                                 text: "No addon submissions waiting for review.";
                                 color: Colors.muted;
                                 font-size: 12.5px;
                             }
-                            for sub in root.pending-reviews: Rectangle {
+                            for sub in PublishState.pending-reviews: Rectangle {
                                 background: Colors.inset;
                                 border-radius: 8px;
                                 border-width: 1px;
@@ -1656,16 +1561,16 @@ export component PublishPage inherits Rectangle {
                                     HorizontalLayout {
                                         spacing: 8px;
                                         SoftButton {
-                                            text: root.inspect-submission-id == sub.submission-id ? "Hide files" : "Inspect files";
+                                            text: PublishState.inspect-submission-id == sub.submission-id ? "Hide files" : "Inspect files";
                                             height: 30px;
                                             enabled: !root.busy;
                                             clicked => {
-                                                if root.inspect-submission-id == sub.submission-id {
-                                                    root.inspect-submission-id = "";
+                                                if PublishState.inspect-submission-id == sub.submission-id {
+                                                    PublishState.inspect-submission-id = "";
                                                 } else {
-                                                    root.inspect-submission-id = sub.submission-id;
-                                                    root.inspect-selected = 0;
-                                                    root.inspect-submission(sub.submission-id);
+                                                    PublishState.inspect-submission-id = sub.submission-id;
+                                                    PublishState.inspect-selected = 0;
+                                                    PublishState.inspect-submission(sub.submission-id);
                                                 }
                                             }
                                         }
@@ -1675,16 +1580,16 @@ export component PublishPage inherits Rectangle {
                                             danger: true;
                                             height: 30px;
                                             enabled: !root.busy;
-                                            clicked => { root.review-submission(sub.submission-id, false, root.review-note); }
+                                            clicked => { PublishState.review-submission(sub.submission-id, false, PublishState.review-note); }
                                         }
                                         AccentButton {
                                             text: "Approve & Publish";
                                             height: 30px;
                                             enabled: !root.busy;
-                                            clicked => { root.review-submission(sub.submission-id, true, root.review-note); }
+                                            clicked => { PublishState.review-submission(sub.submission-id, true, PublishState.review-note); }
                                         }
                                     }
-                                    if root.inspect-submission-id == sub.submission-id: Rectangle {
+                                    if PublishState.inspect-submission-id == sub.submission-id: Rectangle {
                                         background: Colors.card;
                                         border-radius: 8px;
                                         border-width: 1px;
@@ -1692,43 +1597,104 @@ export component PublishPage inherits Rectangle {
                                         VerticalLayout {
                                             padding: 12px;
                                             spacing: 8px;
-                                            if root.inspect-loading: Text {
+                                            if PublishState.inspect-loading: Text {
                                                 text: "Loading staged archive contents…";
                                                 color: Colors.muted;
                                                 font-size: 12px;
                                             }
-                                            if !root.inspect-loading && root.inspect-files.length == 0: Text {
+                                            if !PublishState.inspect-loading && PublishState.inspect-files.length == 0: Text {
                                                 text: "No files returned for this submission.";
                                                 color: Colors.muted;
                                                 font-size: 12px;
                                             }
-                                            if !root.inspect-loading && root.inspect-files.length > 0: VerticalLayout {
+                                            if !PublishState.inspect-loading && PublishState.inspect-files.length > 0: VerticalLayout {
                                                 spacing: 8px;
-                                                FieldLabel { text: "Staged Archive Files (" + root.inspect-files.length + ")"; }
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    FieldLabel {
+                                                        text: "Staged Archive Files (" + PublishState.inspect-files.length + ")";
+                                                        vertical-alignment: center;
+                                                    }
+                                                    if PublishState.inspect-diff-summary != "": Rectangle {
+                                                        background: Theme.accent.with-alpha(0.12);
+                                                        border-radius: 4px;
+                                                        HorizontalLayout {
+                                                            padding-left: 7px;
+                                                            padding-right: 7px;
+                                                            padding-top: 2px;
+                                                            padding-bottom: 2px;
+                                                            Text {
+                                                                text: PublishState.inspect-diff-summary;
+                                                                color: Colors.text-soft;
+                                                                font-size: 10.5px;
+                                                                vertical-alignment: center;
+                                                            }
+                                                        }
+                                                    }
+                                                    Rectangle { horizontal-stretch: 1; }
+                                                    if PublishState.inspect-is-update && PublishState.inspect-changed-count > 0: HorizontalLayout {
+                                                        spacing: 4px;
+                                                        SoftButton {
+                                                            text: "Changed (" + PublishState.inspect-changed-count + ")";
+                                                            height: 24px;
+                                                            text-size: 11px;
+                                                            pad-x: 8px;
+                                                            enabled: !PublishState.inspect-changed-only;
+                                                            clicked => { PublishState.inspect-changed-only = true; }
+                                                        }
+                                                        SoftButton {
+                                                            text: "All (" + PublishState.inspect-files.length + ")";
+                                                            height: 24px;
+                                                            text-size: 11px;
+                                                            pad-x: 8px;
+                                                            enabled: PublishState.inspect-changed-only;
+                                                            clicked => { PublishState.inspect-changed-only = false; }
+                                                        }
+                                                    }
+                                                }
                                                 ScrollView {
-                                                    height: min(140px, root.inspect-files.length * 28px + 4px);
+                                                    height: min(150px, PublishState.inspect-files.length * 28px + 4px);
                                                     horizontal-scrollbar-policy: always-off;
                                                     viewport-width: self.width;
                                                     VerticalLayout {
                                                         spacing: 2px;
-                                                        for f[idx] in root.inspect-files: Rectangle {
-                                                            height: 26px;
+                                                        for f[idx] in PublishState.inspect-files: Rectangle {
+                                                            visible: !(PublishState.inspect-is-update && PublishState.inspect-changed-only && f.change == "unchanged");
+                                                            height: self.visible ? 26px : 0px;
                                                             border-radius: 5px;
-                                                            background: root.inspect-selected == idx
+                                                            background: PublishState.inspect-selected == idx
                                                                 ? Theme.accent.with-alpha(0.18)
                                                                 : (file-ta.has-hover ? #ffffff0e : transparent);
-                                                            HorizontalLayout {
+                                                            if self.visible: HorizontalLayout {
                                                                 padding-left: 8px;
                                                                 padding-right: 8px;
                                                                 spacing: 8px;
+                                                                if f.change != "": Text {
+                                                                    width: 14px;
+                                                                    text: f.change == "modified" ? "M" : (f.change == "added" ? "A" : (f.change == "removed" ? "D" : "·"));
+                                                                    color: f.change == "modified" ? Colors.attention : (f.change == "added" ? Colors.ok : (f.change == "removed" ? Colors.error : Colors.muted));
+                                                                    font-family: "monospace";
+                                                                    font-size: 11px;
+                                                                    font-weight: 700;
+                                                                    horizontal-alignment: center;
+                                                                    vertical-alignment: center;
+                                                                }
                                                                 Text {
                                                                     horizontal-stretch: 1;
                                                                     text: f.path;
-                                                                    color: root.inspect-selected == idx ? Colors.text : Colors.text-soft;
+                                                                    color: f.change == "removed"
+                                                                        ? Colors.error
+                                                                        : (PublishState.inspect-selected == idx ? Colors.text : Colors.text-soft);
                                                                     font-family: "monospace";
                                                                     font-size: 11.5px;
                                                                     vertical-alignment: center;
                                                                     overflow: elide;
+                                                                }
+                                                                if f.change == "modified" && f.has-diff: Text {
+                                                                    text: "diff";
+                                                                    color: Colors.attention;
+                                                                    font-size: 10px;
+                                                                    vertical-alignment: center;
                                                                 }
                                                                 if f.truncated: Text {
                                                                     text: "truncated";
@@ -1745,55 +1711,169 @@ export component PublishPage inherits Rectangle {
                                                             }
                                                             file-ta := TouchArea {
                                                                 mouse-cursor: pointer;
-                                                                clicked => { root.inspect-selected = idx; }
+                                                                clicked => {
+                                                                    PublishState.inspect-selected = idx;
+                                                                    if f.has-diff {
+                                                                        PublishState.inspect-show-diff = true;
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
                                                 }
-                                                if root.inspect-selected >= 0 && root.inspect-selected < root.inspect-files.length: VerticalLayout {
+                                                if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length: VerticalLayout {
                                                     spacing: 4px;
                                                     HorizontalLayout {
                                                         spacing: 8px;
                                                         Text {
                                                             horizontal-stretch: 1;
-                                                            text: root.inspect-files[root.inspect-selected].path + "  ·  sha256: " + root.inspect-files[root.inspect-selected].sha256;
+                                                            text: PublishState.inspect-files[PublishState.inspect-selected].path
+                                                                + (PublishState.inspect-files[PublishState.inspect-selected].change != ""
+                                                                    ? " [" + PublishState.inspect-files[PublishState.inspect-selected].change + "]"
+                                                                    : "")
+                                                                + "  ·  sha256: "
+                                                                + PublishState.inspect-files[PublishState.inspect-selected].sha256;
                                                             color: Colors.muted;
                                                             font-family: "monospace";
                                                             font-size: 10.5px;
                                                             vertical-alignment: center;
                                                             overflow: elide;
                                                         }
-                                                        if root.inspect-files[root.inspect-selected].has-preview: SoftButton {
+                                                        if PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-files[PublishState.inspect-selected].has-preview: HorizontalLayout {
+                                                            spacing: 4px;
+                                                            SoftButton {
+                                                                text: "Diff";
+                                                                height: 24px;
+                                                                text-size: 11px;
+                                                                pad-x: 8px;
+                                                                enabled: !PublishState.inspect-show-diff;
+                                                                clicked => { PublishState.inspect-show-diff = true; }
+                                                            }
+                                                            SoftButton {
+                                                                text: "Full file";
+                                                                height: 24px;
+                                                                text-size: 11px;
+                                                                pad-x: 8px;
+                                                                enabled: PublishState.inspect-show-diff;
+                                                                clicked => { PublishState.inspect-show-diff = false; }
+                                                            }
+                                                        }
+                                                        if PublishState.inspect-files[PublishState.inspect-selected].has-preview: SoftButton {
                                                             text: "Copy";
                                                             height: 24px;
                                                             text-size: 11px;
                                                             pad-x: 8px;
-                                                            clicked => { root.copy-text(root.inspect-files[root.inspect-selected].preview); }
+                                                            clicked => { root.copy-text(PublishState.inspect-files[PublishState.inspect-selected].preview); }
                                                         }
                                                     }
-                                                    if root.inspect-files[root.inspect-selected].has-preview: Rectangle {
-                                                        height: 220px;
-                                                        background: Colors.window;
-                                                        border-radius: 6px;
-                                                        border-width: 1px;
-                                                        border-color: Colors.border;
-                                                        ScrollView {
-                                                            width: 100%;
-                                                            height: 100%;
-                                                            viewport-width: self.width;
-                                                            VerticalLayout {
-                                                                padding: 10px;
-                                                                Text {
-                                                                    text: root.inspect-files[root.inspect-selected].preview;
-                                                                    color: Colors.text;
-                                                                    font-family: "monospace";
-                                                                    font-size: 11.5px;
-                                                                    wrap: word-wrap;
+                                                    if PublishState.inspect-files[PublishState.inspect-selected].change == "removed" && PublishState.inspect-files[PublishState.inspect-selected].has-preview: Text {
+                                                        text: "Removed in this update (showing previous live file):";
+                                                        color: Colors.error;
+                                                        font-size: 11px;
+                                                    }
+                                                    if PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff: VerticalLayout {
+                                                        spacing: 4px;
+                                                        Rectangle {
+                                                            height: 260px;
+                                                            background: Colors.window;
+                                                            border-radius: 6px;
+                                                            border-width: 1px;
+                                                            border-color: Colors.border;
+                                                            ScrollView {
+                                                                width: 100%;
+                                                                height: 100%;
+                                                                viewport-width: self.width;
+                                                                VerticalLayout {
+                                                                    padding-top: 6px;
+                                                                    padding-bottom: 6px;
+                                                                    spacing: 0px;
+                                                                    for dl in PublishState.inspect-files[PublishState.inspect-selected].diff: Rectangle {
+                                                                        background: dl.kind == "add"
+                                                                            ? #2ea04328
+                                                                            : (dl.kind == "del"
+                                                                                ? #f8514928
+                                                                                : (dl.kind == "hunk" ? Theme.accent.with-alpha(0.14) : transparent));
+                                                                        HorizontalLayout {
+                                                                            padding-left: 6px;
+                                                                            padding-right: 8px;
+                                                                            padding-top: 1px;
+                                                                            padding-bottom: 1px;
+                                                                            spacing: 6px;
+                                                                            Text {
+                                                                                width: 34px;
+                                                                                text: dl.old-line;
+                                                                                color: Colors.muted;
+                                                                                font-family: "monospace";
+                                                                                font-size: 10.5px;
+                                                                                horizontal-alignment: right;
+                                                                            }
+                                                                            Text {
+                                                                                width: 34px;
+                                                                                text: dl.new-line;
+                                                                                color: Colors.muted;
+                                                                                font-family: "monospace";
+                                                                                font-size: 10.5px;
+                                                                                horizontal-alignment: right;
+                                                                            }
+                                                                            Text {
+                                                                                width: 12px;
+                                                                                text: dl.kind == "add" ? "+" : (dl.kind == "del" ? "-" : " ");
+                                                                                color: dl.kind == "add" ? Colors.ok : (dl.kind == "del" ? Colors.error : Colors.muted);
+                                                                                font-family: "monospace";
+                                                                                font-size: 11.5px;
+                                                                                font-weight: 700;
+                                                                                horizontal-alignment: center;
+                                                                            }
+                                                                            Text {
+                                                                                horizontal-stretch: 1;
+                                                                                text: dl.text;
+                                                                                color: dl.kind == "hunk" ? Theme.accent : Colors.text;
+                                                                                font-family: "monospace";
+                                                                                font-size: 11.5px;
+                                                                                wrap: word-wrap;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        if PublishState.inspect-files[PublishState.inspect-selected].diff-truncated: Text {
+                                                            text: "Diff truncated due to size or line budget; switch to Full file to inspect.";
+                                                            color: Colors.attention;
+                                                            font-size: 11px;
+                                                        }
+                                                    }
+                                                    if !(PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff) && PublishState.inspect-files[PublishState.inspect-selected].has-preview: VerticalLayout {
+                                                        spacing: 4px;
+                                                        if PublishState.inspect-files[PublishState.inspect-selected].change == "modified" && PublishState.inspect-files[PublishState.inspect-selected].diff-truncated && !PublishState.inspect-files[PublishState.inspect-selected].has-diff: Text {
+                                                            text: "File exceeded inline diff limit; showing preview:";
+                                                            color: Colors.attention;
+                                                            font-size: 11px;
+                                                        }
+                                                        Rectangle {
+                                                            height: 240px;
+                                                            background: Colors.window;
+                                                            border-radius: 6px;
+                                                            border-width: 1px;
+                                                            border-color: Colors.border;
+                                                            ScrollView {
+                                                                width: 100%;
+                                                                height: 100%;
+                                                                viewport-width: self.width;
+                                                                VerticalLayout {
+                                                                    padding: 10px;
+                                                                    Text {
+                                                                        text: PublishState.inspect-files[PublishState.inspect-selected].preview;
+                                                                        color: Colors.text;
+                                                                        font-family: "monospace";
+                                                                        font-size: 11.5px;
+                                                                        wrap: word-wrap;
+                                                                    }
                                                                 }
                                                             }
                                                         }
                                                     }
-                                                    if !root.inspect-files[root.inspect-selected].has-preview: Text {
+                                                    if !PublishState.inspect-files[PublishState.inspect-selected].has-preview && !PublishState.inspect-files[PublishState.inspect-selected].has-diff: Text {
                                                         text: "Binary or non-text file (preview unavailable; verified by SHA-256 above).";
                                                         color: Colors.muted;
                                                         font-size: 11.5px;
@@ -1807,15 +1887,15 @@ export component PublishPage inherits Rectangle {
                         }
 
                         Card {
-                            title: "Pending Collaborator Requests (" + root.pending-collab-reviews.length + ")";
+                            title: "Pending Collaborator Requests (" + PublishState.pending-collab-reviews.length + ")";
                             hint: "Approved collaborators can push updates to the addon with their own linked key.";
 
-                            if root.pending-collab-reviews.length == 0: Text {
+                            if PublishState.pending-collab-reviews.length == 0: Text {
                                 text: "No collaborator requests waiting for review.";
                                 color: Colors.muted;
                                 font-size: 12.5px;
                             }
-                            for req in root.pending-collab-reviews: Rectangle {
+                            for req in PublishState.pending-collab-reviews: Rectangle {
                                 background: Colors.inset;
                                 border-radius: 8px;
                                 border-width: 1px;
@@ -1845,13 +1925,13 @@ export component PublishPage inherits Rectangle {
                                             danger: true;
                                             height: 30px;
                                             enabled: !root.busy;
-                                            clicked => { root.review-collaborator(req.request-id, false, root.review-note); }
+                                            clicked => { PublishState.review-collaborator(req.request-id, false, PublishState.review-note); }
                                         }
                                         AccentButton {
                                             text: "Approve collaborator";
                                             height: 30px;
                                             enabled: !root.busy;
-                                            clicked => { root.review-collaborator(req.request-id, true, root.review-note); }
+                                            clicked => { PublishState.review-collaborator(req.request-id, true, PublishState.review-note); }
                                         }
                                     }
                                 }

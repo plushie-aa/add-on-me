@@ -1146,9 +1146,10 @@ impl PublishService {
         })
     }
 
-    /// Reviewer-only inspection of a pending submission's staged zip contents and text previews.
-    pub async fn inspect_submission_files(
+    /// Reviewer-only inspection of a pending submission's staged zip contents, previews, and live diff.
+    pub(crate) async fn inspect_submission_files(
         &self,
+        app_state: &AppState,
         member: &VerifiedMember,
         submission_id: &str,
     ) -> Result<SubmissionFilesResponse, PublishError> {
@@ -1162,20 +1163,27 @@ impl PublishService {
         if !is_safe_hex_id(sub_id) {
             return Err(PublishError::bad_request("Invalid submission ID."));
         }
-        let sub = {
+        let (sub, existing_addon) = {
             let st = self.state.read().await;
-            st.submissions
+            let sub = st
+                .submissions
                 .iter()
                 .find(|s| s.submission_id == sub_id && s.status == "pending")
                 .cloned()
-                .ok_or_else(|| PublishError::not_found("Pending submission not found."))?
+                .ok_or_else(|| PublishError::not_found("Pending submission not found."))?;
+            let existing = st.addons.get(&sub.addon_id).cloned();
+            (sub, existing)
         };
         let zip_path = self.staged_zip_path(&sub.submission_id);
         let expected_sha = sub.zip_sha256.clone();
-        let files = tokio::task::spawn_blocking(move || inspect_zip_files(&zip_path, &expected_sha))
-            .await
-            .map_err(|e| PublishError::internal(e.into()))?
-            .map_err(PublishError::internal)?;
+        let is_update = sub.is_update || existing_addon.is_some();
+        let live_zip_path = is_update.then(|| app_state.dir.join(format!("{}.zip", sub.addon_id)));
+        let (files, diff_summary) = tokio::task::spawn_blocking(move || {
+            inspect_zip_files_with_diff(&zip_path, &expected_sha, live_zip_path.as_deref())
+        })
+        .await
+        .map_err(|e| PublishError::internal(e.into()))?
+        .map_err(PublishError::internal)?;
 
         self.append_audit_log(AuditEntry {
             timestamp: format_utc_timestamp_secs(now_unix_secs()),
@@ -1194,6 +1202,10 @@ impl PublishService {
             addon_id: sub.addon_id,
             zip_sha256: sub.zip_sha256,
             files,
+            is_update,
+            previous_version: existing_addon.as_ref().map(|a| a.version.clone()),
+            previous_release: existing_addon.as_ref().map(|a| a.release),
+            diff_summary,
         })
     }
 

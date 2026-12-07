@@ -437,10 +437,11 @@ async fn publish_review_submission(
 }
 
 async fn publish_review_files(
+    State(state): State<AppState>,
     PublishFreshMember(publish, member): PublishFreshMember,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Json<addon_shared::publish::SubmissionFilesResponse>, ApiError> {
-    Ok(Json(publish.inspect_submission_files(&member, &id).await?))
+    Ok(Json(publish.inspect_submission_files(&state, &member, &id).await?))
 }
 
 async fn publish_review_download(

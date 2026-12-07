@@ -16,36 +16,42 @@ pub fn begin_readme_fetch(shared: &Shared, repo: &str, branch: &str) -> Option<(
         return None;
     }
     let key = readme_cache_key(repo, branch);
-    let mut app = shared.lock_or_recover();
-    if app.readmes.contains_key(&key) {
+    let (media, raw_url) = {
+        let app = shared.read_or_recover();
+        (Arc::clone(&app.media), app.github_raw_url.clone())
+    };
+    let mut cache = media.write_or_recover();
+    if cache.readmes.contains_key(&key) {
         return None;
     }
-    app.readmes.insert(key.clone(), ReadmeState::Loading);
-    Some((app.github_raw_url.clone(), key.0, key.1))
+    cache.readmes.insert(key.clone(), ReadmeState::Loading);
+    Some((raw_url, key.0, key.1))
 }
 
 pub async fn finish_readme_fetch(shared: &Shared, api: &Api, raw_base: &str, repo: &str, branch: &str) {
     let key = readme_cache_key(repo, branch);
+    let media = Arc::clone(&shared.read_or_recover().media);
     let fetched = api.github_readme_from(raw_base, &key.0, &key.1).await.ok().flatten();
-    shared
-        .lock_or_recover()
+    media
+        .write_or_recover()
         .readmes
         .insert(key, ReadmeState::Loaded(fetched));
 }
 
 pub fn readme_targets_for(shared: &Shared, source_url: &str, id: &str) -> (String, String, Vec<ImageSource>) {
-    shared.lock().unwrap().single_card_readme_targets(source_url, id)
+    shared.read_or_recover().single_card_readme_targets(source_url, id)
 }
 
 #[cfg(test)]
 pub fn icon_targets(shared: &Shared) -> Vec<ImageSource> {
-    let app = shared.lock_or_recover();
+    let app = shared.read_or_recover();
+    let media = app.media.read_or_recover();
     let mut seen: std::collections::HashSet<ImageSource> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for item in app.items() {
         if let Item::Addon(r) = item {
             if let Some(src) = r.icon_source {
-                if !app.images.contains_key(&src) && seen.insert(src.clone()) {
+                if !media.images.contains_key(&src) && seen.insert(src.clone()) {
                     out.push(src);
                 }
             }
@@ -55,20 +61,21 @@ pub fn icon_targets(shared: &Shared) -> Vec<ImageSource> {
 }
 
 pub fn begin_image_fetches(shared: &Shared, sources: Vec<ImageSource>) -> Vec<ImageSource> {
-    let mut app = shared.lock_or_recover();
+    let media = Arc::clone(&shared.read_or_recover().media);
+    let mut cache = media.write_or_recover();
     let mut to_fetch = Vec::new();
     for src in sources {
-        if app.images.contains_key(&src) {
+        if cache.images.contains_key(&src) {
             continue;
         }
-        if app.images.len() >= MAX_CACHED_IMAGES {
+        if cache.images.len() >= MAX_CACHED_IMAGES {
             // Evict finished entries before adding more so memory stays bounded.
-            app.images.retain(|_, v| matches!(v, ImageState::Loading));
+            cache.images.retain(|_, v| matches!(v, ImageState::Loading));
         }
-        if app.images.len() >= MAX_CACHED_IMAGES {
+        if cache.images.len() >= MAX_CACHED_IMAGES {
             break;
         }
-        app.images.insert(src.clone(), ImageState::Loading);
+        cache.images.insert(src.clone(), ImageState::Loading);
         to_fetch.push(src);
     }
     to_fetch
@@ -83,6 +90,7 @@ pub async fn finish_icon_fetch(shared: &Shared, api: &Api, source: ImageSource) 
 }
 
 async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSource, is_icon: bool) {
+    let media = Arc::clone(&shared.read_or_recover().media);
     let decoded = match &source {
         ImageSource::Local { base_dir, rel } => {
             let base = base_dir.clone();
@@ -100,7 +108,7 @@ async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSourc
         }
         ImageSource::Remote(url) => {
             let (allowed_hosts, allow_http, auth_token) = {
-                let app = shared.lock_or_recover();
+                let app = shared.read_or_recover();
                 // Attach a source's Discord Bearer token ONLY for addon icon fetches matching that
                 // source's full origin + base path prefix (`/api/addons/<id>/icon`), never for
                 // third-party README images or sibling subpaths on shared hosts.
@@ -149,9 +157,8 @@ async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSourc
             }
         }
     };
-    shared
-        .lock()
-        .unwrap()
+    media
+        .write_or_recover()
         .images
         .insert(source, ImageState::Loaded(decoded.map(Arc::new)));
 }
