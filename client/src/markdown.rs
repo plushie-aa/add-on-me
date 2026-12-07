@@ -45,8 +45,7 @@ pub fn is_safe_image_url(url: &reqwest::Url, extra_hosts: &[String], allow_http:
         return false;
     };
     let host_lower = host.to_ascii_lowercase();
-    SAFE_IMAGE_HOSTS.iter().any(|&h| h == host_lower)
-        || extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host_lower))
+    SAFE_IMAGE_HOSTS.iter().any(|&h| h == host_lower) || extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host_lower))
 }
 
 pub const MAX_README_BYTES: usize = 512 * 1024;
@@ -250,7 +249,10 @@ impl Builder {
                 continue;
             }
             let lower = inner.to_ascii_lowercase();
-            let tag_name = lower.split(|c: char| c.is_whitespace() || c == '/').next().unwrap_or("");
+            let tag_name = lower
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
 
             if let Some(closing) = skip_tag {
                 if tag_name == closing {
@@ -287,7 +289,10 @@ impl Builder {
 
             // Extract `<img src="..." alt="...">`.
             if lower.starts_with("img")
-                && matches!(lower.as_bytes().get(3), Some(b' ' | b'\t' | b'\n' | b'\r' | b'/') | None)
+                && matches!(
+                    lower.as_bytes().get(3),
+                    Some(b' ' | b'\t' | b'\n' | b'\r' | b'/') | None
+                )
             {
                 let attrs = &inner[3..];
                 if let Some(src) = parse_html_attr(attrs, "src") {
@@ -522,7 +527,8 @@ pub fn parse(input: &str) -> Vec<Block> {
 
     b.flush_list_item();
     if b.truncated {
-        b.blocks.push(Block::simple("quote", "… README truncated for display.".into()));
+        b.blocks
+            .push(Block::simple("quote", "… README truncated for display.".into()));
     }
     b.blocks
 }
@@ -545,8 +551,7 @@ fn html_heading_open(lower_inner: &str) -> Option<&'static str> {
         ("h6", "h3"),
     ] {
         if lower_inner == tag
-            || (lower_inner.starts_with(tag)
-                && matches!(lower_inner.as_bytes().get(tag.len()), Some(b' ' | b'\t')))
+            || (lower_inner.starts_with(tag) && matches!(lower_inner.as_bytes().get(tag.len()), Some(b' ' | b'\t')))
         {
             return Some(kind);
         }
@@ -682,9 +687,7 @@ fn parse_html_attr(tag: &str, name: &str) -> Option<String> {
             break;
         }
         let name_start = i;
-        while i < len
-            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':' | b'.'))
-        {
+        while i < len && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':' | b'.')) {
             i += 1;
         }
         if i == name_start {
@@ -867,9 +870,7 @@ pub fn decode_image_with_max(bytes: &[u8], max_width: u32, max_height: u32) -> O
     if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIM);
     limits.max_image_height = Some(MAX_DECODE_DIM);
@@ -878,11 +879,7 @@ pub fn decode_image_with_max(bytes: &[u8], max_width: u32, max_height: u32) -> O
 
     let img = reader.decode().ok()?;
     let img = if img.width() > max_width || img.height() > max_height {
-        img.resize(
-            max_width,
-            max_height,
-            image::imageops::FilterType::Triangle,
-        )
+        img.resize(max_width, max_height, image::imageops::FilterType::Triangle)
     } else {
         img
     };
@@ -990,10 +987,7 @@ print(x)
             blocks[1],
             Block::image("Build".into(), "https://img.shields.io/badge/ok-green".into())
         );
-        assert_eq!(
-            blocks[2],
-            Block::image("Screenshot".into(), "docs/shot.png".into())
-        );
+        assert_eq!(blocks[2], Block::image("Screenshot".into(), "docs/shot.png".into()));
         assert_eq!(
             blocks[3],
             Block::simple("p", "A great addon with snake_case and docs.".into())
@@ -1068,15 +1062,9 @@ Read [the guide][g].
         assert_eq!(blocks[0], Block::simple("h1", "C# Guide".into()));
         assert_eq!(
             blocks[1],
-            Block::simple(
-                "p",
-                "Edit <id>.kdl with Vec<String> and __all__ and 2*3*4.".into()
-            )
+            Block::simple("p", "Edit <id>.kdl with Vec<String> and __all__ and 2*3*4.".into())
         );
-        assert_eq!(
-            blocks[2],
-            Block::simple("p", "Literal entity: &lt;tag> — ok.".into())
-        );
+        assert_eq!(blocks[2], Block::simple("p", "Literal entity: &lt;tag> — ok.".into()));
         assert_eq!(blocks[3], Block::simple("p", "Read the guide.".into()));
         assert_eq!(
             blocks[4],
@@ -1095,14 +1083,30 @@ Read [the guide][g].
         );
         // Multi-byte UTF-8 paths crossing byte indices 7 and 8 must not panic.
         assert_eq!(
-            resolve_image_source("aa画像.png", raw_base, "", "", Some(Path::new("/tmp/addon")), &[], false),
+            resolve_image_source(
+                "aa画像.png",
+                raw_base,
+                "",
+                "",
+                Some(Path::new("/tmp/addon")),
+                &[],
+                false
+            ),
             Some(ImageSource::Local {
                 base_dir: PathBuf::from("/tmp/addon"),
                 rel: "aa画像.png".into(),
             })
         );
         assert_eq!(
-            resolve_image_source("日本語.png", raw_base, "", "", Some(Path::new("/tmp/addon")), &[], false),
+            resolve_image_source(
+                "日本語.png",
+                raw_base,
+                "",
+                "",
+                Some(Path::new("/tmp/addon")),
+                &[],
+                false
+            ),
             Some(ImageSource::Local {
                 base_dir: PathBuf::from("/tmp/addon"),
                 rel: "日本語.png".into(),
@@ -1110,7 +1114,15 @@ Read [the guide][g].
         );
         // Unsafe branch traversal is rejected.
         assert_eq!(
-            resolve_image_source("docs/ui.png", raw_base, "alice/addon", "../../evil/repo", None, &[], false),
+            resolve_image_source(
+                "docs/ui.png",
+                raw_base,
+                "alice/addon",
+                "../../evil/repo",
+                None,
+                &[],
+                false
+            ),
             None
         );
         assert_eq!(
@@ -1128,7 +1140,15 @@ Read [the guide][g].
             ))
         );
         assert_eq!(
-            resolve_image_source("../secret.png", raw_base, "", "", Some(Path::new("/tmp/addon")), &[], false),
+            resolve_image_source(
+                "../secret.png",
+                raw_base,
+                "",
+                "",
+                Some(Path::new("/tmp/addon")),
+                &[],
+                false
+            ),
             None
         );
         assert_eq!(
@@ -1136,7 +1156,15 @@ Read [the guide][g].
             None
         );
         assert_eq!(
-            resolve_image_source("https://tracker.evil.example/pixel.png", raw_base, "", "", None, &[], false),
+            resolve_image_source(
+                "https://tracker.evil.example/pixel.png",
+                raw_base,
+                "",
+                "",
+                None,
+                &[],
+                false
+            ),
             None
         );
         assert_eq!(
@@ -1163,10 +1191,20 @@ Read [the guide][g].
                 &["addons.myguild.example".into()],
                 false,
             ),
-            Some(ImageSource::Remote("https://addons.myguild.example/icons/foo.png".into()))
+            Some(ImageSource::Remote(
+                "https://addons.myguild.example/icons/foo.png".into()
+            ))
         );
         assert_eq!(
-            resolve_image_source("shots/1.png", raw_base, "", "", Some(Path::new("/tmp/addon")), &[], false),
+            resolve_image_source(
+                "shots/1.png",
+                raw_base,
+                "",
+                "",
+                Some(Path::new("/tmp/addon")),
+                &[],
+                false
+            ),
             Some(ImageSource::Local {
                 base_dir: PathBuf::from("/tmp/addon"),
                 rel: "shots/1.png".into(),

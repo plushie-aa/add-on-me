@@ -10,9 +10,7 @@ use addon_shared::{clean_rel_path, is_valid_id, kdl_quote, AddonInfo};
 use anyhow::Context;
 
 use crate::catalog::{ICON_EXTENSIONS, MAX_ICON_BYTES};
-use crate::signing::{
-    set_top_level_kdl_node, sign_addons_with_options, write_replacing, SignOptions,
-};
+use crate::signing::{set_top_level_kdl_node, sign_addons_with_options, write_replacing, SignOptions};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackOptions {
     pub addon_dir: PathBuf,
@@ -51,10 +49,7 @@ pub async fn pack_addon(
         anyhow::bail!("{} is not a directory", opts.addon_dir.display());
     }
 
-    let canonical = opts
-        .addon_dir
-        .canonicalize()
-        .unwrap_or_else(|_| opts.addon_dir.clone());
+    let canonical = opts.addon_dir.canonicalize().unwrap_or_else(|_| opts.addon_dir.clone());
     let folder_name = canonical
         .file_name()
         .and_then(|s| s.to_str())
@@ -67,7 +62,10 @@ pub async fn pack_addon(
         Some(p) => p.trim().to_string(),
         None => folder_name.clone(),
     };
-    if addon_path.contains('/') || addon_path.contains('\\') || clean_rel_path(&addon_path).as_deref() != Some(addon_path.as_str()) {
+    if addon_path.contains('/')
+        || addon_path.contains('\\')
+        || clean_rel_path(&addon_path).as_deref() != Some(addon_path.as_str())
+    {
         anyhow::bail!("invalid addon folder path {addon_path:?}");
     }
 
@@ -82,17 +80,11 @@ pub async fn pack_addon(
         None => sanitize_id(&folder_name),
     };
     if !is_valid_id(&id) {
-        anyhow::bail!(
-            "invalid addon id {id:?} (only letters, digits, '-', '_' and '.' are allowed; pass --id)"
-        );
+        anyhow::bail!("invalid addon id {id:?} (only letters, digits, '-', '_' and '.' are allowed; pass --id)");
     }
 
-    std::fs::create_dir_all(&opts.out_dir)
-        .with_context(|| format!("creating {}", opts.out_dir.display()))?;
-    let canonical_out = opts
-        .out_dir
-        .canonicalize()
-        .unwrap_or_else(|_| opts.out_dir.clone());
+    std::fs::create_dir_all(&opts.out_dir).with_context(|| format!("creating {}", opts.out_dir.display()))?;
+    let canonical_out = opts.out_dir.canonicalize().unwrap_or_else(|_| opts.out_dir.clone());
     if canonical_out == canonical || canonical_out.starts_with(&canonical) {
         anyhow::bail!(
             "output folder {} cannot be inside the addon folder {}",
@@ -104,7 +96,14 @@ pub async fn pack_addon(
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut seen_lower = std::collections::HashSet::new();
     let mut skipped_symlinks = 0usize;
-    collect_pack_files(&opts.addon_dir, "", 0, &mut files, &mut seen_lower, &mut skipped_symlinks)?;
+    collect_pack_files(
+        &opts.addon_dir,
+        "",
+        0,
+        &mut files,
+        &mut seen_lower,
+        &mut skipped_symlinks,
+    )?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let zip_path = opts.out_dir.join(format!("{id}.zip"));
@@ -114,17 +113,14 @@ pub async fn pack_addon(
         .with_context(|| format!("creating temp zip in {}", opts.out_dir.display()))?;
     {
         let mut writer = zip::ZipWriter::new(tmp.as_file());
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (rel, full) in &files {
             let entry_name = format!("{addon_path}/{rel}");
             writer
                 .start_file(&entry_name, options)
                 .with_context(|| format!("adding {entry_name} to zip"))?;
-            let mut src = std::fs::File::open(full)
-                .with_context(|| format!("reading {}", full.display()))?;
-            std::io::copy(&mut src, &mut writer)
-                .with_context(|| format!("writing {entry_name} to zip"))?;
+            let mut src = std::fs::File::open(full).with_context(|| format!("reading {}", full.display()))?;
+            std::io::copy(&mut src, &mut writer).with_context(|| format!("writing {entry_name} to zip"))?;
         }
         let mut finished = writer.finish().context("finishing addon zip")?;
         finished.flush().context("flushing addon zip")?;
@@ -140,8 +136,8 @@ pub async fn pack_addon(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", kdl_path.display())),
     };
-    let existing_cfg = parse_config(&existing_text, &id)
-        .with_context(|| format!("parsing existing {}", kdl_path.display()))?;
+    let existing_cfg =
+        parse_config(&existing_text, &id).with_context(|| format!("parsing existing {}", kdl_path.display()))?;
 
     let mut updated = existing_text;
     if existing_cfg.name.is_none() {
@@ -156,11 +152,7 @@ pub async fn pack_addon(
     }
     if existing_cfg.description.is_none() {
         if let Some(ref desc) = lua_meta.description {
-            updated = set_top_level_kdl_node(
-                &updated,
-                "description",
-                &format!("description {}", kdl_quote(desc)),
-            );
+            updated = set_top_level_kdl_node(&updated, "description", &format!("description {}", kdl_quote(desc)));
         }
     }
     let effective_version = opts
@@ -288,8 +280,7 @@ fn collect_pack_files(
             anyhow::bail!("refusing to pack unsafe file name {name:?} in {}: {why}", dir.display());
         }
         let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)
-            .with_context(|| format!("inspecting {}", path.display()))?;
+        let meta = std::fs::symlink_metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
         if meta.file_type().is_symlink() {
             *skipped_symlinks += 1;
             continue;

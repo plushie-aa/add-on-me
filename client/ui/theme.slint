@@ -215,6 +215,23 @@ export struct PublishSubmissionItem {
     review-note: string,
 }
 
+export struct PublishSubmissionFileItem {
+    path: string,
+    size: string,
+    sha256: string,
+    preview: string,
+    has-preview: bool,
+    truncated: bool,
+}
+
+export struct PublishHistoryItem {
+    release: int,
+    version: string,
+    size: string,
+    sha256: string,
+    archived-at: string,
+}
+
 export struct ChangelogItem {
     tag: string,
     title: string,

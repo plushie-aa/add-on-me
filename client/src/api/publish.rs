@@ -191,7 +191,6 @@ impl Api {
     }
 
     /// Lists files and text previews of a pending submission (`GET /api/publish/review/submission/{id}/files`).
-    #[cfg(test)]
     pub async fn publish_inspect_submission_files(
         &self,
         base_url: &str,
@@ -255,7 +254,6 @@ impl Api {
     }
 
     /// Unpublishes (yanks) a live addon (`POST /api/publish/addon/unpublish`).
-    #[cfg(test)]
     pub async fn publish_unpublish_addon(
         &self,
         base_url: &str,
@@ -278,7 +276,6 @@ impl Api {
     }
 
     /// Transfers addon ownership (`POST /api/publish/addon/transfer`).
-    #[cfg(test)]
     pub async fn publish_transfer_owner(
         &self,
         base_url: &str,
@@ -301,7 +298,6 @@ impl Api {
     }
 
     /// Lists archived releases available for rollback (`GET /api/publish/addon/{id}/history`).
-    #[cfg(test)]
     pub async fn publish_addon_history(
         &self,
         base_url: &str,
@@ -326,12 +322,10 @@ impl Api {
             bail!("{base_url} redirected on addon history; refusing");
         }
         let bytes = read_publish_response(response, base_url, "addon history", 1024 * 1024).await?;
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("{base_url} sent invalid addon history response"))
+        serde_json::from_slice(&bytes).with_context(|| format!("{base_url} sent invalid addon history response"))
     }
 
     /// Rolls back an addon to a prior archived release (`POST /api/publish/addon/rollback`).
-    #[cfg(test)]
     pub async fn publish_rollback_addon(
         &self,
         base_url: &str,
@@ -416,7 +410,6 @@ impl Api {
             bail!("{} redirected on {}; refusing", post.base_url, post.what);
         }
         let bytes = read_publish_response(response, post.base_url, post.what, 1024 * 1024).await?;
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("{} sent invalid {} response", post.base_url, post.what))
+        serde_json::from_slice(&bytes).with_context(|| format!("{} sent invalid {} response", post.base_url, post.what))
     }
 }

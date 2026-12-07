@@ -3,7 +3,7 @@
 import { LineEdit, ScrollView } from "std-widgets.slint";
 import {
     Theme, Colors, SourceItem, PublishAddonItem, PublishSubmissionItem,
-    PublishCollabRequestItem
+    PublishCollabRequestItem, PublishSubmissionFileItem, PublishHistoryItem
 } from "theme.slint";
 import {
     AccentButton, SoftButton, Badge, SettingsTab, Card, Switch,
@@ -165,6 +165,21 @@ export component PublishPage inherits Rectangle {
     // Reviewer note input (shared across queue actions).
     in-out property <string> review-note;
 
+    // Review Queue submission file & code inspector state.
+    in-out property <string> inspect-submission-id;
+    in property <[PublishSubmissionFileItem]> inspect-files;
+    in-out property <int> inspect-selected: 0;
+    in property <bool> inspect-loading: false;
+
+    // My Addons release history / rollback & management state.
+    in-out property <string> history-addon-id;
+    in property <[PublishHistoryItem]> history-entries;
+    in property <bool> history-loading: false;
+    in-out property <string> manage-addon-id;
+    in-out property <string> transfer-user-id;
+    in-out property <string> manage-reason;
+    in-out property <string> unpublish-confirm-id;
+
     callback select-server(string);
     callback refresh-publish();
     callback discord-sign-in(string);
@@ -185,6 +200,11 @@ export component PublishPage inherits Rectangle {
     callback remove-sync-file(string, string);             // addon_id, target
     callback review-submission(string, bool, string);      // submission_id, approve, note
     callback review-collaborator(string, bool, string);    // request_id, approve, note
+    callback inspect-submission(string);                   // submission_id
+    callback load-addon-history(string);                   // addon_id
+    callback rollback-addon(string, int, string);          // addon_id, target_release, reason
+    callback transfer-addon-owner(string, string);         // addon_id, new_owner_id
+    callback unpublish-addon(string, string);              // addon_id, reason
     callback copy-text(string);
 
     property <bool> publish-ready: root.selected-server-url != ""
@@ -1119,7 +1139,7 @@ export component PublishPage inherits Rectangle {
                                         }
                                     }
 
-                                    // Action buttons: synced files + collaborators
+                                    // Action buttons: synced files, collaborators, history/rollback, & owner/reviewer management
                                     HorizontalLayout {
                                         alignment: start;
                                         spacing: 8px;
@@ -1151,6 +1171,39 @@ export component PublishPage inherits Rectangle {
                                                     root.collab-addon-id = addon.id;
                                                     root.collab-discord-id = "";
                                                     root.collab-name = "";
+                                                }
+                                            }
+                                        }
+                                        if addon.is-owner || root.is-reviewer: SoftButton {
+                                            text: root.history-addon-id == addon.id ? "Hide history" : "History / Rollback";
+                                            height: 28px;
+                                            text-size: 12px;
+                                            pad-x: 10px;
+                                            enabled: !root.busy;
+                                            clicked => {
+                                                if root.history-addon-id == addon.id {
+                                                    root.history-addon-id = "";
+                                                } else {
+                                                    root.history-addon-id = addon.id;
+                                                    root.manage-reason = "";
+                                                    root.load-addon-history(addon.id);
+                                                }
+                                            }
+                                        }
+                                        if addon.is-owner || root.is-reviewer: SoftButton {
+                                            text: root.manage-addon-id == addon.id ? "Hide manage" : "Transfer / Unpublish";
+                                            height: 28px;
+                                            text-size: 12px;
+                                            pad-x: 10px;
+                                            clicked => {
+                                                if root.manage-addon-id == addon.id {
+                                                    root.manage-addon-id = "";
+                                                    root.unpublish-confirm-id = "";
+                                                } else {
+                                                    root.manage-addon-id = addon.id;
+                                                    root.transfer-user-id = "";
+                                                    root.manage-reason = "";
+                                                    root.unpublish-confirm-id = "";
                                                 }
                                             }
                                         }
@@ -1245,6 +1298,133 @@ export component PublishPage inherits Rectangle {
                                             enabled: !root.busy && !root.author-key-mismatch;
                                             clicked => {
                                                 root.request-collaborator(addon.id, root.collab-discord-id, root.collab-name);
+                                            }
+                                        }
+                                    }
+                                    if (addon.is-owner || root.is-reviewer) && root.history-addon-id == addon.id: Rectangle {
+                                        background: Colors.card;
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Colors.border;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 8px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                FieldLabel {
+                                                    horizontal-stretch: 1;
+                                                    text: "Archived Releases (current: r" + addon.release + ")";
+                                                }
+                                                SoftButton {
+                                                    text: "Reload";
+                                                    height: 24px;
+                                                    text-size: 11px;
+                                                    pad-x: 8px;
+                                                    enabled: !root.busy && !root.history-loading;
+                                                    clicked => { root.load-addon-history(addon.id); }
+                                                }
+                                            }
+                                            LineEdit {
+                                                placeholder-text: "Optional rollback reason (recorded in audit log)";
+                                                text <=> root.manage-reason;
+                                            }
+                                            if root.history-loading: Text {
+                                                text: "Loading archived releases…";
+                                                color: Colors.muted;
+                                                font-size: 12px;
+                                            }
+                                            if !root.history-loading && root.history-entries.length == 0: Text {
+                                                text: "No archived releases available for rollback yet.";
+                                                color: Colors.muted;
+                                                font-size: 12px;
+                                            }
+                                            for h in root.history-entries: HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: "r" + h.release + "  ·  v" + h.version + "  (" + h.size + ")  ·  " + h.archived-at;
+                                                    color: Colors.text-soft;
+                                                    font-size: 12px;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                                SoftButton {
+                                                    text: "Roll back to r" + h.release;
+                                                    height: 26px;
+                                                    text-size: 11.5px;
+                                                    pad-x: 10px;
+                                                    enabled: !root.busy && !root.author-key-mismatch;
+                                                    clicked => { root.rollback-addon(addon.id, h.release, root.manage-reason); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (addon.is-owner || root.is-reviewer) && root.manage-addon-id == addon.id: Rectangle {
+                                        background: Colors.card;
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Colors.border;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: "Transfer ownership"; }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    LineEdit {
+                                                        horizontal-stretch: 1;
+                                                        placeholder-text: "New owner Discord User ID (15–22 digits)";
+                                                        text <=> root.transfer-user-id;
+                                                    }
+                                                    SoftButton {
+                                                        text: "Transfer";
+                                                        height: 30px;
+                                                        text-size: 12px;
+                                                        enabled: !root.busy && !root.author-key-mismatch;
+                                                        clicked => { root.transfer-addon-owner(addon.id, root.transfer-user-id); }
+                                                    }
+                                                }
+                                                FieldHint { text: "Transfers catalog ownership of this addon (signed with your Ed25519 key)."; }
+                                            }
+                                            Rectangle { height: 1px; background: Colors.border; }
+                                            VerticalLayout {
+                                                spacing: 6px;
+                                                FieldLabel { text: "Unpublish from catalog"; }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    LineEdit {
+                                                        horizontal-stretch: 1;
+                                                        placeholder-text: "Optional reason (recorded in audit log)";
+                                                        text <=> root.manage-reason;
+                                                    }
+                                                    if root.unpublish-confirm-id != addon.id: SoftButton {
+                                                        text: "Unpublish…";
+                                                        danger: true;
+                                                        height: 30px;
+                                                        text-size: 12px;
+                                                        enabled: !root.busy && !root.author-key-mismatch;
+                                                        clicked => { root.unpublish-confirm-id = addon.id; }
+                                                    }
+                                                    if root.unpublish-confirm-id == addon.id: SoftButton {
+                                                        text: "Cancel";
+                                                        height: 30px;
+                                                        text-size: 12px;
+                                                        clicked => { root.unpublish-confirm-id = ""; }
+                                                    }
+                                                    if root.unpublish-confirm-id == addon.id: SoftButton {
+                                                        text: "Confirm unpublish";
+                                                        danger: true;
+                                                        height: 30px;
+                                                        text-size: 12px;
+                                                        enabled: !root.busy && !root.author-key-mismatch;
+                                                        clicked => {
+                                                            root.unpublish-confirm-id = "";
+                                                            root.unpublish-addon(addon.id, root.manage-reason);
+                                                        }
+                                                    }
+                                                }
+                                                FieldHint { text: "Archives the current release and removes this addon from the live server catalog."; }
                                             }
                                         }
                                     }
@@ -1474,8 +1654,22 @@ export component PublishPage inherits Rectangle {
                                         wrap: word-wrap;
                                     }
                                     HorizontalLayout {
-                                        alignment: end;
                                         spacing: 8px;
+                                        SoftButton {
+                                            text: root.inspect-submission-id == sub.submission-id ? "Hide files" : "Inspect files";
+                                            height: 30px;
+                                            enabled: !root.busy;
+                                            clicked => {
+                                                if root.inspect-submission-id == sub.submission-id {
+                                                    root.inspect-submission-id = "";
+                                                } else {
+                                                    root.inspect-submission-id = sub.submission-id;
+                                                    root.inspect-selected = 0;
+                                                    root.inspect-submission(sub.submission-id);
+                                                }
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
                                         SoftButton {
                                             text: "Reject";
                                             danger: true;
@@ -1488,6 +1682,124 @@ export component PublishPage inherits Rectangle {
                                             height: 30px;
                                             enabled: !root.busy;
                                             clicked => { root.review-submission(sub.submission-id, true, root.review-note); }
+                                        }
+                                    }
+                                    if root.inspect-submission-id == sub.submission-id: Rectangle {
+                                        background: Colors.card;
+                                        border-radius: 8px;
+                                        border-width: 1px;
+                                        border-color: Colors.border;
+                                        VerticalLayout {
+                                            padding: 12px;
+                                            spacing: 8px;
+                                            if root.inspect-loading: Text {
+                                                text: "Loading staged archive contents…";
+                                                color: Colors.muted;
+                                                font-size: 12px;
+                                            }
+                                            if !root.inspect-loading && root.inspect-files.length == 0: Text {
+                                                text: "No files returned for this submission.";
+                                                color: Colors.muted;
+                                                font-size: 12px;
+                                            }
+                                            if !root.inspect-loading && root.inspect-files.length > 0: VerticalLayout {
+                                                spacing: 8px;
+                                                FieldLabel { text: "Staged Archive Files (" + root.inspect-files.length + ")"; }
+                                                ScrollView {
+                                                    height: min(140px, root.inspect-files.length * 28px + 4px);
+                                                    horizontal-scrollbar-policy: always-off;
+                                                    viewport-width: self.width;
+                                                    VerticalLayout {
+                                                        spacing: 2px;
+                                                        for f[idx] in root.inspect-files: Rectangle {
+                                                            height: 26px;
+                                                            border-radius: 5px;
+                                                            background: root.inspect-selected == idx
+                                                                ? Theme.accent.with-alpha(0.18)
+                                                                : (file-ta.has-hover ? #ffffff0e : transparent);
+                                                            HorizontalLayout {
+                                                                padding-left: 8px;
+                                                                padding-right: 8px;
+                                                                spacing: 8px;
+                                                                Text {
+                                                                    horizontal-stretch: 1;
+                                                                    text: f.path;
+                                                                    color: root.inspect-selected == idx ? Colors.text : Colors.text-soft;
+                                                                    font-family: "monospace";
+                                                                    font-size: 11.5px;
+                                                                    vertical-alignment: center;
+                                                                    overflow: elide;
+                                                                }
+                                                                if f.truncated: Text {
+                                                                    text: "truncated";
+                                                                    color: Colors.attention;
+                                                                    font-size: 10px;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                                Text {
+                                                                    text: f.size;
+                                                                    color: Colors.muted;
+                                                                    font-size: 11px;
+                                                                    vertical-alignment: center;
+                                                                }
+                                                            }
+                                                            file-ta := TouchArea {
+                                                                mouse-cursor: pointer;
+                                                                clicked => { root.inspect-selected = idx; }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if root.inspect-selected >= 0 && root.inspect-selected < root.inspect-files.length: VerticalLayout {
+                                                    spacing: 4px;
+                                                    HorizontalLayout {
+                                                        spacing: 8px;
+                                                        Text {
+                                                            horizontal-stretch: 1;
+                                                            text: root.inspect-files[root.inspect-selected].path + "  ·  sha256: " + root.inspect-files[root.inspect-selected].sha256;
+                                                            color: Colors.muted;
+                                                            font-family: "monospace";
+                                                            font-size: 10.5px;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                        if root.inspect-files[root.inspect-selected].has-preview: SoftButton {
+                                                            text: "Copy";
+                                                            height: 24px;
+                                                            text-size: 11px;
+                                                            pad-x: 8px;
+                                                            clicked => { root.copy-text(root.inspect-files[root.inspect-selected].preview); }
+                                                        }
+                                                    }
+                                                    if root.inspect-files[root.inspect-selected].has-preview: Rectangle {
+                                                        height: 220px;
+                                                        background: Colors.window;
+                                                        border-radius: 6px;
+                                                        border-width: 1px;
+                                                        border-color: Colors.border;
+                                                        ScrollView {
+                                                            width: 100%;
+                                                            height: 100%;
+                                                            viewport-width: self.width;
+                                                            VerticalLayout {
+                                                                padding: 10px;
+                                                                Text {
+                                                                    text: root.inspect-files[root.inspect-selected].preview;
+                                                                    color: Colors.text;
+                                                                    font-family: "monospace";
+                                                                    font-size: 11.5px;
+                                                                    wrap: word-wrap;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if !root.inspect-files[root.inspect-selected].has-preview: Text {
+                                                        text: "Binary or non-text file (preview unavailable; verified by SHA-256 above).";
+                                                        color: Colors.muted;
+                                                        font-size: 11.5px;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

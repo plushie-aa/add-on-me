@@ -4,13 +4,12 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
 use addon_shared::config::parse_client_release_config;
 use addon_shared::publish::{
-    CollaboratorActionRequest, PublishSubmitRequest, PublishSyncFileRemoveRequest,
-    PublishSyncFileUpsertRequest, RegisterKeyRequest, ReviewDecisionRequest, RollbackAddonRequest,
-    TransferOwnerRequest, UnpublishAddonRequest, PUBLISH_COLLAB_REMOVE_PATH,
-    PUBLISH_COLLAB_REQUEST_PATH, PUBLISH_KEY_CHALLENGE_PATH, PUBLISH_KEY_REGISTER_PATH,
-    PUBLISH_REVIEW_COLLAB_PATH, PUBLISH_REVIEW_SUBMISSION_PATH, PUBLISH_ROLLBACK_PATH,
-    PUBLISH_STATUS_PATH, PUBLISH_SUBMIT_PATH, PUBLISH_SYNC_REMOVE_PATH, PUBLISH_SYNC_UPSERT_PATH,
-    PUBLISH_TRANSFER_PATH, PUBLISH_UNPUBLISH_PATH,
+    CollaboratorActionRequest, PublishSubmitRequest, PublishSyncFileRemoveRequest, PublishSyncFileUpsertRequest,
+    RegisterKeyRequest, ReviewDecisionRequest, RollbackAddonRequest, TransferOwnerRequest, UnpublishAddonRequest,
+    PUBLISH_COLLAB_REMOVE_PATH, PUBLISH_COLLAB_REQUEST_PATH, PUBLISH_KEY_CHALLENGE_PATH, PUBLISH_KEY_REGISTER_PATH,
+    PUBLISH_REVIEW_COLLAB_PATH, PUBLISH_REVIEW_SUBMISSION_PATH, PUBLISH_ROLLBACK_PATH, PUBLISH_STATUS_PATH,
+    PUBLISH_SUBMIT_PATH, PUBLISH_SYNC_REMOVE_PATH, PUBLISH_SYNC_UPSERT_PATH, PUBLISH_TRANSFER_PATH,
+    PUBLISH_UNPUBLISH_PATH,
 };
 use addon_shared::{
     clean_rel_path, is_valid_target, AddonInfo, AuthInfo, DiscordPollRequest, DiscordStartRequest,
@@ -20,9 +19,7 @@ use addon_shared::{
 use anyhow::Context;
 use axum::{
     body::Body,
-    extract::{
-        ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path as UrlPath, Query, Request, State,
-    },
+    extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts, Path as UrlPath, Query, Request, State},
     http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -31,15 +28,18 @@ use axum::{
 };
 use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
+use tower_http::compression::{
+    predicate::{DefaultPredicate, NotForContentType, Predicate},
+    CompressionLayer,
+};
 
 use crate::{
     auth::{AccessPolicy, AuthFailure, DiscordAuth, VerifiedMember},
     catalog::{
-        addon_requires_auth, check_client_signature, check_no_symlinks_under,
-        check_no_symlinks_under_meta, check_signatures, collect_listing_stamps, files_dir, find,
-        load_client_release, load_info_with_policy, policy_of, read_bounded_text, read_config,
-        resolve_addon_icon, scan_with_policies, try_cached_listing, AppState, CachedListing, FileStamp,
-        MAX_ICON_BYTES,
+        addon_requires_auth, check_client_signature, check_no_symlinks_under, check_no_symlinks_under_meta,
+        check_signatures, collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy,
+        policy_of, read_bounded_text, read_config, resolve_addon_icon, scan_with_policies, try_cached_listing,
+        AppState, CachedListing, FileStamp, MAX_ICON_BYTES,
     },
     publish::{PublishError, PublishService},
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
@@ -129,10 +129,7 @@ pub fn router_with_metrics(
                 PUBLISH_REVIEW_SUBMISSION_PATH,
                 post(publish_review_submission).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
             )
-            .route(
-                "/api/publish/review/submission/{id}/files",
-                get(publish_review_files),
-            )
+            .route("/api/publish/review/submission/{id}/files", get(publish_review_files))
             .route(
                 "/api/publish/review/submission/{id}/download",
                 get(publish_review_download),
@@ -149,10 +146,7 @@ pub fn router_with_metrics(
                 PUBLISH_TRANSFER_PATH,
                 post(publish_addon_transfer).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
             )
-            .route(
-                "/api/publish/addon/{id}/history",
-                get(publish_addon_history),
-            )
+            .route("/api/publish/addon/{id}/history", get(publish_addon_history))
             .route(
                 PUBLISH_ROLLBACK_PATH,
                 post(publish_addon_rollback).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
@@ -167,24 +161,35 @@ pub fn router_with_metrics(
             );
     }
 
+    let compress_predicate = DefaultPredicate::new()
+        .and(NotForContentType::new("application/zip"))
+        .and(NotForContentType::new("application/octet-stream"));
     let state = AppState::with_metrics(dir, auth, publish, metrics, metrics_token);
-    app.layer(middleware::from_fn_with_state(state.clone(), security_headers))
+    app.layer(CompressionLayer::new().compress_when(compress_predicate))
+        .layer(middleware::from_fn_with_state(state.clone(), security_headers))
         .with_state(state)
 }
 
 async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let method = req.method().clone();
     let path = req.uri().path().to_string();
     let mut res = next.run(req).await;
-    state.metrics.record_status(res.status().as_u16());
+    let status = res.status().as_u16();
+    let latency_ms = start.elapsed().as_millis() as u64;
+    state.metrics.record_status(status);
+    if status >= 500 {
+        tracing::error!(method = %method, path = %path, status, latency_ms, "http request failed");
+    } else if status >= 400 && status != 404 {
+        tracing::warn!(method = %method, path = %path, status, latency_ms, "http request rejected");
+    } else if path == "/healthz" || status == 304 || status == 404 {
+        tracing::debug!(method = %method, path = %path, status, latency_ms, "http request");
+    } else {
+        tracing::info!(method = %method, path = %path, status, latency_ms, "http request");
+    }
     let headers = res.headers_mut();
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     // Prevent caching mutable manifests/keys and all publish endpoints so rollouts never serve stale state.
     let is_download = !path.starts_with("/api/publish/")
         && (path.ends_with("/download")
@@ -192,10 +197,7 @@ async fn security_headers(State(state): State<AppState>, req: Request, next: Nex
             || path.contains("/files/")
             || path.starts_with("/api/client/download/"));
     if !is_download {
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     res
 }
@@ -250,15 +252,11 @@ async fn prometheus_metrics(
     let body = crate::metrics::render_prometheus(&state.metrics, catalog, auth_snap, pub_snap);
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
+        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
         body,
     )
         .into_response()
 }
-
 
 pub(crate) enum ApiError {
     NotFound(&'static str),
@@ -494,11 +492,7 @@ async fn publish_addon_transfer(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<TransferOwnerRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    Ok(Json(
-        publish
-            .transfer_owner(state.auth.as_deref(), &member, req)
-            .await?,
-    ))
+    Ok(Json(publish.transfer_owner(state.auth.as_deref(), &member, req).await?))
 }
 
 async fn publish_addon_history(
@@ -610,17 +604,13 @@ async fn auth_discord_poll(
     }
 }
 
-
-async fn list_addons(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
+async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let require_all = state.auth.as_ref().is_some_and(|a| a.config().require_auth_all);
     let member = match authenticate_request(&state, &headers).await {
         Ok(m) => m,
-        Err(ApiError::Auth(
-            AuthFailure::Unauthorized(_) | AuthFailure::Forbidden(_) | AuthFailure::Unavailable(_),
-        )) if !require_all => {
+        Err(ApiError::Auth(AuthFailure::Unauthorized(_) | AuthFailure::Forbidden(_) | AuthFailure::Unavailable(_)))
+            if !require_all =>
+        {
             // Fall back to anonymous on mixed servers so expired/unverifiable tokens still see public addons.
             None
         }
@@ -712,10 +702,7 @@ fn filter_and_respond(
     json_with_etag(headers, &visible, state.auth.is_some())
 }
 
-async fn get_client_release(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
+async fn get_client_release(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let vary_auth = state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates);
     if vary_auth {
         let member = authenticate_request(&state, &headers).await?;
@@ -730,9 +717,7 @@ async fn get_client_release(
     json_with_etag(&headers, &release, vary_auth)
 }
 
-fn serialize_json_with_etag<T: serde::Serialize>(
-    value: &T,
-) -> Result<(axum::body::Bytes, HeaderValue), ApiError> {
+fn serialize_json_with_etag<T: serde::Serialize>(value: &T) -> Result<(axum::body::Bytes, HeaderValue), ApiError> {
     let body = serde_json::to_vec(value).context("serializing JSON response")?;
     let digest = Sha256::digest(&body);
     let etag = format!("\"{}\"", hex::encode(&digest[..16]));
@@ -801,8 +786,7 @@ async fn download_client_binary(
     let Some(text) = read_bounded_text(&config_path, MAX_KDL_BYTES, "client release config").await? else {
         return Err(ApiError::NotFound("no client release"));
     };
-    let config = parse_client_release_config(&text)
-        .with_context(|| format!("in {}", config_path.display()))?;
+    let config = parse_client_release_config(&text).with_context(|| format!("in {}", config_path.display()))?;
     let Some((_, rel_file)) = config.targets.into_iter().find(|(t, _)| t == &target) else {
         return Err(ApiError::NotFound("client target not found"));
     };
@@ -815,18 +799,23 @@ async fn download_client_binary(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(ApiError::NotFound("client target not found"));
         }
-        Err(e) => return Err(anyhow::Error::from(e).context(format!("opening {}", file_path.display())).into()),
+        Err(e) => {
+            return Err(anyhow::Error::from(e)
+                .context(format!("opening {}", file_path.display()))
+                .into())
+        }
     };
     let len = file.metadata().await.context("reading file size")?.len();
-    let raw_name = file_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("add-on-me");
+    let raw_name = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("add-on-me");
     let safe_name: String = raw_name
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    let filename = if safe_name.is_empty() { "add-on-me" } else { safe_name.as_str() };
+    let filename = if safe_name.is_empty() {
+        "add-on-me"
+    } else {
+        safe_name.as_str()
+    };
     println!("download client {target} ({len} bytes)");
     let mut res = (
         [
@@ -847,10 +836,7 @@ async fn download_client_binary(
     Ok(res)
 }
 
-async fn precheck_require_auth_all(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<Option<VerifiedMember>, ApiError> {
+async fn precheck_require_auth_all(state: &AppState, headers: &HeaderMap) -> Result<Option<VerifiedMember>, ApiError> {
     if state.auth.as_ref().is_some_and(|a| a.config().require_auth_all) {
         let member = authenticate_request(state, headers).await?;
         if member.is_none() {
@@ -978,7 +964,11 @@ async fn download_addon_icon(
     let file = match tokio::fs::File::open(&icon_file).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ApiError::NotFound("icon not found")),
-        Err(e) => return Err(anyhow::Error::from(e).context(format!("opening {}", icon_file.display())).into()),
+        Err(e) => {
+            return Err(anyhow::Error::from(e)
+                .context(format!("opening {}", icon_file.display()))
+                .into())
+        }
     };
     let len = file.metadata().await.context("reading icon size")?.len();
     if len == 0 || len > MAX_ICON_BYTES {
@@ -1034,7 +1024,11 @@ async fn download_synced_file(
     let file = match tokio::fs::File::open(&file_path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ApiError::NotFound("file not found")),
-        Err(e) => return Err(anyhow::Error::from(e).context(format!("opening {}", file_path.display())).into()),
+        Err(e) => {
+            return Err(anyhow::Error::from(e)
+                .context(format!("opening {}", file_path.display()))
+                .into())
+        }
     };
     let opened_meta = file.metadata().await.context("reading file metadata")?;
     if !opened_meta.is_file() {
@@ -1051,11 +1045,7 @@ async fn download_synced_file(
     let _ = expected_meta;
     let len = opened_meta.len();
     println!("sync {id}/{wanted} ({len} bytes)");
-    let cache_control = if restricted {
-        "private, no-store"
-    } else {
-        "no-store"
-    };
+    let cache_control = if restricted { "private, no-store" } else { "no-store" };
     let res = (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),

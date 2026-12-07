@@ -18,7 +18,7 @@ Addon manager for **ArcheAge Classic** with private addon servers, auto-updates,
 
 Requires Rust 1.91+. requires `fontconfig-dev` and `cmake` on Linux.
 
-always run the gui in `--release` or else you will hvae terrible performance.
+always run the gui in `--release` or else you will have terrible performance.
 
 ```sh
 cargo run --release -p add-on-me                 # -- --tray to start minimized
@@ -43,12 +43,17 @@ Serves `<id>.zip` addons, synced files, signed client updates, and optional in-c
 # production (HTTPS required)
 addon-server --dir addons --bind 0.0.0.0:3443 --tls-cert cert.pem --tls-key key.pem
 
+# or configure via addon-server.kdl beside the binary (see addon-server.example.kdl)
+addon-server --config /etc/addon-server/addon-server.kdl
+
 # local dev (HTTP)
 cargo run -p addon-server -- --dir example-addons --dev-http
 
 # docker compose + caddy (automatic HTTPS)
 ADDON_DOMAIN=addons.example.com docker compose up -d --build
 ```
+
+Precedence for server settings: CLI flags > environment variables (`ADDON_SERVER_*`, `DISCORD_*`, `PUBLISH_*`, `*_FILE` secret files) > `addon-server.kdl` (auto-loaded next to the binary unless `--no-config` is passed) > defaults. Control log verbosity with `RUST_LOG` (default: `addon_server=info,warn`).
 
 ### Folder layout & `<id>.kdl`
 
@@ -89,7 +94,7 @@ addon-server watch-data --key ~/data.key --dir addons --interval 5
 
 1. Create a Discord app with redirect `https://<host>/api/auth/discord/callback` and a zero-permission Bot in your guild.
 2. Set `DISCORD_GUILD_ID`, `ADDON_PUBLIC_URL`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_BOT_TOKEN`, and `AUTH_SESSION_SECRET` (32+ bytes; `*_FILE` supported). Optional: `DISCORD_REQUIRED_ROLES`, `ADDON_REQUIRE_AUTH=true`, `ADDON_AUTH_CLIENT_UPDATES=true`.
-3. To enable per-server publishing & review queue, also pass `--publish-key <signing.key>` (or `ADDON_PUBLISH_SIGNING_KEY`) and `--publish-reviewer-role <role-id>` (or `PUBLISH_REVIEWER_ROLES`). Optional: `--publish-allowed-role`, `--publish-review-updates`, `--publish-dir`.
+3. To enable per-server publishing & review queue, also pass `--publish-key <signing.key>` (or `ADDON_PUBLISH_SIGNING_KEY`) and `--publish-reviewer-role <role-id>` (or `PUBLISH_REVIEWER_ROLES`). Optional: `--publish-data-key`, `--publish-allowed-role`, `--publish-review-updates`, `--publish-dir`, `--publish-webhook-url` (`PUBLISH_WEBHOOK_URL` / `PUBLISH_WEBHOOK_URL_FILE` for Discord moderator alerts).
 
 ### Client self-updates
 
@@ -106,7 +111,7 @@ for GitHub Releases self-updates, store the private key in secret `CLIENT_SIGNIN
 - core: `GET /healthz`, `GET /api/addons`, `GET /api/addons/{id}`, `/download`, `/icon`, `/files/{path}`
 - keys & client updates: `GET /api/publisher-key`, `/api/data-key`, `/api/client/publisher-key`, `/api/client/release`, `/api/client/download/{target}`
 - auth: `GET /api/auth/info`, `POST /api/auth/discord/start`, `GET /api/auth/discord/callback`, `POST /api/auth/discord/poll`
-- publishing: `GET /api/publish/status`, `POST /api/publish/key/{challenge,register}`, `POST /api/publish/submit`, `POST /api/publish/collaborators/{request,remove}`, `POST /api/publish/review/{submission,collaborator}`
+- publishing: `GET /api/publish/status`, `POST /api/publish/key/{challenge,register}`, `POST /api/publish/submit`, `POST /api/publish/collaborators/{request,remove}`, `POST /api/publish/review/{submission,collaborator}`, `GET /api/publish/review/submission/{id}/{files,download}`, `GET /api/publish/addon/{id}/history`, `POST /api/publish/addon/{rollback,transfer,unpublish}`, `POST /api/publish/sync/{upsert,remove}`
 
 ## Development
 

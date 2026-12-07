@@ -3,7 +3,10 @@
 use anyhow::Context;
 use kdl::{KdlDocument, KdlValue};
 
-use crate::{clean_rel_path, is_safe_live_data_path, is_valid_discord_snowflake, is_valid_git_branch, is_valid_github_repo, parse_public_key};
+use crate::{
+    clean_rel_path, is_safe_live_data_path, is_valid_discord_snowflake, is_valid_git_branch, is_valid_github_repo,
+    parse_public_key,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncConfigEntry {
@@ -74,9 +77,7 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
         }
     };
     let non_empty_trimmed = |key: &str| -> anyhow::Result<Option<String>> {
-        Ok(field(key)?
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()))
+        Ok(field(key)?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
     };
     let u64_field = |key: &str, example: &str| -> anyhow::Result<Option<u64>> {
         match doc.get(key) {
@@ -109,8 +110,9 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
     let release = u64_field("release", "3")?;
 
     let path = match field("path")? {
-        Some(raw) => clean_rel_path(&raw)
-            .with_context(|| format!("path {raw:?} is not a safe relative folder path"))?,
+        Some(raw) => {
+            clean_rel_path(&raw).with_context(|| format!("path {raw:?} is not a safe relative folder path"))?
+        }
         None => clean_rel_path(id).with_context(|| format!("{id:?} can't be used as the addon's folder; set path"))?,
     };
 
@@ -127,9 +129,7 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
                 || tag.len() > MAX_TAG_LEN
                 || !tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             {
-                anyhow::bail!(
-                    "tag {raw:?} is not allowed: tags are 1 to {MAX_TAG_LEN} letters, digits, '-' or '_'"
-                );
+                anyhow::bail!("tag {raw:?} is not allowed: tags are 1 to {MAX_TAG_LEN} letters, digits, '-' or '_'");
             }
             tags.push(tag);
         }
@@ -185,7 +185,9 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
                 .as_string()
                 .filter(|_| entry.name().is_none())
                 .with_context(|| {
-                    format!("dependencies are quoted addon folder names, like: dependencies \"CoreLib\" (found {entry})")
+                    format!(
+                        "dependencies are quoted addon folder names, like: dependencies \"CoreLib\" (found {entry})"
+                    )
                 })?;
             let dep = raw.trim();
             if dep.is_empty()
@@ -211,7 +213,9 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
                 .value()
                 .as_string()
                 .filter(|_| entry.name().is_none())
-                .with_context(|| format!("keywords are quoted words, like: keywords \"dps\" \"raid\" (found {entry})"))?;
+                .with_context(|| {
+                    format!("keywords are quoted words, like: keywords \"dps\" \"raid\" (found {entry})")
+                })?;
             let kw = raw.trim().to_lowercase();
             if kw.is_empty() || kw.len() > MAX_KEYWORD_LEN || kw.chars().any(char::is_control) {
                 anyhow::bail!(
@@ -360,9 +364,7 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
             let target_prefix = format!("{target_lower}/");
             if let Some(other) = sync.iter().find(|e| {
                 let ol = e.target.to_ascii_lowercase();
-                ol == target_lower
-                    || ol.starts_with(&target_prefix)
-                    || target_lower.starts_with(&format!("{ol}/"))
+                ol == target_lower || ol.starts_with(&target_prefix) || target_lower.starts_with(&format!("{ol}/"))
             }) {
                 anyhow::bail!(
                     "sync entries {} and {target} overlap (the same file, or one inside the other)",
@@ -435,9 +437,7 @@ pub fn parse_data_signature_file(text: &str) -> anyhow::Result<DataSignatureFile
     {
         Some(ts) => {
             if crate::parse_utc_timestamp_secs(ts).is_none() {
-                anyhow::bail!(
-                    "expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\""
-                );
+                anyhow::bail!("expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\"");
             }
             Some(ts.to_string())
         }
@@ -454,11 +454,7 @@ pub fn format_data_signature_file(release: u64, signature: &str) -> String {
     format_data_signature_file_with_expiry(release, signature, None)
 }
 
-pub fn format_data_signature_file_with_expiry(
-    release: u64,
-    signature: &str,
-    expires_at: Option<&str>,
-) -> String {
+pub fn format_data_signature_file_with_expiry(release: u64, signature: &str, expires_at: Option<&str>) -> String {
     let mut out = format!("release {release}\n");
     if let Some(exp) = expires_at.map(str::trim).filter(|s| !s.is_empty()) {
         out.push_str(&format!("expires-at {}\n", crate::kdl_quote(exp)));
@@ -517,12 +513,13 @@ pub fn parse_client_release_config(text: &str) -> anyhow::Result<ClientReleaseCo
         .context("release must be a positive whole number (>= 1), like: release 2")?;
 
     let notes = field("notes")?.unwrap_or_default();
-    let expires_at = match field("expires-at")?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    let expires_at = match field("expires-at")?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
         Some(ts) => {
             if crate::parse_utc_timestamp_secs(&ts).is_none() {
-                anyhow::bail!(
-                    "expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\""
-                );
+                anyhow::bail!("expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\"");
             }
             Some(ts)
         }

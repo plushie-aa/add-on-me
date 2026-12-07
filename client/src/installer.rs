@@ -42,7 +42,10 @@ impl ScannedArchive {
 
 fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchive> {
     if archive.len() > MAX_ENTRIES {
-        bail!("the zip holds {} entries, more than the {MAX_ENTRIES} allowed", archive.len());
+        bail!(
+            "the zip holds {} entries, more than the {MAX_ENTRIES} allowed",
+            archive.len()
+        );
     }
     let mut unpacked: u64 = 0;
     let mut all_files: Vec<(usize, String)> = Vec::new();
@@ -54,7 +57,10 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
         let entry = archive.by_index(i).context("reading the zip")?;
         unpacked = unpacked.saturating_add(entry.size());
         if unpacked > MAX_UNPACKED_BYTES {
-            bail!("the zip would unpack to more than the {} GB allowed", MAX_UNPACKED_BYTES >> 30);
+            bail!(
+                "the zip would unpack to more than the {} GB allowed",
+                MAX_UNPACKED_BYTES >> 30
+            );
         }
         let kind = entry_kind(&entry);
         if kind == EntryKind::Other || entry.is_symlink() {
@@ -158,20 +164,14 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
                 bail!("archive contains too much Lua source code");
             }
             let lint = main_lua::lint_lua_script(&bytes).map_err(|why| {
-                anyhow::anyhow!(
-                    "invalid archive: {root_name} is not a valid ArcheAge Classic addon ({sub}: {why})"
-                )
+                anyhow::anyhow!("invalid archive: {root_name} is not a valid ArcheAge Classic addon ({sub}: {why})")
             })?;
             extra_lints.push((sub.to_string(), lint));
         }
     }
 
     let main_lua = main_lua::finalize_addon_validation(&root_name, &main_bytes, &sub_files, extra_lints)
-        .map_err(|why| {
-            anyhow::anyhow!(
-                "invalid archive: {root_name} is not a valid ArcheAge Classic addon ({why})"
-            )
-        })?;
+        .map_err(|why| anyhow::anyhow!("invalid archive: {root_name} is not a valid ArcheAge Classic addon ({why})"))?;
 
     Ok(ScannedArchive {
         root_name,
@@ -193,11 +193,7 @@ pub struct InstallOptions<'a> {
 }
 
 /// Extracts a pre-validated [`ScannedArchive`] into `opts.dest/opts.addon_path`, preserving `.data/` and swapping atomically.
-pub fn install_scanned(
-    zip_bytes: &[u8],
-    scanned: ScannedArchive,
-    opts: InstallOptions<'_>,
-) -> Result<Vec<String>> {
+pub fn install_scanned(zip_bytes: &[u8], scanned: ScannedArchive, opts: InstallOptions<'_>) -> Result<Vec<String>> {
     if opts.addon_path.is_empty() {
         bail!("the addon has no folder (path)");
     }
@@ -205,7 +201,10 @@ pub fn install_scanned(
     check_no_symlinks(opts.dest, opts.addon_path)?;
     let dest_addon = opts.dest.join(opts.addon_path);
     if fs::symlink_metadata(&dest_addon).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("{} is a symbolic link; the manager does not replace links", dest_addon.display());
+        bail!(
+            "{} is a symbolic link; the manager does not replace links",
+            dest_addon.display()
+        );
     }
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("the download is not a valid zip file")?;
     install_scanned_archive(&mut archive, scanned, opts)
@@ -249,9 +248,7 @@ fn install_scanned_archive(
         if let Some(sub) = rel.strip_prefix(&root_prefix) {
             let final_rel = format!("{addon_path}/{sub}");
             if reserved_lower.contains(&final_rel.to_ascii_lowercase()) {
-                bail!(
-                    "not installed, because {final_rel} conflicts with a file synced by the addon's config"
-                );
+                bail!("not installed, because {final_rel} conflicts with a file synced by the addon's config");
             }
             file_plan.push((index, sub.to_string(), final_rel));
         }
@@ -278,12 +275,10 @@ fn install_scanned_archive(
     fs::create_dir(&stage_root).context("creating staged addon root")?;
 
     for sub in &dir_plan {
-        fs::create_dir_all(stage_root.join(sub))
-            .with_context(|| format!("creating staged directory {sub}"))?;
+        fs::create_dir_all(stage_root.join(sub)).with_context(|| format!("creating staged directory {sub}"))?;
     }
     for (index, sub, _) in &file_plan {
-        extract_into_stage(archive, *index, &stage_root, sub)
-            .with_context(|| format!("extracting {sub}"))?;
+        extract_into_stage(archive, *index, &stage_root, sub).with_context(|| format!("extracting {sub}"))?;
     }
 
     let data_source = if fs::symlink_metadata(dest_addon.join(".data")).is_ok() {
@@ -347,8 +342,7 @@ pub fn check_addon_path(addon_path: &str, other_paths: &HashMap<String, String>)
 }
 
 fn io_lock_hint(err: &io::Error) -> &'static str {
-    let locked = err.kind() == io::ErrorKind::PermissionDenied
-        || matches!(err.raw_os_error(), Some(5 | 32 | 33));
+    let locked = err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33));
     if locked {
         " — ArcheAge Classic may be running and locking files in this addon folder; close the game and retry"
     } else {
@@ -442,11 +436,9 @@ pub fn check_sync_targets(check: &SyncTargetsCheck<'_>) -> Result<()> {
         }
         let t_lower = &targets_lower[idx];
         let t_prefix_lower = format!("{t_lower}/");
-        if let Some((_, other)) = targets
-            .iter()
-            .enumerate()
-            .find(|(j, _)| *j != idx && (targets_lower[*j] == *t_lower || targets_lower[*j].starts_with(&t_prefix_lower)))
-        {
+        if let Some((_, other)) = targets.iter().enumerate().find(|(j, _)| {
+            *j != idx && (targets_lower[*j] == *t_lower || targets_lower[*j].starts_with(&t_prefix_lower))
+        }) {
             bail!("the addon's config syncs both {t} and {other}, which collide or nest");
         }
         if zip_lower.contains(t_lower) {
@@ -515,10 +507,7 @@ pub fn write_synced(dest: &Path, target: &str, bytes: &[u8]) -> Result<()> {
         Ok(())
     })
     .map_err(|err| {
-        let hint = err
-            .downcast_ref::<io::Error>()
-            .map(io_lock_hint)
-            .unwrap_or("");
+        let hint = err.downcast_ref::<io::Error>().map(io_lock_hint).unwrap_or("");
         err.context(format!("writing {}{hint}", dest.join(target).display()))
     })
 }
@@ -585,7 +574,10 @@ fn carry_over_addon_data(existing_addon_dir: &Path, stage_root: &Path) -> Result
         Err(e) => return Err(anyhow::Error::new(e).context("failed to inspect existing .data")),
     };
     if info.file_type().is_symlink() {
-        bail!("existing .data at {} is a symbolic link; refusing to follow it", existing.display());
+        bail!(
+            "existing .data at {} is a symbolic link; refusing to follow it",
+            existing.display()
+        );
     }
     if !info.is_dir() {
         bail!("existing .data at {} is not a directory", existing.display());
@@ -596,12 +588,7 @@ fn carry_over_addon_data(existing_addon_dir: &Path, stage_root: &Path) -> Result
     Ok(())
 }
 
-fn carry_over_synced_files(
-    dest: &Path,
-    addon_path: &str,
-    keep_synced: &[String],
-    stage_root: &Path,
-) -> Result<()> {
+fn carry_over_synced_files(dest: &Path, addon_path: &str, keep_synced: &[String], stage_root: &Path) -> Result<()> {
     let prefix = format!("{addon_path}/");
     for rel in keep_synced {
         let Some(sub) = rel.strip_prefix(&prefix) else {
@@ -894,14 +881,20 @@ pub fn remove_files(dest: &Path, files: &[String]) -> Vec<(String, io::Error)> {
 }
 
 fn entry_name<R: io::Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
-    entry.name().map(|n| n.into_owned()).unwrap_or_else(|_| "(unreadable name)".into())
+    entry
+        .name()
+        .map(|n| n.into_owned())
+        .unwrap_or_else(|_| "(unreadable name)".into())
 }
 
 /// Refuses a symlink at `path` itself (missing paths are allowed).
 fn check_leaf_not_symlink(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
-            bail!("{} is a symbolic link; the manager does not operate on links", path.display())
+            bail!(
+                "{} is a symbolic link; the manager does not operate on links",
+                path.display()
+            )
         }
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -917,7 +910,10 @@ fn check_no_symlinks(dest: &Path, rel: &str) -> Result<()> {
         path.push(part);
         match fs::symlink_metadata(&path) {
             Ok(m) if m.file_type().is_symlink() => {
-                bail!("{} is a symbolic link; the manager does not write through links", path.display())
+                bail!(
+                    "{} is a symbolic link; the manager does not write through links",
+                    path.display()
+                )
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => break,
@@ -1040,12 +1036,21 @@ pub(crate) mod tests {
         let files = install_basic(&v2, dest, "Cool").unwrap();
         assert_eq!(
             files,
-            vec!["Cool/.data/settings", "Cool/.data/shipped-only.txt", "Cool/data/new.txt", "Cool/main.lua"]
+            vec![
+                "Cool/.data/settings",
+                "Cool/.data/shipped-only.txt",
+                "Cool/data/new.txt",
+                "Cool/main.lua"
+            ]
         );
         assert_eq!(read(dest, "Cool/main.lua"), "return { version = 'v2' }");
         assert_eq!(read(dest, "Cool/data/new.txt"), "new");
         assert!(!dest.join("Cool/old.lua").exists(), "stale file removed on folder swap");
-        assert_eq!(read(dest, "Cool/.data/settings"), "migrated = true", "existing .data kept whole");
+        assert_eq!(
+            read(dest, "Cool/.data/settings"),
+            "migrated = true",
+            "existing .data kept whole"
+        );
         assert_eq!(read(dest, "Cool/.data/sub/cache.bin"), "cached");
         assert!(
             !dest.join("Cool/.data/shipped-only.txt").exists(),
@@ -1081,7 +1086,10 @@ pub(crate) mod tests {
 
         let err = install_basic(
             &make_zip(&[
-                ("BrokenHelper/main.lua", "return { name = 'Ok', OnLoad = function() end }"),
+                (
+                    "BrokenHelper/main.lua",
+                    "return { name = 'Ok', OnLoad = function() end }",
+                ),
                 ("BrokenHelper/sub/util.lua", "local x = 1 + * 2"),
             ]),
             dest,
@@ -1113,14 +1121,13 @@ pub(crate) mod tests {
             .to_string();
         assert!(err.contains("no top-level folder contains main.lua"), "{err}");
 
-        let err = install_basic(
-            &make_zip(&[("One/main.lua", "1"), ("Two/main.lua", "2")]),
-            dest,
-            "Cool",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("more than one top-level folder contains main.lua"), "{err}");
+        let err = install_basic(&make_zip(&[("One/main.lua", "1"), ("Two/main.lua", "2")]), dest, "Cool")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("more than one top-level folder contains main.lua"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1184,7 +1191,10 @@ pub(crate) mod tests {
             }
             fs::rename(a, b)
         };
-        let e = format!("{:#}", swap_directories_with_commit(&stage, &dest, &rename, None).unwrap_err());
+        let e = format!(
+            "{:#}",
+            swap_directories_with_commit(&stage, &dest, &rename, None).unwrap_err()
+        );
         assert!(e.starts_with("failed to move staged addon into place: injected"), "{e}");
         assert_eq!(fs::read_to_string(dest.join("f")).unwrap(), "old");
         assert!(!stage.exists());
@@ -1194,8 +1204,18 @@ pub(crate) mod tests {
     fn refuses_tricky_names() {
         let dir = tempfile::tempdir().unwrap();
         for bad in [
-            "A/CON", "A/aux.lua", "A/COM0", "A/CONIN$", "A/COM\u{B9}", "A/trail.", "A/sp ace ", "A/a:b",
-            "A/\u{202E}gnp.exe", "A/zero\u{200B}width", "A/soft\u{AD}hyphen", "A/tag\u{E0001}",
+            "A/CON",
+            "A/aux.lua",
+            "A/COM0",
+            "A/CONIN$",
+            "A/COM\u{B9}",
+            "A/trail.",
+            "A/sp ace ",
+            "A/a:b",
+            "A/\u{202E}gnp.exe",
+            "A/zero\u{200B}width",
+            "A/soft\u{AD}hyphen",
+            "A/tag\u{E0001}",
         ] {
             let err = install_basic(&make_zip(&[("A/main.lua", "ok"), (bad, "x")]), dir.path(), "A")
                 .unwrap_err()
@@ -1217,8 +1237,12 @@ pub(crate) mod tests {
     fn addons_stay_in_their_own_folder() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path();
-        let files = install_basic(&make_zip(&[("Trusted/main.lua", "return { ok = true }")]), dest, "Trusted")
-            .unwrap();
+        let files = install_basic(
+            &make_zip(&[("Trusted/main.lua", "return { ok = true }")]),
+            dest,
+            "Trusted",
+        )
+        .unwrap();
         assert_eq!(files, vec!["Trusted/main.lua"]);
 
         let others = HashMap::from([("Trusted/main.lua".to_string(), "Trusted".to_string())]);
@@ -1333,16 +1357,21 @@ pub(crate) mod tests {
         fs::remove_file(dest.join("Cool")).unwrap();
         let mut buf = Cursor::new(Vec::new());
         let mut w = zip::ZipWriter::new(&mut buf);
-        w.start_file("Cool/main.lua", SimpleFileOptions::default().unix_permissions(0o666)).unwrap();
+        w.start_file("Cool/main.lua", SimpleFileOptions::default().unix_permissions(0o666))
+            .unwrap();
         w.write_all(b"return {}").unwrap();
-        w.start_file("Cool/run.sh", SimpleFileOptions::default().unix_permissions(0o4777)).unwrap();
+        w.start_file("Cool/run.sh", SimpleFileOptions::default().unix_permissions(0o4777))
+            .unwrap();
         w.write_all(b"b").unwrap();
         w.finish().unwrap();
         install_basic(&buf.into_inner(), &dest, "Cool").unwrap();
         let mode = |p: &str| fs::metadata(dest.join(p)).unwrap().permissions().mode() & 0o7777;
         assert_eq!(mode("Cool/main.lua"), 0o644);
         assert_eq!(mode("Cool/run.sh"), 0o644);
-        let names: Vec<_> = fs::read_dir(dest.join("Cool")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let names: Vec<_> = fs::read_dir(dest.join("Cool"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(names.len(), 2, "{names:?}");
     }
 

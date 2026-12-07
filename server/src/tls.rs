@@ -99,7 +99,10 @@ pub async fn serve_with_options(
     let mut server = axum_server::Server::from_listener(listener)
         .handle(handle)
         .first_request_timeout(limits.header_read_timeout);
-    server.http_builder().http1().header_read_timeout(limits.header_read_timeout);
+    server
+        .http_builder()
+        .http1()
+        .header_read_timeout(limits.header_read_timeout);
     server
         .http_builder()
         .http2()
@@ -161,11 +164,13 @@ pub fn load_tls(cert_path: &Path, key_path: &Path) -> anyhow::Result<RustlsConfi
         .collect::<Result<Vec<_>, _>>()
         .with_context(|| format!("{} is not a PEM certificate file", cert_path.display()))?;
     if certs.is_empty() {
-        anyhow::bail!("{} holds no certificate (expected -----BEGIN CERTIFICATE-----)", cert_path.display());
+        anyhow::bail!(
+            "{} holds no certificate (expected -----BEGIN CERTIFICATE-----)",
+            cert_path.display()
+        );
     }
-    let key_pem = zeroize::Zeroizing::new(
-        std::fs::read(key_path).with_context(|| format!("reading {}", key_path.display()))?,
-    );
+    let key_pem =
+        zeroize::Zeroizing::new(std::fs::read(key_path).with_context(|| format!("reading {}", key_path.display()))?);
     let key = PrivateKeyDer::from_pem_slice(&key_pem)
         .with_context(|| format!("{} holds no PEM private key", key_path.display()))?;
     drop(key_pem);
@@ -223,7 +228,13 @@ impl ConnectionLimit {
         };
         if self.max_per_ip == 0 {
             self.metrics.inc_connection();
-            return Ok((permit, None, ConnMetricGuard { metrics: Arc::clone(&self.metrics) }));
+            return Ok((
+                permit,
+                None,
+                ConnMetricGuard {
+                    metrics: Arc::clone(&self.metrics),
+                },
+            ));
         }
         let ip = stream.peer_addr()?.ip().to_canonical();
         let mut counts = self.per_ip.lock().unwrap();
@@ -236,8 +247,13 @@ impl ConnectionLimit {
         self.metrics.inc_connection();
         Ok((
             permit,
-            Some(IpSlot { counts: self.per_ip.clone(), ip }),
-            ConnMetricGuard { metrics: Arc::clone(&self.metrics) },
+            Some(IpSlot {
+                counts: self.per_ip.clone(),
+                ip,
+            }),
+            ConnMetricGuard {
+                metrics: Arc::clone(&self.metrics),
+            },
         ))
     }
 }

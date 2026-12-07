@@ -517,7 +517,14 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
             .sync
             .iter()
             .filter(|f| !f.live)
-            .map(|f| (f.path.as_str(), f.target.as_str(), f.size, f.sha256.to_ascii_lowercase()))
+            .map(|f| {
+                (
+                    f.path.as_str(),
+                    f.target.as_str(),
+                    f.size,
+                    f.sha256.to_ascii_lowercase(),
+                )
+            })
             .collect(),
         author: &info.author,
         repo: &info.repo,
@@ -559,11 +566,17 @@ pub fn now_unix_secs() -> i64 {
 /// or a Windows Shell CLSID namespace suffix (`.{GUID}`).
 pub fn is_unsafe_bundle_name(name: &str) -> bool {
     const BUNDLE_EXTS: &[&str] = &[
-        ".app", ".workflow", ".action", ".pkg", ".mpkg", ".prefpane", ".bundle", ".command",
+        ".app",
+        ".workflow",
+        ".action",
+        ".pkg",
+        ".mpkg",
+        ".prefpane",
+        ".bundle",
+        ".command",
     ];
     let lower = name.to_ascii_lowercase();
-    BUNDLE_EXTS.iter().any(|ext| lower.ends_with(ext))
-        || (lower.contains(".{") && lower.ends_with('}'))
+    BUNDLE_EXTS.iter().any(|ext| lower.ends_with(ext)) || (lower.contains(".{") && lower.ends_with('}'))
 }
 
 /// Validates a single relative path segment across Windows, macOS, and Linux, returning a
@@ -586,9 +599,8 @@ pub fn path_segment_problem(seg: &str) -> Option<&'static str> {
         return Some("uses a macOS bundle/executable extension");
     }
     const RESERVED_NAMES: &[&str] = &[
-        "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4",
-        "com5", "com6", "com7", "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
-        "lpt6", "lpt7", "lpt8", "lpt9",
+        "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4", "com5", "com6",
+        "com7", "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
     ];
     let stem = seg
         .split('.')
@@ -638,11 +650,7 @@ pub fn has_valid_image_magic(ext: &str, bytes: &[u8]) -> bool {
 }
 
 /// Reads a regular, non-symlink file up to `max_bytes`.
-pub fn read_bounded_no_symlink(
-    path: &std::path::Path,
-    max_bytes: u64,
-    label: &str,
-) -> anyhow::Result<Vec<u8>> {
+pub fn read_bounded_no_symlink(path: &std::path::Path, max_bytes: u64, label: &str) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| anyhow::anyhow!("reading metadata for {label} {}: {e}", path.display()))?;
@@ -659,8 +667,7 @@ pub fn read_bounded_no_symlink(
             max_bytes / (1024 * 1024)
         );
     }
-    let file = std::fs::File::open(path)
-        .map_err(|e| anyhow::anyhow!("opening {label} {}: {e}", path.display()))?;
+    let file = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("opening {label} {}: {e}", path.display()))?;
     let mut out = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)
@@ -690,8 +697,8 @@ pub fn is_safe_live_data_path(path: &str) -> bool {
         return false;
     }
     const ALLOWED_EXTS: &[&str] = &[
-        ".json", ".csv", ".tsv", ".txt", ".xml", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".dat",
-        ".md", ".png", ".jpg", ".jpeg", ".webp", ".lua",
+        ".json", ".csv", ".tsv", ".txt", ".xml", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".dat", ".md", ".png",
+        ".jpg", ".jpeg", ".webp", ".lua",
     ];
     ALLOWED_EXTS
         .iter()
@@ -799,7 +806,14 @@ pub fn data_signing_payload(info: &AddonInfo) -> Vec<u8> {
         .sync
         .iter()
         .filter(|f| f.live)
-        .map(|f| (f.path.as_str(), f.target.as_str(), f.size, f.sha256.to_ascii_lowercase()))
+        .map(|f| {
+            (
+                f.path.as_str(),
+                f.target.as_str(),
+                f.size,
+                f.sha256.to_ascii_lowercase(),
+            )
+        })
         .collect();
     files.sort_unstable_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
     let payload = DataPayload {
@@ -822,11 +836,7 @@ pub fn verify_data(info: &AddonInfo, data_key: &VerifyingKey) -> Result<(), Sign
 }
 
 /// Like [`verify_data`], additionally enforcing `data_expires_at` against `now_unix_secs`.
-pub fn verify_data_at(
-    info: &AddonInfo,
-    data_key: &VerifyingKey,
-    now_unix_secs: i64,
-) -> Result<(), SignatureProblem> {
+pub fn verify_data_at(info: &AddonInfo, data_key: &VerifyingKey, now_unix_secs: i64) -> Result<(), SignatureProblem> {
     verify_data_inner(info, data_key, Some(now_unix_secs))
 }
 
@@ -919,9 +929,7 @@ pub fn is_loopback_host(host: &str) -> bool {
     if trimmed.trim_end_matches('.').eq_ignore_ascii_case("localhost") {
         return true;
     }
-    trimmed
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    trimmed.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 pub fn kdl_quote(s: &str) -> String {
@@ -1018,11 +1026,7 @@ pub fn file_path_segments<'a>(id: &'a str, path: &'a str) -> Vec<&'a str> {
 
 /// Normalizes a relative path and rejects traversal, absolute paths, backslashes, colons, and control chars.
 pub fn clean_rel_path(p: &str) -> Option<String> {
-    if p.starts_with('/')
-        || p.contains('\\')
-        || p.contains(':')
-        || p.chars().any(char::is_control)
-    {
+    if p.starts_with('/') || p.contains('\\') || p.contains(':') || p.chars().any(char::is_control) {
         return None;
     }
     let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
@@ -1126,7 +1130,10 @@ mod tests {
     fn signing_round_trip_and_tampering() {
         let key = SigningKey::from_bytes(&[7u8; 32]);
         let public = parse_public_key(&format_public_key(&key.verifying_key())).unwrap();
-        assert_eq!(parse_secret_key(&format_secret_key(&key)).unwrap().to_bytes(), key.to_bytes());
+        assert_eq!(
+            parse_secret_key(&format_secret_key(&key)).unwrap().to_bytes(),
+            key.to_bytes()
+        );
 
         let mut info = sample();
         assert_eq!(verify(&info, &public), Err(SignatureProblem::Missing));
@@ -1221,8 +1228,16 @@ mod tests {
             notes: "Self update".into(),
             expires_at: Some("2028-01-01T00:00:00Z".into()),
             targets: vec![
-                ClientTarget { target: "windows-x86_64".into(), size: 200, sha256: "cd".repeat(32) },
-                ClientTarget { target: "linux-x86_64".into(), size: 100, sha256: "ab".repeat(32) },
+                ClientTarget {
+                    target: "windows-x86_64".into(),
+                    size: 200,
+                    sha256: "cd".repeat(32),
+                },
+                ClientTarget {
+                    target: "linux-x86_64".into(),
+                    size: 100,
+                    sha256: "ab".repeat(32),
+                },
             ],
             signature: None,
         };
@@ -1305,7 +1320,10 @@ mod tests {
         info.sync[1].size = 42;
         info.sync[1].sha256 = "22".repeat(32);
         assert_eq!(verify(&info, &main_key.verifying_key()), Ok(()));
-        assert_eq!(verify_data(&info, &data_key.verifying_key()), Err(SignatureProblem::Invalid));
+        assert_eq!(
+            verify_data(&info, &data_key.verifying_key()),
+            Err(SignatureProblem::Invalid)
+        );
 
         info.data_release = Some(2);
         info.data_signature = Some(sign_data(&info, &data_key));
@@ -1314,7 +1332,10 @@ mod tests {
 
         let mut swapped = info.clone();
         swapped.data_key = Some(format_public_key(&main_key.verifying_key()));
-        assert_eq!(verify(&swapped, &main_key.verifying_key()), Err(SignatureProblem::Invalid));
+        assert_eq!(
+            verify(&swapped, &main_key.verifying_key()),
+            Err(SignatureProblem::Invalid)
+        );
 
         assert!(!is_safe_live_data_path("Hello/main.lua"));
         assert!(!is_safe_live_data_path("Hello/MAIN.LUA"));
@@ -1364,7 +1385,10 @@ mod tests {
         floored.signature = Some(sign(&floored, &main_key));
         assert_eq!(verify(&floored, &main_key.verifying_key()), Ok(()));
         // data_release is 2 < min_data_release (5) -> rejected!
-        assert_eq!(verify_data(&floored, &data_key.verifying_key()), Err(SignatureProblem::Invalid));
+        assert_eq!(
+            verify_data(&floored, &data_key.verifying_key()),
+            Err(SignatureProblem::Invalid)
+        );
 
         floored.data_release = Some(5);
         floored.data_expires_at = Some("2026-01-01T00:00:00Z".into());

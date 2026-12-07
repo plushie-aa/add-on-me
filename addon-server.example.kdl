@@ -1,0 +1,56 @@
+// Example configuration file for `addon-server`.
+// Place next to the `addon-server` binary as `addon-server.kdl`, or pass `--config /path/to/addon-server.kdl`.
+// Precedence (highest wins): CLI flags > Environment variables (*_FILE supported) > addon-server.kdl > defaults.
+//
+// If this file contains inline secrets, lock down its permissions on Linux/macOS: `chmod 600 addon-server.kdl`.
+
+// Folder containing <id>.zip, <id>.kdl, <id>.sig, publisher.pub, and optional client/ releases.
+dir "./addons"
+
+// Listen address (use 127.0.0.1:3000 behind Caddy/nginx, or 0.0.0.0:3443 for direct HTTPS).
+bind "0.0.0.0:3443"
+
+// TLS certificate chain and private key (PEM). Omit only when running with `dev-http #true` behind a proxy or locally.
+tls-cert "./certs/fullchain.pem"
+tls-key "./certs/privkey.pem"
+// dev-http #false
+
+// Connection limits and reverse-proxy IP allowlist.
+max-connections 512
+max-connections-per-ip 32
+// trusted-proxies "127.0.0.1" "::1"
+
+// --- Optional: Discord Bot-synced OAuth2 & role gating ---
+// discord-guild "123456789012345678"
+// discord-roles "222222222222222222" "333333333333333333"
+// require-auth #false
+// auth-client-updates #false
+// public-url "https://addons.example.com"
+// discord-cache-secs 300
+// discord-grace-secs 3600
+// discord-client-id "999999999999999999"
+
+// Prefer *_FILE env vars (DISCORD_CLIENT_SECRET_FILE, DISCORD_BOT_TOKEN_FILE, AUTH_SESSION_SECRET_FILE)
+// or keep this file mode 0600 if storing secrets inline:
+// discord-client-secret "..."
+// discord-bot-token "..."
+// auth-session-secret "32-or-more-bytes-of-random-secret"
+
+// --- Optional: Per-server in-client publishing & moderator review queue ---
+// publish-key "./keys/publisher.key"
+// publish-data-key "./keys/data.key"
+// publish-reviewer-roles "444444444444444444"
+// publish-allowed-roles "555555555555555555"
+// publish-review-updates #false
+// publish-dir "./addons/.publish"
+// publish-max-addons-per-user 20
+// publish-max-total-addons 500
+// publish-max-user-storage-mib 256
+// publish-max-total-storage-mib 4096
+// publish-pending-ttl-hours 336
+
+// Optional Discord webhook URL notified on review queue & catalog events (also PUBLISH_WEBHOOK_URL / PUBLISH_WEBHOOK_URL_FILE).
+// publish-webhook-url "https://discord.com/api/webhooks/123456789012345678/..."
+
+// --- Optional: Prometheus /metrics bearer token ---
+// metrics-token "..."

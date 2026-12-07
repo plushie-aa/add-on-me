@@ -24,14 +24,14 @@ use addon_shared::{
     path_segment_problem,
     publish::{
         verify_addon_manage_action, verify_collaborator_action, verify_key_registration, verify_submit,
-        verify_sync_file_remove, verify_sync_file_upsert, AddonHistoryEntry, AddonHistoryResponse,
-        AddonManageResponse, CollaboratorActionRequest, CollaboratorActionResponse, CollaboratorInfo,
-        CollaboratorRequestInfo, KeyChallengeResponse, PublishStatus, PublishSubmitRequest, PublishSubmitResponse,
-        PublishSyncFileRemoveRequest, PublishSyncFileUpsertRequest, PublishedAddonSummary, PublishedSyncFileSummary,
-        RegisterKeyRequest, RegisterKeyResponse, ReviewDecisionRequest, ReviewDecisionResponse, RollbackAddonRequest,
-        SubmissionFileEntry, SubmissionFilesResponse, SubmissionSummary, SubmitVerifyInput,
-        SyncFileUpsertVerifyInput, TransferOwnerRequest, UnpublishAddonRequest, MAX_PUBLISH_ICON_BYTES,
-        MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES, PUBLISH_TIMESTAMP_WINDOW_SECS,
+        verify_sync_file_remove, verify_sync_file_upsert, AddonHistoryEntry, AddonHistoryResponse, AddonManageResponse,
+        CollaboratorActionRequest, CollaboratorActionResponse, CollaboratorInfo, CollaboratorRequestInfo,
+        KeyChallengeResponse, PublishStatus, PublishSubmitRequest, PublishSubmitResponse, PublishSyncFileRemoveRequest,
+        PublishSyncFileUpsertRequest, PublishedAddonSummary, PublishedSyncFileSummary, RegisterKeyRequest,
+        RegisterKeyResponse, ReviewDecisionRequest, ReviewDecisionResponse, RollbackAddonRequest, SubmissionFileEntry,
+        SubmissionFilesResponse, SubmissionSummary, SubmitVerifyInput, SyncFileUpsertVerifyInput, TransferOwnerRequest,
+        UnpublishAddonRequest, MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES,
+        PUBLISH_TIMESTAMP_WINDOW_SECS,
     },
 };
 use anyhow::{bail, Context};
@@ -41,6 +41,7 @@ use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, Semaphore};
+use zeroize::Zeroizing;
 use zip::ZipArchive;
 
 use crate::{
@@ -215,7 +216,7 @@ impl PublishError {
     }
 
     pub fn internal(err: anyhow::Error) -> Self {
-        eprintln!("publish error: {err:#}");
+        tracing::error!(error = %format!("{err:#}"), "internal publish error");
         PublishError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: "internal publishing error".into(),
@@ -375,9 +376,104 @@ pub(crate) struct AuditEntry {
     pub(crate) detail: String,
 }
 
+struct PublishWebhook {
+    url: Zeroizing<String>,
+    http: reqwest::Client,
+}
+
+/// Validates a Discord webhook URL (`https://discord.com/api/webhooks/<id>/<token>`).
+/// When `allow_loopback_http` is true (`--dev-http` / tests), loopback `http://` URLs are also permitted.
+pub fn validate_publish_webhook_url(raw: &str, allow_loopback_http: bool) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        bail!("publish webhook URL must be a non-empty URL without control characters");
+    }
+    let url = reqwest::Url::parse(trimmed).context("publish webhook URL is not a valid URL")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("publish webhook URL must not contain embedded credentials");
+    }
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    match url.scheme() {
+        "https" => {
+            let allowed_host = matches!(
+                host.as_str(),
+                "discord.com" | "discordapp.com" | "canary.discord.com" | "ptb.discord.com"
+            );
+            if !allowed_host {
+                bail!("publish webhook URL must point to discord.com/api/webhooks/...");
+            }
+            let rest = url
+                .path()
+                .strip_prefix("/api/webhooks/")
+                .ok_or_else(|| anyhow::anyhow!("publish webhook URL path must start with /api/webhooks/"))?;
+            let mut parts = rest.split('/').filter(|s| !s.is_empty());
+            let (Some(id), Some(tok)) = (parts.next(), parts.next()) else {
+                bail!("publish webhook URL must include both webhook ID and token");
+            };
+            if !is_valid_discord_snowflake(id) || tok.len() < 16 {
+                bail!("publish webhook URL has an invalid webhook ID or token");
+            }
+        }
+        "http" if allow_loopback_http && addon_shared::is_loopback_host(&host) => {}
+        _ => bail!("publish webhook URL must use https://discord.com/api/webhooks/..."),
+    }
+    Ok(url.into())
+}
+
+fn webhook_embed_for(entry: &AuditEntry) -> Option<serde_json::Value> {
+    let (title, color) = match entry.action {
+        "submit_queued" => ("New addon submission pending review", 0xF59E0Bu32),
+        "submit_published" => ("Addon update published", 0x22C55Eu32),
+        "collab_requested" => ("Collaborator request pending review", 0xF59E0Bu32),
+        "review_submission_approved" => ("Addon submission approved", 0x22C55Eu32),
+        "review_submission_rejected" => ("Addon submission rejected", 0xEF4444u32),
+        "review_collab_approved" => ("Collaborator request approved", 0x22C55Eu32),
+        "review_collab_rejected" => ("Collaborator request rejected", 0xEF4444u32),
+        "addon_unpublished" => ("Addon unpublished", 0xEF4444u32),
+        "addon_transferred" => ("Addon ownership transferred", 0x3B82F6u32),
+        "addon_rolled_back" => ("Addon rolled back", 0xF59E0Bu32),
+        _ => return None,
+    };
+    let mut fields = vec![serde_json::json!({
+        "name": "Actor",
+        "value": format!("{} (`{}`)", entry.actor_name, entry.actor_id),
+        "inline": true,
+    })];
+    if let Some(ref addon_id) = entry.addon_id {
+        fields.push(serde_json::json!({
+            "name": "Addon",
+            "value": format!("`{addon_id}`"),
+            "inline": true,
+        }));
+    }
+    if let Some(ref target_id) = entry.target_id {
+        fields.push(serde_json::json!({
+            "name": "Target",
+            "value": format!("`{target_id}`"),
+            "inline": true,
+        }));
+    }
+    let detail = if entry.detail.is_empty() {
+        entry.outcome.to_string()
+    } else {
+        entry.detail.chars().take(1000).collect()
+    };
+    Some(serde_json::json!({
+        "allowed_mentions": { "parse": [] },
+        "embeds": [{
+            "title": title,
+            "description": detail,
+            "color": color,
+            "fields": fields,
+            "timestamp": entry.timestamp,
+        }]
+    }))
+}
+
 pub struct PublishService {
     config: PublishConfig,
     quotas: PublishQuotas,
+    webhook: Option<Arc<PublishWebhook>>,
     /// SQLite WAL backing store (`state_dir/publish.db`).
     db: Arc<PublishDb>,
     /// Serializes state mutations, file writes, and counter-signing.
@@ -405,6 +501,7 @@ impl PublishService {
         Ok(PublishService {
             config,
             quotas: PublishQuotas::default(),
+            webhook: None,
             db,
             write_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(initial),
@@ -419,6 +516,22 @@ impl PublishService {
     pub fn with_quotas(mut self, quotas: PublishQuotas) -> Self {
         self.quotas = quotas;
         self
+    }
+
+    /// Configures an optional Discord webhook notified asynchronously on moderation & catalog events.
+    pub fn with_webhook_url(mut self, url: &str, allow_loopback_http: bool) -> anyhow::Result<Self> {
+        let validated = validate_publish_webhook_url(url, allow_loopback_http)?;
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .user_agent(concat!("addon-server/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .context("building publish webhook HTTP client")?;
+        self.webhook = Some(Arc::new(PublishWebhook {
+            url: Zeroizing::new(validated),
+            http,
+        }));
+        Ok(self)
     }
 
     pub fn quotas(&self) -> &PublishQuotas {
@@ -458,11 +571,7 @@ impl PublishService {
     }
 
     pub fn is_reviewer(&self, member: &VerifiedMember) -> bool {
-        !self.config.reviewer_roles.is_empty()
-            && member
-                .roles
-                .iter()
-                .any(|r| self.config.reviewer_roles.contains(r))
+        !self.config.reviewer_roles.is_empty() && member.roles.iter().any(|r| self.config.reviewer_roles.contains(r))
     }
 
     fn check_can_submit(&self, member: &VerifiedMember) -> Result<(), PublishError> {
@@ -518,6 +627,34 @@ impl PublishService {
     }
 
     async fn append_audit_log(&self, entry: AuditEntry) {
+        tracing::info!(
+            action = entry.action,
+            actor_id = %entry.actor_id,
+            actor = %entry.actor_name,
+            addon_id = ?entry.addon_id,
+            target_id = ?entry.target_id,
+            outcome = entry.outcome,
+            detail = %entry.detail,
+            "publish audit event"
+        );
+        if let (Some(wh), Some(payload)) = (self.webhook.as_ref().map(Arc::clone), webhook_embed_for(&entry)) {
+            let action = entry.action;
+            tokio::spawn(async move {
+                match wh.http.post(wh.url.as_str()).json(&payload).send().await {
+                    Ok(resp) if !resp.status().is_success() => {
+                        tracing::warn!(
+                            action,
+                            status = resp.status().as_u16(),
+                            "Discord publish webhook returned non-success status"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(action, error = %e, "Discord publish webhook delivery failed");
+                    }
+                    Ok(_) => {}
+                }
+            });
+        }
         let path = self.audit_log_path();
         let db = Arc::clone(&self.db);
         let Ok(mut line) = serde_json::to_string(&entry) else {
@@ -531,9 +668,9 @@ impl PublishService {
         })
         .await;
         if let Err(e) = res {
-            eprintln!("publish audit log join error: {e}");
+            tracing::error!(error = %e, "publish audit log join error");
         } else if let Ok(Err(e)) = res {
-            eprintln!("publish audit log write error: {e:#}");
+            tracing::error!(error = %format!("{e:#}"), "publish audit log write error");
         }
     }
 
@@ -621,10 +758,7 @@ impl PublishService {
         let staged_dir = self.config.state_dir.join("staged");
         let history_dir = self.config.state_dir.join("history");
         let (staged_bytes, history_bytes) = tokio::task::spawn_blocking(move || {
-            (
-                dir_total_bytes(&staged_dir, None),
-                dir_total_bytes(&history_dir, None),
-            )
+            (dir_total_bytes(&staged_dir, None), dir_total_bytes(&history_dir, None))
         })
         .await
         .unwrap_or((0, 0));
@@ -706,10 +840,7 @@ impl PublishService {
             let mut included_ids: HashSet<String> = HashSet::new();
             for addon in st.addons.values() {
                 let is_owner = addon.owner_id == member.user.id;
-                let is_collab = addon
-                    .collaborators
-                    .iter()
-                    .any(|c| c.discord_id == member.user.id);
+                let is_collab = addon.collaborators.iter().any(|c| c.discord_id == member.user.id);
                 if !is_owner && !is_collab && !is_reviewer {
                     continue;
                 }
@@ -891,11 +1022,8 @@ impl PublishService {
 
         let _guard = self.write_lock.lock().await;
         let mut st = self.snapshot_state().await;
-        let mut force_review_next = !self.is_reviewer(member)
-            && st
-                .keys
-                .get(&member.user.id)
-                .is_some_and(|k| k.force_review_next);
+        let mut force_review_next =
+            !self.is_reviewer(member) && st.keys.get(&member.user.id).is_some_and(|k| k.force_review_next);
         let mut audit_action: &'static str = "key_register";
         let mut audit_detail = String::new();
         if let Some(existing) = st.keys.get(&member.user.id) {
@@ -905,17 +1033,18 @@ impl PublishService {
                         "Your Discord account already has a different signing key linked. Use Replace Key to rotate it.",
                     ));
                 }
-                if let Some(old_sig) = req.old_key_signature.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(old_sig) = req
+                    .old_key_signature
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     let old_vk = parse_public_key(&existing.public_key)
                         .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
-                    verify_key_registration(
-                        &member.user.id,
-                        &challenge.nonce,
-                        &canonical_pub,
-                        old_sig,
-                        &old_vk,
-                    )
-                    .map_err(|p| PublishError::forbidden(format!("Previous key continuity signature failed: {p}.")))?;
+                    verify_key_registration(&member.user.id, &challenge.nonce, &canonical_pub, old_sig, &old_vk)
+                        .map_err(|p| {
+                            PublishError::forbidden(format!("Previous key continuity signature failed: {p}."))
+                        })?;
                     audit_action = "key_rotate";
                     audit_detail = "verified_continuity".into();
                 } else {
@@ -983,9 +1112,10 @@ impl PublishService {
         member: &VerifiedMember,
         act: &SignedAction<'_>,
     ) -> Result<String, PublishError> {
-        let reg = st.keys.get(&member.user.id).ok_or_else(|| {
-            PublishError::forbidden("Link an author signing key before managing collaborators.")
-        })?;
+        let reg = st
+            .keys
+            .get(&member.user.id)
+            .ok_or_else(|| PublishError::forbidden("Link an author signing key before managing collaborators."))?;
         let vk = parse_public_key(&reg.public_key)
             .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
         verify_collaborator_action(
@@ -1019,9 +1149,10 @@ impl PublishService {
         if is_reviewer && act.signature.trim().is_empty() {
             return Ok(None);
         }
-        let reg = st.keys.get(&member.user.id).ok_or_else(|| {
-            PublishError::forbidden("Link an author signing key before managing published addons.")
-        })?;
+        let reg = st
+            .keys
+            .get(&member.user.id)
+            .ok_or_else(|| PublishError::forbidden("Link an author signing key before managing published addons."))?;
         let vk = parse_public_key(&reg.public_key)
             .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
         verify_addon_manage_action(
@@ -1154,15 +1285,10 @@ impl PublishService {
         .map_err(PublishError::internal)?;
 
         let ids = vec![record.id.clone()];
-        sign_addons_with_options(
-            &dir,
-            &self.config.signing_key,
-            &ids,
-            &SignOptions::default(),
-        )
-        .await
-        .with_context(|| format!("counter-signing published addon {}", record.id))
-        .map_err(PublishError::internal)?;
+        sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
+            .await
+            .with_context(|| format!("counter-signing published addon {}", record.id))
+            .map_err(PublishError::internal)?;
 
         app_state.invalidate_catalog_cache(&[zip_path_for_cache]);
         Ok(next_release)
@@ -1190,10 +1316,16 @@ pub fn verify_publish_consistency(catalog_dir: &Path, publish_dir: &Path) -> any
         let kdl_path = catalog_dir.join(format!("{id}.kdl"));
         let sig_path = catalog_dir.join(format!("{id}.sig"));
         if !zip_path.is_file() {
-            issues.push(format!("published addon {id:?} in DB is missing live {}", zip_path.display()));
+            issues.push(format!(
+                "published addon {id:?} in DB is missing live {}",
+                zip_path.display()
+            ));
         }
         if !sig_path.is_file() {
-            issues.push(format!("published addon {id:?} in DB is missing live {}", sig_path.display()));
+            issues.push(format!(
+                "published addon {id:?} in DB is missing live {}",
+                sig_path.display()
+            ));
         }
         match read_no_symlink(&kdl_path) {
             Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
@@ -1216,7 +1348,10 @@ pub fn verify_publish_consistency(catalog_dir: &Path, publish_dir: &Path) -> any
                 }
                 None => issues.push(format!("published addon {id:?} has unreadable/invalid live KDL")),
             },
-            Ok(None) => issues.push(format!("published addon {id:?} in DB is missing live {}", kdl_path.display())),
+            Ok(None) => issues.push(format!(
+                "published addon {id:?} in DB is missing live {}",
+                kdl_path.display()
+            )),
             Err(e) => issues.push(format!("published addon {id:?} KDL error: {e:#}")),
         }
     }

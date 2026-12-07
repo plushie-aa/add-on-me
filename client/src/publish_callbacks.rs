@@ -2,7 +2,8 @@
 
 use crate::*;
 
-pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {    // ---- Per-server Addon Publishing Studio & Moderator Review Queue
+pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
+    // ---- Per-server Addon Publishing Studio & Moderator Review Queue
     ui.on_open_publish({
         let ctx = ctx.clone();
         move || {
@@ -18,7 +19,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {    // ---- Per
         let ctx = ctx.clone();
         move |url| {
             let url = url.to_string();
-            *ctx.publish_server.lock().unwrap() = url.clone();
+            *ctx.publish_server.lock_or_recover() = url.clone();
             ctx.with_ui(|ui| {
                 ui.set_publish_collab_addon_id("".into());
                 ui.set_publish_collab_discord_id("".into());
@@ -28,6 +29,16 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {    // ---- Per
                 ui.set_publish_sync_target_path("".into());
                 ui.set_publish_sync_live(false);
                 ui.set_publish_review_note("".into());
+                ui.set_publish_inspect_submission_id("".into());
+                ui.set_publish_inspect_files(ModelRc::new(VecModel::<PublishSubmissionFileItem>::default()));
+                ui.set_publish_inspect_loading(false);
+                ui.set_publish_history_addon_id("".into());
+                ui.set_publish_history_entries(ModelRc::new(VecModel::<PublishHistoryItem>::default()));
+                ui.set_publish_history_loading(false);
+                ui.set_publish_manage_addon_id("".into());
+                ui.set_publish_transfer_user_id("".into());
+                ui.set_publish_manage_reason("".into());
+                ui.set_publish_unpublish_confirm_id("".into());
                 if ui.get_publish_draft_is_update() {
                     ui.set_publish_draft_is_update(false);
                     clear_publish_draft(&ui);
@@ -222,15 +233,9 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {    // ---- Per
             let (addon_id, collab_id, collab_name) =
                 (addon_id.to_string(), collab_id.to_string(), collab_name.to_string());
             run(&ctx, "Requesting collaborator…".into(), move |c| async move {
-                let msg = app::publish::request_collaborator(
-                    &c.shared,
-                    &c.api,
-                    &url,
-                    &addon_id,
-                    &collab_id,
-                    &collab_name,
-                )
-                .await?;
+                let msg =
+                    app::publish::request_collaborator(&c.shared, &c.api, &url, &addon_id, &collab_id, &collab_name)
+                        .await?;
                 c.with_ui(|ui| {
                     ui.set_publish_collab_discord_id("".into());
                     ui.set_publish_collab_name("".into());
@@ -251,8 +256,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {    // ---- Per
             }
             let (addon_id, collab_id) = (addon_id.to_string(), collab_id.to_string());
             run(&ctx, "Removing collaborator…".into(), move |c| async move {
-                let msg =
-                    app::publish::remove_collaborator(&c.shared, &c.api, &url, &addon_id, &collab_id).await?;
+                let msg = app::publish::remove_collaborator(&c.shared, &c.api, &url, &addon_id, &collab_id).await?;
                 sync_publish_view(&c);
                 Ok(msg)
             });
@@ -348,9 +352,12 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {    // ---- Per
                 "Rejecting submission…".into()
             };
             run(&ctx, label, move |c| async move {
-                let msg = app::publish::review_submission(&c.shared, &c.api, &url, &sub_id, approve, &note)
-                    .await?;
-                c.with_ui(|ui| ui.set_publish_review_note("".into()));
+                let msg = app::publish::review_submission(&c.shared, &c.api, &url, &sub_id, approve, &note).await?;
+                c.with_ui(|ui| {
+                    ui.set_publish_review_note("".into());
+                    ui.set_publish_inspect_submission_id("".into());
+                    ui.set_publish_inspect_files(ModelRc::new(VecModel::<PublishSubmissionFileItem>::default()));
+                });
                 sync_publish_view(&c);
                 Ok(msg)
             });
@@ -371,9 +378,182 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {    // ---- Per
                 "Rejecting collaborator request…".into()
             };
             run(&ctx, label, move |c| async move {
-                let msg = app::publish::review_collaborator(&c.shared, &c.api, &url, &req_id, approve, &note)
-                    .await?;
+                let msg = app::publish::review_collaborator(&c.shared, &c.api, &url, &req_id, approve, &note).await?;
                 c.with_ui(|ui| ui.set_publish_review_note("".into()));
+                sync_publish_view(&c);
+                Ok(msg)
+            });
+        }
+    });
+
+    ui.on_publish_inspect_submission({
+        let ctx = ctx.clone();
+        move |sub_id| {
+            let url = resolve_publish_server(&ctx);
+            let sub_id = sub_id.to_string();
+            if url.is_empty() || sub_id.is_empty() {
+                return;
+            }
+            ctx.with_ui(|ui| {
+                ui.set_publish_inspect_loading(true);
+                ui.set_publish_inspect_selected(0);
+                ui.set_publish_inspect_files(ModelRc::new(VecModel::<PublishSubmissionFileItem>::default()));
+            });
+            let ctx = ctx.clone();
+            ctx.runtime.clone().spawn(async move {
+                let res = app::publish::inspect_submission_files(&ctx.shared, &ctx.api, &url, &sub_id).await;
+                match res {
+                    Ok(resp) => {
+                        let items: Vec<PublishSubmissionFileItem> = resp
+                            .files
+                            .into_iter()
+                            .map(|f| PublishSubmissionFileItem {
+                                path: f.path.into(),
+                                size: app::human_size(f.size).into(),
+                                sha256: f.sha256.into(),
+                                has_preview: f.preview.is_some(),
+                                preview: f.preview.unwrap_or_default().into(),
+                                truncated: f.truncated,
+                            })
+                            .collect();
+                        let sub_id_check = sub_id.clone();
+                        ctx.with_ui(move |ui| {
+                            if ui.get_publish_inspect_submission_id() == sub_id_check.as_str() {
+                                ui.set_publish_inspect_files(ModelRc::new(VecModel::from(items)));
+                                ui.set_publish_inspect_selected(0);
+                                ui.set_publish_inspect_loading(false);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        let sub_id_check = sub_id.clone();
+                        ctx.with_ui(move |ui| {
+                            if ui.get_publish_inspect_submission_id() == sub_id_check.as_str() {
+                                ui.set_publish_inspect_loading(false);
+                            }
+                        });
+                        show_result(&ctx, Err(e));
+                    }
+                }
+            });
+        }
+    });
+
+    ui.on_publish_load_history({
+        let ctx = ctx.clone();
+        move |addon_id| {
+            let url = resolve_publish_server(&ctx);
+            let addon_id = addon_id.to_string();
+            if url.is_empty() || addon_id.is_empty() {
+                return;
+            }
+            ctx.with_ui(|ui| {
+                ui.set_publish_history_loading(true);
+                ui.set_publish_history_entries(ModelRc::new(VecModel::<PublishHistoryItem>::default()));
+            });
+            let ctx = ctx.clone();
+            ctx.runtime.clone().spawn(async move {
+                let res = app::publish::fetch_addon_history(&ctx.shared, &ctx.api, &url, &addon_id).await;
+                match res {
+                    Ok(resp) => {
+                        let items: Vec<PublishHistoryItem> = resp
+                            .history
+                            .into_iter()
+                            .map(|h| PublishHistoryItem {
+                                release: h.release.min(i32::MAX as u64) as i32,
+                                version: h.version.into(),
+                                size: app::human_size(h.zip_size).into(),
+                                sha256: h.zip_sha256.into(),
+                                archived_at: h.archived_at.into(),
+                            })
+                            .collect();
+                        let addon_id_check = addon_id.clone();
+                        ctx.with_ui(move |ui| {
+                            if ui.get_publish_history_addon_id() == addon_id_check.as_str() {
+                                ui.set_publish_history_entries(ModelRc::new(VecModel::from(items)));
+                                ui.set_publish_history_loading(false);
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        let addon_id_check = addon_id.clone();
+                        ctx.with_ui(move |ui| {
+                            if ui.get_publish_history_addon_id() == addon_id_check.as_str() {
+                                ui.set_publish_history_loading(false);
+                            }
+                        });
+                        show_result(&ctx, Err(e));
+                    }
+                }
+            });
+        }
+    });
+
+    ui.on_publish_rollback_addon({
+        let ctx = ctx.clone();
+        move |addon_id, target_release, reason| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (addon_id, reason) = (addon_id.to_string(), reason.to_string());
+            let target = target_release.max(0) as u64;
+            run(
+                &ctx,
+                format!("Rolling back {addon_id} to r{target}…"),
+                move |c| async move {
+                    let msg = app::publish::rollback_addon(&c.shared, &c.api, &url, &addon_id, target, &reason).await?;
+                    c.with_ui(|ui| {
+                        ui.set_publish_history_addon_id("".into());
+                        ui.set_publish_manage_reason("".into());
+                    });
+                    sync_publish_view(&c);
+                    Ok(msg)
+                },
+            );
+        }
+    });
+
+    ui.on_publish_transfer_owner({
+        let ctx = ctx.clone();
+        move |addon_id, new_owner_id| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (addon_id, new_owner_id) = (addon_id.to_string(), new_owner_id.to_string());
+            run(
+                &ctx,
+                format!("Transferring ownership of {addon_id}…"),
+                move |c| async move {
+                    let msg =
+                        app::publish::transfer_addon_owner(&c.shared, &c.api, &url, &addon_id, &new_owner_id).await?;
+                    c.with_ui(|ui| {
+                        ui.set_publish_manage_addon_id("".into());
+                        ui.set_publish_transfer_user_id("".into());
+                    });
+                    sync_publish_view(&c);
+                    Ok(msg)
+                },
+            );
+        }
+    });
+
+    ui.on_publish_unpublish_addon({
+        let ctx = ctx.clone();
+        move |addon_id, reason| {
+            let url = resolve_publish_server(&ctx);
+            if url.is_empty() {
+                return;
+            }
+            let (addon_id, reason) = (addon_id.to_string(), reason.to_string());
+            run(&ctx, format!("Unpublishing {addon_id}…"), move |c| async move {
+                let msg = app::publish::unpublish_addon(&c.shared, &c.api, &url, &addon_id, &reason).await?;
+                c.with_ui(|ui| {
+                    ui.set_publish_manage_addon_id("".into());
+                    ui.set_publish_manage_reason("".into());
+                    ui.set_publish_unpublish_confirm_id("".into());
+                });
                 sync_publish_view(&c);
                 Ok(msg)
             });
@@ -405,10 +585,7 @@ fn sync_publish_tag_flags(ui: &AppWindow, tags_csv: &str) {
         .map(|t| t.trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
-    let flags: Vec<bool> = PUBLISH_PRESET_TAGS
-        .iter()
-        .map(|tag| active.contains(*tag))
-        .collect();
+    let flags: Vec<bool> = PUBLISH_PRESET_TAGS.iter().map(|tag| active.contains(*tag)).collect();
     ui.set_publish_draft_tag_active(ModelRc::new(VecModel::from(flags)));
 }
 
@@ -457,9 +634,7 @@ fn clear_publish_draft(ui: &AppWindow) {
 
 fn set_publish_icon_preview(ui: &AppWindow, bytes: Option<&[u8]>) {
     if let Some(img) = bytes.and_then(markdown::decode_icon).map(|img| {
-        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-            &img.rgba, img.width, img.height,
-        );
+        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.width, img.height);
         slint::Image::from_rgba8(buf)
     }) {
         ui.set_publish_draft_icon_preview(img);
@@ -621,8 +796,8 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
 }
 
 fn resolve_publish_server(ctx: &Ctx) -> String {
-    let current = ctx.publish_server.lock().unwrap().clone();
-    let app = ctx.shared.lock().unwrap();
+    let current = ctx.publish_server.lock_or_recover().clone();
+    let app = ctx.shared.lock_or_recover();
     if !current.is_empty()
         && app
             .settings
@@ -637,8 +812,7 @@ fn resolve_publish_server(ctx: &Ctx) -> String {
         .sources
         .iter()
         .find(|s| {
-            s.kind == settings::SourceKind::Signed
-                && app.source_auth.get(&s.url).is_some_and(|a| a.publish_enabled)
+            s.kind == settings::SourceKind::Signed && app.source_auth.get(&s.url).is_some_and(|a| a.publish_enabled)
         })
         .or_else(|| {
             app.settings
@@ -649,17 +823,17 @@ fn resolve_publish_server(ctx: &Ctx) -> String {
         .map(|s| s.url.clone())
         .unwrap_or_default();
     drop(app);
-    *ctx.publish_server.lock().unwrap() = chosen.clone();
+    *ctx.publish_server.lock_or_recover() = chosen.clone();
     chosen
 }
 
 pub(crate) fn sync_publish_view(ctx: &Ctx) {
-    if ctx.ui.lock().unwrap().is_none() {
+    if ctx.ui.lock_or_recover().is_none() {
         return;
     }
     let url = resolve_publish_server(ctx);
     let data = {
-        let app = ctx.shared.lock().unwrap();
+        let app = ctx.shared.lock_or_recover();
         let src = app.source_by_url(&url);
         let auth = app.source_auth.get(&url);
         let status = app.publish_status.get(&url).cloned();
@@ -703,7 +877,7 @@ fn spawn_publish_status_refresh(ctx: &Ctx, url: String) {
     let ctx = ctx.clone();
     ctx.runtime.clone().spawn(async move {
         let signed_in = {
-            let app = ctx.shared.lock().unwrap();
+            let app = ctx.shared.lock_or_recover();
             app.credentials.get(&url).is_some() || app::publish::is_dev_auth_session(&app, &url)
         };
         if !signed_in {

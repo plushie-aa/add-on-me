@@ -16,17 +16,12 @@ pub fn is_supported() -> bool {
 }
 
 fn build_auto_launch(exe: &Path) -> Result<AutoLaunch> {
-    let raw = exe
-        .to_str()
-        .context("executable path is not valid UTF-8")?;
+    let raw = exe.to_str().context("executable path is not valid UTF-8")?;
     if raw.chars().any(char::is_control) {
         anyhow::bail!("refusing to register autostart for executable path containing control characters");
     }
     let mut builder = AutoLaunchBuilder::new();
-    builder
-        .set_app_name(APP_NAME)
-        .set_app_path(raw)
-        .set_args(&["--tray"]);
+    builder.set_app_name(APP_NAME).set_app_path(raw).set_args(&["--tray"]);
     #[cfg(windows)]
     builder.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser);
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

@@ -35,7 +35,6 @@ pub(super) fn is_disallowed_native_executable(rel: &str) -> bool {
     )
 }
 
-
 fn collect_zip_entry_paths<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> anyhow::Result<Vec<String>> {
     let mut paths = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
@@ -104,10 +103,7 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
         let entry = archive.by_index(i).context("reading zip entry")?;
         declared_unpacked = declared_unpacked.saturating_add(entry.size());
         if declared_unpacked > MAX_UNPACKED_BYTES {
-            bail!(
-                "zip unpacks to more than {} MiB",
-                MAX_UNPACKED_BYTES / (1024 * 1024)
-            );
+            bail!("zip unpacks to more than {} MiB", MAX_UNPACKED_BYTES / (1024 * 1024));
         }
         let raw_name = String::from_utf8_lossy(entry.name_raw()).into_owned();
         if entry.is_symlink() {
@@ -234,10 +230,7 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
         }
         *total_unpacked = total_unpacked.saturating_add(bytes.len() as u64);
         if *total_unpacked > MAX_UNPACKED_BYTES {
-            bail!(
-                "zip unpacks to more than {} MiB",
-                MAX_UNPACKED_BYTES / (1024 * 1024)
-            );
+            bail!("zip unpacks to more than {} MiB", MAX_UNPACKED_BYTES / (1024 * 1024));
         }
         Ok(bytes)
     };
@@ -288,10 +281,7 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
             }
             actual_unpacked = actual_unpacked.saturating_add(copied);
             if actual_unpacked > MAX_UNPACKED_BYTES {
-                bail!(
-                    "zip unpacks to more than {} MiB",
-                    MAX_UNPACKED_BYTES / (1024 * 1024)
-                );
+                bail!("zip unpacks to more than {} MiB", MAX_UNPACKED_BYTES / (1024 * 1024));
             }
         }
     }
@@ -303,8 +293,8 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
 }
 
 pub(super) fn inspect_zip_files(zip_path: &Path, expected_sha: &str) -> anyhow::Result<Vec<SubmissionFileEntry>> {
-    let bytes = read_no_symlink(zip_path)?
-        .ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
+    let bytes =
+        read_no_symlink(zip_path)?.ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
     let actual_sha = hex::encode(Sha256::digest(&bytes));
     if !actual_sha.eq_ignore_ascii_case(expected_sha) {
         bail!("staged zip hash mismatch");
@@ -334,8 +324,7 @@ pub(super) fn inspect_zip_files(zip_path: &Path, expected_sha: &str) -> anyhow::
         let mut preview_buf = Vec::new();
         let mut truncated = false;
         let max_preview = if is_text {
-            MAX_INSPECT_FILE_PREVIEW_BYTES
-                .min(MAX_INSPECT_TOTAL_PREVIEW_BYTES.saturating_sub(total_preview_bytes))
+            MAX_INSPECT_FILE_PREVIEW_BYTES.min(MAX_INSPECT_TOTAL_PREVIEW_BYTES.saturating_sub(total_preview_bytes))
         } else {
             0
         };
@@ -362,8 +351,8 @@ pub(super) fn inspect_zip_files(zip_path: &Path, expected_sha: &str) -> anyhow::
         let preview = if is_text && (!preview_buf.is_empty() || size == 0) {
             total_preview_bytes = total_preview_bytes.saturating_add(preview_buf.len());
             // Trim any trailing incomplete UTF-8 sequence caused by byte truncation.
-            let text = String::from_utf8(preview_buf)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+            let text =
+                String::from_utf8(preview_buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
             Some(text)
         } else {
             None

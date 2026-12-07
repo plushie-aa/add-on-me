@@ -11,24 +11,25 @@ mod self_update_ops;
 #[cfg(test)]
 mod tests;
 
-pub use local::{install_github, install_local};
+use crate::MutexExt;
 #[cfg(test)]
 use local::read_local_zip;
-pub use ops::{
-    add_classic_source, add_source, background_update_check, begin_discord_login, begin_image_fetches,
-    begin_readme_fetch, finish_icon_fetch, finish_image_fetch, finish_readme_fetch, install,
-    poll_discord_login_once, preview_updates, readme_targets_for, refresh, refresh_source, remove,
-    rescan_detected_async, set_enabled, set_file_sync, sync_all_changed_files, update_selected,
-};
+pub use local::{install_github, install_local};
 #[cfg(test)]
 pub use ops::icon_targets;
 #[cfg(test)]
 pub use ops::update_all;
 #[cfg(test)]
 use ops::Outcome;
-pub use profile::{import_reviewed_profile, preview_import_profile, ProfileImportPreview};
+pub use ops::{
+    add_classic_source, add_source, background_update_check, begin_discord_login, begin_image_fetches,
+    begin_readme_fetch, finish_icon_fetch, finish_image_fetch, finish_readme_fetch, install, poll_discord_login_once,
+    preview_updates, readme_targets_for, refresh, refresh_source, remove, rescan_detected_async, set_enabled,
+    set_file_sync, sync_all_changed_files, update_selected,
+};
 #[cfg(test)]
 pub use profile::import_profile;
+pub use profile::{import_reviewed_profile, preview_import_profile, ProfileImportPreview};
 pub use rows::human_size;
 #[cfg(test)]
 use rows::safe_kofi_url;
@@ -652,10 +653,7 @@ impl App {
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    bundled_warning = Some(format!(
-                        "Ignored bundled config {}: {e:#}.",
-                        path.display()
-                    ));
+                    bundled_warning = Some(format!("Ignored bundled config {}: {e:#}.", path.display()));
                 }
             }
         }
@@ -822,7 +820,7 @@ impl App {
     pub fn rescan_detected(&mut self) {
         self.detected = match &self.settings.default_install_dir {
             Some(dir) => {
-                let mut cache = self.detected_cache.lock().unwrap();
+                let mut cache = self.detected_cache.lock_or_recover();
                 detected::scan_cached(dir, self.cam_managed_path.as_deref(), &mut cache)
             }
             None => Vec::new(),
@@ -936,7 +934,7 @@ impl App {
             };
         };
         {
-            let cache = self.trust_cache.lock().unwrap();
+            let cache = self.trust_cache.lock_or_recover();
             if let Some(hit) = cache.get(&source.url).and_then(|m| m.get(&info.id)) {
                 let expired = info
                     .data_expires_at
@@ -948,17 +946,13 @@ impl App {
                             .map_or(0, |d| d.as_secs() as i64)
                             >= exp
                     });
-                if !expired
-                    && hit.source_key == key_text
-                    && hit.source_name == source.name
-                    && hit.info == *info
-                {
+                if !expired && hit.source_key == key_text && hit.source_name == source.name && hit.info == *info {
                     return hit.trust.clone();
                 }
             }
         }
         let computed = self.trust_uncached(source, info);
-        let mut cache = self.trust_cache.lock().unwrap();
+        let mut cache = self.trust_cache.lock_or_recover();
         let entry = cache.entry(source.url.clone()).or_default();
         if entry.len() > 2_048 {
             entry.clear();
@@ -1019,9 +1013,11 @@ impl App {
                 }
                 Trust::Signed
             }
-            Err(SignatureProblem::Missing) => {
-                Trust::Rejected(format!("not trusted: {} (and {} has a publisher key)", SignatureProblem::Missing, source.name))
-            }
+            Err(SignatureProblem::Missing) => Trust::Rejected(format!(
+                "not trusted: {} (and {} has a publisher key)",
+                SignatureProblem::Missing,
+                source.name
+            )),
             Err(problem) => Trust::Rejected(format!("not trusted: {problem}")),
         }
     }
@@ -1094,7 +1090,7 @@ impl App {
         }
         let removed = self.settings.sources.remove(index);
         self.remote.remove(&removed.url);
-        self.trust_cache.lock().unwrap().remove(&removed.url);
+        self.trust_cache.lock_or_recover().remove(&removed.url);
         self.source_auth.remove(&removed.url);
         self.publish_status.remove(&removed.url);
         let _ = self.credentials.delete(&removed.url);
@@ -1276,8 +1272,8 @@ impl App {
     }
 
     pub fn set_accent(&mut self, text: &str) -> Result<String> {
-        let color = normalize_color(text)
-            .ok_or_else(|| anyhow!("{:?} is not a colour; use the form #60cdff", text.trim()))?;
+        let color =
+            normalize_color(text).ok_or_else(|| anyhow!("{:?} is not a colour; use the form #60cdff", text.trim()))?;
         self.settings.accent = color.clone();
         self.save()?;
         Ok(format!("Accent colour set to {color}."))
@@ -1384,8 +1380,7 @@ impl App {
             SERVER_APP_UPDATE_MIN_INTERVAL
         };
         let min_interval = user_interval.max(floor) + self.poll_jitter;
-        self.last_app_update_check
-            .is_none_or(|t| t.elapsed() >= min_interval)
+        self.last_app_update_check.is_none_or(|t| t.elapsed() >= min_interval)
     }
 
     pub fn effective_min_release(&self) -> u64 {
@@ -1420,8 +1415,7 @@ impl App {
 
     pub fn installed_dependents(&self, id: &str, folder: &str) -> Vec<String> {
         let matches = |dep: &str| {
-            (!folder.is_empty() && dep.eq_ignore_ascii_case(folder))
-                || (!id.is_empty() && dep.eq_ignore_ascii_case(id))
+            (!folder.is_empty() && dep.eq_ignore_ascii_case(folder)) || (!id.is_empty() && dep.eq_ignore_ascii_case(id))
         };
         let mut names = Vec::new();
         for other in &self.settings.addons {
@@ -1492,7 +1486,7 @@ impl App {
         if a == b {
             return true;
         }
-        let mut cache = self.canonical_dirs.lock().unwrap();
+        let mut cache = self.canonical_dirs.lock_or_recover();
         if cache.len() > 256 {
             cache.clear();
         }
@@ -1512,11 +1506,11 @@ impl App {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         md.hash(&mut hasher);
         let key = hasher.finish();
-        if let Some(hit) = self.parsed_readmes.lock().unwrap().get(&key) {
+        if let Some(hit) = self.parsed_readmes.lock_or_recover().get(&key) {
             return hit.clone();
         }
         let parsed = Arc::new(markdown::parse(md));
-        let mut cache = self.parsed_readmes.lock().unwrap();
+        let mut cache = self.parsed_readmes.lock_or_recover();
         if cache.len() > 256 {
             cache.clear();
         }
@@ -1528,7 +1522,7 @@ impl App {
     pub(crate) fn store_remote(&mut self, url: &str, result: Result<Vec<RemoteAddon>, String>) {
         self.source_last_fetched
             .insert(url.to_string(), std::time::Instant::now());
-        self.trust_cache.lock().unwrap().remove(url);
+        self.trust_cache.lock_or_recover().remove(url);
         if self.source_by_url(url).is_some() {
             self.remote.insert(url.to_string(), result);
         }

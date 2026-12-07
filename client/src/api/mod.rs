@@ -1,6 +1,5 @@
 //! Talking to an addon server (`addon-server` or a `classic-addon-manager` catalog).
 
-
 mod auth;
 mod catalog;
 mod classic;
@@ -14,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::MutexExt;
 use addon_shared::{
     clean_rel_path, client_download_path, download_path, file_path_segments, github_client_asset_name,
     is_loopback_host, is_valid_git_branch, is_valid_github_repo, is_valid_id, is_valid_target, parse_public_key,
@@ -94,7 +94,9 @@ pub fn parse_github_url(input: &str, branch_override: &str) -> Result<GitHubTarg
 
     let (owner, repo_raw, mut git_ref) = if !raw.contains("://") {
         // Support concise `owner/repo` or `owner/repo@branch` shorthand.
-        let cleaned = raw.trim_start_matches("github.com/").trim_start_matches("www.github.com/");
+        let cleaned = raw
+            .trim_start_matches("github.com/")
+            .trim_start_matches("www.github.com/");
         let (repo_part, ref_part) = match cleaned.split_once('@') {
             Some((r, b)) => (r, Some(b.trim())),
             None => (cleaned, None),
@@ -109,8 +111,7 @@ pub fn parse_github_url(input: &str, branch_override: &str) -> Result<GitHubTarg
         };
         (owner.to_string(), repo.to_string(), git_ref)
     } else {
-        let url = reqwest::Url::parse(raw)
-            .with_context(|| format!("{raw:?} is not a valid GitHub URL"))?;
+        let url = reqwest::Url::parse(raw).with_context(|| format!("{raw:?} is not a valid GitHub URL"))?;
         if url.scheme() != "https" {
             bail!("GitHub installs require an https:// URL (got {}://)", url.scheme());
         }
@@ -299,7 +300,7 @@ impl Api {
     pub fn backoff_remaining(&self, base_url: &str) -> Option<Duration> {
         let origin = origin_key_from_str(base_url)?;
         let now = Instant::now();
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock_or_recover();
         match cache.backoff_until.get(&origin).copied() {
             Some(until) if until > now => Some(until - now),
             Some(_) => {
@@ -310,12 +311,8 @@ impl Api {
         }
     }
 
-    fn apply_conditional_headers(
-        &self,
-        mut req: reqwest::RequestBuilder,
-        cache_key: &str,
-    ) -> reqwest::RequestBuilder {
-        let cache = self.cache.lock().unwrap();
+    fn apply_conditional_headers(&self, mut req: reqwest::RequestBuilder, cache_key: &str) -> reqwest::RequestBuilder {
+        let cache = self.cache.lock_or_recover();
         if let Some(entry) = cache.entries.get(cache_key) {
             if let Some(ref etag) = entry.etag {
                 req = req.header(reqwest::header::IF_NONE_MATCH, etag);
@@ -336,12 +333,7 @@ impl Api {
             .map(|e| e.body.clone())
     }
 
-    fn store_cached_response(
-        &self,
-        cache_key: String,
-        headers: &reqwest::header::HeaderMap,
-        body: &[u8],
-    ) {
+    fn store_cached_response(&self, cache_key: String, headers: &reqwest::header::HeaderMap, body: &[u8]) {
         if body.len() as u64 > MAX_LIST_BYTES {
             return;
         }
@@ -360,7 +352,7 @@ impl Api {
         if etag.is_none() && last_modified.is_none() {
             return;
         }
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock_or_recover();
         if cache.entries.len() >= MAX_HTTP_CACHE_ENTRIES && !cache.entries.contains_key(&cache_key) {
             cache.entries.clear();
         }
@@ -375,11 +367,7 @@ impl Api {
     }
 
     /// Records per-origin backoff on HTTP 429/503 with `Retry-After`.
-    fn record_backoff_if_rate_limited(
-        &self,
-        url: &reqwest::Url,
-        response: &reqwest::Response,
-    ) -> Option<Duration> {
+    fn record_backoff_if_rate_limited(&self, url: &reqwest::Url, response: &reqwest::Response) -> Option<Duration> {
         let status = response.status();
         let retry_after = parse_retry_after(response.headers());
         let delay = if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -390,7 +378,7 @@ impl Api {
             return None;
         };
         let origin = origin_key(url);
-        let mut cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock_or_recover();
         if cache.backoff_until.len() >= MAX_HTTP_CACHE_ENTRIES && !cache.backoff_until.contains_key(&origin) {
             let now = Instant::now();
             cache.backoff_until.retain(|_, until| *until > now);
@@ -440,8 +428,8 @@ impl Api {
 
     /// GETs `url` (no redirects, capped at `opts.limit`/`opts.deadline`); sends Bearer token only over HTTPS or loopback HTTP.
     async fn fetch_authed(&self, url: reqwest::Url, opts: &FetchOpts<'_>) -> Result<Vec<u8>> {
-        let cache_key = (!opts.report_progress && opts.expected_sha256.is_none())
-            .then(|| conditional_cache_key(&url, opts.token));
+        let cache_key =
+            (!opts.report_progress && opts.expected_sha256.is_none()).then(|| conditional_cache_key(&url, opts.token));
         let mut req = self.http.get(url.clone()).timeout(opts.deadline);
         if let Some(tok) = opts.token {
             req = apply_bearer(req, &url, tok, opts.allow_http)?;
@@ -457,7 +445,11 @@ impl Api {
             if let Some(body) = cache_key.as_deref().and_then(|k| self.cached_body(k)) {
                 return Ok(body);
             }
-            bail!("{} returned 304 Not Modified without a cached {}", opts.base_url, opts.what);
+            bail!(
+                "{} returned 304 Not Modified without a cached {}",
+                opts.base_url,
+                opts.what
+            );
         }
         if response.status().is_redirection() {
             let to = response
@@ -486,20 +478,33 @@ impl Api {
             );
         }
         if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            bail!("{} is temporarily unable to verify Discord membership; try again shortly.", opts.base_url);
+            bail!(
+                "{} is temporarily unable to verify Discord membership; try again shortly.",
+                opts.base_url
+            );
         }
         let resp_headers = cache_key.is_some().then(|| response.headers().clone());
-        let cb = if opts.report_progress { self.progress.as_deref() } else { None };
-        let body =
-            read_bounded_with_progress(response, opts.base_url, opts.what, opts.limit, cb, opts.expected_sha256)
-                .await?;
+        let cb = if opts.report_progress {
+            self.progress.as_deref()
+        } else {
+            None
+        };
+        let body = read_bounded_with_progress(response, opts.base_url, opts.what, opts.limit, cb, opts.expected_sha256)
+            .await?;
         if let (Some(key), Some(headers)) = (cache_key, resp_headers) {
             self.store_cached_response(key, &headers, &body);
         }
         Ok(body)
     }
 
-    async fn fetch(&self, url: reqwest::Url, base_url: &str, what: &str, limit: u64, deadline: Duration) -> Result<Vec<u8>> {
+    async fn fetch(
+        &self,
+        url: reqwest::Url,
+        base_url: &str,
+        what: &str,
+        limit: u64,
+        deadline: Duration,
+    ) -> Result<Vec<u8>> {
         self.fetch_authed(
             url,
             &FetchOpts {
@@ -560,9 +565,7 @@ fn validate_discord_auth_url(raw: &str) -> Result<()> {
         return Ok(());
     }
     #[cfg(test)]
-    if url.scheme() == "http"
-        && url.host_str().is_some_and(|h| h == "127.0.0.1" || h == "localhost")
-    {
+    if url.scheme() == "http" && url.host_str().is_some_and(|h| h == "127.0.0.1" || h == "localhost") {
         return Ok(());
     }
     bail!("refusing untrusted auth URL {raw:?} (expected https://discord.com/oauth2/authorize)");
@@ -609,7 +612,10 @@ async fn read_bounded_with_progress(
         .with_context(|| format!("{base_url} refused to send {what}"))?;
     let total = response.content_length();
     if total.is_some_and(|len| len > limit) {
-        bail!("{what} from {base_url} is larger than the {} allowed", human_limit(limit));
+        bail!(
+            "{what} from {base_url} is larger than the {} allowed",
+            human_limit(limit)
+        );
     }
     let initial_cap = total.unwrap_or(0).min(16 * 1024 * 1024) as usize;
     let mut body = Vec::with_capacity(initial_cap);
@@ -629,7 +635,10 @@ async fn read_bounded_with_progress(
         .with_context(|| format!("downloading {what} from {base_url}"))?
     {
         if body.len() as u64 + chunk.len() as u64 > limit {
-            bail!("{what} from {base_url} is larger than the {} allowed", human_limit(limit));
+            bail!(
+                "{what} from {base_url} is larger than the {} allowed",
+                human_limit(limit)
+            );
         }
         if let Some(h) = hasher.as_mut() {
             h.update(&chunk);
@@ -665,9 +674,7 @@ async fn read_bounded_with_progress(
 }
 
 fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
-    a.scheme() == b.scheme()
-        && a.host_str() == b.host_str()
-        && a.port_or_known_default() == b.port_or_known_default()
+    a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
 }
 
 fn origin_key(url: &reqwest::Url) -> String {
@@ -694,11 +701,7 @@ fn conditional_cache_key(url: &reqwest::Url, token: Option<&str>) -> String {
 }
 
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    let raw = headers
-        .get(reqwest::header::RETRY_AFTER)?
-        .to_str()
-        .ok()?
-        .trim();
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
     let secs: u64 = raw.parse().ok()?;
     Some(Duration::from_secs(secs).clamp(MIN_RETRY_AFTER, MAX_RETRY_AFTER))
 }
@@ -731,7 +734,11 @@ fn is_valid_classic_name(name: &str) -> bool {
 
 fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
-    if s.is_empty() { None } else { Some(s.to_string()) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }
 
 fn null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
@@ -862,16 +869,21 @@ fn decode_classic_envelope<T: serde::de::DeserializeOwned + Default>(body: &[u8]
         #[serde(default)]
         data: Option<serde_json::Value>,
     }
-    let env: Envelope = serde_json::from_slice(body)
-        .with_context(|| format!("{base_url} sent an unexpected response"))?;
+    let env: Envelope =
+        serde_json::from_slice(body).with_context(|| format!("{base_url} sent an unexpected response"))?;
     if !env.status {
-        let msg = if env.message.is_empty() { "request rejected" } else { &env.message };
+        let msg = if env.message.is_empty() {
+            "request rejected"
+        } else {
+            &env.message
+        };
         bail!("{base_url}: {msg}");
     }
     match env.data {
         None | Some(serde_json::Value::Null) => Ok(T::default()),
-        Some(data) => serde_json::from_value(data)
-            .with_context(|| format!("{base_url} sent an unexpected data payload")),
+        Some(data) => {
+            serde_json::from_value(data).with_context(|| format!("{base_url} sent an unexpected data payload"))
+        }
     }
 }
 
@@ -890,7 +902,11 @@ fn classic_to_remote(m: ClassicManifest, release: Option<&ClassicRelease>) -> Re
     } else {
         m.name.replace('_', " ")
     };
-    let alias = if display_name != m.name { m.name.clone() } else { String::new() };
+    let alias = if display_name != m.name {
+        m.name.clone()
+    } else {
+        String::new()
+    };
 
     let mut tags: Vec<String> = m
         .tags

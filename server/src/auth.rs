@@ -88,7 +88,10 @@ impl Drop for DiscordAuthConfig {
 impl DiscordAuthConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if !is_valid_discord_snowflake(&self.guild_id) {
-            bail!("discord guild_id {:?} must be a 15-22 digit Discord snowflake", self.guild_id);
+            bail!(
+                "discord guild_id {:?} must be a 15-22 digit Discord snowflake",
+                self.guild_id
+            );
         }
         for r in &self.required_roles {
             if !is_valid_discord_snowflake(r) {
@@ -283,10 +286,7 @@ impl DiscordAuth {
         Ok(DiscordAuth {
             config: cfg,
             dev_member: Some(VerifiedMember {
-                user: AuthUser {
-                    id: user.id,
-                    username,
-                },
+                user: AuthUser { id: user.id, username },
                 roles,
             }),
             trusted_proxies: Vec::new(),
@@ -429,11 +429,17 @@ impl DiscordAuth {
         if let Some(ip) = client_ip {
             let ip_count = pending.values().filter(|p| p.client_ip == Some(ip)).count();
             if ip_count >= MAX_PENDING_LOGINS_PER_IP {
-                return Err((StatusCode::TOO_MANY_REQUESTS, "too many pending logins from your address; try again shortly"));
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many pending logins from your address; try again shortly",
+                ));
             }
         }
         if pending.len() >= MAX_PENDING_LOGINS {
-            return Err((StatusCode::TOO_MANY_REQUESTS, "too many pending logins; try again shortly"));
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many pending logins; try again shortly",
+            ));
         }
 
         let auth_url = format!(
@@ -464,7 +470,10 @@ impl DiscordAuth {
         error: Option<&str>,
     ) -> (StatusCode, String) {
         let Some(state) = state.filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())) else {
-            return (StatusCode::BAD_REQUEST, callback_html(false, "Invalid or missing OAuth state."));
+            return (
+                StatusCode::BAD_REQUEST,
+                callback_html(false, "Invalid or missing OAuth state."),
+            );
         };
 
         // Constant-time lookup and single-use consumption of `state`.
@@ -485,7 +494,10 @@ impl DiscordAuth {
         let Some(login_id) = login_id else {
             return (
                 StatusCode::BAD_REQUEST,
-                callback_html(false, "Login session expired or was already used. Start again from add on me."),
+                callback_html(
+                    false,
+                    "Login session expired or was already used. Start again from add on me.",
+                ),
             );
         };
 
@@ -500,8 +512,14 @@ impl DiscordAuth {
         }
 
         let Some(code) = code.filter(|c| !c.is_empty() && c.len() <= 512) else {
-            self.set_login_outcome(&login_id, LoginOutcome::Failed("Missing Discord authorization code.".into()));
-            return (StatusCode::BAD_REQUEST, callback_html(false, "Missing Discord authorization code."));
+            self.set_login_outcome(
+                &login_id,
+                LoginOutcome::Failed("Missing Discord authorization code.".into()),
+            );
+            return (
+                StatusCode::BAD_REQUEST,
+                callback_html(false, "Missing Discord authorization code."),
+            );
         };
 
         match self.complete_oauth_exchange(code).await {
@@ -554,10 +572,7 @@ impl DiscordAuth {
         let token_req = self
             .http
             .post(&token_url)
-            .header(
-                reqwest::header::CONTENT_TYPE,
-                "application/x-www-form-urlencoded",
-            )
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(form_body.as_bytes().to_vec());
         form_body.zeroize();
         drop(form_body);
@@ -593,10 +608,7 @@ impl DiscordAuth {
         if !is_valid_discord_snowflake(&me.id) {
             return Err("Discord returned an invalid user ID.".into());
         }
-        let display = me
-            .global_name
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(me.username);
+        let display = me.global_name.filter(|s| !s.trim().is_empty()).unwrap_or(me.username);
         let user = AuthUser {
             id: me.id.clone(),
             username: sanitize_username(&display),
@@ -607,9 +619,7 @@ impl DiscordAuth {
             Ok(None) => return Err("Your Discord account is not a member of the required server.".into()),
             Err(_) => return Err("Could not verify your Discord server membership right now.".into()),
         };
-        if !self.config.required_roles.is_empty()
-            && !roles.iter().any(|r| self.config.required_roles.contains(r))
-        {
+        if !self.config.required_roles.is_empty() && !roles.iter().any(|r| self.config.required_roles.contains(r)) {
             return Err("Your Discord account does not have a required role on this server.".into());
         }
 
@@ -791,9 +801,7 @@ impl DiscordAuth {
             .ok_or(AuthFailure::Unauthorized("invalid or expired session token"))?;
 
         let roles = self.resolve_member_roles_inner(&claims.sub, allow_grace).await?;
-        if !self.config.required_roles.is_empty()
-            && !roles.iter().any(|r| self.config.required_roles.contains(r))
-        {
+        if !self.config.required_roles.is_empty() && !roles.iter().any(|r| self.config.required_roles.contains(r)) {
             return Err(AuthFailure::Forbidden("missing required Discord role"));
         }
         Ok(Some(VerifiedMember {
@@ -837,10 +845,7 @@ impl DiscordAuth {
         let res = self
             .http
             .get(&url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bot {}", self.config.bot_token),
-            )
+            .header(reqwest::header::AUTHORIZATION, format!("Bot {}", self.config.bot_token))
             .send()
             .await
             .map_err(|_| AuthFailure::Unavailable("could not reach Discord API"))?;
@@ -890,11 +895,7 @@ impl DiscordAuth {
         self.resolve_member_roles_inner(user_id, true).await
     }
 
-    async fn resolve_member_roles_inner(
-        &self,
-        user_id: &str,
-        allow_grace: bool,
-    ) -> Result<Vec<String>, AuthFailure> {
+    async fn resolve_member_roles_inner(&self, user_id: &str, allow_grace: bool) -> Result<Vec<String>, AuthFailure> {
         let ttl = if allow_grace {
             self.config.role_cache_ttl
         } else {
@@ -981,10 +982,7 @@ impl DiscordAuth {
         let res = self
             .http
             .get(&url)
-            .header(
-                reqwest::header::AUTHORIZATION,
-                format!("Bot {}", self.config.bot_token),
-            )
+            .header(reqwest::header::AUTHORIZATION, format!("Bot {}", self.config.bot_token))
             .send()
             .await
             .map_err(|_| ())?;
@@ -1008,8 +1006,7 @@ impl DiscordAuth {
                     .filter(|s| s.is_finite() && *s > 0.0)
                     .map(|s| s.clamp(1.0, 60.0))
                     .unwrap_or(5.0);
-                *self.discord_backoff_until.lock().unwrap() =
-                    Some(Instant::now() + Duration::from_secs_f64(secs));
+                *self.discord_backoff_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs_f64(secs));
                 Err(())
             }
             _ => Err(()),
@@ -1024,8 +1021,7 @@ impl DiscordAuth {
             if map.len() >= MAX_MEMBER_CACHE {
                 // Evict oldest 10% instead of wiping the whole cache (prevents Bot API stampedes).
                 let evict_count = (MAX_MEMBER_CACHE / 10).max(1);
-                let mut entries: Vec<(String, Instant)> =
-                    map.iter().map(|(k, v)| (k.clone(), v.fetched_at)).collect();
+                let mut entries: Vec<(String, Instant)> = map.iter().map(|(k, v)| (k.clone(), v.fetched_at)).collect();
                 entries.sort_unstable_by_key(|(_, t)| *t);
                 for (k, _) in entries.into_iter().take(evict_count) {
                     map.remove(&k);
@@ -1102,11 +1098,7 @@ fn is_valid_pkce_token(s: &str) -> bool {
 }
 
 fn sanitize_username(s: &str) -> String {
-    let clean: String = s
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect();
+    let clean: String = s.chars().filter(|c| !c.is_control()).take(64).collect();
     if clean.trim().is_empty() {
         "Discord user".into()
     } else {
@@ -1177,7 +1169,11 @@ fn escape_html(s: &str) -> String {
 }
 
 fn callback_html(ok: bool, message: &str) -> String {
-    let title = if ok { "Signed in — add on me" } else { "Sign-in failed — add on me" };
+    let title = if ok {
+        "Signed in — add on me"
+    } else {
+        "Sign-in failed — add on me"
+    };
     let color = if ok { "#4ade80" } else { "#f87171" };
     let msg = escape_html(message);
     format!(

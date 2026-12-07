@@ -29,9 +29,7 @@ impl PublishDb {
             .with_context(|| format!("creating publish state dir {}", state_dir.display()))?;
         let db_path = state_dir.join(PUBLISH_DB_FILE);
         reject_symlink(&db_path)?;
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&db_path, flags)
             .with_context(|| format!("opening SQLite publish database {}", db_path.display()))?;
         #[cfg(unix)]
@@ -177,23 +175,18 @@ impl PublishDb {
 
         let mut submissions = Vec::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT data_json FROM submissions ORDER BY seq ASC",
-            )?;
+            let mut stmt = conn.prepare("SELECT data_json FROM submissions ORDER BY seq ASC")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
                 let json = row?;
-                let sub: StoredSubmission =
-                    serde_json::from_str(&json).context("parsing stored submission JSON")?;
+                let sub: StoredSubmission = serde_json::from_str(&json).context("parsing stored submission JSON")?;
                 submissions.push(sub);
             }
         }
 
         let mut collaborator_requests = Vec::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT data_json FROM collaborator_requests ORDER BY seq ASC",
-            )?;
+            let mut stmt = conn.prepare("SELECT data_json FROM collaborator_requests ORDER BY seq ASC")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
                 let json = row?;

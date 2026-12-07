@@ -21,8 +21,8 @@ impl Api {
             bail!("{base_url} redirected on auth info; addon servers must not redirect");
         }
         let body = read_bounded(response, base_url, "auth info", 8192).await?;
-        let info: AuthInfo = serde_json::from_slice(&body)
-            .with_context(|| format!("{base_url} sent invalid auth info"))?;
+        let info: AuthInfo =
+            serde_json::from_slice(&body).with_context(|| format!("{base_url} sent invalid auth info"))?;
         Ok(info)
     }
 
@@ -51,8 +51,8 @@ impl Api {
             bail!("{base_url} redirected during sign-in; refusing");
         }
         let body = read_bounded(response, base_url, "Discord login start", 16 * 1024).await?;
-        let start: DiscordStartResponse = serde_json::from_slice(&body)
-            .with_context(|| format!("{base_url} sent invalid Discord login data"))?;
+        let start: DiscordStartResponse =
+            serde_json::from_slice(&body).with_context(|| format!("{base_url} sent invalid Discord login data"))?;
         validate_discord_auth_url(&start.auth_url)?;
         Ok(start)
     }
@@ -92,8 +92,8 @@ impl Api {
             });
         }
         let body = read_bounded(response, base_url, "Discord login poll", 16 * 1024).await?;
-        let poll: DiscordPollResponse = serde_json::from_slice(&body)
-            .with_context(|| format!("{base_url} sent invalid Discord poll data"))?;
+        let poll: DiscordPollResponse =
+            serde_json::from_slice(&body).with_context(|| format!("{base_url} sent invalid Discord poll data"))?;
         Ok(poll)
     }
 }

@@ -25,6 +25,7 @@ pub struct ConfigSecrets {
     pub discord_bot_token: Option<String>,
     pub auth_session_secret: Option<String>,
     pub metrics_token: Option<String>,
+    pub publish_webhook_url: Option<String>,
 }
 
 #[cfg(unix)]
@@ -34,16 +35,30 @@ impl ConfigSecrets {
             || self.discord_bot_token.is_some()
             || self.auth_session_secret.is_some()
             || self.metrics_token.is_some()
+            || self.publish_webhook_url.is_some()
     }
 }
 
 impl fmt::Debug for ConfigSecrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConfigSecrets")
-            .field("discord_client_secret", &self.discord_client_secret.as_ref().map(|_| "[REDACTED]"))
-            .field("discord_bot_token", &self.discord_bot_token.as_ref().map(|_| "[REDACTED]"))
-            .field("auth_session_secret", &self.auth_session_secret.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "discord_client_secret",
+                &self.discord_client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "discord_bot_token",
+                &self.discord_bot_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "auth_session_secret",
+                &self.auth_session_secret.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("metrics_token", &self.metrics_token.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "publish_webhook_url",
+                &self.publish_webhook_url.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -124,8 +139,7 @@ pub fn load_server_config(explicit: Option<&Path>, allow_auto_discover: bool) ->
 }
 
 pub fn load_from_path(path: &Path) -> Result<ServerFileConfig> {
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("reading server config {}", path.display()))?;
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("reading server config {}", path.display()))?;
     if meta.file_type().is_symlink() {
         bail!("refusing to load symlinked server config {}", path.display());
     }
@@ -140,15 +154,14 @@ pub fn load_from_path(path: &Path) -> Result<ServerFileConfig> {
         );
     }
     let text = Zeroizing::new(
-        std::fs::read_to_string(path)
-            .with_context(|| format!("reading server config {}", path.display()))?,
+        std::fs::read_to_string(path).with_context(|| format!("reading server config {}", path.display()))?,
     );
     let base_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let mut cfg = parse_server_config(&text, base_dir)
-        .with_context(|| format!("parsing server config {}", path.display()))?;
+    let mut cfg =
+        parse_server_config(&text, base_dir).with_context(|| format!("parsing server config {}", path.display()))?;
     cfg.source_path = Some(path.to_path_buf());
 
     #[cfg(unix)]
@@ -308,6 +321,7 @@ pub fn parse_server_config(text: &str, base_dir: &Path) -> Result<ServerFileConf
             "publish-max-user-storage-mib" => cfg.publish_max_user_storage_mib = Some(req_u64(node, name)?),
             "publish-max-total-storage-mib" => cfg.publish_max_total_storage_mib = Some(req_u64(node, name)?),
             "publish-pending-ttl-hours" => cfg.publish_pending_ttl_hours = Some(req_u64(node, name)?),
+            "publish-webhook-url" => cfg.secrets.publish_webhook_url = Some(req_str(node, name)?),
             "metrics-token" => cfg.secrets.metrics_token = Some(req_str(node, name)?),
             "dev-auth" | "dev-user" | "dev-user-id" | "dev-no-reviewer" => {
                 bail!("{name} cannot be set in addon-server.kdl; pass --dev-auth flags on the command line for local development only");

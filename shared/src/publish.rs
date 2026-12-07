@@ -683,12 +683,7 @@ pub fn verify_sync_file_upsert(
 }
 
 /// Domain-separated payload signed by an author for removing a server-synced file.
-pub fn sync_file_remove_payload(
-    discord_user_id: &str,
-    addon_id: &str,
-    target: &str,
-    timestamp: i64,
-) -> Vec<u8> {
+pub fn sync_file_remove_payload(discord_user_id: &str, addon_id: &str, target: &str, timestamp: i64) -> Vec<u8> {
     #[derive(Serialize)]
     struct Payload<'a> {
         discord_user_id: &'a str,
@@ -750,7 +745,15 @@ mod tests {
         assert!(verify_key_registration("123456789012345678", "nonce-abc", &pub_text, &reg_sig, &vk).is_ok());
         assert!(verify_key_registration("999999999999999999", "nonce-abc", &pub_text, &reg_sig, &vk).is_err());
 
-        let sub_sig = sign_submit("123456789012345678", "hello", "1.0.0", "Hello", "deadbeef", 1_700_000_000, &key);
+        let sub_sig = sign_submit(
+            "123456789012345678",
+            "hello",
+            "1.0.0",
+            "Hello",
+            "deadbeef",
+            1_700_000_000,
+            &key,
+        );
         assert!(verify_submit(
             &SubmitVerifyInput {
                 discord_user_id: "123456789012345678",

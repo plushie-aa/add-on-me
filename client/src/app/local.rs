@@ -9,6 +9,7 @@ use crate::{
     api::{Api, RemoteAddon},
     installer,
     settings::{ManagedAddon, Source},
+    MutexExt,
 };
 
 use super::ops::{apply_from, rescan_detected_async};
@@ -26,23 +27,26 @@ pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
 fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>, installer::ScannedArchive)> {
     use sha2::{Digest, Sha256};
     use std::io::Read;
-    let zip_meta = std::fs::symlink_metadata(zip_path)
-        .with_context(|| format!("could not read {}", zip_path.display()))?;
+    let zip_meta =
+        std::fs::symlink_metadata(zip_path).with_context(|| format!("could not read {}", zip_path.display()))?;
     if zip_meta.file_type().is_symlink() {
         bail!("refusing to follow symlink for {}", zip_path.display());
     }
     if !zip_meta.is_file() {
         bail!("{} is not a regular file", zip_path.display());
     }
-    let file = std::fs::File::open(zip_path)
-        .with_context(|| format!("could not read {}", zip_path.display()))?;
+    let file = std::fs::File::open(zip_path).with_context(|| format!("could not read {}", zip_path.display()))?;
     let mut bytes = Vec::new();
     file.take(crate::api::MAX_ZIP_BYTES + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("could not read {}", zip_path.display()))?;
     let size = bytes.len() as u64;
     if size > crate::api::MAX_ZIP_BYTES {
-        bail!("{} is larger than the {} allowed for an addon", zip_path.display(), human_size(crate::api::MAX_ZIP_BYTES));
+        bail!(
+            "{} is larger than the {} allowed for an addon",
+            zip_path.display(),
+            human_size(crate::api::MAX_ZIP_BYTES)
+        );
     }
     let file_name = zip_path
         .file_name()
@@ -79,17 +83,31 @@ fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>, instal
         Err(e) => return Err(e).with_context(|| format!("could not read {}", config_path.display())),
     };
     let doc: Option<kdl::KdlDocument> = config_text.parse().ok();
-    let declared = |key: &str| doc.as_ref().and_then(|d| d.get_arg(key)).and_then(|v| v.as_string()).map(str::to_string);
+    let declared = |key: &str| {
+        doc.as_ref()
+            .and_then(|d| d.get_arg(key))
+            .and_then(|v| v.as_string())
+            .map(str::to_string)
+    };
     // The id: from the config, else the file name with odd characters replaced.
     let id = declared("id").unwrap_or_else(|| {
         stem.chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '-'
+                }
+            })
             .collect::<String>()
             .trim_start_matches('.')
             .to_string()
     });
     if !addon_shared::is_valid_id(&id) {
-        bail!("{id:?} can't be used as an addon id; rename the zip, or set id in {}", config_path.display());
+        bail!(
+            "{id:?} can't be used as an addon id; rename the zip, or set id in {}",
+            config_path.display()
+        );
     }
     let config = addon_shared::config::parse_config(&config_text, &id)
         .with_context(|| format!("in {}", config_path.display()))?;
@@ -107,15 +125,17 @@ fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>, instal
         }
         stem.to_string()
     };
-    let scanned = installer::inspect_zip(&bytes)
-        .with_context(|| format!("in {}", zip_path.display()))?;
+    let scanned = installer::inspect_zip(&bytes).with_context(|| format!("in {}", zip_path.display()))?;
     let lua_meta = scanned.main_lua().clone();
     let sha256 = hex::encode(Sha256::digest(&bytes));
     let info = AddonInfo {
         id,
         name: config.name.or(lua_meta.name).unwrap_or_else(|| stem.to_string()),
         alias: config.alias.unwrap_or_default(),
-        version: config.version.or(lua_meta.version).unwrap_or_else(|| sha256[..8].to_string()),
+        version: config
+            .version
+            .or(lua_meta.version)
+            .unwrap_or_else(|| sha256[..8].to_string()),
         // Release numbers are for signed server releases; ignored here.
         release: None,
         description: config.description.or(lua_meta.description).unwrap_or_default(),
@@ -200,7 +220,10 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
     let path = canonicalize_clean(&expanded).with_context(|| format!("could not find {}", expanded.display()))?;
     if path.to_str().is_none() {
         // The path is remembered as text in the settings file.
-        bail!("{} has characters in its path that can't be saved; move the zip somewhere else", path.display());
+        bail!(
+            "{} has characters in its path that can't be saved; move the zip somewhere else",
+            path.display()
+        );
     }
     let read_path = path.clone();
     let (info, bytes, scanned) = tokio::task::spawn_blocking(move || read_local_zip_scanned(&read_path))
@@ -208,7 +231,7 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
         .context("reading the zip failed")??;
     let source = Source::local(&path);
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.lock_or_recover();
         if let Some(m) = app.settings.addon(&info.id).filter(|m| m.source.url != source.url) {
             let from = match m.source.local_path() {
                 Some(zip) => zip.display().to_string(),
@@ -268,7 +291,13 @@ pub async fn install_github(
     let id = target
         .repo_name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .trim_start_matches('.')
         .to_ascii_lowercase();
@@ -278,7 +307,7 @@ pub async fn install_github(
 
     let source = Source::github(target.canonical_url());
     let github_web_url = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         if app.settings.default_install_dir.is_none() {
             bail!("Choose an addon folder under Settings before installing addons.");
         }
@@ -299,8 +328,7 @@ pub async fn install_github(
     let bytes = api.download_github_archive(&github_web_url, &target).await?;
     let repo_label = target.repo.clone();
     let (bytes, scanned) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let scanned = installer::inspect_zip(&bytes)
-            .with_context(|| format!("in GitHub archive for {repo_label}"))?;
+        let scanned = installer::inspect_zip(&bytes).with_context(|| format!("in GitHub archive for {repo_label}"))?;
         Ok((bytes, scanned))
     })
     .await
@@ -364,7 +392,9 @@ pub async fn install_github(
 }
 
 /// Re-reads local addon zips, keeping zip bytes in memory only when a reinstall is needed.
-pub(crate) async fn refresh_local(shared: &Shared) -> Vec<(ManagedAddon, Result<(AddonInfo, Option<Vec<u8>>), String>)> {
+pub(crate) async fn refresh_local(
+    shared: &Shared,
+) -> Vec<(ManagedAddon, Result<(AddonInfo, Option<Vec<u8>>), String>)> {
     let locals: Vec<ManagedAddon> = shared
         .lock()
         .unwrap()
@@ -390,11 +420,10 @@ pub(crate) async fn refresh_local(shared: &Shared) -> Vec<(ManagedAddon, Result<
                 Err(format!("the zip now holds a different addon ({})", info.id))
             }
         });
-        shared
-            .lock()
-            .unwrap()
-            .local
-            .insert(record.id.clone(), read.as_ref().map(|(info, _)| info.clone()).map_err(Clone::clone));
+        shared.lock().unwrap().local.insert(
+            record.id.clone(),
+            read.as_ref().map(|(info, _)| info.clone()).map_err(Clone::clone),
+        );
         results.push((record, read));
     }
     results

@@ -46,8 +46,7 @@ impl Api {
             }
         }
 
-        let cache_key = (!report_progress && expected_sha256.is_none())
-            .then(|| conditional_cache_key(&url, None));
+        let cache_key = (!report_progress && expected_sha256.is_none()).then(|| conditional_cache_key(&url, None));
         let end = Instant::now() + deadline;
         for _ in 0..=MAX_CLASSIC_REDIRECTS {
             let remaining = end.saturating_duration_since(Instant::now());
@@ -115,7 +114,11 @@ impl Api {
                 github_base,
                 what,
                 limit,
-                if report_progress { self.progress.as_deref() } else { None },
+                if report_progress {
+                    self.progress.as_deref()
+                } else {
+                    None
+                },
                 expected_sha256,
             )
             .await?;
@@ -189,7 +192,10 @@ impl Api {
             bail!("GitHub releases require https://");
         }
         if let Some(wait) = self.backoff_remaining(api_base) {
-            bail!("GitHub rate limit active; wait {} before refreshing.", format_backoff(wait));
+            bail!(
+                "GitHub rate limit active; wait {} before refreshing.",
+                format_backoff(wait)
+            );
         }
         let mut url = base.clone();
         {
@@ -213,7 +219,10 @@ impl Api {
                 .timeout(Duration::from_secs(15)),
             &cache_key,
         );
-        let response = req.send().await.with_context(|| format!("could not fetch releases for {repo}"))?;
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not fetch releases for {repo}"))?;
         let body = if response.status() == reqwest::StatusCode::NOT_MODIFIED {
             match self.cached_body(&cache_key) {
                 Some(bytes) => bytes,
@@ -224,7 +233,10 @@ impl Api {
                 bail!("GitHub API redirected unexpectedly; refusing");
             }
             if let Some(delay) = self.record_backoff_if_rate_limited(&base, &response) {
-                bail!("GitHub rate limit hit; wait {} before checking again.", format_backoff(delay));
+                bail!(
+                    "GitHub rate limit hit; wait {} before checking again.",
+                    format_backoff(delay)
+                );
             }
             let headers = response.headers().clone();
             let bytes = read_bounded(response, api_base, "the changelog", 512 * 1024).await?;
@@ -361,12 +373,10 @@ impl Api {
         Ok(bytes)
     }
 
-
     /// Downloads a GitHub archive zip, restricting redirects to GitHub's HTTPS hosts (or loopback in tests).
     pub async fn download_github_archive(&self, github_base: &str, target: &GitHubTarget) -> Result<Vec<u8>> {
         let base = parse_base(github_base)?;
-        let is_test_loopback =
-            cfg!(test) && base.scheme() == "http" && base.host_str().is_some_and(is_loopback_host);
+        let is_test_loopback = cfg!(test) && base.scheme() == "http" && base.host_str().is_some_and(is_loopback_host);
         if base.scheme() != "https" && !is_test_loopback {
             bail!("GitHub archive downloads require https://");
         }
@@ -508,7 +518,11 @@ impl Api {
                 .await
                 .with_context(|| format!("could not fetch README.md for {repo}"))?;
             if response.status().is_redirection() {
-                let Some(loc) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                let Some(loc) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
                     bail!("README redirect for {repo} had no Location header");
                 };
                 let next = url.join(loc).context("invalid redirect while fetching README.md")?;
@@ -520,7 +534,10 @@ impl Api {
                 }
                 let host = next.host_str().unwrap_or("").to_ascii_lowercase();
                 let allowed = same_origin(&next, &base_origin)
-                    || matches!(host.as_str(), "raw.githubusercontent.com" | "github.com" | "www.github.com");
+                    || matches!(
+                        host.as_str(),
+                        "raw.githubusercontent.com" | "github.com" | "www.github.com"
+                    );
                 if !allowed {
                     bail!("refusing README redirect for {repo} to disallowed host {host:?}");
                 }
@@ -569,7 +586,11 @@ impl Api {
                 .await
                 .with_context(|| format!("could not fetch image {current}"))?;
             if response.status().is_redirection() {
-                let Some(loc) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                let Some(loc) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
                     bail!("image redirect had no Location header");
                 };
                 let next = current.join(loc).context("invalid image redirect")?;

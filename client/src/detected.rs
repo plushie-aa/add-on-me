@@ -194,7 +194,11 @@ pub fn load_cam_managed(path: &Path) -> HashMap<String, CamAddon> {
         }
         let commit = {
             let trimmed = a.commit.trim();
-            if trimmed.is_empty() { None } else { Some(trimmed.to_ascii_lowercase()) }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_ascii_lowercase())
+            }
         };
         let icon = a
             .icon
@@ -246,11 +250,7 @@ pub fn scan(install_dir: &Path, cam_managed_path: Option<&Path>) -> Vec<Detected
 }
 
 /// Scans `install_dir` for addon folders, reusing cached Lua AST and README results when stamps match.
-pub fn scan_cached(
-    install_dir: &Path,
-    cam_managed_path: Option<&Path>,
-    cache: &mut ScanCache,
-) -> Vec<DetectedAddon> {
+pub fn scan_cached(install_dir: &Path, cam_managed_path: Option<&Path>, cache: &mut ScanCache) -> Vec<DetectedAddon> {
     if !install_dir.is_dir() {
         return Vec::new();
     }
@@ -262,8 +262,7 @@ pub fn scan_cached(
     let addons_txt_lower: HashSet<String> = addons_txt_names.iter().map(|n| n.to_lowercase()).collect();
 
     let cam_managed = cam_managed_path.map(load_cam_managed).unwrap_or_default();
-    let cam_by_lower: HashMap<String, &CamAddon> =
-        cam_managed.values().map(|a| (a.name.to_lowercase(), a)).collect();
+    let cam_by_lower: HashMap<String, &CamAddon> = cam_managed.values().map(|a| (a.name.to_lowercase(), a)).collect();
 
     let Ok(entries) = fs::read_dir(install_dir) else {
         return Vec::new();
@@ -363,11 +362,7 @@ struct WalkedAddonDir {
 }
 
 /// Walks `install_dir/folder` once without following symlinks.
-fn walk_addon_dir(
-    install_dir: &Path,
-    folder: &str,
-    main_lua_meta: Option<&Metadata>,
-) -> WalkedAddonDir {
+fn walk_addon_dir(install_dir: &Path, folder: &str, main_lua_meta: Option<&Metadata>) -> WalkedAddonDir {
     let mut files = Vec::new();
     let mut rel_files = Vec::new();
     let mut lua_stamps = Vec::new();
@@ -423,9 +418,7 @@ fn walk_addon_dir(
                 }
                 if sub_dir.is_empty() && name.eq_ignore_ascii_case("readme.md") && readme_stamp.is_none() {
                     if let Ok(meta) = fs::symlink_metadata(entry.path()) {
-                        if meta.is_file()
-                            && meta.len() > 0
-                            && meta.len() as usize <= crate::markdown::MAX_README_BYTES
+                        if meta.is_file() && meta.len() > 0 && meta.len() as usize <= crate::markdown::MAX_README_BYTES
                         {
                             readme_stamp = Some((name.clone(), FileStamp::of(&meta)));
                         }
@@ -574,9 +567,15 @@ mod tests {
 
         assert_eq!(found[1].folder, "ManualAddon");
         assert!(!found[1].in_addons_txt);
-        assert_eq!(found[1].files, vec!["ManualAddon/main.lua", "ManualAddon/sub/helper.lua"]);
+        assert_eq!(
+            found[1].files,
+            vec!["ManualAddon/main.lua", "ManualAddon/sub/helper.lua"]
+        );
         assert_eq!(found[1].origin, DetectedOrigin::Manual);
-        assert!(found[1].main_lua_problem().is_some(), "dummy non-returning main.lua is flagged");
+        assert!(
+            found[1].main_lua_problem().is_some(),
+            "dummy non-returning main.lua is flagged"
+        );
     }
 
     #[test]
@@ -619,7 +618,11 @@ return addon
 
         assert_eq!(
             local_icon_rel(
-                &["MyAddon/main.lua".into(), "MyAddon/sub/icon.png".into(), "MyAddon/Icon.PNG".into()],
+                &[
+                    "MyAddon/main.lua".into(),
+                    "MyAddon/sub/icon.png".into(),
+                    "MyAddon/Icon.PNG".into()
+                ],
                 "MyAddon",
             ),
             Some("Icon.PNG")
@@ -661,12 +664,13 @@ return addon
             "return { name = 'Fast', version = '2.0.1', OnLoad = function() end }\n",
         )
         .unwrap();
-        fs::write(addons.join("FastAddon/README.md"), "# Updated README with more content\n").unwrap();
+        fs::write(
+            addons.join("FastAddon/README.md"),
+            "# Updated README with more content\n",
+        )
+        .unwrap();
         let third = scan_cached(&addons, None, &mut cache);
         assert_eq!(third[0].lua_meta().and_then(|m| m.version.as_deref()), Some("2.0.1"));
-        assert_eq!(
-            third[0].readme.as_deref(),
-            Some("# Updated README with more content\n")
-        );
+        assert_eq!(third[0].readme.as_deref(), Some("# Updated README with more content\n"));
     }
 }

@@ -111,7 +111,10 @@ pub fn render_prometheus(
 ) -> String {
     let mut out = String::with_capacity(2048);
 
-    let _ = writeln!(out, "# HELP addon_server_http_requests_total Total HTTP responses by status class.");
+    let _ = writeln!(
+        out,
+        "# HELP addon_server_http_requests_total Total HTTP responses by status class."
+    );
     let _ = writeln!(out, "# TYPE addon_server_http_requests_total counter");
     let _ = writeln!(
         out,
@@ -134,7 +137,10 @@ pub fn render_prometheus(
         server.http_5xx.load(Ordering::Relaxed)
     );
 
-    let _ = writeln!(out, "# HELP addon_server_active_connections Currently open TCP connections.");
+    let _ = writeln!(
+        out,
+        "# HELP addon_server_active_connections Currently open TCP connections."
+    );
     let _ = writeln!(out, "# TYPE addon_server_active_connections gauge");
     let _ = writeln!(
         out,
@@ -142,7 +148,10 @@ pub fn render_prometheus(
         server.active_connections.load(Ordering::Relaxed)
     );
 
-    let _ = writeln!(out, "# HELP addon_server_connections_total Total accepted TCP connections.");
+    let _ = writeln!(
+        out,
+        "# HELP addon_server_connections_total Total accepted TCP connections."
+    );
     let _ = writeln!(out, "# TYPE addon_server_connections_total counter");
     let _ = writeln!(
         out,
@@ -150,7 +159,10 @@ pub fn render_prometheus(
         server.total_connections.load(Ordering::Relaxed)
     );
 
-    let _ = writeln!(out, "# HELP addon_server_connections_rejected_total Connections rejected by limits.");
+    let _ = writeln!(
+        out,
+        "# HELP addon_server_connections_rejected_total Connections rejected by limits."
+    );
     let _ = writeln!(out, "# TYPE addon_server_connections_rejected_total counter");
     let _ = writeln!(
         out,
@@ -158,28 +170,46 @@ pub fn render_prometheus(
         server.rejected_connections.load(Ordering::Relaxed)
     );
 
-    let _ = writeln!(out, "# HELP addon_server_catalog_addons Number of live addon zip archives in catalog.");
+    let _ = writeln!(
+        out,
+        "# HELP addon_server_catalog_addons Number of live addon zip archives in catalog."
+    );
     let _ = writeln!(out, "# TYPE addon_server_catalog_addons gauge");
     let _ = writeln!(out, "addon_server_catalog_addons {}", catalog.zip_count);
 
-    let _ = writeln!(out, "# HELP addon_server_catalog_bytes Total bytes of live addon zip archives.");
+    let _ = writeln!(
+        out,
+        "# HELP addon_server_catalog_bytes Total bytes of live addon zip archives."
+    );
     let _ = writeln!(out, "# TYPE addon_server_catalog_bytes gauge");
     let _ = writeln!(out, "addon_server_catalog_bytes {}", catalog.zip_bytes);
 
     if let Some(a) = auth {
-        let _ = writeln!(out, "# HELP addon_server_auth_cache_hits_total Discord role cache hits.");
+        let _ = writeln!(
+            out,
+            "# HELP addon_server_auth_cache_hits_total Discord role cache hits."
+        );
         let _ = writeln!(out, "# TYPE addon_server_auth_cache_hits_total counter");
         let _ = writeln!(out, "addon_server_auth_cache_hits_total {}", a.cache_hits);
 
-        let _ = writeln!(out, "# HELP addon_server_auth_cache_misses_total Discord role cache misses.");
+        let _ = writeln!(
+            out,
+            "# HELP addon_server_auth_cache_misses_total Discord role cache misses."
+        );
         let _ = writeln!(out, "# TYPE addon_server_auth_cache_misses_total counter");
         let _ = writeln!(out, "addon_server_auth_cache_misses_total {}", a.cache_misses);
 
-        let _ = writeln!(out, "# HELP addon_server_auth_cached_members Current Discord role cache size.");
+        let _ = writeln!(
+            out,
+            "# HELP addon_server_auth_cached_members Current Discord role cache size."
+        );
         let _ = writeln!(out, "# TYPE addon_server_auth_cached_members gauge");
         let _ = writeln!(out, "addon_server_auth_cached_members {}", a.cached_members);
 
-        let _ = writeln!(out, "# HELP addon_server_auth_discord_429_total Discord API 429 rate-limit responses.");
+        let _ = writeln!(
+            out,
+            "# HELP addon_server_auth_discord_429_total Discord API 429 rate-limit responses."
+        );
         let _ = writeln!(out, "# TYPE addon_server_auth_discord_429_total counter");
         let _ = writeln!(out, "addon_server_auth_discord_429_total {}", a.discord_429_total);
 
@@ -196,17 +226,30 @@ pub fn render_prometheus(
     }
 
     if let Some(p) = publish {
-        let _ = writeln!(out, "# HELP addon_server_publish_addons Managed published addons in SQLite.");
+        let _ = writeln!(
+            out,
+            "# HELP addon_server_publish_addons Managed published addons in SQLite."
+        );
         let _ = writeln!(out, "# TYPE addon_server_publish_addons gauge");
         let _ = writeln!(out, "addon_server_publish_addons {}", p.addons_total);
 
-        let _ = writeln!(out, "# HELP addon_server_publish_author_keys Linked Ed25519 author keys.");
+        let _ = writeln!(
+            out,
+            "# HELP addon_server_publish_author_keys Linked Ed25519 author keys."
+        );
         let _ = writeln!(out, "# TYPE addon_server_publish_author_keys gauge");
         let _ = writeln!(out, "addon_server_publish_author_keys {}", p.author_keys_total);
 
-        let _ = writeln!(out, "# HELP addon_server_publish_pending_submissions Submissions awaiting review.");
+        let _ = writeln!(
+            out,
+            "# HELP addon_server_publish_pending_submissions Submissions awaiting review."
+        );
         let _ = writeln!(out, "# TYPE addon_server_publish_pending_submissions gauge");
-        let _ = writeln!(out, "addon_server_publish_pending_submissions {}", p.pending_submissions);
+        let _ = writeln!(
+            out,
+            "addon_server_publish_pending_submissions {}",
+            p.pending_submissions
+        );
 
         let _ = writeln!(
             out,
@@ -215,11 +258,17 @@ pub fn render_prometheus(
         let _ = writeln!(out, "# TYPE addon_server_publish_pending_collaborators gauge");
         let _ = writeln!(out, "addon_server_publish_pending_collaborators {}", p.pending_collabs);
 
-        let _ = writeln!(out, "# HELP addon_server_publish_staged_bytes Disk bytes used by staged submissions.");
+        let _ = writeln!(
+            out,
+            "# HELP addon_server_publish_staged_bytes Disk bytes used by staged submissions."
+        );
         let _ = writeln!(out, "# TYPE addon_server_publish_staged_bytes gauge");
         let _ = writeln!(out, "addon_server_publish_staged_bytes {}", p.staged_bytes);
 
-        let _ = writeln!(out, "# HELP addon_server_publish_history_bytes Disk bytes used by rollback history.");
+        let _ = writeln!(
+            out,
+            "# HELP addon_server_publish_history_bytes Disk bytes used by rollback history."
+        );
         let _ = writeln!(out, "# TYPE addon_server_publish_history_bytes gauge");
         let _ = writeln!(out, "addon_server_publish_history_bytes {}", p.history_bytes);
 

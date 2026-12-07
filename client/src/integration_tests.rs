@@ -86,7 +86,10 @@ async fn example_addons_server_round_trip() {
 
     let dark_lua = std::fs::read_to_string(addons.join("DarkTheme/main.lua")).unwrap();
     assert!(dark_lua.contains("return dark_theme_addon"), "{dark_lua}");
-    assert!(addons.join("DarkTheme/icons/readme.txt").is_file(), "nested file missing");
+    assert!(
+        addons.join("DarkTheme/icons/readme.txt").is_file(),
+        "nested file missing"
+    );
 
     assert_eq!(addons_txt::list(&addons).unwrap(), vec!["HelloWorld", "DarkTheme"]);
 
@@ -125,7 +128,10 @@ async fn publisher_bump_sign_update_preview_sync_data_and_tamper_lifecycle() {
     );
     write_file(served.join("my-hud/MyHud/motd.txt"), "motd v1");
 
-    let bump = SignOptions { bump: true, ..SignOptions::default() };
+    let bump = SignOptions {
+        bump: true,
+        ..SignOptions::default()
+    };
     let signed_v1 = sign_addons_with_options(&served, &key, &[], &bump).await.unwrap();
     assert_eq!(signed_v1.signed.len(), 2);
     assert!(verify_dir(&served).await.unwrap().all_ok());
@@ -140,7 +146,10 @@ async fn publisher_bump_sign_update_preview_sync_data_and_tamper_lifecycle() {
     let install_msg = app::install(&shared, &api, &url, "my-hud").await.unwrap();
     assert!(install_msg.contains("Core Lib"), "{install_msg}");
     assert_eq!(addons_txt::list(&addons).unwrap(), vec!["CoreLib", "MyHud"]);
-    assert_eq!(std::fs::read_to_string(addons.join("MyHud/motd.txt")).unwrap(), "motd v1");
+    assert_eq!(
+        std::fs::read_to_string(addons.join("MyHud/motd.txt")).unwrap(),
+        "motd v1"
+    );
 
     write_file(addons.join("MyHud/.data/prefs.lua"), "return { scale = 1.25 }");
     app::set_enabled(&shared, "core-lib", false).await.unwrap();
@@ -172,13 +181,23 @@ async fn publisher_bump_sign_update_preview_sync_data_and_tamper_lifecycle() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].id, "my-hud");
-    assert_eq!((pending[0].old_version.as_str(), pending[0].new_version.as_str()), ("1.0.0", "2.0.0"));
-    assert!(std::fs::read_to_string(addons.join("MyHud/main.lua")).unwrap().contains("v=1"));
+    assert_eq!(
+        (pending[0].old_version.as_str(), pending[0].new_version.as_str()),
+        ("1.0.0", "2.0.0")
+    );
+    assert!(std::fs::read_to_string(addons.join("MyHud/main.lua"))
+        .unwrap()
+        .contains("v=1"));
 
     let update_msg = app::update_all(&shared, &api).await.unwrap();
     assert!(update_msg.contains("My HUD"), "{update_msg}");
-    assert!(std::fs::read_to_string(addons.join("MyHud/main.lua")).unwrap().contains("v=2"));
-    assert_eq!(std::fs::read_to_string(addons.join("MyHud/motd.txt")).unwrap(), "motd v2");
+    assert!(std::fs::read_to_string(addons.join("MyHud/main.lua"))
+        .unwrap()
+        .contains("v=2"));
+    assert_eq!(
+        std::fs::read_to_string(addons.join("MyHud/motd.txt")).unwrap(),
+        "motd v2"
+    );
     assert_eq!(
         std::fs::read_to_string(addons.join("MyHud/.data/prefs.lua")).unwrap(),
         "return { scale = 1.25 }"
@@ -193,7 +212,9 @@ async fn publisher_bump_sign_update_preview_sync_data_and_tamper_lifecycle() {
     assert!(!verify_dir(&served).await.unwrap().all_ok());
     let tamper_err = app::update_all(&shared, &api).await.unwrap_err().to_string();
     assert!(tamper_err.contains("signature"), "{tamper_err}");
-    assert!(std::fs::read_to_string(addons.join("MyHud/main.lua")).unwrap().contains("v=2"));
+    assert!(std::fs::read_to_string(addons.join("MyHud/main.lua"))
+        .unwrap()
+        .contains("v=2"));
 
     write_file(
         served.join("my-hud.kdl"),
@@ -204,7 +225,9 @@ async fn publisher_bump_sign_update_preview_sync_data_and_tamper_lifecycle() {
         .unwrap();
     let rollback_err = app::update_all(&shared, &api).await.unwrap_err().to_string();
     assert!(rollback_err.contains("older release"), "{rollback_err}");
-    assert!(std::fs::read_to_string(addons.join("MyHud/main.lua")).unwrap().contains("v=2"));
+    assert!(std::fs::read_to_string(addons.join("MyHud/main.lua"))
+        .unwrap()
+        .contains("v=2"));
 
     let (reopened, err) = App::open(settings_path);
     assert!(err.is_none(), "{err:?}");
@@ -228,10 +251,7 @@ async fn https_custom_ca_addon_install_and_client_self_update() {
     ca_params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "Addon Manager Test CA");
-    ca_params.key_usages = vec![
-        rcgen::KeyUsagePurpose::KeyCertSign,
-        rcgen::KeyUsagePurpose::CrlSign,
-    ];
+    ca_params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign, rcgen::KeyUsagePurpose::CrlSign];
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let ca_pem_path = certs.join("ca.pem");
@@ -258,12 +278,18 @@ async fn https_custom_ca_addon_install_and_client_self_update() {
         make_zip(&[("SecureAddon/main.lua", "return { name='Secure' }")]),
     )
     .unwrap();
-    write_file(served.join("secure.kdl"), "id \"secure\"\nname \"Secure\"\nversion \"1.0.0\"\npath \"SecureAddon\"\n");
+    write_file(
+        served.join("secure.kdl"),
+        "id \"secure\"\nname \"Secure\"\nversion \"1.0.0\"\npath \"SecureAddon\"\n",
+    );
     sign_addons_with_options(
         &served,
         &pub_key,
         &[],
-        &SignOptions { bump: true, ..SignOptions::default() },
+        &SignOptions {
+            bump: true,
+            ..SignOptions::default()
+        },
     )
     .await
     .unwrap();
@@ -297,7 +323,13 @@ async fn https_custom_ca_addon_install_and_client_self_update() {
     let addr = listener.local_addr().unwrap();
     let handle = axum_server::Handle::new();
     let stop = handle.clone();
-    tokio::spawn(serve_with(listener, served, Transport::Https(tls), Limits::default(), handle));
+    tokio::spawn(serve_with(
+        listener,
+        served,
+        Transport::Https(tls),
+        Limits::default(),
+        handle,
+    ));
     let https_url = format!("https://{addr}");
 
     let untrusted_api = Api::new().unwrap();
@@ -306,7 +338,9 @@ async fn https_custom_ca_addon_install_and_client_self_update() {
     let api = Api::with_certificate(Some(&ca_pem_path)).unwrap();
     let shared = new_signed_client(tmp.path().join("settings.kdl"), &addons, false);
 
-    app::add_source(&shared, &api, "HTTPS Server", &https_url, "").await.unwrap();
+    app::add_source(&shared, &api, "HTTPS Server", &https_url, "")
+        .await
+        .unwrap();
     app::refresh(&shared, &api).await.unwrap();
     app::install(&shared, &api, &https_url, "secure").await.unwrap();
     assert!(addons.join("SecureAddon/main.lua").is_file());
@@ -370,20 +404,22 @@ async fn discord_role_gated_server_and_client_lifecycle() {
         )
         .route(
             "/guilds/{gid}/members/{uid}",
-            get(move |UrlPath((gid, uid)): UrlPath<(String, String)>, headers: HeaderMap| {
-                let roles_for_mock = roles_for_mock.clone();
-                async move {
-                    let auth = headers
-                        .get(header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("");
-                    if auth != "Bot secret-bot-tok" || gid != guild_id || uid != user_id {
-                        return StatusCode::UNAUTHORIZED.into_response();
+            get(
+                move |UrlPath((gid, uid)): UrlPath<(String, String)>, headers: HeaderMap| {
+                    let roles_for_mock = roles_for_mock.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth != "Bot secret-bot-tok" || gid != guild_id || uid != user_id {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let roles = roles_for_mock.lock().unwrap().clone();
+                        Json(serde_json::json!({ "roles": roles })).into_response()
                     }
-                    let roles = roles_for_mock.lock().unwrap().clone();
-                    Json(serde_json::json!({ "roles": roles })).into_response()
-                }
-            }),
+                },
+            ),
         );
     let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_addr = mock_listener.local_addr().unwrap();
@@ -424,7 +460,10 @@ async fn discord_role_gated_server_and_client_lifecycle() {
         &format!("name \"Officers\"\npath \"OfficerAddon\"\nrequire-roles \"{officer_role}\"\n"),
     );
 
-    let bump = SignOptions { bump: true, ..SignOptions::default() };
+    let bump = SignOptions {
+        bump: true,
+        ..SignOptions::default()
+    };
     sign_addons_with_options(&served, &key, &[], &bump).await.unwrap();
 
     let server_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -467,7 +506,12 @@ async fn discord_role_gated_server_and_client_lifecycle() {
     app::refresh(&shared, &api).await.unwrap();
     let ids: Vec<String> = shared.lock().unwrap().rows().into_iter().map(|r| r.id).collect();
     assert_eq!(ids, vec!["pub-addon"]);
-    assert!(shared.lock().unwrap().source_auth.get(&server_url).is_some_and(|a| a.enabled));
+    assert!(shared
+        .lock()
+        .unwrap()
+        .source_auth
+        .get(&server_url)
+        .is_some_and(|a| a.enabled));
 
     let (login_id, verifier, auth_url) = app::begin_discord_login(&shared, &api, &server_url).await.unwrap();
     let parsed_auth = reqwest::Url::parse(&auth_url).unwrap();
@@ -574,9 +618,18 @@ async fn live_data_key_delegation_update_tamper_rollback_and_key_rotation() {
     app::add_source(&shared, &api, "Market", &url, "").await.unwrap();
     app::refresh(&shared, &api).await.unwrap();
     app::install(&shared, &api, &url, "prices").await.unwrap();
-    assert_eq!(std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(), r#"{"gold":100}"#);
-    assert_eq!(shared.lock().unwrap().settings.addon("prices").unwrap().release, Some(1));
-    assert_eq!(shared.lock().unwrap().settings.addon("prices").unwrap().data_release, Some(1));
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(),
+        r#"{"gold":100}"#
+    );
+    assert_eq!(
+        shared.lock().unwrap().settings.addon("prices").unwrap().release,
+        Some(1)
+    );
+    assert_eq!(
+        shared.lock().unwrap().settings.addon("prices").unwrap().data_release,
+        Some(1)
+    );
 
     write_file(served.join("prices/Prices/prices.json"), r#"{"gold":250}"#);
     sign_data_addons(&served, &data_key_1, &[], false, false).await.unwrap();
@@ -585,21 +638,36 @@ async fn live_data_key_delegation_update_tamper_rollback_and_key_rotation() {
 
     let msg = app::update_all(&shared, &api).await.unwrap();
     assert!(msg.contains("synced 1 file"), "{msg}");
-    assert_eq!(std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(), r#"{"gold":250}"#);
-    assert_eq!(shared.lock().unwrap().settings.addon("prices").unwrap().release, Some(1));
-    assert_eq!(shared.lock().unwrap().settings.addon("prices").unwrap().data_release, Some(2));
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(),
+        r#"{"gold":250}"#
+    );
+    assert_eq!(
+        shared.lock().unwrap().settings.addon("prices").unwrap().release,
+        Some(1)
+    );
+    assert_eq!(
+        shared.lock().unwrap().settings.addon("prices").unwrap().data_release,
+        Some(2)
+    );
 
     write_file(served.join("prices/Prices/prices.json"), r#"{"gold":999999}"#);
     assert!(!verify_dir(&served).await.unwrap().all_ok());
     assert!(app::update_all(&shared, &api).await.is_err());
-    assert_eq!(std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(), r#"{"gold":250}"#);
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(),
+        r#"{"gold":250}"#
+    );
 
     write_file(served.join("prices/Prices/prices.json"), r#"{"gold":100}"#);
     std::fs::write(served.join("prices.data.sig"), &v1_data_sig).unwrap();
     assert!(verify_dir(&served).await.unwrap().all_ok());
     let err = app::update_all(&shared, &api).await.unwrap_err().to_string();
     assert!(err.contains("older"), "{err}");
-    assert_eq!(std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(), r#"{"gold":250}"#);
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(),
+        r#"{"gold":250}"#
+    );
 
     let data_pub_2 = addon_shared::format_public_key(&data_key_2.verifying_key());
     std::fs::write(served.join("prices.data.sig"), &v2_data_sig).unwrap();
@@ -622,9 +690,18 @@ async fn live_data_key_delegation_update_tamper_rollback_and_key_rotation() {
     assert!(verify_dir(&served).await.unwrap().all_ok());
 
     app::update_all(&shared, &api).await.unwrap();
-    assert_eq!(std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(), r#"{"gold":500}"#);
-    assert_eq!(shared.lock().unwrap().settings.addon("prices").unwrap().release, Some(2));
-    assert_eq!(shared.lock().unwrap().settings.addon("prices").unwrap().data_release, Some(3));
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(),
+        r#"{"gold":500}"#
+    );
+    assert_eq!(
+        shared.lock().unwrap().settings.addon("prices").unwrap().release,
+        Some(2)
+    );
+    assert_eq!(
+        shared.lock().unwrap().settings.addon("prices").unwrap().data_release,
+        Some(3)
+    );
 }
 
 #[tokio::test]
@@ -638,14 +715,31 @@ async fn multi_source_parallel_preview_and_selective_update_with_unreachable_ser
 
     let key_a = SigningKey::from_bytes(&[91u8; 32]);
     let key_b = SigningKey::from_bytes(&[92u8; 32]);
-    let bump = SignOptions { bump: true, ..SignOptions::default() };
+    let bump = SignOptions {
+        bump: true,
+        ..SignOptions::default()
+    };
 
-    std::fs::write(served_a.join("addon-a.zip"), make_zip(&[("AddonA/main.lua", "return { v = 1 }")])).unwrap();
-    write_file(served_a.join("addon-a.kdl"), "name \"Addon A\"\nversion \"1.0\"\npath \"AddonA\"\n");
+    std::fs::write(
+        served_a.join("addon-a.zip"),
+        make_zip(&[("AddonA/main.lua", "return { v = 1 }")]),
+    )
+    .unwrap();
+    write_file(
+        served_a.join("addon-a.kdl"),
+        "name \"Addon A\"\nversion \"1.0\"\npath \"AddonA\"\n",
+    );
     sign_addons_with_options(&served_a, &key_a, &[], &bump).await.unwrap();
 
-    std::fs::write(served_b.join("addon-b.zip"), make_zip(&[("AddonB/main.lua", "return { v = 1 }")])).unwrap();
-    write_file(served_b.join("addon-b.kdl"), "name \"Addon B\"\nversion \"1.0\"\npath \"AddonB\"\n");
+    std::fs::write(
+        served_b.join("addon-b.zip"),
+        make_zip(&[("AddonB/main.lua", "return { v = 1 }")]),
+    )
+    .unwrap();
+    write_file(
+        served_b.join("addon-b.kdl"),
+        "name \"Addon B\"\nversion \"1.0\"\npath \"AddonB\"\n",
+    );
     sign_addons_with_options(&served_b, &key_b, &[], &bump).await.unwrap();
 
     let url_a = start_http_server(served_a.clone()).await;
@@ -667,21 +761,37 @@ async fn multi_source_parallel_preview_and_selective_update_with_unreachable_ser
         auto_update: false,
     });
 
-    std::fs::write(served_a.join("addon-a.zip"), make_zip(&[("AddonA/main.lua", "return { v = 2 }")])).unwrap();
+    std::fs::write(
+        served_a.join("addon-a.zip"),
+        make_zip(&[("AddonA/main.lua", "return { v = 2 }")]),
+    )
+    .unwrap();
     sign_addons_with_options(
         &served_a,
         &key_a,
         &["addon-a".into()],
-        &SignOptions { bump: true, version: Some("2.0".into()), ..SignOptions::default() },
+        &SignOptions {
+            bump: true,
+            version: Some("2.0".into()),
+            ..SignOptions::default()
+        },
     )
     .await
     .unwrap();
-    std::fs::write(served_b.join("addon-b.zip"), make_zip(&[("AddonB/main.lua", "return { v = 2 }")])).unwrap();
+    std::fs::write(
+        served_b.join("addon-b.zip"),
+        make_zip(&[("AddonB/main.lua", "return { v = 2 }")]),
+    )
+    .unwrap();
     sign_addons_with_options(
         &served_b,
         &key_b,
         &["addon-b".into()],
-        &SignOptions { bump: true, version: Some("2.0".into()), ..SignOptions::default() },
+        &SignOptions {
+            bump: true,
+            version: Some("2.0".into()),
+            ..SignOptions::default()
+        },
     )
     .await
     .unwrap();
@@ -696,8 +806,12 @@ async fn multi_source_parallel_preview_and_selective_update_with_unreachable_ser
 
     let only_a: HashSet<String> = ["addon-a".to_string()].into_iter().collect();
     let _ = app::update_selected(&shared, &api, Some(&only_a)).await;
-    assert!(std::fs::read_to_string(addons.join("AddonA/main.lua")).unwrap().contains("v = 2"));
-    assert!(std::fs::read_to_string(addons.join("AddonB/main.lua")).unwrap().contains("v = 1"));
+    assert!(std::fs::read_to_string(addons.join("AddonA/main.lua"))
+        .unwrap()
+        .contains("v = 2"));
+    assert!(std::fs::read_to_string(addons.join("AddonB/main.lua"))
+        .unwrap()
+        .contains("v = 1"));
 }
 
 #[tokio::test]
@@ -708,11 +822,25 @@ async fn profile_export_and_import_across_clean_client_with_real_server() {
     let addons_2 = tmp.path().join("AddOns2");
     std::fs::create_dir_all(&served).unwrap();
     let key = SigningKey::from_bytes(&[95u8; 32]);
-    let bump = SignOptions { bump: true, ..SignOptions::default() };
+    let bump = SignOptions {
+        bump: true,
+        ..SignOptions::default()
+    };
 
-    std::fs::write(served.join("core-lib.zip"), make_zip(&[("CoreLib/main.lua", "return { name='CoreLib' }")])).unwrap();
-    write_file(served.join("core-lib.kdl"), "name \"Core Lib\"\nversion \"1.0\"\npath \"CoreLib\"\nlibrary #true\n");
-    std::fs::write(served.join("my-hud.zip"), make_zip(&[("MyHud/main.lua", "return { name='MyHud' }")])).unwrap();
+    std::fs::write(
+        served.join("core-lib.zip"),
+        make_zip(&[("CoreLib/main.lua", "return { name='CoreLib' }")]),
+    )
+    .unwrap();
+    write_file(
+        served.join("core-lib.kdl"),
+        "name \"Core Lib\"\nversion \"1.0\"\npath \"CoreLib\"\nlibrary #true\n",
+    );
+    std::fs::write(
+        served.join("my-hud.zip"),
+        make_zip(&[("MyHud/main.lua", "return { name='MyHud' }")]),
+    )
+    .unwrap();
     write_file(
         served.join("my-hud.kdl"),
         "name \"My HUD\"\nversion \"1.0\"\npath \"MyHud\"\ndependencies \"CoreLib\"\nsync {\n  file \"MyHud/news.txt\"\n  file \"MyHud/opt.json\"\n}\n",
@@ -737,25 +865,45 @@ async fn profile_export_and_import_across_clean_client_with_real_server() {
     client_1.lock().unwrap().export_profile(&profile_path).unwrap();
 
     let client_2 = new_signed_client(tmp.path().join("client2.kdl"), &addons_2, true);
-    let preview = app::preview_import_profile(&client_2, profile_path.clone()).await.unwrap();
+    let preview = app::preview_import_profile(&client_2, profile_path.clone())
+        .await
+        .unwrap();
     assert!(!preview.has_unpinned_sources, "exported signed source has a pinned key");
-    assert!(preview.items.iter().any(|s| s.contains("Add signed source") && s.contains(&url)));
+    assert!(preview
+        .items
+        .iter()
+        .any(|s| s.contains("Add signed source") && s.contains(&url)));
     assert!(preview.items.iter().any(|s| s.contains("Install addon: my-hud")));
-    assert!(client_2.lock().unwrap().settings.sources.is_empty(), "preview must not modify settings");
+    assert!(
+        client_2.lock().unwrap().settings.sources.is_empty(),
+        "preview must not modify settings"
+    );
     std::fs::write(&profile_path, "source \"Evil\" \"https://evil.example.invalid\"\n").unwrap();
     let summary = app::import_reviewed_profile(&client_2, &api, preview).await.unwrap();
-    assert!(summary.contains("2 addons") || summary.contains("Installed 2"), "{summary}");
+    assert!(
+        summary.contains("2 addons") || summary.contains("Installed 2"),
+        "{summary}"
+    );
 
     assert!(addons_2.join("CoreLib/main.lua").is_file());
     assert!(addons_2.join("MyHud/main.lua").is_file());
     assert_eq!(addons_txt::list(&addons_2).unwrap(), vec!["MyHud"]);
-    assert_eq!(std::fs::read_to_string(addons_2.join("MyHud/news.txt")).unwrap(), "latest news");
-    assert!(!addons_2.join("MyHud/opt.json").exists(), "opt-out synced file must remain skipped");
+    assert_eq!(
+        std::fs::read_to_string(addons_2.join("MyHud/news.txt")).unwrap(),
+        "latest news"
+    );
+    assert!(
+        !addons_2.join("MyHud/opt.json").exists(),
+        "opt-out synced file must remain skipped"
+    );
     let c2 = client_2.lock().unwrap();
     assert_eq!(c2.settings.sources.len(), 1);
     assert!(c2.settings.sources[0].key.is_some());
     assert!(c2.settings.addon("core-lib").unwrap().disabled);
-    assert_eq!(c2.settings.addon("my-hud").unwrap().sync_disabled, vec!["MyHud/opt.json"]);
+    assert_eq!(
+        c2.settings.addon("my-hud").unwrap().sync_disabled,
+        vec!["MyHud/opt.json"]
+    );
 }
 
 #[tokio::test]
@@ -816,9 +964,7 @@ async fn github_releases_signed_self_update_round_trip() {
         )
         .route(
             "/plushie-aa/add-on-me/releases/latest/download/client-release.json",
-            get(|| async {
-                Redirect::temporary("/plushie-aa/add-on-me/releases/download/v9.9.9/client-release.json")
-            }),
+            get(|| async { Redirect::temporary("/plushie-aa/add-on-me/releases/download/v9.9.9/client-release.json") }),
         )
         .route(
             "/plushie-aa/add-on-me/releases/download/v9.9.9/client-release.json",
@@ -881,7 +1027,10 @@ async fn github_releases_signed_self_update_round_trip() {
     )
     .await
     .unwrap();
-    assert!(saved_msg.contains("https://github.com/plushie-aa/add-on-me"), "{saved_msg}");
+    assert!(
+        saved_msg.contains("https://github.com/plushie-aa/add-on-me"),
+        "{saved_msg}"
+    );
     assert_eq!(
         shared.lock().unwrap().settings.self_update.url.as_deref(),
         Some("https://github.com/plushie-aa/add-on-me")
@@ -902,9 +1051,7 @@ async fn github_releases_signed_self_update_round_trip() {
     std::fs::create_dir_all(&exe_dir).unwrap();
     let exe_path = exe_dir.join(&asset_name);
     std::fs::write(&exe_path, b"OLD-CLIENT-BINARY").unwrap();
-    let (replaced, expected_sha, apply_msg) = app::apply_app_update(&shared, &api, exe_path.clone())
-        .await
-        .unwrap();
+    let (replaced, expected_sha, apply_msg) = app::apply_app_update(&shared, &api, exe_path.clone()).await.unwrap();
     assert!(apply_msg.contains("v9.9.9"), "{apply_msg}");
     assert_eq!(std::fs::read(&replaced).unwrap(), new_binary);
     crate::self_update::verify_on_disk_sha256(&replaced, &expected_sha).unwrap();
@@ -977,21 +1124,23 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
         )
         .route(
             "/guilds/{gid}/members/{uid}",
-            get(move |UrlPath((gid, uid)): UrlPath<(String, String)>, headers: HeaderMap| async move {
-                let auth = headers
-                    .get(header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                if auth != "Bot pub-bot-tok" || gid != guild_id {
-                    return StatusCode::UNAUTHORIZED.into_response();
-                }
-                let roles: Vec<&str> = match uid.as_str() {
-                    u if u == mod_id => vec![reviewer_role],
-                    u if u == alice_id || u == bob_id => vec![],
-                    _ => return StatusCode::NOT_FOUND.into_response(),
-                };
-                Json(serde_json::json!({ "roles": roles })).into_response()
-            }),
+            get(
+                move |UrlPath((gid, uid)): UrlPath<(String, String)>, headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth != "Bot pub-bot-tok" || gid != guild_id {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    let roles: Vec<&str> = match uid.as_str() {
+                        u if u == mod_id => vec![reviewer_role],
+                        u if u == alice_id || u == bob_id => vec![],
+                        _ => return StatusCode::NOT_FOUND.into_response(),
+                    };
+                    Json(serde_json::json!({ "roles": roles })).into_response()
+                },
+            ),
         );
     let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mock_addr = mock_listener.local_addr().unwrap();
@@ -1159,23 +1308,20 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
     assert_eq!(inspected.addon_id, "cool-addon");
     assert_eq!(inspected.files.len(), 1);
     assert_eq!(inspected.files[0].path, "CoolAddon/main.lua");
-    assert!(
-        inspected.files[0]
-            .preview
-            .as_deref()
-            .unwrap_or("")
-            .contains("Cool Addon")
-    );
+    assert!(inspected.files[0]
+        .preview
+        .as_deref()
+        .unwrap_or("")
+        .contains("Cool Addon"));
     let staged_zip_bytes = api
         .publish_download_submission_zip(&server_url, &mod_tok, true, &submission_id)
         .await
         .unwrap();
     assert_eq!(staged_zip_bytes, std::fs::read(&zip_v1).unwrap());
 
-    let approve_msg =
-        app::publish::review_submission(&moderator, &api, &server_url, &submission_id, true, "LGTM")
-            .await
-            .unwrap();
+    let approve_msg = app::publish::review_submission(&moderator, &api, &server_url, &submission_id, true, "LGTM")
+        .await
+        .unwrap();
     assert!(approve_msg.contains("release 1"), "{approve_msg}");
 
     // S2: Operator-managed KDL policy (`warning`) must survive author update publishes.
@@ -1223,11 +1369,9 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
         .unwrap();
     assert!(req_msg.contains("awaiting moderator approval"), "{req_msg}");
 
-    assert!(
-        app::publish::submit_addon(&bob, &api, &server_url, draft_v2.clone())
-            .await
-            .is_err()
-    );
+    assert!(app::publish::submit_addon(&bob, &api, &server_url, draft_v2.clone())
+        .await
+        .is_err());
 
     let mod_status = app::publish::fetch_publish_status(&moderator, &api, &server_url)
         .await
@@ -1293,11 +1437,9 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
         zip_path: zip_v2.display().to_string(),
         ..Default::default()
     };
-    assert!(
-        app::publish::submit_addon(&bob, &api, &server_url, draft_v3)
-            .await
-            .is_err()
-    );
+    assert!(app::publish::submit_addon(&bob, &api, &server_url, draft_v3)
+        .await
+        .is_err());
 
     let xfer = api
         .publish_transfer_owner(
@@ -1429,7 +1571,9 @@ async fn local_dev_auth_publishing_without_discord() {
     let shared = Arc::new(Mutex::new(app_state));
     let api = Api::new().unwrap();
 
-    app::add_source(&shared, &api, "Local Dev", &server_url, "").await.unwrap();
+    app::add_source(&shared, &api, "Local Dev", &server_url, "")
+        .await
+        .unwrap();
     app::refresh(&shared, &api).await.unwrap();
 
     // No Discord sign-in or stored bearer token — dev auth session is active automatically.
@@ -1506,9 +1650,8 @@ async fn local_dev_auth_publishing_without_discord() {
     )
     .unwrap();
     let tiny_png: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89,
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
     ];
     std::fs::write(folder_addon.join("icon.png"), tiny_png).unwrap();
 
@@ -1558,9 +1701,7 @@ async fn local_dev_auth_publishing_without_discord() {
         assert_eq!(entry.tags, vec!["chat".to_string(), "qol".to_string()]);
         assert!(entry.icon.is_some(), "expected auto-detected icon to be uploaded");
     }
-    app::install(&shared, &api, &server_url, "notify")
-        .await
-        .unwrap();
+    app::install(&shared, &api, &server_url, "notify").await.unwrap();
     assert!(addons_dir.join("Notify/main.lua").is_file());
     assert!(addons_dir.join("Notify/away.lua").is_file());
 
@@ -1653,23 +1794,21 @@ async fn local_dev_auth_publishing_without_discord() {
         ]),
     )
     .unwrap();
-    assert!(
-        app::publish::submit_addon(
-            &shared,
-            &api,
-            &server_url,
-            app::publish::PublishDraft {
-                id: "notify".into(),
-                name: "Notify".into(),
-                version: "2.0.1".into(),
-                path: "Notify".into(),
-                zip_path: colliding_zip.display().to_string(),
-                ..Default::default()
-            },
-        )
-        .await
-        .is_err()
-    );
+    assert!(app::publish::submit_addon(
+        &shared,
+        &api,
+        &server_url,
+        app::publish::PublishDraft {
+            id: "notify".into(),
+            name: "Notify".into(),
+            version: "2.0.1".into(),
+            path: "Notify".into(),
+            zip_path: colliding_zip.display().to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .is_err());
     let rel_before_live_update = notify_summary.release;
 
     // Update the live file contents — main addon release must NOT bump, only live data signature updates.
@@ -1688,9 +1827,7 @@ async fn local_dev_auth_publishing_without_discord() {
 
     // Client installs/updates and auto-syncs both files from the server.
     app::refresh(&shared, &api).await.unwrap();
-    app::install(&shared, &api, &server_url, "notify")
-        .await
-        .unwrap();
+    app::install(&shared, &api, &server_url, "notify").await.unwrap();
     assert_eq!(
         std::fs::read_to_string(addons_dir.join("Notify/motd.txt")).unwrap(),
         "Hello from server sync!"
@@ -1826,7 +1963,10 @@ async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolati
     // Addon v1 with one live file `Prices/prices.json`.
     std::fs::write(
         served.join("prices.zip"),
-        make_zip(&[("Prices/main.lua", "return { name = 'Prices', version = '1.0.0', OnLoad = function() end }")]),
+        make_zip(&[(
+            "Prices/main.lua",
+            "return { name = 'Prices', version = '1.0.0', OnLoad = function() end }",
+        )]),
     )
     .unwrap();
     write_file(
@@ -1848,29 +1988,15 @@ async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolati
     .await
     .unwrap();
     // Sign with an already-expired timestamp -> verify_dir and client must reject it.
-    addon_server::sign_data_addons_with_expiry(
-        &served,
-        &data_key,
-        &[],
-        false,
-        true,
-        Some("2020-01-01T00:00:00Z"),
-    )
-    .await
-    .unwrap();
+    addon_server::sign_data_addons_with_expiry(&served, &data_key, &[], false, true, Some("2020-01-01T00:00:00Z"))
+        .await
+        .unwrap();
     assert!(!verify_dir(&served).await.unwrap().all_ok());
 
     // Re-sign with a far-future expiration -> verify_dir and client accept it.
-    addon_server::sign_data_addons_with_expiry(
-        &served,
-        &data_key,
-        &[],
-        false,
-        true,
-        Some("2099-01-01T00:00:00Z"),
-    )
-    .await
-    .unwrap();
+    addon_server::sign_data_addons_with_expiry(&served, &data_key, &[], false, true, Some("2099-01-01T00:00:00Z"))
+        .await
+        .unwrap();
     assert!(verify_dir(&served).await.unwrap().all_ok());
 
     let url = start_http_server(served.clone()).await;
@@ -1889,7 +2015,10 @@ async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolati
     // WITHOUT silently dropping the unapproved brand-new `Prices/new_live.json` onto disk.
     std::fs::write(
         served.join("prices.zip"),
-        make_zip(&[("Prices/main.lua", "return { name = 'Prices', version = '2.0.0', OnLoad = function() end }")]),
+        make_zip(&[(
+            "Prices/main.lua",
+            "return { name = 'Prices', version = '2.0.0', OnLoad = function() end }",
+        )]),
     )
     .unwrap();
     write_file(
@@ -1911,16 +2040,9 @@ async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolati
     )
     .await
     .unwrap();
-    addon_server::sign_data_addons_with_expiry(
-        &served,
-        &data_key,
-        &[],
-        false,
-        true,
-        Some("2099-01-01T00:00:00Z"),
-    )
-    .await
-    .unwrap();
+    addon_server::sign_data_addons_with_expiry(&served, &data_key, &[], false, true, Some("2099-01-01T00:00:00Z"))
+        .await
+        .unwrap();
     assert!(verify_dir(&served).await.unwrap().all_ok());
 
     // Clear fetch throttle so background_update_check polls immediately.
@@ -1962,16 +2084,9 @@ async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolati
     )
     .await
     .unwrap();
-    addon_server::sign_data_addons_with_expiry(
-        &served,
-        &data_key,
-        &[],
-        false,
-        true,
-        Some("2099-01-01T00:00:00Z"),
-    )
-    .await
-    .unwrap();
+    addon_server::sign_data_addons_with_expiry(&served, &data_key, &[], false, true, Some("2099-01-01T00:00:00Z"))
+        .await
+        .unwrap();
     app::update_all(&shared, &api).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(addons.join("Prices/table.lua")).unwrap(),
@@ -1984,24 +2099,14 @@ async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolati
         "return { pwn = function() os.execute('calc') end }",
     );
     assert!(
-        addon_server::sign_data_addons_with_expiry(
-            &served,
-            &data_key,
-            &[],
-            false,
-            true,
-            Some("2099-01-01T00:00:00Z"),
-        )
-        .await
-        .is_err(),
+        addon_server::sign_data_addons_with_expiry(&served, &data_key, &[], false, true, Some("2099-01-01T00:00:00Z"),)
+            .await
+            .is_err(),
         "sign-data must refuse to sign executable Lua in a live=#true file"
     );
 
     // Simulate a compromised `data.key` bypassing `sign-data` and signing the executable Lua directly.
-    let mut compromised = addon_server::read_addon(&served, "prices")
-        .await
-        .unwrap()
-        .unwrap();
+    let mut compromised = addon_server::read_addon(&served, "prices").await.unwrap().unwrap();
     let next_dr = compromised.data_release.unwrap_or(0) + 1;
     compromised.data_release = Some(next_dr);
     compromised.data_expires_at = Some("2099-01-01T00:00:00Z".into());

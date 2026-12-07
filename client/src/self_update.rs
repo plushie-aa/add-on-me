@@ -98,14 +98,7 @@ pub fn evaluate_release(
     target: &str,
 ) -> Result<CheckOutcome> {
     let keys = parse_key_list(pinned_keys);
-    evaluate_release_at(
-        release,
-        &keys,
-        current_version,
-        min_release,
-        target,
-        now_unix_secs(),
-    )
+    evaluate_release_at(release, &keys, current_version, min_release, target, now_unix_secs())
 }
 
 pub fn evaluate_release_at(
@@ -116,10 +109,7 @@ pub fn evaluate_release_at(
     target: &str,
     now_unix: i64,
 ) -> Result<CheckOutcome> {
-    let parsed_keys: Vec<_> = pinned_keys
-        .iter()
-        .filter_map(|k| parse_public_key(k))
-        .collect();
+    let parsed_keys: Vec<_> = pinned_keys.iter().filter_map(|k| parse_public_key(k)).collect();
     if parsed_keys.is_empty() {
         bail!("the configured app-update publisher key is not valid (expected ed25519:…)");
     }
@@ -145,18 +135,12 @@ pub fn evaluate_release_at(
             bail!("the app update manifest has an invalid expires-at timestamp {ts:?}");
         };
         if exp_secs < now_unix {
-            bail!(
-                "the app update manifest expired on {ts}; refusing a possibly stale or frozen update feed"
-            );
+            bail!("the app update manifest expired on {ts}; refusing a possibly stale or frozen update feed");
         }
     }
 
-    let ordering = compare_versions(&release.version, current_version).with_context(|| {
-        format!(
-            "the server advertised an invalid app version {:?}",
-            release.version
-        )
-    })?;
+    let ordering = compare_versions(&release.version, current_version)
+        .with_context(|| format!("the server advertised an invalid app version {:?}", release.version))?;
 
     match ordering {
         Ordering::Less | Ordering::Equal => return Ok(CheckOutcome::UpToDate),
@@ -203,8 +187,7 @@ pub fn verify_executable_format(bytes: &[u8], target: &str) -> Result<()> {
             bail!("the downloaded Windows update is not a valid PE executable (missing MZ header)");
         }
         let pe_offset = u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
-        if pe_offset.checked_add(6).is_none_or(|end| end > bytes.len())
-            || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0"
+        if pe_offset.checked_add(6).is_none_or(|end| end > bytes.len()) || &bytes[pe_offset..pe_offset + 4] != b"PE\0\0"
         {
             bail!("the downloaded Windows update is not a valid PE executable (missing PE signature)");
         }
@@ -217,9 +200,7 @@ pub fn verify_executable_format(bytes: &[u8], target: &str) -> Result<()> {
         };
         if let Some(exp) = expected {
             if machine != exp {
-                bail!(
-                    "the downloaded Windows update targets CPU 0x{machine:04x}, expected 0x{exp:04x} for {target}"
-                );
+                bail!("the downloaded Windows update targets CPU 0x{machine:04x}, expected 0x{exp:04x} for {target}");
             }
         }
         return Ok(());
@@ -246,9 +227,7 @@ pub fn verify_executable_format(bytes: &[u8], target: &str) -> Result<()> {
         };
         if let Some(exp) = expected {
             if e_machine != exp {
-                bail!(
-                    "the downloaded Linux update targets CPU 0x{e_machine:04x}, expected 0x{exp:04x} for {target}"
-                );
+                bail!("the downloaded Linux update targets CPU 0x{e_machine:04x}, expected 0x{exp:04x} for {target}");
             }
         }
         return Ok(());
@@ -274,16 +253,15 @@ pub fn verify_executable_format(bytes: &[u8], target: &str) -> Result<()> {
 
 /// Re-verifies `path` is a non-symlink regular file matching `expected_sha256` (TOCTOU guard before restart).
 pub fn verify_on_disk_sha256(path: &Path, expected_sha256: &str) -> Result<()> {
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("inspecting updated binary {}", path.display()))?;
+    let meta =
+        std::fs::symlink_metadata(path).with_context(|| format!("inspecting updated binary {}", path.display()))?;
     if meta.file_type().is_symlink() {
         bail!("refusing to launch symlinked executable {}", path.display());
     }
     if !meta.is_file() {
         bail!("updated binary {} is not a regular file", path.display());
     }
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("opening updated binary {}", path.display()))?;
+    let mut file = std::fs::File::open(path).with_context(|| format!("opening updated binary {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -319,7 +297,10 @@ pub fn replace_executable_for_target(exe_path: &Path, new_bytes: &[u8], target: 
     let target_meta = std::fs::symlink_metadata(exe_path)
         .with_context(|| format!("inspecting current executable {}", exe_path.display()))?;
     if target_meta.file_type().is_symlink() {
-        bail!("refusing to self-update through symlinked executable {}", exe_path.display());
+        bail!(
+            "refusing to self-update through symlinked executable {}",
+            exe_path.display()
+        );
     }
     if !target_meta.is_file() {
         bail!("current executable {} is not a regular file", exe_path.display());
@@ -328,8 +309,8 @@ pub fn replace_executable_for_target(exe_path: &Path, new_bytes: &[u8], target: 
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .with_context(|| format!("finding parent folder of {}", exe_path.display()))?;
-    let parent_meta = std::fs::symlink_metadata(parent)
-        .with_context(|| format!("inspecting parent folder {}", parent.display()))?;
+    let parent_meta =
+        std::fs::symlink_metadata(parent).with_context(|| format!("inspecting parent folder {}", parent.display()))?;
     if parent_meta.file_type().is_symlink() {
         bail!("refusing to self-update inside symlinked folder {}", parent.display());
     }
@@ -384,8 +365,7 @@ fn replace_unix(target_exe: &Path, new_bytes: &[u8]) -> Result<()> {
         .prefix(".addon-manager-update-")
         .tempfile_in(dir)
         .with_context(|| format!("creating update file in {}", dir.display()))?;
-    tmp.write_all(new_bytes)
-        .context("writing the new add on me binary")?;
+    tmp.write_all(new_bytes).context("writing the new add on me binary")?;
     tmp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o755))
         .context("marking the new add on me binary executable")?;
@@ -407,8 +387,7 @@ fn replace_via_backup(target_exe: &Path, new_bytes: &[u8]) -> Result<PathBuf> {
         .prefix(".addon-manager-update-")
         .tempfile_in(dir)
         .with_context(|| format!("creating update file in {}", dir.display()))?;
-    tmp.write_all(new_bytes)
-        .context("writing the new add on me binary")?;
+    tmp.write_all(new_bytes).context("writing the new add on me binary")?;
     tmp.as_file().sync_all().ok();
     // Close the file handle before renaming so Windows does not reject the move.
     let staged = tmp.into_temp_path();
@@ -442,8 +421,7 @@ fn pick_backup_path(target_exe: &Path) -> Result<PathBuf> {
         bail!("refusing to use symlinked backup path {}", alt.display());
     }
     if alt.symlink_metadata().is_ok() {
-        std::fs::remove_file(&alt)
-            .with_context(|| format!("removing stale backup {}", alt.display()))?;
+        std::fs::remove_file(&alt).with_context(|| format!("removing stale backup {}", alt.display()))?;
     }
     Ok(alt)
 }
@@ -463,7 +441,9 @@ pub fn cleanup_old_binaries() {
 
 fn cleanup_old_binaries_for(exe_path: &Path) {
     let Some(dir) = exe_path.parent() else { return };
-    let Some(name) = exe_path.file_name().and_then(|n| n.to_str()) else { return };
+    let Some(name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
     let exact_old = format!("{name}.old");
     let prefix_old = format!("{name}.old-");
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -559,8 +539,15 @@ mod tests {
         let before_exp = addon_shared::parse_utc_timestamp_secs("2027-06-01T00:00:00Z").unwrap();
         let after_exp = addon_shared::parse_utc_timestamp_secs("2028-02-01T00:00:00Z").unwrap();
 
-        let outcome =
-            evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.1.0", 0, "windows-x86_64", before_exp).unwrap();
+        let outcome = evaluate_release_at(
+            &rel,
+            std::slice::from_ref(&pub1),
+            "0.1.0",
+            0,
+            "windows-x86_64",
+            before_exp,
+        )
+        .unwrap();
         assert!(matches!(outcome, CheckOutcome::Available(u) if u.version == "0.2.0" && u.release == 2));
 
         let rel_k2 = sample_release("0.2.0", 2, Some("2028-01-01T00:00:00Z"), &key2);
@@ -575,37 +562,84 @@ mod tests {
         .unwrap();
         assert!(matches!(rot, CheckOutcome::Available(_)));
 
-        let exp_err =
-            evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.2.0", 1, "windows-x86_64", after_exp)
-                .unwrap_err();
+        let exp_err = evaluate_release_at(
+            &rel,
+            std::slice::from_ref(&pub1),
+            "0.2.0",
+            1,
+            "windows-x86_64",
+            after_exp,
+        )
+        .unwrap_err();
         assert!(exp_err.to_string().contains("expired"), "{exp_err}");
 
         assert_eq!(
-            evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.2.0", 1, "windows-x86_64", before_exp).unwrap(),
+            evaluate_release_at(
+                &rel,
+                std::slice::from_ref(&pub1),
+                "0.2.0",
+                1,
+                "windows-x86_64",
+                before_exp
+            )
+            .unwrap(),
             CheckOutcome::UpToDate
         );
         assert_eq!(
-            evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.3.0", 1, "windows-x86_64", before_exp).unwrap(),
+            evaluate_release_at(
+                &rel,
+                std::slice::from_ref(&pub1),
+                "0.3.0",
+                1,
+                "windows-x86_64",
+                before_exp
+            )
+            .unwrap(),
             CheckOutcome::UpToDate
         );
 
-        let err =
-            evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.1.0", 2, "windows-x86_64", before_exp)
-                .unwrap_err();
+        let err = evaluate_release_at(
+            &rel,
+            std::slice::from_ref(&pub1),
+            "0.1.0",
+            2,
+            "windows-x86_64",
+            before_exp,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("rollback"), "{err}");
 
-        assert!(
-            evaluate_release_at(&rel, std::slice::from_ref(&pub3), "0.1.0", 0, "windows-x86_64", before_exp).is_err()
-        );
+        assert!(evaluate_release_at(
+            &rel,
+            std::slice::from_ref(&pub3),
+            "0.1.0",
+            0,
+            "windows-x86_64",
+            before_exp
+        )
+        .is_err());
         let mut unsigned = rel.clone();
         unsigned.signature = None;
-        assert!(
-            evaluate_release_at(&unsigned, std::slice::from_ref(&pub1), "0.1.0", 0, "windows-x86_64", before_exp)
-                .is_err()
-        );
+        assert!(evaluate_release_at(
+            &unsigned,
+            std::slice::from_ref(&pub1),
+            "0.1.0",
+            0,
+            "windows-x86_64",
+            before_exp
+        )
+        .is_err());
 
         assert_eq!(
-            evaluate_release_at(&rel, std::slice::from_ref(&pub1), "0.1.0", 0, "macos-aarch64", before_exp).unwrap(),
+            evaluate_release_at(
+                &rel,
+                std::slice::from_ref(&pub1),
+                "0.1.0",
+                0,
+                "macos-aarch64",
+                before_exp
+            )
+            .unwrap(),
             CheckOutcome::NoTargetForPlatform {
                 version: "0.2.0".into(),
                 target: "macos-aarch64".into()

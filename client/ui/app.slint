@@ -4,7 +4,8 @@ import { ComboBox, LineEdit, ScrollView, Spinner } from "std-widgets.slint";
 import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
-    PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem
+    PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
+    PublishSubmissionFileItem, PublishHistoryItem
 } from "theme.slint";
 import {
     AccentButton, SoftButton, ViewToggleButton, Switch, FilterPill,
@@ -21,7 +22,8 @@ import {
 export {
     Theme, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
-    PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem
+    PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
+    PublishSubmissionFileItem, PublishHistoryItem
 }
 
 export component AppWindow inherits Window {
@@ -167,6 +169,17 @@ export component AppWindow inherits Window {
     in-out property <string> publish-sync-target-path;
     in-out property <bool> publish-sync-live: false;
     in-out property <string> publish-review-note;
+    in-out property <string> publish-inspect-submission-id;
+    in property <[PublishSubmissionFileItem]> publish-inspect-files;
+    in-out property <int> publish-inspect-selected: 0;
+    in property <bool> publish-inspect-loading: false;
+    in-out property <string> publish-history-addon-id;
+    in property <[PublishHistoryItem]> publish-history-entries;
+    in property <bool> publish-history-loading: false;
+    in-out property <string> publish-manage-addon-id;
+    in-out property <string> publish-transfer-user-id;
+    in-out property <string> publish-manage-reason;
+    in-out property <string> publish-unpublish-confirm-id;
     property <string> confirm-remove-id;
     in-out property <string> expanded-key;
     in-out property <length> expanded-row-y: -1px;
@@ -266,6 +279,11 @@ export component AppWindow inherits Window {
     callback publish-remove-sync-file(string, string);
     callback publish-review-submission(string, bool, string);
     callback publish-review-collaborator(string, bool, string);
+    callback publish-inspect-submission(string);
+    callback publish-load-history(string);
+    callback publish-rollback-addon(string, int, string);
+    callback publish-transfer-owner(string, string);
+    callback publish-unpublish-addon(string, string);
 
     // Off-screen clipboard helper.
     copy-helper := TextInput {
@@ -1005,6 +1023,17 @@ export component AppWindow inherits Window {
                     sync-target-path <=> root.publish-sync-target-path;
                     sync-live <=> root.publish-sync-live;
                     review-note <=> root.publish-review-note;
+                    inspect-submission-id <=> root.publish-inspect-submission-id;
+                    inspect-files: root.publish-inspect-files;
+                    inspect-selected <=> root.publish-inspect-selected;
+                    inspect-loading: root.publish-inspect-loading;
+                    history-addon-id <=> root.publish-history-addon-id;
+                    history-entries: root.publish-history-entries;
+                    history-loading: root.publish-history-loading;
+                    manage-addon-id <=> root.publish-manage-addon-id;
+                    transfer-user-id <=> root.publish-transfer-user-id;
+                    manage-reason <=> root.publish-manage-reason;
+                    unpublish-confirm-id <=> root.publish-unpublish-confirm-id;
                     select-server(url) => { root.publish-select-server(url); }
                     refresh-publish => { root.publish-refresh(); }
                     discord-sign-in(url) => { root.discord-sign-in(url); }
@@ -1025,6 +1054,11 @@ export component AppWindow inherits Window {
                     remove-sync-file(aid, target) => { root.publish-remove-sync-file(aid, target); }
                     review-submission(sid, ok, note) => { root.publish-review-submission(sid, ok, note); }
                     review-collaborator(rid, ok, note) => { root.publish-review-collaborator(rid, ok, note); }
+                    inspect-submission(sid) => { root.publish-inspect-submission(sid); }
+                    load-addon-history(aid) => { root.publish-load-history(aid); }
+                    rollback-addon(aid, rel, reason) => { root.publish-rollback-addon(aid, rel, reason); }
+                    transfer-addon-owner(aid, uid) => { root.publish-transfer-owner(aid, uid); }
+                    unpublish-addon(aid, reason) => { root.publish-unpublish-addon(aid, reason); }
                     copy-text(val) => { root.copy-to-clipboard(val); }
                 }
             }

@@ -7,19 +7,15 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use addon_shared::config::{
-    format_data_signature_file_with_expiry, parse_client_release_config, parse_config,
-};
+use addon_shared::config::{format_data_signature_file_with_expiry, parse_client_release_config, parse_config};
 use addon_shared::{
-    has_live_sync, is_valid_id, kdl_quote, parse_public_key, parse_utc_timestamp_secs, verify,
-    verify_client_release, verify_data, verify_data_at, AddonInfo, ClientRelease,
+    has_live_sync, is_valid_id, kdl_quote, parse_public_key, parse_utc_timestamp_secs, verify, verify_client_release,
+    verify_data, verify_data_at, AddonInfo, ClientRelease,
 };
 use anyhow::Context;
 
 use crate::{
-    catalog::{
-        check_no_symlinks_under, load_client_release, read_addon, read_addons, read_config, AppState,
-    },
+    catalog::{check_no_symlinks_under, load_client_release, read_addon, read_addons, read_config, AppState},
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, CLIENT_SIGNATURE_FILE, DATA_KEY_FILE,
     PUBLISHER_KEY_FILE,
 };
@@ -87,7 +83,10 @@ pub async fn verify_dir_with_publish(dir: &Path, publish_dir: Option<&Path>) -> 
 
     let addon_key = match std::fs::read_to_string(&key_path) {
         Ok(key_text) => Some(parse_public_key(&key_text).with_context(|| {
-            format!("{} is not a valid publisher key (expected ed25519:<base64>)", key_path.display())
+            format!(
+                "{} is not a valid publisher key (expected ed25519:<base64>)",
+                key_path.display()
+            )
         })?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && scanned.is_empty() && client_key_path.is_file() => None,
         Err(e) => {
@@ -118,9 +117,9 @@ pub async fn verify_dir_with_publish(dir: &Path, publish_dir: Option<&Path>) -> 
                                 None => VerifyStatus::Invalid("missing data-key for live synced files".into()),
                                 Some(dk) => match verify_data_at(&info, &dk, now_unix) {
                                     Ok(()) => VerifyStatus::Ok,
-                                    Err(addon_shared::SignatureProblem::Missing) => {
-                                        VerifyStatus::Invalid("live data is not signed (run addon-server sign-data)".into())
-                                    }
+                                    Err(addon_shared::SignatureProblem::Missing) => VerifyStatus::Invalid(
+                                        "live data is not signed (run addon-server sign-data)".into(),
+                                    ),
                                     Err(p) => VerifyStatus::Invalid(format!("live data: {p}")),
                                 },
                             }
@@ -203,9 +202,7 @@ pub async fn verify_dir_with_publish(dir: &Path, publish_dir: Option<&Path>) -> 
         .or(client_key_used)
         .context("no publisher key found in folder")?;
 
-    let effective_pub_dir = publish_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dir.join(".publish"));
+    let effective_pub_dir = publish_dir.map(PathBuf::from).unwrap_or_else(|| dir.join(".publish"));
     let (publish_checked, publish_issues) = match crate::publish::verify_publish_consistency(dir, &effective_pub_dir) {
         Ok(Some(issues)) => (true, issues),
         Ok(None) => (false, Vec::new()),
@@ -323,9 +320,7 @@ pub async fn sign_addons_with_options(
                     continue;
                 }
                 let new_release = if opts.bump {
-                    let next = info
-                        .release
-                        .map_or(1, |n| n.saturating_add(1));
+                    let next = info.release.map_or(1, |n| n.saturating_add(1));
                     Some(next)
                 } else if info.release.is_none() {
                     problems.push(format!(
@@ -348,8 +343,7 @@ pub async fn sign_addons_with_options(
     let mut signed = Vec::new();
     for (mut info, new_release, new_version) in work {
         let new_min_data_release = if new_release.is_some() {
-            info.data_release
-                .filter(|&dr| dr > info.min_data_release.unwrap_or(0))
+            info.data_release.filter(|&dr| dr > info.min_data_release.unwrap_or(0))
         } else {
             None
         };
@@ -368,7 +362,10 @@ pub async fn sign_addons_with_options(
         }
         info.signature = None;
         let signature = addon_shared::sign(&info, key);
-        write_replacing(&dir.join(format!("{}.sig", info.id)), format!("{signature}\n").as_bytes())?;
+        write_replacing(
+            &dir.join(format!("{}.sig", info.id)),
+            format!("{signature}\n").as_bytes(),
+        )?;
         info.signature = Some(signature);
         debug_assert_eq!(verify(&info, &verifying), Ok(()));
         signed.push(info);
@@ -409,9 +406,7 @@ pub async fn sign_data_addons_with_expiry(
     let expires_clean = match expires_at.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ts) => {
             if parse_utc_timestamp_secs(ts).is_none() {
-                anyhow::bail!(
-                    "expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\""
-                );
+                anyhow::bail!("expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\"");
             }
             Some(ts.to_string())
         }
@@ -516,9 +511,10 @@ pub async fn sign_data_addons_with_expiry(
                 match check_no_symlinks_under(&sync_root, &f.path).await {
                     Ok(file_path) => {
                         let target_name = f.target.clone();
-                        let res = tokio::task::spawn_blocking(move || validate_live_file_on_disk(&file_path, &target_name))
-                            .await
-                            .context("validating live file task failed")?;
+                        let res =
+                            tokio::task::spawn_blocking(move || validate_live_file_on_disk(&file_path, &target_name))
+                                .await
+                                .context("validating live file task failed")?;
                         if let Err(why) = res {
                             content_problems.push(format!("{} ({}): {why}", info.id, f.target));
                         }
@@ -555,17 +551,13 @@ pub async fn sign_data_addons_with_expiry(
 
     let mut signed = Vec::new();
     for mut info in work {
-        let prev_high = info
-            .data_release
-            .unwrap_or(0)
-            .max(info.min_data_release.unwrap_or(0));
+        let prev_high = info.data_release.unwrap_or(0).max(info.min_data_release.unwrap_or(0));
         let next_release = prev_high.saturating_add(1).max(1);
         info.data_release = Some(next_release);
         info.data_expires_at = expires_clean.clone();
         info.data_signature = None;
         let signature = addon_shared::sign_data(&info, key);
-        let content =
-            format_data_signature_file_with_expiry(next_release, &signature, expires_clean.as_deref());
+        let content = format_data_signature_file_with_expiry(next_release, &signature, expires_clean.as_deref());
         write_replacing(&dir.join(format!("{}.data.sig", info.id)), content.as_bytes())?;
         info.data_signature = Some(signature);
         debug_assert_eq!(verify_data(&info, &verifying), Ok(()));
@@ -698,10 +690,7 @@ pub async fn sign_client_release_with_options(
 
     let state = AppState::new(dir.to_path_buf());
     let Some((mut release, _)) = load_client_release(&state).await? else {
-        anyhow::bail!(
-            "there is no {CLIENT_DIR}/{CLIENT_RELEASE_FILE} in {}",
-            dir.display()
-        );
+        anyhow::bail!("there is no {CLIENT_DIR}/{CLIENT_RELEASE_FILE} in {}", dir.display());
     };
     let verifying = key.verifying_key();
     if opts.only_changed
@@ -770,8 +759,7 @@ fn update_client_release_kdl(
     new_version: Option<&str>,
     new_expires_at: Option<&str>,
 ) -> anyhow::Result<()> {
-    let existing = std::fs::read_to_string(kdl_path)
-        .with_context(|| format!("reading {}", kdl_path.display()))?;
+    let existing = std::fs::read_to_string(kdl_path).with_context(|| format!("reading {}", kdl_path.display()))?;
     let mut updated = existing;
     if let Some(ver) = new_version {
         let escaped = kdl_quote(ver);
@@ -794,10 +782,7 @@ pub(crate) fn set_top_level_kdl_node(text: &str, key: &str, replacement: &str) -
 }
 
 /// Replaces (or removes when `entries` is empty) all top-level `sync` blocks in KDL text.
-pub(crate) fn set_top_level_kdl_sync_block(
-    text: &str,
-    entries: &[addon_shared::config::SyncConfigEntry],
-) -> String {
+pub(crate) fn set_top_level_kdl_sync_block(text: &str, entries: &[addon_shared::config::SyncConfigEntry]) -> String {
     addon_shared::config::set_kdl_sync_block(text, entries)
 }
 
@@ -826,4 +811,3 @@ pub(crate) fn write_replacing(path: &Path, contents: &[u8]) -> anyhow::Result<()
         .with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
-

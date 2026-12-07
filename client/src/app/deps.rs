@@ -7,7 +7,11 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 
-use crate::{addons_txt, api::{Api, RemoteAddon}, settings::Source};
+use crate::{
+    addons_txt,
+    api::{Api, RemoteAddon},
+    settings::Source,
+};
 
 use super::ops::apply_remote;
 use super::rows::same_dir;

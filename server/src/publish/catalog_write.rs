@@ -33,7 +33,6 @@ pub(super) fn resolve_disk_addon_id(catalog_dir: &Path, raw_id: &str) -> Option<
     None
 }
 
-
 pub(super) fn verify_publisher_key_matches(
     catalog_dir: &Path,
     expected_vk: ed25519_dalek::VerifyingKey,
@@ -52,8 +51,10 @@ pub(super) fn verify_publisher_key_matches(
     Ok(())
 }
 
-
-pub(super) fn scan_untracked_catalog_addons(catalog_dir: &Path, seen_ids: &HashSet<String>) -> Vec<PublishedAddonSummary> {
+pub(super) fn scan_untracked_catalog_addons(
+    catalog_dir: &Path,
+    seen_ids: &HashSet<String>,
+) -> Vec<PublishedAddonSummary> {
     let Ok(entries) = std::fs::read_dir(catalog_dir) else {
         return Vec::new();
     };
@@ -77,9 +78,7 @@ pub(super) fn scan_untracked_catalog_addons(catalog_dir: &Path, seen_ids: &HashS
         }
         let kdl_path = catalog_dir.join(format!("{id}.kdl"));
         let kdl_text = match read_no_symlink(&kdl_path) {
-            Ok(Some(b)) if b.len() <= crate::MAX_KDL_BYTES as usize => {
-                String::from_utf8(b).unwrap_or_default()
-            }
+            Ok(Some(b)) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b).unwrap_or_default(),
             _ => String::new(),
         };
         let Ok(cfg) = addon_shared::config::parse_config(&kdl_text, id) else {
@@ -112,7 +111,6 @@ pub(super) fn scan_untracked_catalog_addons(catalog_dir: &Path, seen_ids: &HashS
     }
     out
 }
-
 
 pub(super) fn remove_dir_no_symlink(dir: &Path) -> anyhow::Result<()> {
     let meta = match std::fs::symlink_metadata(dir) {
@@ -275,12 +273,7 @@ pub(super) fn build_addon_kdl(
         out.push_str(&format!("dependencies {list}\n"));
     }
     if !r.keywords.is_empty() {
-        let list = r
-            .keywords
-            .iter()
-            .map(|k| kdl_quote(k))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let list = r.keywords.iter().map(|k| kdl_quote(k)).collect::<Vec<_>>().join(" ");
         out.push_str(&format!("keywords {list}\n"));
     }
     // Preserve operator-managed KDL policies and metadata across author updates.
@@ -489,8 +482,7 @@ pub(super) fn write_atomic_file(path: &Path, bytes: &[u8], private_mode: bool) -
     #[cfg(unix)]
     if private_mode {
         use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     #[cfg(not(unix))]
     let _ = private_mode;
@@ -511,7 +503,6 @@ pub(super) fn random_hex(num_bytes: usize) -> anyhow::Result<String> {
 pub(super) fn is_safe_hex_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
-
 
 pub(super) fn is_reserved_addon_id(id: &str) -> bool {
     let low = id.to_ascii_lowercase();
@@ -535,9 +526,7 @@ pub(super) fn catalog_has_id_or_path_collision(dir: &Path, id: &str, folder: &st
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if (ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("sig"))
-            && stem.eq_ignore_ascii_case(id)
-        {
+        if (ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("sig")) && stem.eq_ignore_ascii_case(id) {
             return Ok(Some(format!("Addon ID {id:?} is already taken on this server.")));
         }
         if ext.eq_ignore_ascii_case("kdl") {
@@ -568,7 +557,6 @@ pub(super) fn canonical_sig_key(user_id: &str, sig_b64: &str) -> Result<String, 
         .map_err(|_| PublishError::bad_request("Malformed signature."))?;
     Ok(format!("{user_id}:{}", hex::encode(raw)))
 }
-
 
 pub(super) fn sanitize_single_line(s: &str, max_chars: usize) -> String {
     s.trim()

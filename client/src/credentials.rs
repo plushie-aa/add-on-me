@@ -46,9 +46,8 @@ impl CredentialStore {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("credentials.json");
-        let use_os_keyring = !cfg!(test)
-            && crate::settings::default_path() == settings_path
-            && keyring::Entry::store_status().is_ok();
+        let use_os_keyring =
+            !cfg!(test) && crate::settings::default_path() == settings_path && keyring::Entry::store_status().is_ok();
         CredentialStore {
             file_path,
             use_os_keyring,
@@ -191,7 +190,10 @@ fn read_file_map(path: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {

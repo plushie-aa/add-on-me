@@ -171,11 +171,7 @@ mod linux {
         });
     }
 
-    pub(super) fn spawn(
-        accent: u32,
-        available: Arc<AtomicBool>,
-        on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>,
-    ) {
+    pub(super) fn spawn(accent: u32, available: Arc<AtomicBool>, on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>) {
         thread::Builder::new()
             .name("tray".into())
             .spawn(move || {
@@ -467,15 +463,23 @@ mod linux {
             conn.request_name(service_name.as_str())
                 .with_context(|| format!("requesting D-Bus name {service_name}"))?;
 
-            let pixmaps = vec![
-                (24, 24, app_icon_argb32(24)),
-                (48, 48, app_icon_argb32(48)),
-            ];
+            let pixmaps = vec![(24, 24, app_icon_argb32(24)), (48, 48, app_icon_argb32(48))];
             conn.object_server()
-                .at(ITEM_PATH, StatusNotifierItem { pixmaps, on_event: on_event.clone() })
+                .at(
+                    ITEM_PATH,
+                    StatusNotifierItem {
+                        pixmaps,
+                        on_event: on_event.clone(),
+                    },
+                )
                 .context("exporting StatusNotifierItem")?;
             conn.object_server()
-                .at(MENU_PATH, DbusMenu { on_event: on_event.clone() })
+                .at(
+                    MENU_PATH,
+                    DbusMenu {
+                        on_event: on_event.clone(),
+                    },
+                )
                 .context("exporting DBusMenu")?;
 
             let watcher = Proxy::new(&conn, WATCHER_NAME, WATCHER_PATH, WATCHER_NAME)
@@ -510,9 +514,9 @@ mod linux {
             protocol::{
                 xproto::{
                     AtomEnum, ButtonPressEvent, ButtonReleaseEvent, ClientMessageData, ClientMessageEvent,
-                    ColormapAlloc, ConfigureNotifyEvent, ConnectionExt, CreateGCAux, CreateWindowAux,
-                    EventMask, ExposeEvent, Gcontext, GrabMode, MotionNotifyEvent, PropMode, Screen,
-                    Window, WindowClass, CLIENT_MESSAGE_EVENT,
+                    ColormapAlloc, ConfigureNotifyEvent, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask,
+                    ExposeEvent, Gcontext, GrabMode, MotionNotifyEvent, PropMode, Screen, Window, WindowClass,
+                    CLIENT_MESSAGE_EVENT,
                 },
                 Event,
             },
@@ -553,9 +557,7 @@ mod linux {
             pub(super) fn new(accent: u32) -> Result<Self> {
                 let (conn, screen_num) = x11rb::connect(None).context("connecting to the X display")?;
                 let screen = conn.setup().roots[screen_num].clone();
-                let atom = |name: &str| -> Result<u32> {
-                    Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom)
-                };
+                let atom = |name: &str| -> Result<u32> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
                 let selection = atom(&format!("_NET_SYSTEM_TRAY_S{screen_num}"))?;
                 let tray_opcode = atom("_NET_SYSTEM_TRAY_OPCODE")?;
                 let xembed_info = atom("_XEMBED_INFO")?;
@@ -573,33 +575,52 @@ mod linux {
                     .reply()
                     .ok()
                     .and_then(|r| r.value32().and_then(|mut v| v.next()));
-                let (depth, visual, alpha, aux) = match wanted_visual.and_then(|v| visual_depth(&screen, v).map(|d| (v, d))) {
-                    Some((visual, 32)) => {
-                        let colormap = conn.generate_id()?;
-                        conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual)?;
-                        (
-                            32,
-                            visual,
-                            0xff00_0000,
+                let (depth, visual, alpha, aux) =
+                    match wanted_visual.and_then(|v| visual_depth(&screen, v).map(|d| (v, d))) {
+                        Some((visual, 32)) => {
+                            let colormap = conn.generate_id()?;
+                            conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual)?;
+                            (
+                                32,
+                                visual,
+                                0xff00_0000,
+                                CreateWindowAux::new()
+                                    .background_pixel(0)
+                                    .border_pixel(0)
+                                    .colormap(colormap)
+                                    .event_mask(icon_events()),
+                            )
+                        }
+                        _ => (
+                            COPY_DEPTH_FROM_PARENT,
+                            COPY_FROM_PARENT,
+                            0,
                             CreateWindowAux::new()
-                                .background_pixel(0)
-                                .border_pixel(0)
-                                .colormap(colormap)
+                                .background_pixmap(x11rb::protocol::xproto::BackPixmap::PARENT_RELATIVE)
                                 .event_mask(icon_events()),
-                        )
-                    }
-                    _ => (
-                        COPY_DEPTH_FROM_PARENT,
-                        COPY_FROM_PARENT,
-                        0,
-                        CreateWindowAux::new()
-                            .background_pixmap(x11rb::protocol::xproto::BackPixmap::PARENT_RELATIVE)
-                            .event_mask(icon_events()),
-                    ),
-                };
+                        ),
+                    };
                 let window = conn.generate_id()?;
-                conn.create_window(depth, window, screen.root, 0, 0, 24, 24, 0, WindowClass::INPUT_OUTPUT, visual, &aux)?;
-                conn.change_property8(PropMode::REPLACE, window, AtomEnum::WM_NAME, AtomEnum::STRING, b"add on me")?;
+                conn.create_window(
+                    depth,
+                    window,
+                    screen.root,
+                    0,
+                    0,
+                    24,
+                    24,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    visual,
+                    &aux,
+                )?;
+                conn.change_property8(
+                    PropMode::REPLACE,
+                    window,
+                    AtomEnum::WM_NAME,
+                    AtomEnum::STRING,
+                    b"add on me",
+                )?;
                 // XEmbed: version 0, and "please map me".
                 conn.change_property32(PropMode::REPLACE, window, xembed_info, xembed_info, &[0, 1])?;
 
@@ -648,17 +669,29 @@ mod linux {
                 loop {
                     let event = self.conn.wait_for_event()?;
                     match event {
-                        Event::Expose(ExposeEvent { window, count: 0, .. }) if window == self.window => self.draw_icon()?,
+                        Event::Expose(ExposeEvent { window, count: 0, .. }) if window == self.window => {
+                            self.draw_icon()?
+                        }
                         Event::Expose(ExposeEvent { window, count: 0, .. }) => {
                             if self.menu.as_ref().is_some_and(|m| m.window == window) {
                                 self.draw_menu()?;
                             }
                         }
-                        Event::ConfigureNotify(ConfigureNotifyEvent { window, width, height, .. }) if window == self.window => {
+                        Event::ConfigureNotify(ConfigureNotifyEvent {
+                            window, width, height, ..
+                        }) if window == self.window => {
                             self.width = width.max(1);
                             self.height = height.max(1);
                         }
-                        Event::ButtonPress(ButtonPressEvent { event, detail, root_x, root_y, event_x, event_y, .. }) => {
+                        Event::ButtonPress(ButtonPressEvent {
+                            event,
+                            detail,
+                            root_x,
+                            root_y,
+                            event_x,
+                            event_y,
+                            ..
+                        }) => {
                             if let Some(menu) = &mut self.menu {
                                 // While the menu is open the pointer is grabbed, so
                                 // every press arrives relative to the menu window.
@@ -674,7 +707,12 @@ mod linux {
                                 }
                             }
                         }
-                        Event::MotionNotify(MotionNotifyEvent { event, event_x, event_y, .. }) => {
+                        Event::MotionNotify(MotionNotifyEvent {
+                            event,
+                            event_x,
+                            event_y,
+                            ..
+                        }) => {
                             if let Some(menu) = &mut self.menu {
                                 menu.armed = true;
                                 if event == menu.window {
@@ -694,14 +732,23 @@ mod linux {
                                 }
                             }
                         }
-                        Event::ButtonRelease(ButtonReleaseEvent { event, event_x, event_y, .. }) => {
+                        Event::ButtonRelease(ButtonReleaseEvent {
+                            event,
+                            event_x,
+                            event_y,
+                            ..
+                        }) => {
                             if let Some(menu) = &mut self.menu {
                                 if !menu.armed {
                                     // The release of the right-click that opened the menu.
                                     menu.armed = true;
                                     continue;
                                 }
-                                let chosen = if event == menu.window { item_at(event_x, event_y) } else { None };
+                                let chosen = if event == menu.window {
+                                    item_at(event_x, event_y)
+                                } else {
+                                    None
+                                };
                                 self.close_menu()?;
                                 if let Some(i) = chosen {
                                     on_event(MENU_ITEMS[i].1);
@@ -709,7 +756,9 @@ mod linux {
                             }
                         }
                         // The tray went away (panel closed): start over.
-                        Event::DestroyNotify(e) if e.window == self.window => anyhow::bail!("the tray removed the icon"),
+                        Event::DestroyNotify(e) if e.window == self.window => {
+                            anyhow::bail!("the tray removed the icon")
+                        }
                         Event::ReparentNotify(e) if e.window == self.window && e.parent == self.screen.root => {
                             anyhow::bail!("the tray let go of the icon")
                         }
@@ -778,7 +827,9 @@ mod linux {
                 let conn = &self.conn;
                 let height = MENU_ROW * MENU_ITEMS.len() as u16;
                 // Keep the menu on screen, above the pointer when it is near the bottom.
-                let x = root_x.min(self.screen.width_in_pixels as i16 - MENU_WIDTH as i16 - 2).max(0);
+                let x = root_x
+                    .min(self.screen.width_in_pixels as i16 - MENU_WIDTH as i16 - 2)
+                    .max(0);
                 let y = if root_y + height as i16 + 2 > self.screen.height_in_pixels as i16 {
                     (root_y - height as i16 - 2).max(0)
                 } else {
@@ -810,7 +861,10 @@ mod linux {
                         ),
                 )?;
                 let gc = conn.generate_id()?;
-                let mut aux = CreateGCAux::new().foreground(0xe6e6e6).background(0x2b2b2b).graphics_exposures(0);
+                let mut aux = CreateGCAux::new()
+                    .foreground(0xe6e6e6)
+                    .background(0x2b2b2b)
+                    .graphics_exposures(0);
                 if let Some(font) = self.font_id()? {
                     aux = aux.font(font);
                 }
@@ -820,7 +874,10 @@ mod linux {
                 conn.grab_pointer(
                     false,
                     window,
-                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION | EventMask::LEAVE_WINDOW,
+                    EventMask::BUTTON_PRESS
+                        | EventMask::BUTTON_RELEASE
+                        | EventMask::POINTER_MOTION
+                        | EventMask::LEAVE_WINDOW,
                     GrabMode::ASYNC,
                     GrabMode::ASYNC,
                     x11rb::NONE,
@@ -829,7 +886,12 @@ mod linux {
                 )?
                 .reply()?;
                 conn.flush()?;
-                self.menu = Some(Menu { window, gc, highlighted: None, armed: false });
+                self.menu = Some(Menu {
+                    window,
+                    gc,
+                    highlighted: None,
+                    armed: false,
+                });
                 Ok(())
             }
 
@@ -859,14 +921,27 @@ mod linux {
                 let change = |color: u32| x11rb::protocol::xproto::ChangeGCAux::new().foreground(color);
                 for (i, (label, _)) in MENU_ITEMS.iter().enumerate() {
                     let top = (i as u16 * MENU_ROW) as i16;
-                    let bg = if menu.highlighted == Some(i) { self.accent & 0xffffff } else { 0x2b2b2b };
+                    let bg = if menu.highlighted == Some(i) {
+                        self.accent & 0xffffff
+                    } else {
+                        0x2b2b2b
+                    };
                     conn.change_gc(menu.gc, &change(bg))?;
                     conn.poly_fill_rectangle(
                         menu.window,
                         menu.gc,
-                        &[x11rb::protocol::xproto::Rectangle { x: 0, y: top, width: MENU_WIDTH, height: MENU_ROW }],
+                        &[x11rb::protocol::xproto::Rectangle {
+                            x: 0,
+                            y: top,
+                            width: MENU_WIDTH,
+                            height: MENU_ROW,
+                        }],
                     )?;
-                    let fg = if menu.highlighted == Some(i) { 0x111111 } else { 0xe6e6e6 };
+                    let fg = if menu.highlighted == Some(i) {
+                        0x111111
+                    } else {
+                        0xe6e6e6
+                    };
                     conn.change_gc(menu.gc, &change(fg))?;
                     conn.poly_text8(menu.window, menu.gc, 12, top + 17, &text_item(label.as_bytes()))?;
                 }
@@ -942,16 +1017,16 @@ mod win {
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-                DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
-                PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
-                TranslateMessage, HICON, ICONINFO, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-                TPM_RETURNCMD, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-                WNDCLASSW,
+                DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage,
+                RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON,
+                ICONINFO, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WM_APP,
+                WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
             },
         },
     };
 
     use super::{app_icon_argb32, copy_wide_truncated, TrayEvent, MENU_ITEMS};
+    use crate::MutexExt;
 
     const WM_TRAYICON: u32 = WM_APP + 1;
     const WM_NOTIFY_BALLOON: u32 = WM_APP + 2;
@@ -973,7 +1048,7 @@ mod win {
             if h == 0 {
                 return;
             }
-            *self.pending_notify.lock().unwrap() = Some((title.to_string(), body.to_string()));
+            *self.pending_notify.lock_or_recover() = Some((title.to_string(), body.to_string()));
             unsafe {
                 PostMessageW(h as HWND, WM_NOTIFY_BALLOON, 0, 0);
             }
@@ -1066,7 +1141,12 @@ mod win {
 
         // Write BGRA pixels into the DIB.
         let dst = std::slice::from_raw_parts_mut(bits as *mut u8, SIZE * SIZE * 4);
-        for (&[a, r, g, b], out) in argb.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+        for (&[a, r, g, b], out) in argb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
             *out = [b, g, r, a];
         }
 
@@ -1185,7 +1265,7 @@ mod win {
             let payload = STATE.with(|s| {
                 let borrow = s.borrow();
                 let st = borrow.as_ref()?;
-                let (title, body) = st.pending_notify.lock().unwrap().take()?;
+                let (title, body) = st.pending_notify.lock_or_recover().take()?;
                 Some((st.nid, title, body))
             });
             if let Some((mut nid, title, body)) = payload {

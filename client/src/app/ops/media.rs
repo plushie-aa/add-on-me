@@ -16,7 +16,7 @@ pub fn begin_readme_fetch(shared: &Shared, repo: &str, branch: &str) -> Option<(
         return None;
     }
     let key = readme_cache_key(repo, branch);
-    let mut app = shared.lock().unwrap();
+    let mut app = shared.lock_or_recover();
     if app.readmes.contains_key(&key) {
         return None;
     }
@@ -27,19 +27,19 @@ pub fn begin_readme_fetch(shared: &Shared, repo: &str, branch: &str) -> Option<(
 pub async fn finish_readme_fetch(shared: &Shared, api: &Api, raw_base: &str, repo: &str, branch: &str) {
     let key = readme_cache_key(repo, branch);
     let fetched = api.github_readme_from(raw_base, &key.0, &key.1).await.ok().flatten();
-    shared.lock().unwrap().readmes.insert(key, ReadmeState::Loaded(fetched));
+    shared
+        .lock_or_recover()
+        .readmes
+        .insert(key, ReadmeState::Loaded(fetched));
 }
 
 pub fn readme_targets_for(shared: &Shared, source_url: &str, id: &str) -> (String, String, Vec<ImageSource>) {
-    shared
-        .lock()
-        .unwrap()
-        .single_card_readme_targets(source_url, id)
+    shared.lock().unwrap().single_card_readme_targets(source_url, id)
 }
 
 #[cfg(test)]
 pub fn icon_targets(shared: &Shared) -> Vec<ImageSource> {
-    let app = shared.lock().unwrap();
+    let app = shared.lock_or_recover();
     let mut seen: std::collections::HashSet<ImageSource> = std::collections::HashSet::new();
     let mut out = Vec::new();
     for item in app.items() {
@@ -55,7 +55,7 @@ pub fn icon_targets(shared: &Shared) -> Vec<ImageSource> {
 }
 
 pub fn begin_image_fetches(shared: &Shared, sources: Vec<ImageSource>) -> Vec<ImageSource> {
-    let mut app = shared.lock().unwrap();
+    let mut app = shared.lock_or_recover();
     let mut to_fetch = Vec::new();
     for src in sources {
         if app.images.contains_key(&src) {
@@ -100,7 +100,7 @@ async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSourc
         }
         ImageSource::Remote(url) => {
             let (allowed_hosts, allow_http, auth_token) = {
-                let app = shared.lock().unwrap();
+                let app = shared.lock_or_recover();
                 // Attach a source's Discord Bearer token ONLY for addon icon fetches matching that
                 // source's full origin + base path prefix (`/api/addons/<id>/icon`), never for
                 // third-party README images or sibling subpaths on shared hosts.

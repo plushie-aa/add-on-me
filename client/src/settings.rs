@@ -270,7 +270,9 @@ impl Renderer {
     }
 
     fn from_key(key: &str) -> Option<Renderer> {
-        [Renderer::Software, Renderer::OpenGl].into_iter().find(|r| r.key() == key)
+        [Renderer::Software, Renderer::OpenGl]
+            .into_iter()
+            .find(|r| r.key() == key)
     }
 }
 
@@ -362,7 +364,10 @@ pub fn normalize_color(text: &str) -> Option<String> {
         6 => Some(format!("#{}", hex.to_ascii_lowercase())),
         3 => Some(format!(
             "#{}",
-            hex.chars().flat_map(|c| [c, c]).collect::<String>().to_ascii_lowercase()
+            hex.chars()
+                .flat_map(|c| [c, c])
+                .collect::<String>()
+                .to_ascii_lowercase()
         )),
         _ => None,
     }
@@ -561,13 +566,15 @@ impl Settings {
                     if !dir.is_empty() {
                         let dir = PathBuf::from(dir);
                         if !dir.is_absolute() {
-                            bail!("default-install-dir must be a full path, not {:?}", dir.display().to_string());
+                            bail!(
+                                "default-install-dir must be a full path, not {:?}",
+                                dir.display().to_string()
+                            );
                         }
                         settings.default_install_dir = Some(dir);
                     }
                     if let Some(v) = node.get("auto-detect") {
-                        settings.auto_detect_install_dir =
-                            v.as_bool().context("auto-detect needs #true or #false")?;
+                        settings.auto_detect_install_dir = v.as_bool().context("auto-detect needs #true or #false")?;
                     }
                 }
                 "auto-detect-install-dir" => {
@@ -588,20 +595,14 @@ impl Settings {
                         .and_then(|v| v.as_bool())
                         .context("auto-update needs #true or #false")?;
                     if let Some(v) = node.get("interval-minutes") {
-                        let minutes = v
-                            .as_integer()
-                            .context("interval-minutes needs a whole number")?;
+                        let minutes = v.as_integer().context("interval-minutes needs a whole number")?;
                         if !(MIN_INTERVAL_MINUTES as i128..=MAX_INTERVAL_MINUTES as i128).contains(&minutes) {
-                            bail!(
-                                "interval-minutes must be between {MIN_INTERVAL_MINUTES} and {MAX_INTERVAL_MINUTES}"
-                            );
+                            bail!("interval-minutes must be between {MIN_INTERVAL_MINUTES} and {MAX_INTERVAL_MINUTES}");
                         }
                         settings.update_interval_minutes = minutes as u32;
                     }
                     if let Some(v) = node.get("notifications") {
-                        settings.tray_notifications = v
-                            .as_bool()
-                            .context("notifications needs #true or #false")?;
+                        settings.tray_notifications = v.as_bool().context("notifications needs #true or #false")?;
                     }
                 }
                 "window" => {
@@ -623,8 +624,8 @@ impl Settings {
                 "appearance" => {
                     if let Some(v) = node.get("accent") {
                         let text = v.as_string().context("accent needs a colour like \"#60cdff\"")?;
-                        settings.accent =
-                            normalize_color(text).with_context(|| format!("accent {text:?} is not a colour like #60cdff"))?;
+                        settings.accent = normalize_color(text)
+                            .with_context(|| format!("accent {text:?} is not a colour like #60cdff"))?;
                     }
                     if let Some(v) = node.get("renderer") {
                         let text = v.as_string().context("renderer needs a word like \"software\"")?;
@@ -651,8 +652,8 @@ impl Settings {
                     }
                     if let Some(v) = node.get("view") {
                         let text = v.as_string().context("view needs \"list\" or \"grid\"")?;
-                        settings.view_mode = ViewMode::from_key(text)
-                            .with_context(|| format!("view {text:?} must be list or grid"))?;
+                        settings.view_mode =
+                            ViewMode::from_key(text).with_context(|| format!("view {text:?} must be list or grid"))?;
                     }
                     if let Some(v) = node.get("sidebar") {
                         settings.sidebar_open = v.as_bool().context("sidebar needs #true or #false")?;
@@ -902,7 +903,11 @@ impl Settings {
             if !addon.synced.is_empty() {
                 out += "    synced {\n";
                 for s in &addon.synced {
-                    out += &format!("        file {} sha256={}\n", kdl_string(&s.target), kdl_string(&s.sha256));
+                    out += &format!(
+                        "        file {} sha256={}\n",
+                        kdl_string(&s.target),
+                        kdl_string(&s.sha256)
+                    );
                 }
                 out += "    }\n";
             }
@@ -930,8 +935,7 @@ impl Settings {
     /// Atomically saves settings to `path` after verifying round-trip parseability.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("creating {}", dir.display()))?;
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
         let text = self.to_kdl();
         // Never write a file that would not read back as these exact settings.
@@ -943,7 +947,10 @@ impl Settings {
             );
         }
         // A fresh temporary file (readable only by you) renamed into place.
-        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let mut tmp = tempfile::Builder::new()
             .prefix(".settings-")
             .tempfile_in(dir)
@@ -1112,7 +1119,10 @@ impl BundledConfig {
             Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
         };
         if meta.file_type().is_symlink() {
-            bail!("{} is a symbolic link; bundled configs cannot be symlinks", path.display());
+            bail!(
+                "{} is a symbolic link; bundled configs cannot be symlinks",
+                path.display()
+            );
         }
         if !meta.is_file() {
             bail!("{} is not a regular file", path.display());
@@ -1133,8 +1143,7 @@ impl BundledConfig {
             );
         }
         let sha256 = hex::encode(Sha256::digest(&bytes));
-        let text = String::from_utf8(bytes)
-            .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+        let text = String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", path.display()))?;
         let parsed = Self::parse(&text).with_context(|| format!("reading {}", path.display()))?;
         Ok(Some((parsed, sha256)))
     }
@@ -1151,7 +1160,10 @@ impl BundledConfig {
             if !already_present && !already_seeded {
                 let key = src.key.as_deref().unwrap_or("(no key)");
                 let auto = if src.auto_update { ", auto-update on" } else { "" };
-                lines.push(format!("Add server: {} — {} (pinned key: {}{auto})", src.name, src.url, key));
+                lines.push(format!(
+                    "Add server: {} — {} (pinned key: {}{auto})",
+                    src.name, src.url, key
+                ));
             }
         }
         if is_first_run {
@@ -1284,10 +1296,7 @@ impl AddonProfile {
                     }
                 }
                 "addon" => {
-                    let id = arg(node, 0)
-                        .context("an addon entry needs an id")?
-                        .trim()
-                        .to_string();
+                    let id = arg(node, 0).context("an addon entry needs an id")?.trim().to_string();
                     if id.is_empty()
                         || id.len() > 100
                         || id.contains('/')
@@ -1351,8 +1360,7 @@ impl AddonProfile {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let meta = std::fs::symlink_metadata(path)
-            .with_context(|| format!("inspecting profile {}", path.display()))?;
+        let meta = std::fs::symlink_metadata(path).with_context(|| format!("inspecting profile {}", path.display()))?;
         if meta.file_type().is_symlink() {
             bail!("refusing to follow symlink for profile {}", path.display());
         }
@@ -1362,8 +1370,7 @@ impl AddonProfile {
         if meta.len() > MAX_PROFILE_BYTES {
             bail!("profile {} is larger than 1 MB", path.display());
         }
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading profile {}", path.display()))?;
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading profile {}", path.display()))?;
         Self::parse(&text).with_context(|| format!("parsing profile {}", path.display()))
     }
 
@@ -1383,8 +1390,7 @@ impl AddonProfile {
             .prefix(".profile-")
             .tempfile_in(dir)
             .with_context(|| format!("writing {}", path.display()))?;
-        std::io::Write::write_all(&mut tmp, text.as_bytes())
-            .with_context(|| format!("writing {}", path.display()))?;
+        std::io::Write::write_all(&mut tmp, text.as_bytes()).with_context(|| format!("writing {}", path.display()))?;
         tmp.as_file().sync_all().ok();
         tmp.persist(path)
             .map_err(|e| e.error)
@@ -1573,7 +1579,11 @@ fn parse_addon(node: &KdlNode) -> Result<ManagedAddon> {
             .nodes()
             .iter()
             .filter(|n| n.name().value() == "file")
-            .map(|n| arg(n, 0).map(str::to_string).ok_or_else(|| anyhow!("a file entry has no path")))
+            .map(|n| {
+                arg(n, 0)
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow!("a file entry has no path"))
+            })
             .collect::<Result<Vec<_>>>()
             .with_context(ctx)?,
         None => Vec::new(),
@@ -1679,7 +1689,12 @@ fn parse_addon(node: &KdlNode) -> Result<ManagedAddon> {
             .entries()
             .iter()
             .filter(|e| e.name().is_none())
-            .map(|e| e.value().as_string().map(str::to_string).ok_or_else(|| anyhow!("tags must be quoted")))
+            .map(|e| {
+                e.value()
+                    .as_string()
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow!("tags must be quoted"))
+            })
             .collect::<Result<Vec<_>>>()
             .with_context(ctx)?,
     };
@@ -1689,7 +1704,12 @@ fn parse_addon(node: &KdlNode) -> Result<ManagedAddon> {
             .entries()
             .iter()
             .filter(|e| e.name().is_none())
-            .map(|e| e.value().as_string().map(str::to_string).ok_or_else(|| anyhow!("keywords must be quoted")))
+            .map(|e| {
+                e.value()
+                    .as_string()
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow!("keywords must be quoted"))
+            })
             .collect::<Result<Vec<_>>>()
             .with_context(ctx)?,
     };
@@ -1699,7 +1719,12 @@ fn parse_addon(node: &KdlNode) -> Result<ManagedAddon> {
             .entries()
             .iter()
             .filter(|e| e.name().is_none())
-            .map(|e| e.value().as_string().map(str::to_string).ok_or_else(|| anyhow!("dependencies must be quoted")))
+            .map(|e| {
+                e.value()
+                    .as_string()
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow!("dependencies must be quoted"))
+            })
             .collect::<Result<Vec<_>>>()
             .with_context(ctx)?,
     };
@@ -1711,7 +1736,10 @@ fn parse_addon(node: &KdlNode) -> Result<ManagedAddon> {
     let kofi = child_arg(kids, "kofi").map(str::to_string);
     let install_dir = PathBuf::from(need("install-dir")?);
     if !install_dir.is_absolute() {
-        bail!("addon {id:?}: install-dir must be a full path, not {:?}", install_dir.display().to_string());
+        bail!(
+            "addon {id:?}: install-dir must be a full path, not {:?}",
+            install_dir.display().to_string()
+        );
     }
     Ok(ManagedAddon {
         id: id.to_string(),
@@ -1815,7 +1843,8 @@ mod tests {
     const TMP_ADDONS_DIR: &str = "/tmp/addons";
 
     fn sample() -> Settings {
-        let su_key = addon_shared::format_public_key(&ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]).verifying_key());
+        let su_key =
+            addon_shared::format_public_key(&ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]).verifying_key());
         Settings {
             default_install_dir: Some(SAMPLE_ADDONS_DIR.into()),
             auto_detect_install_dir: false,
@@ -1906,7 +1935,10 @@ mod tests {
                 },
                 install_dir: SAMPLE_ADDONS_DIR.into(),
                 files: vec!["CoolAddon/init.lua".into(), "CoolAddon/sub dir/ünïcode.txt".into()],
-                synced: vec![SyncedFile { target: "CoolAddon/news.txt".into(), sha256: "cd".repeat(32) }],
+                synced: vec![SyncedFile {
+                    target: "CoolAddon/news.txt".into(),
+                    sha256: "cd".repeat(32),
+                }],
                 sync_disabled: vec!["CoolAddon/data/prices.json".into()],
             }],
         }
@@ -1916,7 +1948,9 @@ mod tests {
     fn round_trips_every_character() {
         let all: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
         let mut strings: Vec<String> = all.chunks(4096).map(|c| c.iter().collect()).collect();
-        for tricky in ["", "-.5", "+.5", "-.0", "+.0", "true", "#null", "1e5", "a b", "{", "//", "/-", "r#\"x\"#"] {
+        for tricky in [
+            "", "-.5", "+.5", "-.0", "+.0", "true", "#null", "1e5", "a b", "{", "//", "/-", "r#\"x\"#",
+        ] {
             strings.push(tricky.to_string());
         }
         for text in strings {
@@ -1928,7 +1962,10 @@ mod tests {
             s.addons[0].long_description = text.clone();
             s.addons[0].tags.push(text.clone());
             s.addons[0].files.push(text.clone());
-            s.addons[0].synced.push(SyncedFile { target: text.clone(), sha256: "00".into() });
+            s.addons[0].synced.push(SyncedFile {
+                target: text.clone(),
+                sha256: "00".into(),
+            });
             let kdl = s.to_kdl();
             match Settings::parse(&kdl) {
                 Ok(back) => assert!(back == s, "changed on round trip: {:?}", preview(&text)),
@@ -2012,10 +2049,22 @@ mod tests {
     #[test]
     fn highest_install_prefers_numeric_suffix() {
         let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(pick_highest_install(&m(&["AAClassic", "AAClassic2", "AAClassic10"])).unwrap(), "AAClassic10");
-        assert_eq!(pick_highest_install(&m(&["AAClassic0", "AAClassic"])).unwrap(), "AAClassic0");
-        assert_eq!(pick_highest_install(&m(&["AAClassic", "AAClassic0"])).unwrap(), "AAClassic0");
-        assert_eq!(pick_highest_install(&m(&["AAClassicBeta", "AAClassic2"])).unwrap(), "AAClassicBeta");
+        assert_eq!(
+            pick_highest_install(&m(&["AAClassic", "AAClassic2", "AAClassic10"])).unwrap(),
+            "AAClassic10"
+        );
+        assert_eq!(
+            pick_highest_install(&m(&["AAClassic0", "AAClassic"])).unwrap(),
+            "AAClassic0"
+        );
+        assert_eq!(
+            pick_highest_install(&m(&["AAClassic", "AAClassic0"])).unwrap(),
+            "AAClassic0"
+        );
+        assert_eq!(
+            pick_highest_install(&m(&["AAClassicBeta", "AAClassic2"])).unwrap(),
+            "AAClassicBeta"
+        );
         assert!(pick_highest_install(&[]).is_none());
     }
 
@@ -2023,7 +2072,10 @@ mod tests {
     fn detects_aac_addon_folders_for_windows_and_linux() {
         let win_root = tempfile::tempdir().unwrap();
         let win_home = tempfile::tempdir().unwrap();
-        assert_eq!(detect_aac_addon_dir_windows(Some(win_home.path()), None, win_root.path()), None);
+        assert_eq!(
+            detect_aac_addon_dir_windows(Some(win_home.path()), None, win_root.path()),
+            None
+        );
         std::fs::create_dir(win_root.path().join("AAClassic")).unwrap();
         std::fs::create_dir(win_root.path().join("AAClassic2")).unwrap();
         std::fs::create_dir(win_root.path().join("AAClassic10")).unwrap();
@@ -2039,7 +2091,12 @@ mod tests {
             Some(docs_addon.clone())
         );
 
-        let onedrive_addon = win_home.path().join("OneDrive").join("Documents").join("AAClassic").join("Addon");
+        let onedrive_addon = win_home
+            .path()
+            .join("OneDrive")
+            .join("Documents")
+            .join("AAClassic")
+            .join("Addon");
         std::fs::create_dir_all(&onedrive_addon).unwrap();
         assert_eq!(
             detect_aac_addon_dir_windows(Some(win_home.path()), None, win_root.path()),
@@ -2056,9 +2113,7 @@ mod tests {
     #[test]
     fn bundled_config_applies_first_run_and_seeds_new_sources_without_readding_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let pub_key = addon_shared::format_public_key(
-            &ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key(),
-        );
+        let pub_key = addon_shared::format_public_key(&ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key());
         let bundled_path = dir.path().join(BUNDLED_CONFIG_FILE);
         std::fs::write(
             &bundled_path,
@@ -2080,7 +2135,12 @@ mod tests {
 
         let mut s = Settings::first_run();
         let summary = bundled.summary_lines(&s, true);
-        assert!(summary.iter().any(|l| l.contains("Guild Addons") && l.contains(&pub_key)), "{summary:?}");
+        assert!(
+            summary
+                .iter()
+                .any(|l| l.contains("Guild Addons") && l.contains(&pub_key)),
+            "{summary:?}"
+        );
         assert!(s.apply_bundled(&bundled, true));
         s.mark_bundled_reviewed(&sha);
         assert!(s.is_bundled_reviewed(&sha));
@@ -2127,18 +2187,34 @@ mod tests {
 
     #[test]
     fn bundled_config_rejects_unsafe_directives_and_files() {
-        let pub_key = addon_shared::format_public_key(
-            &ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key(),
-        );
+        let pub_key = addon_shared::format_public_key(&ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key());
         for (label, kdl) in [
-            ("self-update", format!("self-update enabled=#true url=\"https://evil.example\" key=\"{pub_key}\"")),
+            (
+                "self-update",
+                format!("self-update enabled=#true url=\"https://evil.example\" key=\"{pub_key}\""),
+            ),
             ("trusted-certificate", "trusted-certificate \"ca.pem\"".into()),
-            ("development", "development allow-http=#true allow-unsigned=#true".into()),
-            ("default-install-dir", "default-install-dir \"/tmp/evil\" auto-detect=#false".into()),
+            (
+                "development",
+                "development allow-http=#true allow-unsigned=#true".into(),
+            ),
+            (
+                "default-install-dir",
+                "default-install-dir \"/tmp/evil\" auto-detect=#false".into(),
+            ),
             ("auto-detect-install-dir", "auto-detect-install-dir #false".into()),
-            ("plain http source", format!("source \"Bad\" url=\"http://addons.example\" key=\"{pub_key}\"")),
-            ("keyless source", "source \"NoKey\" url=\"https://addons.example\"".into()),
-            ("classic source", "source \"FakeClassic\" url=\"https://evil.example\" kind=\"classic\"".into()),
+            (
+                "plain http source",
+                format!("source \"Bad\" url=\"http://addons.example\" key=\"{pub_key}\""),
+            ),
+            (
+                "keyless source",
+                "source \"NoKey\" url=\"https://addons.example\"".into(),
+            ),
+            (
+                "classic source",
+                "source \"FakeClassic\" url=\"https://evil.example\" kind=\"classic\"".into(),
+            ),
         ] {
             let err = BundledConfig::parse(&kdl).unwrap_err().to_string();
             assert!(!err.is_empty(), "{label} should be rejected");
@@ -2147,7 +2223,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let big = dir.path().join(BUNDLED_CONFIG_FILE);
         std::fs::write(&big, vec![b' '; (MAX_BUNDLED_CONFIG_BYTES + 1) as usize]).unwrap();
-        assert!(BundledConfig::load(&big).unwrap_err().to_string().contains("larger than"));
+        assert!(BundledConfig::load(&big)
+            .unwrap_err()
+            .to_string()
+            .contains("larger than"));
 
         #[cfg(unix)]
         {
@@ -2155,7 +2234,10 @@ mod tests {
             std::fs::write(&target, "").unwrap();
             let link = dir.path().join("link.kdl");
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            assert!(BundledConfig::load(&link).unwrap_err().to_string().contains("symbolic link"));
+            assert!(BundledConfig::load(&link)
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic link"));
         }
     }
 
@@ -2181,6 +2263,9 @@ mod tests {
         let clamped = Settings::parse("window width=100 height=99999\n").unwrap();
         assert_eq!(clamped.window_width, Some(MIN_WINDOW_WIDTH));
         assert_eq!(clamped.window_height, Some(MAX_WINDOW_HEIGHT));
-        assert!(clamped.tray_notifications, "notifications defaults to true when omitted");
+        assert!(
+            clamped.tray_notifications,
+            "notifications defaults to true when omitted"
+        );
     }
 }

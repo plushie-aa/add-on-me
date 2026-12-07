@@ -11,13 +11,9 @@ pub fn generate_pkce_pair() -> Result<(String, String)> {
     Ok((verifier, challenge))
 }
 
-pub async fn begin_discord_login(
-    shared: &Shared,
-    api: &Api,
-    source_url: &str,
-) -> Result<(String, String, String)> {
+pub async fn begin_discord_login(shared: &Shared, api: &Api, source_url: &str) -> Result<(String, String, String)> {
     let allow_http = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         app.check_url_allowed(source_url)?;
         app.settings.allow_http
     };
@@ -34,7 +30,7 @@ pub async fn poll_discord_login_once(
     login_id: &str,
     code_verifier: &str,
 ) -> Result<Option<addon_shared::AuthUser>> {
-    let allow_http = shared.lock().unwrap().settings.allow_http;
+    let allow_http = shared.lock_or_recover().settings.allow_http;
     let resp = api
         .poll_discord_login(source_url, login_id, code_verifier, allow_http)
         .await?;
@@ -43,7 +39,7 @@ pub async fn poll_discord_login_once(
         "ok" => {
             let token = resp.token.context("server returned ok without a session token")?;
             let user = resp.user.context("server returned ok without a user profile")?;
-            let mut app = shared.lock().unwrap();
+            let mut app = shared.lock_or_recover();
             app.credentials.set(source_url, &token)?;
             let entry = app
                 .source_auth
@@ -60,11 +56,7 @@ pub async fn poll_discord_login_once(
             entry.message = None;
             Ok(Some(user))
         }
-        "error" => bail!(
-            "{}",
-            resp.message
-                .unwrap_or_else(|| "Discord sign-in failed.".into())
-        ),
+        "error" => bail!("{}", resp.message.unwrap_or_else(|| "Discord sign-in failed.".into())),
         other => bail!("unexpected Discord login status {other:?}"),
     }
 }

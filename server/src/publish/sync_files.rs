@@ -181,9 +181,10 @@ impl PublishService {
         let sig_key = if is_reviewer && req.signature.trim().is_empty() {
             None
         } else {
-            let reg = st.keys.get(&member.user.id).ok_or_else(|| {
-                PublishError::forbidden("Link an author signing key before managing synced files.")
-            })?;
+            let reg = st
+                .keys
+                .get(&member.user.id)
+                .ok_or_else(|| PublishError::forbidden("Link an author signing key before managing synced files."))?;
             if !is_reviewer && reg.force_review_next {
                 return Err(PublishError::forbidden(
                     "Your author key was recently rotated and requires a moderator-approved submission before managing synced files.",
@@ -332,7 +333,9 @@ impl PublishService {
                     cfg.path
                 )));
             }
-            if let Some(conflict) = zip_file_conflicts_with_path(&zip_path, &target_io).map_err(PublishError::internal)? {
+            if let Some(conflict) =
+                zip_file_conflicts_with_path(&zip_path, &target_io).map_err(PublishError::internal)?
+            {
                 return Err(PublishError::bad_request(format!(
                     "Synced file {target_io:?} conflicts with entry {conflict:?} inside {addon_id_io}.zip."
                 )));
@@ -418,9 +421,7 @@ impl PublishService {
             mutated_paths.push(sync_root.join(&target_io));
 
             if let Some(ref old_rel) = old_path_to_prune {
-                let still_referenced = sync_entries
-                    .iter()
-                    .any(|e| e.path.eq_ignore_ascii_case(old_rel));
+                let still_referenced = sync_entries.iter().any(|e| e.path.eq_ignore_ascii_case(old_rel));
                 if !old_rel.eq_ignore_ascii_case(&target_io) && !still_referenced {
                     let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
                     mutated_paths.push(sync_root.join(old_rel));
@@ -610,9 +611,10 @@ impl PublishService {
         let sig_key = if is_reviewer && req.signature.trim().is_empty() {
             None
         } else {
-            let reg = st.keys.get(&member.user.id).ok_or_else(|| {
-                PublishError::forbidden("Link an author signing key before managing synced files.")
-            })?;
+            let reg = st
+                .keys
+                .get(&member.user.id)
+                .ok_or_else(|| PublishError::forbidden("Link an author signing key before managing synced files."))?;
             if !is_reviewer && reg.force_review_next {
                 return Err(PublishError::forbidden(
                     "Your author key was recently rotated and requires a moderator-approved submission before managing synced files.",
@@ -620,15 +622,8 @@ impl PublishService {
             }
             let vk = parse_public_key(&reg.public_key)
                 .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
-            verify_sync_file_remove(
-                &member.user.id,
-                &addon_id,
-                &target,
-                req.timestamp,
-                &req.signature,
-                &vk,
-            )
-            .map_err(|p| PublishError::forbidden(format!("Author signature verification failed: {p}.")))?;
+            verify_sync_file_remove(&member.user.id, &addon_id, &target, req.timestamp, &req.signature, &vk)
+                .map_err(|p| PublishError::forbidden(format!("Author signature verification failed: {p}.")))?;
             Some(Self::check_timestamp_and_not_replayed(
                 &st,
                 &member.user.id,
@@ -723,9 +718,7 @@ impl PublishService {
                     .map_err(|e| PublishError::internal(e.context("validating updated KDL")))?;
 
                 let sync_root = dir_io.join(&addon_id_io);
-                let still_referenced = sync_entries
-                    .iter()
-                    .any(|e| e.path.eq_ignore_ascii_case(&removed.path));
+                let still_referenced = sync_entries.iter().any(|e| e.path.eq_ignore_ascii_case(&removed.path));
                 if !still_referenced {
                     let _ = remove_sync_file_and_prune_dirs(&sync_root, &removed.path);
                 }
@@ -816,8 +809,7 @@ pub(super) fn read_current_data_sig_release(catalog_dir: &Path, addon_id: &str) 
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return 0;
     };
-    addon_shared::config::parse_data_signature_file(text)
-        .map_or(0, |d| d.release)
+    addon_shared::config::parse_data_signature_file(text).map_or(0, |d| d.release)
 }
 
 fn verify_live_data_key_compatible(
@@ -855,7 +847,11 @@ pub(super) fn paths_overlap_ci(a: &str, b: &str) -> bool {
     al == bl || al.starts_with(&format!("{bl}/")) || bl.starts_with(&format!("{al}/"))
 }
 
-pub(super) fn sync_summaries_from_config(catalog_dir: &Path, addon_id: &str, sync: &[SyncConfigEntry]) -> Vec<PublishedSyncFileSummary> {
+pub(super) fn sync_summaries_from_config(
+    catalog_dir: &Path,
+    addon_id: &str,
+    sync: &[SyncConfigEntry],
+) -> Vec<PublishedSyncFileSummary> {
     let sync_root = catalog_dir.join(addon_id);
     sync.iter()
         .map(|entry| {
@@ -890,7 +886,6 @@ pub(super) fn read_catalog_sync_files(catalog_dir: &Path, addon_id: &str) -> Vec
     sync_summaries_from_config(catalog_dir, addon_id, &cfg.sync)
 }
 
-
 fn write_sync_file_no_symlink(sync_root: &Path, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
     // Reject symlinks on sync_root and every path component down to the target file.
     if let Ok(m) = std::fs::symlink_metadata(sync_root) {
@@ -898,8 +893,7 @@ fn write_sync_file_no_symlink(sync_root: &Path, rel: &str, bytes: &[u8]) -> anyh
             bail!("{} is a symlink or not a directory", sync_root.display());
         }
     } else {
-        std::fs::create_dir_all(sync_root)
-            .with_context(|| format!("creating {}", sync_root.display()))?;
+        std::fs::create_dir_all(sync_root).with_context(|| format!("creating {}", sync_root.display()))?;
     }
     let parts: Vec<&str> = rel.split('/').collect();
     let mut cur = sync_root.to_path_buf();

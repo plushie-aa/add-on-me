@@ -8,8 +8,8 @@ use std::{
 
 use full_moon::{
     ast::{
-        Ast, BinOp, Block, Call, Expression, Field, FunctionArgs, FunctionCall, Index, LastStmt,
-        Prefix, Stmt, Suffix, TableConstructor, UnOp, Var,
+        Ast, BinOp, Block, Call, Expression, Field, FunctionArgs, FunctionCall, Index, LastStmt, Prefix, Stmt, Suffix,
+        TableConstructor, UnOp, Var,
     },
     tokenizer::{StringLiteralQuoteType, Symbol, TokenReference, TokenType},
     visitors::Visitor,
@@ -22,8 +22,7 @@ const MAX_WARNINGS: usize = 10;
 const MAX_SHORT_FIELD_LEN: usize = 200;
 const MAX_DESC_FIELD_LEN: usize = 500;
 
-pub const MISSING_ON_LOAD_WARNING: &str =
-    "main.lua does not define OnLoad on the returned addon table";
+pub const MISSING_ON_LOAD_WARNING: &str = "main.lua does not define OnLoad on the returned addon table";
 
 /// Metadata and non-blocking lint warnings extracted from an addon's Lua files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,10 +36,7 @@ pub struct MainLuaInfo {
 
 impl MainLuaInfo {
     fn has_no_metadata(&self) -> bool {
-        self.name.is_none()
-            && self.author.is_none()
-            && self.version.is_none()
-            && self.description.is_none()
+        self.name.is_none() && self.author.is_none() && self.version.is_none() && self.description.is_none()
     }
 
     /// Library addons suppress the missing-`OnLoad` warning.
@@ -87,9 +83,7 @@ impl MainLuaStatus {
             MainLuaStatus::Valid(_) => None,
             MainLuaStatus::Missing => Some("Missing main.lua".into()),
             MainLuaStatus::Invalid(why) => Some(format!("Invalid main.lua: {why}")),
-            MainLuaStatus::InvalidScript { path, reason, .. } => {
-                Some(format!("Invalid Lua in {path}: {reason}"))
-            }
+            MainLuaStatus::InvalidScript { path, reason, .. } => Some(format!("Invalid Lua in {path}: {reason}")),
         }
     }
 
@@ -104,9 +98,7 @@ impl MainLuaStatus {
 /// True for non-source subpaths (`.data/`, `.git/`, `__MACOSX/`).
 pub fn is_skipped_addon_subpath(rel: &str) -> bool {
     rel.split(['/', '\\']).any(|seg| {
-        seg.eq_ignore_ascii_case(".data")
-            || seg.eq_ignore_ascii_case(".git")
-            || seg.eq_ignore_ascii_case("__macosx")
+        seg.eq_ignore_ascii_case(".data") || seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case("__macosx")
     })
 }
 
@@ -155,10 +147,7 @@ pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> M
         Err(why) => return MainLuaStatus::Invalid(why),
     };
 
-    let folder_name = addon_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
+    let folder_name = addon_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
 
     let files_lower: HashSet<String> = rel_files
         .iter()
@@ -397,9 +386,7 @@ pub fn validate_lua_data_literal(bytes: &[u8]) -> Result<(), String> {
         );
     }
     let Some(LastStmt::Return(ret)) = root.last_stmt() else {
-        return Err(
-            "live .lua data files must be a literal table/value (e.g. `{ ... }` or `return { ... }`)".into(),
-        );
+        return Err("live .lua data files must be a literal table/value (e.g. `{ ... }` or `return { ... }`)".into());
     };
     if ret.returns().len() != 1 {
         return Err("live .lua data files must contain exactly one literal value/table".into());
@@ -627,10 +614,7 @@ fn first_string_arg(args: &FunctionArgs) -> Option<String> {
 /// Standard library calls stripped from ArcheAge Classic's sandbox (timing calls like `os.time` are allowed).
 fn is_disallowed_sandbox_call(module: &str, member: &str) -> bool {
     match module {
-        "io" => matches!(
-            member,
-            "popen" | "open" | "lines" | "input" | "output" | "tmpfile"
-        ),
+        "io" => matches!(member, "popen" | "open" | "lines" | "input" | "output" | "tmpfile"),
         "os" => matches!(
             member,
             "execute" | "remove" | "rename" | "exit" | "getenv" | "tmpname" | "setlocale"
@@ -656,9 +640,7 @@ fn append_addon_lint_warnings(
             if !local_require_exists(&subpath, files_lower) {
                 let dedup = format!("{file}\0{}", target.to_ascii_lowercase());
                 if seen_missing_req.insert(dedup) {
-                    warnings.push(format!(
-                        "{file} requires '{target}', which was not found in this addon"
-                    ));
+                    warnings.push(format!("{file} requires '{target}', which was not found in this addon"));
                 }
             }
         }
@@ -743,9 +725,7 @@ fn local_require_exists(subpath: &str, files_lower: &HashSet<String>) -> bool {
     // Also handle mixed slash + dot module paths like `MyAddon/sub.helper`.
     if stem.contains('.') {
         let dotted = stem.replace('.', "/");
-        if files_lower.contains(&format!("{dotted}.lua"))
-            || files_lower.contains(&format!("{dotted}/init.lua"))
-        {
+        if files_lower.contains(&format!("{dotted}.lua")) || files_lower.contains(&format!("{dotted}/init.lua")) {
             return true;
         }
     }
@@ -791,11 +771,7 @@ impl TableFields {
             "name" => (&mut self.name, &mut self.name_exact, MAX_SHORT_FIELD_LEN),
             "author" => (&mut self.author, &mut self.author_exact, MAX_SHORT_FIELD_LEN),
             "version" => (&mut self.version, &mut self.version_exact, MAX_SHORT_FIELD_LEN),
-            "desc" | "description" => (
-                &mut self.description,
-                &mut self.description_exact,
-                MAX_DESC_FIELD_LEN,
-            ),
+            "desc" | "description" => (&mut self.description, &mut self.description_exact, MAX_DESC_FIELD_LEN),
             _ => return,
         };
         if exact || !*flag {
@@ -915,7 +891,9 @@ impl ChunkAnalyzer {
                         _ => None,
                     };
                     if let Some((tbl, field)) = target {
-                        if field == "OnLoad" && (self.tables.contains_key(tbl) || self.tables.len() < MAX_TRACKED_BINDINGS) {
+                        if field == "OnLoad"
+                            && (self.tables.contains_key(tbl) || self.tables.len() < MAX_TRACKED_BINDINGS)
+                        {
                             self.tables.entry(tbl.to_string()).or_default().has_on_load = true;
                         }
                     }
@@ -970,11 +948,7 @@ impl ChunkAnalyzer {
         }
     }
 
-    fn record_table_field_assignment(
-        &mut self,
-        var_expr: &full_moon::ast::VarExpression,
-        rhs: &Expression,
-    ) {
+    fn record_table_field_assignment(&mut self, var_expr: &full_moon::ast::VarExpression, rhs: &Expression) {
         let Prefix::Name(tbl_tok) = var_expr.prefix() else {
             return;
         };
@@ -990,12 +964,10 @@ impl ChunkAnalyzer {
                 Some(k) => k.to_string(),
                 None => return,
             },
-            Index::Brackets { expression, .. } => {
-                match eval_scalar_expr(expression, &self.scalars) {
-                    Some(ScalarVal::Text(s)) => s,
-                    _ => return,
-                }
-            }
+            Index::Brackets { expression, .. } => match eval_scalar_expr(expression, &self.scalars) {
+                Some(ScalarVal::Text(s)) => s,
+                _ => return,
+            },
             _ => return,
         };
 
@@ -1047,9 +1019,7 @@ impl ChunkAnalyzer {
     fn finish(self) -> Result<MainLuaInfo, String> {
         let Some(chosen) = self.valid_returns.last() else {
             if self.saw_invalid_return {
-                return Err(
-                    "does not return an addon table (returns nothing or a primitive value)".into(),
-                );
+                return Err("does not return an addon table (returns nothing or a primitive value)".into());
             }
             return Err("does not return an addon table (missing top-level return statement)".into());
         };
@@ -1108,10 +1078,7 @@ fn ident_name(tok: &TokenReference) -> Option<&str> {
     }
 }
 
-fn extract_table_fields(
-    table: &TableConstructor,
-    scalars: &HashMap<String, ScalarVal>,
-) -> TableFields {
+fn extract_table_fields(table: &TableConstructor, scalars: &HashMap<String, ScalarVal>) -> TableFields {
     let mut fields = TableFields {
         from_literal: true,
         ..TableFields::default()
@@ -1148,18 +1115,11 @@ fn extract_table_fields(
     fields
 }
 
-fn eval_scalar_expr(
-    expr: &Expression,
-    scalars: &HashMap<String, ScalarVal>,
-) -> Option<ScalarVal> {
+fn eval_scalar_expr(expr: &Expression, scalars: &HashMap<String, ScalarVal>) -> Option<ScalarVal> {
     eval_scalar_expr_depth(expr, scalars, 0)
 }
 
-fn eval_scalar_expr_depth(
-    expr: &Expression,
-    scalars: &HashMap<String, ScalarVal>,
-    depth: usize,
-) -> Option<ScalarVal> {
+fn eval_scalar_expr_depth(expr: &Expression, scalars: &HashMap<String, ScalarVal>, depth: usize) -> Option<ScalarVal> {
     if depth >= MAX_ANALYZE_DEPTH {
         return None;
     }
@@ -1209,9 +1169,7 @@ fn eval_scalar_expr_depth(
 
 fn decode_string_token(tok: &TokenReference) -> Option<String> {
     let TokenType::StringLiteral {
-        literal,
-        quote_type,
-        ..
+        literal, quote_type, ..
     } = tok.token_type()
     else {
         return None;
@@ -1474,19 +1432,14 @@ return { run = run }
             "libraries should suppress OnLoad warning"
         );
         assert!(
-            info.warnings
-                .iter()
-                .any(|w| w.contains("CoolHud/does_not_exist")),
+            info.warnings.iter().any(|w| w.contains("CoolHud/does_not_exist")),
             "expected missing local require warning: {:?}",
             info.warnings
         );
         assert!(
-            !info
-                .warnings
-                .iter()
-                .any(|w| w.contains("requires 'coolhud/sub/helper'")
-                    || w.contains("requires 'OtherLibrary")
-                    || w.contains("requires 'api'")),
+            !info.warnings.iter().any(|w| w.contains("requires 'coolhud/sub/helper'")
+                || w.contains("requires 'OtherLibrary")
+                || w.contains("requires 'api'")),
             "valid or external requires must not warn: {:?}",
             info.warnings
         );
@@ -1513,10 +1466,21 @@ return { run = run }
         src.push_str("local f = require('ffi')\nlocal g = loadstring('return 1')\nlocal d = debug.getinfo(1)\n");
         src.push_str("return { name = s32, version = '1.0', OnLoad = function() end }\n");
         let info = validate_addon_scripts("Bomb", src.as_bytes(), &["main.lua".into()], &[]).unwrap();
-        assert!(info.name.is_none(), "oversized concat must drop scalar instead of OOMing");
+        assert!(
+            info.name.is_none(),
+            "oversized concat must drop scalar instead of OOMing"
+        );
         assert!(info.warnings.iter().any(|w| w.contains("ffi")), "{:?}", info.warnings);
-        assert!(info.warnings.iter().any(|w| w.contains("loadstring")), "{:?}", info.warnings);
-        assert!(info.warnings.iter().any(|w| w.contains("debug.")), "{:?}", info.warnings);
+        assert!(
+            info.warnings.iter().any(|w| w.contains("loadstring")),
+            "{:?}",
+            info.warnings
+        );
+        assert!(
+            info.warnings.iter().any(|w| w.contains("debug.")),
+            "{:?}",
+            info.warnings
+        );
     }
 
     #[test]

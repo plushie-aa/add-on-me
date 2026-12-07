@@ -49,7 +49,9 @@ impl Api {
     }
 
     pub async fn list_authed(&self, base_url: &str, token: Option<&str>, allow_http: bool) -> Result<Vec<AddonInfo>> {
-        let url = parse_base(base_url)?.join(LIST_PATH.trim_start_matches('/')).context("building the list address")?;
+        let url = parse_base(base_url)?
+            .join(LIST_PATH.trim_start_matches('/'))
+            .context("building the list address")?;
         let body = self
             .fetch_authed(
                 url,
@@ -65,8 +67,8 @@ impl Api {
                 },
             )
             .await?;
-        let addons: Vec<AddonInfo> = serde_json::from_slice(&body)
-            .with_context(|| format!("{base_url} did not answer like an addon server"))?;
+        let addons: Vec<AddonInfo> =
+            serde_json::from_slice(&body).with_context(|| format!("{base_url} did not answer like an addon server"))?;
         // Ids end up in addresses and file names; skip any that aren't plain.
         Ok(addons.into_iter().filter(|a| is_valid_id(&a.id)).collect())
     }
@@ -85,7 +87,11 @@ impl Api {
         allow_http: bool,
     ) -> Result<Vec<u8>> {
         if addon.size > MAX_ZIP_BYTES {
-            bail!("{} is larger than the {} allowed for an addon", addon.name, human_limit(MAX_ZIP_BYTES));
+            bail!(
+                "{} is larger than the {} allowed for an addon",
+                addon.name,
+                human_limit(MAX_ZIP_BYTES)
+            );
         }
         let url = parse_base(base_url)?
             .join(download_path(&addon.id).trim_start_matches('/'))

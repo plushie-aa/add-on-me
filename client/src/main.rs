@@ -40,9 +40,9 @@ use crate::{
     api::Api,
     app::{App, Shared},
     os_dialogs::{
-        choose_file, choose_folder, file_chooser, open_external_url, open_local_folder,
-        validate_dropped_publish_path, validate_dropped_zip_path, FileDialogSpec, ICON_DIALOG,
-        OPEN_PROFILE_DIALOG, SAVE_PROFILE_DIALOG, SYNC_FILE_DIALOG, ZIP_DIALOG,
+        choose_file, choose_folder, file_chooser, open_external_url, open_local_folder, validate_dropped_publish_path,
+        validate_dropped_zip_path, FileDialogSpec, ICON_DIALOG, OPEN_PROFILE_DIALOG, SAVE_PROFILE_DIALOG,
+        SYNC_FILE_DIALOG, ZIP_DIALOG,
     },
     publish_callbacks::{inspect_publish_source_async, sync_publish_view},
     view_model::{
@@ -92,9 +92,20 @@ thread_local! {
     static WINDOW: RefCell<Option<AppWindow>> = const { RefCell::new(None) };
 }
 
+pub(crate) trait MutexExt<T> {
+    /// Acquires the mutex, recovering the inner guard if a previous holder panicked.
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> MutexExt<T> for Mutex<T> {
+    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl Ctx {
     fn with_ui(&self, f: impl FnOnce(AppWindow) + Send + 'static) {
-        if let Some(weak) = self.ui.lock().unwrap().clone() {
+        if let Some(weak) = self.ui.lock_or_recover().clone() {
             let _ = weak.upgrade_in_event_loop(f);
         }
     }
@@ -126,7 +137,7 @@ fn main() -> Result<()> {
     let instance_guard = match instance::claim(&settings_path, !start_in_tray, {
         let ctx_slot = ctx_slot.clone();
         move || {
-            if let Some(ctx) = ctx_slot.lock().unwrap().clone() {
+            if let Some(ctx) = ctx_slot.lock_or_recover().clone() {
                 let _ = slint::invoke_from_event_loop(move || open_window(&ctx));
             }
         }
@@ -153,7 +164,11 @@ fn main() -> Result<()> {
         forced: std::env::var_os("SLINT_BACKEND").is_some(),
     };
     if !drawing.forced && !drawing.gpu {
-        if let Err(e) = slint::BackendSelector::new().backend_name("winit".into()).renderer_name("software".into()).select() {
+        if let Err(e) = slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("software".into())
+            .select()
+        {
             eprintln!("could not choose the software renderer, using the default: {e}");
         }
     }
@@ -174,7 +189,9 @@ fn main() -> Result<()> {
     let tray = tray::start(accent, {
         let ctx_slot = ctx_slot.clone();
         move |event| {
-            let Some(ctx) = ctx_slot.lock().unwrap().clone() else { return };
+            let Some(ctx) = ctx_slot.lock_or_recover().clone() else {
+                return;
+            };
             let _ = slint::invoke_from_event_loop(move || match event {
                 tray::TrayEvent::Open => open_window(&ctx),
                 tray::TrayEvent::CheckNow => run(&ctx, "Checking for updates…".into(), |c| async move {
@@ -209,7 +226,7 @@ fn main() -> Result<()> {
         changelog_cache: Arc::default(),
         loading_changelog: Arc::new(AtomicBool::new(false)),
     };
-    *ctx_slot.lock().unwrap() = Some(ctx.clone());
+    *ctx_slot.lock_or_recover() = Some(ctx.clone());
 
     if let Some(msg) = &startup_message {
         eprintln!("{msg}");
@@ -229,7 +246,7 @@ fn main() -> Result<()> {
         });
     }
 
-    let has_bundled = ctx.shared.lock().unwrap().pending_bundled.is_some();
+    let has_bundled = ctx.shared.lock_or_recover().pending_bundled.is_some();
     if !has_bundled {
         kick_off_startup_checks(&ctx);
     }
@@ -239,7 +256,7 @@ fn main() -> Result<()> {
         let ctx = ctx.clone();
         move || {
             let (due, app_due, refreshed_label) = {
-                let app = ctx.shared.lock().unwrap();
+                let app = ctx.shared.lock_or_recover();
                 let ready = !app.busy && app.pending_bundled.is_none();
                 (
                     ready && app.background_update_due(&ctx.api),
@@ -265,14 +282,14 @@ fn main() -> Result<()> {
     slint::run_event_loop_until_quit()?;
 
     flush_window_size(&ctx);
-    let relaunch_in_tray = ctx.ui.lock().unwrap().is_none() && start_in_tray;
-    let restart = ctx.restart_exe.lock().unwrap().take();
+    let relaunch_in_tray = ctx.ui.lock_or_recover().is_none() && start_in_tray;
+    let restart = ctx.restart_exe.lock_or_recover().take();
     WINDOW.with(|w| {
         if let Some(ui) = w.borrow_mut().take() {
             let _ = ui.hide();
         }
     });
-    *ctx_slot.lock().unwrap() = None;
+    *ctx_slot.lock_or_recover() = None;
     drop(timer);
     drop(ctx);
     drop(runtime);
@@ -309,14 +326,14 @@ fn open_window(ctx: &Ctx) {
             return;
         }
     };
-    *ctx.ui.lock().unwrap() = Some(ui.as_weak());
+    *ctx.ui.lock_or_recover() = Some(ui.as_weak());
     let (first, saved_query, saved_size) = {
-        let mut app = ctx.shared.lock().unwrap();
+        let mut app = ctx.shared.lock_or_recover();
         // Activate lazy README Markdown parsing in the GUI (parse only the expanded card).
         app.set_expanded_key(String::new());
         (app.snapshot(), app.query.clone(), app.saved_window_size())
     };
-    let signing_in = ctx.signing_in.lock().unwrap().clone();
+    let signing_in = ctx.signing_in.lock_or_recover().clone();
     ui.window()
         .set_size(slint::LogicalSize::new(saved_size.0 as f32, saved_size.1 as f32));
     ui.set_install_dir(first.install_dir.clone().into());
@@ -334,7 +351,6 @@ fn open_window(ctx: &Ctx) {
     let initial_icons = first.icon_targets.clone();
     apply(&ui, first, cols, &signing_in);
     spawn_icon_fetches_for(ctx, initial_icons);
-
 
     ui_callbacks::wire_ui_callbacks(&ui, ctx);
     publish_callbacks::wire_publish_callbacks(&ui, ctx);
@@ -358,9 +374,7 @@ fn open_window(ctx: &Ctx) {
                     if logical_w > 0.0 {
                         let cols = grid_columns_for_width(logical_w, ui.get_sidebar_open());
                         let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
-                        if prev != cols
-                            && ctx.shared.lock().unwrap().settings.view_mode == settings::ViewMode::Grid
-                        {
+                        if prev != cols && ctx.shared.lock_or_recover().settings.view_mode == settings::ViewMode::Grid {
                             ui.set_expanded_row_y(-1.0);
                             ui.set_expanded_base_viewport_h(0.0);
                             refresh_view(&ctx);
@@ -370,7 +384,7 @@ fn open_window(ctx: &Ctx) {
                     let h = logical_h.round() as u32;
                     // Ignore minimized (0x0) or transient tiny sizes on Windows.
                     if w >= settings::MIN_WINDOW_WIDTH && h >= settings::MIN_WINDOW_HEIGHT {
-                        *ctx.window_size.lock().unwrap() = Some((w, h));
+                        *ctx.window_size.lock_or_recover() = Some((w, h));
                         let save_ctx = ctx.clone();
                         resize_save_timer.start(
                             slint::TimerMode::SingleShot,
@@ -468,7 +482,7 @@ fn open_window(ctx: &Ctx) {
 fn sync_grid_columns(ctx: &Ctx, ui: &AppWindow, sidebar_override: Option<bool>) {
     let cols = window_grid_columns(ui, sidebar_override);
     let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
-    if prev != cols && ctx.shared.lock().unwrap().settings.view_mode == settings::ViewMode::Grid {
+    if prev != cols && ctx.shared.lock_or_recover().settings.view_mode == settings::ViewMode::Grid {
         ui.set_expanded_row_y(-1.0);
         ui.set_expanded_base_viewport_h(0.0);
         refresh_view(ctx);
@@ -493,11 +507,7 @@ fn spawn_file_dialog(ctx: &Ctx, spec: FileDialogSpec, on_picked: impl FnOnce(Ctx
     });
 }
 
-fn spawn_folder_dialog(
-    ctx: &Ctx,
-    title: &'static str,
-    on_picked: impl FnOnce(Ctx, String) + Send + 'static,
-) {
+fn spawn_folder_dialog(ctx: &Ctx, title: &'static str, on_picked: impl FnOnce(Ctx, String) + Send + 'static) {
     if ctx
         .file_dialog_open
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -518,8 +528,8 @@ fn spawn_folder_dialog(
 /// Drops the window; the update timer and the tray icon carry on.
 fn close_to_tray(ctx: &Ctx) {
     flush_window_size(ctx);
-    *ctx.ui.lock().unwrap() = None;
-    ctx.shared.lock().unwrap().set_expanded_key(String::new());
+    *ctx.ui.lock_or_recover() = None;
+    ctx.shared.lock_or_recover().set_expanded_key(String::new());
     // Dropped from the event loop rather than inside one of its own callbacks.
     let _ = slint::invoke_from_event_loop(|| {
         view_model::clear_image_cache();
@@ -549,7 +559,7 @@ async fn refresh_and_sync_files(c: &Ctx) -> Result<String> {
 
 fn kick_off_startup_checks(ctx: &Ctx) {
     let (due, anything_to_list, app_update_due) = {
-        let app = ctx.shared.lock().unwrap();
+        let app = ctx.shared.lock_or_recover();
         let local = app.settings.addons.iter().any(|m| m.source.local_path().is_some());
         (
             app.auto_update_due(),
@@ -583,17 +593,17 @@ fn update_selected(ctx: &Ctx, only_ids: Option<HashSet<String>>) {
 }
 
 fn flush_window_size(ctx: &Ctx) {
-    let Some((w, h)) = *ctx.window_size.lock().unwrap() else {
+    let Some((w, h)) = *ctx.window_size.lock_or_recover() else {
         return;
     };
-    let _ = ctx.shared.lock().unwrap().set_window_size(w, h);
+    let _ = ctx.shared.lock_or_recover().set_window_size(w, h);
 }
 
 fn notify_once(ctx: &Ctx, dedup_key: &str, title: &str, body: &str) {
-    if !ctx.shared.lock().unwrap().settings.tray_notifications {
+    if !ctx.shared.lock_or_recover().settings.tray_notifications {
         return;
     }
-    if !ctx.notified_updates.lock().unwrap().insert(dedup_key.to_string()) {
+    if !ctx.notified_updates.lock_or_recover().insert(dedup_key.to_string()) {
         return;
     }
     ctx.tray.notify(title, body);
@@ -637,7 +647,7 @@ where
     Fut: Future<Output = Result<String>> + Send + 'static,
 {
     {
-        let mut app = ctx.shared.lock().unwrap();
+        let mut app = ctx.shared.lock_or_recover();
         if app.busy {
             return;
         }
@@ -680,19 +690,21 @@ where
         // the buttons working again and a message, not a stuck window.
         let result = match tokio::spawn(fut).await {
             Ok(result) => result,
-            Err(e) => Err(anyhow::anyhow!("That stopped unexpectedly ({e}). Nothing further was changed; try again.")),
+            Err(e) => Err(anyhow::anyhow!(
+                "That stopped unexpectedly ({e}). Nothing further was changed; try again."
+            )),
         };
-        ctx.shared.lock().unwrap().busy = false;
+        ctx.shared.lock_or_recover().busy = false;
         ctx.with_ui(|ui| ui.set_download_progress(-1.0));
         refresh_view_and_icons(&ctx);
         // When running minimized in the tray, notify on completed auto-updates
         // or newly detected pending addon updates (deduplicated per session).
-        if ctx.ui.lock().unwrap().is_none() {
+        if ctx.ui.lock_or_recover().is_none() {
             if let Ok(msg) = &result {
                 if msg.starts_with("Updated ") {
                     notify_once(&ctx, &format!("addon-updated:{msg}"), "add on me — Addons updated", msg);
                 } else {
-                    let pending = ctx.shared.lock().unwrap().pending_update_keys();
+                    let pending = ctx.shared.lock_or_recover().pending_update_keys();
                     if !pending.is_empty() {
                         let count = pending.len();
                         let key = format!("addon-pending:{}", pending.join(","));
@@ -710,7 +722,7 @@ where
 }
 
 fn spawn_icon_fetches_for(ctx: &Ctx, targets: Vec<markdown::ImageSource>) {
-    if targets.is_empty() || ctx.ui.lock().unwrap().is_none() {
+    if targets.is_empty() || ctx.ui.lock_or_recover().is_none() {
         return;
     }
     let jobs = app::begin_image_fetches(&ctx.shared, targets);
@@ -753,19 +765,19 @@ fn refresh_view(ctx: &Ctx) {
 }
 
 fn refresh_view_returning_icons(ctx: &Ctx) -> Option<Vec<markdown::ImageSource>> {
-    if ctx.ui.lock().unwrap().is_none() {
+    if ctx.ui.lock_or_recover().is_none() {
         return None;
     }
-    let mut snapshot = ctx.shared.lock().unwrap().snapshot();
+    let mut snapshot = ctx.shared.lock_or_recover().snapshot();
     let targets = std::mem::take(&mut snapshot.icon_targets);
     let cols = ctx.grid_columns.load(Ordering::Relaxed).clamp(1, 4);
-    let signing_in = ctx.signing_in.lock().unwrap().clone();
+    let signing_in = ctx.signing_in.lock_or_recover().clone();
     let shared = ctx.shared.clone();
     ctx.with_ui(move |ui| {
         let was_expanded = !ui.get_expanded_key().is_empty();
         apply(&ui, snapshot, cols, &signing_in);
         if was_expanded && ui.get_expanded_key().is_empty() {
-            shared.lock().unwrap().set_expanded_key(String::new());
+            shared.lock_or_recover().set_expanded_key(String::new());
         }
     });
     Some(targets)

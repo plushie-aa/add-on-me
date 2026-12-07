@@ -143,10 +143,7 @@ pub fn remove(dest: &Path, addon_name: &str) -> Result<()> {
 }
 
 /// Topologically sorts `names` so dependencies precede dependents, preserving unrelated order; errors on cycles.
-pub fn resolve_load_order(
-    names: &[String],
-    deps_by_name: &HashMap<String, Vec<String>>,
-) -> Result<Vec<String>> {
+pub fn resolve_load_order(names: &[String], deps_by_name: &HashMap<String, Vec<String>>) -> Result<Vec<String>> {
     #[derive(Clone, Copy, PartialEq)]
     enum Color {
         White,
@@ -220,7 +217,10 @@ fn write_lines(dest: &Path, names: &[String]) -> Result<()> {
 
 /// Atomically writes `target`, preserving existing Unix mode bits (or `0o644` if new).
 fn write_atomic(target: &Path, data: &[u8]) -> Result<()> {
-    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     reject_symlink(target).with_context(|| format!("checking {}", target.display()))?;
 
@@ -254,7 +254,9 @@ fn write_atomic(target: &Path, data: &[u8]) -> Result<()> {
 
     tmp.write_all(data).context("writing temporary addons.txt")?;
     tmp.as_file().sync_all().context("syncing temporary addons.txt")?;
-    tmp.persist(target).map_err(|e| e.error).context("replacing addons.txt")?;
+    tmp.persist(target)
+        .map_err(|e| e.error)
+        .context("replacing addons.txt")?;
     Ok(())
 }
 

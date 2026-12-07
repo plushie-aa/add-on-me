@@ -65,8 +65,7 @@ pub fn open_external_url(raw: &str, allow_http: bool) -> Result<()> {
         other => anyhow::bail!("refusing to open non-web link: {other}"),
     }
     let url_str = url.as_str();
-    open::that_detached(url_str)
-        .map_err(|e| anyhow::anyhow!("could not open {url_str} in your browser: {e}"))?;
+    open::that_detached(url_str).map_err(|e| anyhow::anyhow!("could not open {url_str} in your browser: {e}"))?;
     Ok(())
 }
 
@@ -172,7 +171,11 @@ pub fn choose_file(spec: FileDialogSpec) -> Option<String> {
     if !spec.default_name.is_empty() {
         dialog = dialog.set_file_name(spec.default_name);
     }
-    let picked = if spec.save { dialog.save_file() } else { dialog.pick_file() }?;
+    let picked = if spec.save {
+        dialog.save_file()
+    } else {
+        dialog.pick_file()
+    }?;
     let path = picked.to_string_lossy().trim().to_string();
     (!path.is_empty()).then_some(path)
 }
@@ -235,6 +238,8 @@ mod tests {
         assert!(validate_dropped_zip_path(&txt).unwrap_err().contains(".zip"));
         assert!(validate_dropped_publish_path(&txt).unwrap_err().contains(".zip"));
 
-        assert!(validate_dropped_zip_path(tmp.path()).unwrap_err().contains("not a folder"));
+        assert!(validate_dropped_zip_path(tmp.path())
+            .unwrap_err()
+            .contains("not a folder"));
     }
 }

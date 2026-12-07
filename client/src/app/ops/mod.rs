@@ -1,6 +1,5 @@
 //! Async server, install, update, sync, Discord login, and README/image operations.
 
-
 mod auth;
 mod install;
 mod media;
@@ -9,12 +8,12 @@ mod sync;
 pub use auth::*;
 pub use install::*;
 pub use media::*;
-pub use sync::*;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub use sync::*;
 
 use addon_shared::{apply_lua_fallbacks, clean_rel_path, is_valid_github_repo, parse_public_key, AddonInfo};
 use anyhow::{anyhow, bail, Context, Result};
@@ -60,7 +59,7 @@ async fn fetch_all_sources(
     let mut tasks = tokio::task::JoinSet::new();
     for source in sources.iter().cloned() {
         let (allowed, token, allow_http) = {
-            let app = shared.lock().unwrap();
+            let app = shared.lock_or_recover();
             (
                 app.check_url_allowed(&source.url),
                 app.credentials.get(&source.url),
@@ -89,7 +88,7 @@ async fn fetch_all_sources(
 
 pub async fn rescan_detected_async(shared: &Shared) {
     let (dir, cam_path, cache) = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         (
             app.settings.default_install_dir.clone(),
             app.cam_managed_path.clone(),
@@ -98,23 +97,23 @@ pub async fn rescan_detected_async(shared: &Shared) {
     };
     let found = match dir {
         Some(dir) => tokio::task::spawn_blocking(move || {
-            let mut guard = cache.lock().unwrap();
+            let mut guard = cache.lock_or_recover();
             detected::scan_cached(&dir, cam_path.as_deref(), &mut guard)
         })
         .await
         .unwrap_or_default(),
         None => Vec::new(),
     };
-    shared.lock().unwrap().detected = found;
+    shared.lock_or_recover().detected = found;
 }
 
 /// Fetches the selected source's addon list.
 pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
     rescan_detected_async(shared).await;
-    let sources = collect_sources(&shared.lock().unwrap(), false);
+    let sources = collect_sources(&shared.lock_or_recover(), false);
     let local = refresh_local(shared).await;
     if sources.is_empty() {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.lock_or_recover();
         app.last_refreshed = Some(std::time::Instant::now());
         let detected_count = app.detected_unmanaged().len();
         if local.is_empty() && detected_count == 0 {
@@ -126,10 +125,14 @@ pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
                 if detected_count == 1 { "" } else { "s" }
             ));
         }
-        return Ok(format!("Checked {} local addon{}.", local.len(), if local.len() == 1 { "" } else { "s" }));
+        return Ok(format!(
+            "Checked {} local addon{}.",
+            local.len(),
+            if local.len() == 1 { "" } else { "s" }
+        ));
     }
     let results = fetch_all_sources(shared, api, &sources).await?;
-    let mut app = shared.lock().unwrap();
+    let mut app = shared.lock_or_recover();
     app.last_refreshed = Some(std::time::Instant::now());
     app.readmes.clear();
     // Keep decoded icons across refreshes; evict only failed entries for retry.
@@ -156,7 +159,11 @@ pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
     let mut message = if sources.len() == 1 {
         format!("{} offers {found} addon{}.", sources[0].name, plural(found))
     } else {
-        format!("{} sources offer {found} addon{}.", sources.len() - failed.len(), plural(found))
+        format!(
+            "{} sources offer {found} addon{}.",
+            sources.len() - failed.len(),
+            plural(found)
+        )
     };
     if rejected > 0 {
         message += &format!(" {rejected} of them can't be trusted and won't be installed.");
@@ -174,7 +181,7 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
     if key == LOCAL_SECTION || key == DETECTED_SECTION {
         rescan_detected_async(shared).await;
         let local = refresh_local(shared).await;
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.lock_or_recover();
         app.last_refreshed = Some(std::time::Instant::now());
         if key == LOCAL_SECTION {
             return Ok(format!(
@@ -190,13 +197,13 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
         ));
     }
     let source = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         app.source_by_url(key)
             .cloned()
             .ok_or_else(|| anyhow!("{key} is not a configured source."))?
     };
     let results = fetch_all_sources(shared, api, std::slice::from_ref(&source)).await?;
-    let mut app = shared.lock().unwrap();
+    let mut app = shared.lock_or_recover();
     app.last_refreshed = Some(std::time::Instant::now());
     let mut found = 0usize;
     let mut rejected = 0usize;
@@ -232,7 +239,7 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
 /// Adds a source, pinning its publisher key (or auto-detecting Classic catalogs when key is empty).
 pub async fn add_source(shared: &Shared, api: &Api, name: &str, url: &str, key: &str) -> Result<String> {
     let (url, allow_unsigned) = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         let url = normalize_url(url)?;
         app.check_url_allowed(&url)?;
         (url, app.settings.allow_unsigned)
@@ -257,13 +264,13 @@ pub async fn add_source(shared: &Shared, api: &Api, name: &str, url: &str, key: 
             (SourceKind::Signed, Some(typed.to_string()))
         }
     };
-    shared.lock().unwrap().add_source_with_kind(name, &url, kind, key)
+    shared.lock_or_recover().add_source_with_kind(name, &url, kind, key)
 }
 
 /// Adds a `classic-addon-manager` catalog source (e.g. `https://aac.gaijin.dev`).
 pub async fn add_classic_source(shared: &Shared, api: &Api, name: &str, url: &str) -> Result<String> {
     let url = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         let url = normalize_url(url)?;
         app.check_url_allowed(&url)?;
         url
@@ -277,9 +284,8 @@ pub async fn add_classic_source(shared: &Shared, api: &Api, name: &str, url: &st
         .add_source_with_kind(name, &url, SourceKind::Classic, None)
 }
 
-
 fn save_record(shared: &Shared, record: &ManagedAddon) -> Result<()> {
-    let mut app = shared.lock().unwrap();
+    let mut app = shared.lock_or_recover();
     app.settings.upsert_addon(record.clone());
     app.pre_sync_disabled.remove(&record.id);
     app.save()

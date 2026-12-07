@@ -9,12 +9,14 @@ use std::{
 use addon_shared::{
     clean_rel_path,
     config::parse_config,
-    is_safe_live_data_path, is_valid_git_branch, is_valid_github_repo, is_valid_id, main_lua,
+    is_safe_live_data_path, is_valid_discord_snowflake, is_valid_git_branch, is_valid_github_repo, is_valid_id,
+    main_lua,
     publish::{
-        key_registration_payload, sign_collaborator_action, sign_key_registration, sign_submit,
-        sign_sync_file_remove, sign_sync_file_upsert, CollaboratorActionRequest, PublishStatus,
-        PublishSubmitRequest, PublishSubmitResponse, PublishSyncFileRemoveRequest,
-        PublishSyncFileUpsertRequest, RegisterKeyRequest, ReviewDecisionRequest, MAX_PUBLISH_ICON_BYTES,
+        key_registration_payload, sign_addon_manage_action, sign_collaborator_action, sign_key_registration,
+        sign_submit, sign_sync_file_remove, sign_sync_file_upsert, AddonHistoryResponse, CollaboratorActionRequest,
+        PublishStatus, PublishSubmitRequest, PublishSubmitResponse, PublishSyncFileRemoveRequest,
+        PublishSyncFileUpsertRequest, RegisterKeyRequest, ReviewDecisionRequest, RollbackAddonRequest,
+        SubmissionFilesResponse, TransferOwnerRequest, UnpublishAddonRequest, MAX_PUBLISH_ICON_BYTES,
         MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES,
     },
 };
@@ -24,7 +26,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
-use crate::{api::Api, installer};
+use crate::{api::Api, installer, MutexExt};
 
 use super::{ops::refresh_source, Shared};
 
@@ -99,7 +101,10 @@ pub fn inspect_draft_source(source_path: &Path) -> Result<DraftZipMeta> {
     let meta = std::fs::symlink_metadata(source_path)
         .with_context(|| format!("could not inspect addon source {}", source_path.display()))?;
     if meta.file_type().is_symlink() {
-        bail!("refusing to follow symlink for addon source ({})", source_path.display());
+        bail!(
+            "refusing to follow symlink for addon source ({})",
+            source_path.display()
+        );
     }
     if meta.is_dir() {
         inspect_draft_folder(source_path)
@@ -408,9 +413,7 @@ fn inspect_draft_zip_file(zip_path: &Path) -> Result<DraftZipMeta> {
         icon_candidates.push(format!("icon.{ext}"));
     }
     for candidate in icon_candidates {
-        if let Some((actual_rel, raw)) =
-            read_zip_subfile_ci(&mut archive, &root, &candidate, MAX_PUBLISH_ICON_BYTES)
-        {
+        if let Some((actual_rel, raw)) = read_zip_subfile_ci(&mut archive, &root, &candidate, MAX_PUBLISH_ICON_BYTES) {
             if let Some(ext) = valid_icon_extension(Path::new(&actual_rel)) {
                 if !raw.is_empty() && has_valid_image_magic(&ext, &raw) {
                     icon_path = format!("{ZIP_ICON_PREFIX}{actual_rel}");
@@ -454,7 +457,10 @@ fn inspect_draft_folder(dir_path: &Path) -> Result<DraftZipMeta> {
     let rel_files: Vec<String> = files.iter().map(|(rel, _)| rel.clone()).collect();
     let status = main_lua::inspect_addon_dir_with_files(&addon_dir, &rel_files);
     if let Some(problem) = status.problem() {
-        bail!("{} is not a valid ArcheAge Classic addon ({problem})", addon_dir.display());
+        bail!(
+            "{} is not a valid ArcheAge Classic addon ({problem})",
+            addon_dir.display()
+        );
     }
     let lua = status.info().cloned().unwrap_or_default();
     let default_id = sanitize_id(&root);
@@ -540,11 +546,7 @@ fn assemble_draft_meta(parts: DraftSourceParts<'_>) -> DraftZipMeta {
         icon_bytes,
     } = parts;
     let mut metadata_sources: Vec<String> = Vec::new();
-    if lua.name.is_some()
-        || lua.version.is_some()
-        || lua.author.is_some()
-        || lua.description.is_some()
-    {
+    if lua.name.is_some() || lua.version.is_some() || lua.author.is_some() || lua.description.is_some() {
         metadata_sources.push("main.lua".to_string());
     }
     for src in extra.sources {
@@ -553,27 +555,15 @@ fn assemble_draft_meta(parts: DraftSourceParts<'_>) -> DraftZipMeta {
         }
     }
     if let Some(icon_label) = icon_source {
-        if !metadata_sources
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(&icon_label))
-        {
+        if !metadata_sources.iter().any(|s| s.eq_ignore_ascii_case(&icon_label)) {
             metadata_sources.push(icon_label);
         }
     }
 
     let suggested_id = extra.id.unwrap_or(default_id);
-    let name = extra
-        .name
-        .or_else(|| lua.name.clone())
-        .unwrap_or_else(|| root.clone());
-    let version = extra
-        .version
-        .or_else(|| lua.version.clone())
-        .unwrap_or_default();
-    let author = extra
-        .author
-        .or_else(|| lua.author.clone())
-        .unwrap_or_default();
+    let name = extra.name.or_else(|| lua.name.clone()).unwrap_or_else(|| root.clone());
+    let version = extra.version.or_else(|| lua.version.clone()).unwrap_or_default();
+    let author = extra.author.or_else(|| lua.author.clone()).unwrap_or_default();
     let description = extra
         .description
         .or_else(|| lua.description.clone())
@@ -647,8 +637,7 @@ pub fn pack_folder_to_zip_bytes(dir_path: &Path, expected_folder: &str) -> Resul
             .unix_permissions(0o644);
         let mut written_unpacked: u64 = 0;
         for (rel, full) in &files {
-            let meta = std::fs::symlink_metadata(full)
-                .with_context(|| format!("inspecting {}", full.display()))?;
+            let meta = std::fs::symlink_metadata(full).with_context(|| format!("inspecting {}", full.display()))?;
             if meta.file_type().is_symlink() {
                 bail!("refusing to pack symlink {}", full.display());
             }
@@ -666,8 +655,7 @@ pub fn pack_folder_to_zip_bytes(dir_path: &Path, expected_folder: &str) -> Resul
                 .start_file(&entry_name, options)
                 .with_context(|| format!("adding {entry_name} to zip"))?;
             let remaining = MAX_FOLDER_UNPACKED_BYTES.saturating_sub(written_unpacked);
-            let src = std::fs::File::open(full)
-                .with_context(|| format!("reading {}", full.display()))?;
+            let src = std::fs::File::open(full).with_context(|| format!("reading {}", full.display()))?;
             let copied = std::io::copy(&mut src.take(remaining.saturating_add(1)), &mut writer)
                 .with_context(|| format!("writing {entry_name} to zip"))?;
             written_unpacked = written_unpacked.saturating_add(copied);
@@ -692,8 +680,7 @@ pub fn pack_folder_to_zip_bytes(dir_path: &Path, expected_folder: &str) -> Resul
 
 /// Finds a top-level `main.lua` inside `dir` case-insensitively, refusing symlinks.
 fn has_direct_main_lua(dir: &Path) -> Result<bool> {
-    let entries = std::fs::read_dir(dir)
-        .with_context(|| format!("reading folder {}", dir.display()))?;
+    let entries = std::fs::read_dir(dir).with_context(|| format!("reading folder {}", dir.display()))?;
     for entry in entries {
         let entry = entry.with_context(|| format!("listing folder {}", dir.display()))?;
         let os_name = entry.file_name();
@@ -704,8 +691,7 @@ fn has_direct_main_lua(dir: &Path) -> Result<bool> {
             continue;
         }
         let path = entry.path();
-        let m = std::fs::symlink_metadata(&path)
-            .with_context(|| format!("inspecting {}", path.display()))?;
+        let m = std::fs::symlink_metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
         if m.file_type().is_symlink() {
             bail!("refusing to follow symlink {}", path.display());
         }
@@ -717,8 +703,8 @@ fn has_direct_main_lua(dir: &Path) -> Result<bool> {
 }
 
 fn resolve_addon_folder(dir_path: &Path) -> Result<(PathBuf, String)> {
-    let meta = std::fs::symlink_metadata(dir_path)
-        .with_context(|| format!("inspecting folder {}", dir_path.display()))?;
+    let meta =
+        std::fs::symlink_metadata(dir_path).with_context(|| format!("inspecting folder {}", dir_path.display()))?;
     if meta.file_type().is_symlink() {
         bail!("refusing to follow symlink folder {}", dir_path.display());
     }
@@ -735,8 +721,7 @@ fn resolve_addon_folder(dir_path: &Path) -> Result<(PathBuf, String)> {
     // accept it unambiguously when there are no top-level .lua files and exactly one child folder has main.lua.
     let mut has_root_lua = false;
     let mut candidate_dirs: Vec<(PathBuf, String)> = Vec::new();
-    let entries = std::fs::read_dir(dir_path)
-        .with_context(|| format!("reading folder {}", dir_path.display()))?;
+    let entries = std::fs::read_dir(dir_path).with_context(|| format!("reading folder {}", dir_path.display()))?;
     for entry in entries {
         let entry = entry.with_context(|| format!("listing folder {}", dir_path.display()))?;
         let os_name = entry.file_name();
@@ -837,11 +822,13 @@ fn collect_folder_files(
             continue;
         }
         if let Some(why) = installer::name_problem(name) {
-            bail!("Refusing to pack disallowed file name {name:?} in {}: {why}", dir.display());
+            bail!(
+                "Refusing to pack disallowed file name {name:?} in {}: {why}",
+                dir.display()
+            );
         }
         let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path)
-            .with_context(|| format!("inspecting {}", path.display()))?;
+        let meta = std::fs::symlink_metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
         if meta.file_type().is_symlink() {
             bail!(
                 "Addon folder contains a symbolic link ({}), which is not allowed.",
@@ -886,7 +873,10 @@ fn collect_folder_files(
             }
             out.push((rel, path));
         } else {
-            bail!("Addon folder contains a special file ({}), which is not allowed.", path.display());
+            bail!(
+                "Addon folder contains a special file ({}), which is not allowed.",
+                path.display()
+            );
         }
     }
     Ok(())
@@ -942,9 +932,7 @@ fn read_zip_subfile_ci(
 }
 
 fn clean_non_empty(raw: Option<&str>) -> Option<String> {
-    raw.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 fn normalize_repo_field(raw: &str) -> Option<String> {
@@ -973,8 +961,7 @@ fn normalize_tags(items: Vec<String>) -> Vec<String> {
             let t = raw.trim().to_ascii_lowercase();
             let valid = !t.is_empty()
                 && t.len() <= 32
-                && t.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+                && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
             valid.then_some(t)
         })
         .collect();
@@ -1002,7 +989,10 @@ fn normalize_list(items: Vec<String>, max_items: usize, max_chars: usize) -> Vec
         if trimmed.is_empty() || trimmed.chars().count() > max_chars {
             continue;
         }
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+        if !out
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+        {
             out.push(trimmed.to_string());
         }
         if out.len() >= max_items {
@@ -1085,7 +1075,7 @@ fn resolve_publish_token(app: &super::App, source_url: &str) -> Result<String> {
 /// Links a local Ed25519 author key via challenge-response; when `replace`, persists only after server confirmation.
 pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, replace: bool) -> Result<String> {
     let (token, allow_http, discord_id, signing_key, public_key, old_key, persist_after) = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         app.check_url_allowed(source_url)?;
         let token = resolve_publish_token(&app, source_url)?;
         let discord_id = app
@@ -1116,9 +1106,7 @@ pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, repla
         )
     };
 
-    let challenge = api
-        .publish_key_challenge(source_url, &token, allow_http)
-        .await?;
+    let challenge = api.publish_key_challenge(source_url, &token, allow_http).await?;
     let sig = sign_key_registration(&discord_id, &challenge.nonce, &signing_key);
     let old_key_signature = old_key.map(|prev| {
         use ed25519_dalek::Signer;
@@ -1234,8 +1222,7 @@ pub async fn submit_addon(
         .ok_or_else(|| anyhow!("Enter a single valid in-game folder name (no slashes or '..')."))?;
 
     // Ensure author key exists locally and is linked to Discord on this server.
-    let (token, allow_http, discord_id, signing_key) =
-        ensure_ready_signing_key(shared, api, source_url).await?;
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
 
     // Read (or auto-zip folder) & validate archive + optional icon on a blocking thread.
     let icon_path_str = clean_user_path(&draft.icon_path);
@@ -1303,7 +1290,15 @@ pub async fn submit_addon(
 
     let zip_sha256 = hex::encode(Sha256::digest(&zip_bytes));
     let timestamp = now_unix_secs();
-    let signature = sign_submit(&discord_id, &id, &version, &folder, &zip_sha256, timestamp, &signing_key);
+    let signature = sign_submit(
+        &discord_id,
+        &id,
+        &version,
+        &folder,
+        &zip_sha256,
+        timestamp,
+        &signing_key,
+    );
 
     let (icon_ext, icon_base64) = match icon_pair {
         Some((ext, b64)) => (Some(ext), Some(b64)),
@@ -1344,9 +1339,7 @@ pub async fn submit_addon(
         signature,
     };
 
-    let resp = api
-        .publish_submit(source_url, &token, allow_http, &req)
-        .await?;
+    let resp = api.publish_submit(source_url, &token, allow_http, &req).await?;
     let _ = fetch_publish_status(shared, api, source_url).await;
     if resp.status == "published" {
         let _ = refresh_source(shared, api, source_url).await;
@@ -1367,8 +1360,7 @@ pub async fn request_collaborator(
     if !addon_shared::is_valid_discord_snowflake(collab_id) {
         bail!("Enter a valid 15–22 digit Discord user ID for the collaborator.");
     }
-    let (token, allow_http, discord_id, signing_key) =
-        ensure_ready_signing_key(shared, api, source_url).await?;
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
     let timestamp = now_unix_secs();
     let signature = sign_collaborator_action("request", &discord_id, addon_id, collab_id, timestamp, &signing_key);
     let resp = api
@@ -1397,11 +1389,16 @@ pub async fn remove_collaborator(
     addon_id: &str,
     collaborator_id: &str,
 ) -> Result<String> {
-    let (token, allow_http, discord_id, signing_key) =
-        ensure_ready_signing_key(shared, api, source_url).await?;
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
     let timestamp = now_unix_secs();
-    let signature =
-        sign_collaborator_action("remove", &discord_id, addon_id, collaborator_id, timestamp, &signing_key);
+    let signature = sign_collaborator_action(
+        "remove",
+        &discord_id,
+        addon_id,
+        collaborator_id,
+        timestamp,
+        &signing_key,
+    );
     let resp = api
         .publish_remove_collaborator(
             source_url,
@@ -1481,23 +1478,17 @@ pub async fn upsert_sync_file(shared: &Shared, api: &Api, input: &SyncFileUpsert
         );
     }
 
-    let (token, allow_http, discord_id, signing_key) =
-        ensure_ready_signing_key(shared, api, source_url).await?;
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
 
     let file_path_owned = cleaned_file.clone();
     let target_for_check = target.clone();
     let (bytes, sha256) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String)> {
-        let bytes = read_bounded_no_symlink(
-            Path::new(&file_path_owned),
-            MAX_PUBLISH_SYNC_FILE_BYTES,
-            "synced file",
-        )?;
+        let bytes = read_bounded_no_symlink(Path::new(&file_path_owned), MAX_PUBLISH_SYNC_FILE_BYTES, "synced file")?;
         if live {
             addon_shared::validate_live_data_bytes(&target_for_check, &bytes)
                 .map_err(|why| anyhow!("Live synced file {target_for_check} failed data validation: {why}"))?;
         } else if main_lua::is_lua_rel_path(&target_for_check) {
-            main_lua::lint_lua_script(&bytes)
-                .map_err(|why| anyhow!("Invalid Lua in {target_for_check}: {why}"))?;
+            main_lua::lint_lua_script(&bytes).map_err(|why| anyhow!("Invalid Lua in {target_for_check}: {why}"))?;
         }
         let sha = hex::encode(Sha256::digest(&bytes));
         Ok((bytes, sha))
@@ -1538,8 +1529,7 @@ pub async fn remove_sync_file(
     let target_clean = clean_rel_path(target.trim())
         .filter(|p| !p.is_empty())
         .ok_or_else(|| anyhow!("Invalid synced file target."))?;
-    let (token, allow_http, discord_id, signing_key) =
-        ensure_ready_signing_key(shared, api, source_url).await?;
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
     let timestamp = now_unix_secs();
     let signature = sign_sync_file_remove(&discord_id, addon_id, &target_clean, timestamp, &signing_key);
     let resp = api
@@ -1615,8 +1605,128 @@ pub async fn review_collaborator(
     Ok(resp.message)
 }
 
+/// Reviewer action: fetch the file list and safe text/Lua previews of a pending submission.
+pub async fn inspect_submission_files(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    submission_id: &str,
+) -> Result<SubmissionFilesResponse> {
+    let (token, allow_http) = auth_context(shared, source_url)?;
+    api.publish_inspect_submission_files(source_url, &token, allow_http, submission_id)
+        .await
+}
+
+/// Lists archived releases of a published addon available for rollback.
+pub async fn fetch_addon_history(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    addon_id: &str,
+) -> Result<AddonHistoryResponse> {
+    let (token, allow_http) = auth_context(shared, source_url)?;
+    api.publish_addon_history(source_url, &token, allow_http, addon_id)
+        .await
+}
+
+/// Owner/reviewer action: roll back a live addon to an archived release.
+pub async fn rollback_addon(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    addon_id: &str,
+    target_release: u64,
+    reason: &str,
+) -> Result<String> {
+    if target_release == 0 {
+        bail!("Select a valid release number to roll back to.");
+    }
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
+    let timestamp = now_unix_secs();
+    let target_str = target_release.to_string();
+    let signature = sign_addon_manage_action("rollback", &discord_id, addon_id, &target_str, timestamp, &signing_key);
+    let resp = api
+        .publish_rollback_addon(
+            source_url,
+            &token,
+            allow_http,
+            &RollbackAddonRequest {
+                addon_id: addon_id.to_string(),
+                target_release,
+                reason: reason.trim().to_string(),
+                timestamp,
+                signature,
+            },
+        )
+        .await?;
+    let _ = fetch_publish_status(shared, api, source_url).await;
+    let _ = refresh_source(shared, api, source_url).await;
+    Ok(resp.message)
+}
+
+/// Owner/reviewer action: transfer ownership of a published addon to another Discord user.
+pub async fn transfer_addon_owner(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    addon_id: &str,
+    new_owner_id: &str,
+) -> Result<String> {
+    let new_owner_id = new_owner_id.trim();
+    if !is_valid_discord_snowflake(new_owner_id) {
+        bail!("New owner Discord User ID must be a 15–22 digit number.");
+    }
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
+    let timestamp = now_unix_secs();
+    let signature = sign_addon_manage_action("transfer", &discord_id, addon_id, new_owner_id, timestamp, &signing_key);
+    let resp = api
+        .publish_transfer_owner(
+            source_url,
+            &token,
+            allow_http,
+            &TransferOwnerRequest {
+                addon_id: addon_id.to_string(),
+                new_owner_id: new_owner_id.to_string(),
+                timestamp,
+                signature,
+            },
+        )
+        .await?;
+    let _ = fetch_publish_status(shared, api, source_url).await;
+    Ok(resp.message)
+}
+
+/// Owner/reviewer action: unpublish (remove) a live addon from the server catalog.
+pub async fn unpublish_addon(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    addon_id: &str,
+    reason: &str,
+) -> Result<String> {
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
+    let timestamp = now_unix_secs();
+    let signature = sign_addon_manage_action("unpublish", &discord_id, addon_id, "", timestamp, &signing_key);
+    let resp = api
+        .publish_unpublish_addon(
+            source_url,
+            &token,
+            allow_http,
+            &UnpublishAddonRequest {
+                addon_id: addon_id.to_string(),
+                reason: reason.trim().to_string(),
+                timestamp,
+                signature,
+            },
+        )
+        .await?;
+    let _ = fetch_publish_status(shared, api, source_url).await;
+    let _ = refresh_source(shared, api, source_url).await;
+    Ok(resp.message)
+}
+
 fn auth_context(shared: &Shared, source_url: &str) -> Result<(String, bool)> {
-    let app = shared.lock().unwrap();
+    let app = shared.lock_or_recover();
     app.check_url_allowed(source_url)?;
     let token = resolve_publish_token(&app, source_url)?;
     Ok((token, app.settings.allow_http))
@@ -1629,7 +1739,7 @@ async fn ensure_ready_signing_key(
     source_url: &str,
 ) -> Result<(String, bool, String, ed25519_dalek::SigningKey)> {
     let (token, allow_http, discord_id, signing_key, local_pub, cached_server_key) = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         app.check_url_allowed(source_url)?;
         let token = resolve_publish_token(&app, source_url)?;
         let discord_id = app
@@ -1669,9 +1779,7 @@ async fn ensure_ready_signing_key(
             );
         }
         None => {
-            let challenge = api
-                .publish_key_challenge(source_url, &token, allow_http)
-                .await?;
+            let challenge = api.publish_key_challenge(source_url, &token, allow_http).await?;
             let sig = sign_key_registration(&discord_id, &challenge.nonce, &signing_key);
             api.publish_key_register(
                 source_url,
@@ -1728,9 +1836,8 @@ mod tests {
     use super::*;
 
     const TINY_PNG: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89,
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
     ];
 
     fn write_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -1847,7 +1954,9 @@ mod tests {
             .collect();
         assert!(names.iter().any(|n| n == "NotifyCustom/main.lua"));
         assert!(names.iter().any(|n| n == "NotifyCustom/away.lua"));
-        assert!(!names.iter().any(|n| n.contains(".git") || n.contains(".data") || n.contains(".DS_Store")));
+        assert!(!names
+            .iter()
+            .any(|n| n.contains(".git") || n.contains(".data") || n.contains(".DS_Store")));
     }
 
     #[test]

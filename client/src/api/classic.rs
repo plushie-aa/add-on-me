@@ -5,7 +5,9 @@ impl Api {
 
     /// True when `base_url` answers `GET /addons` like a `classic-addon-manager` catalog.
     pub async fn probe_classic(&self, base_url: &str) -> Result<bool> {
-        let url = parse_base(base_url)?.join("addons").context("building the catalog address")?;
+        let url = parse_base(base_url)?
+            .join("addons")
+            .context("building the catalog address")?;
         let response = self
             .http
             .get(url)
@@ -28,7 +30,9 @@ impl Api {
     }
 
     pub async fn list_classic(&self, base_url: &str) -> Result<Vec<RemoteAddon>> {
-        let catalog_url = parse_base(base_url)?.join("addons").context("building the catalog address")?;
+        let catalog_url = parse_base(base_url)?
+            .join("addons")
+            .context("building the catalog address")?;
         let cache_key = conditional_cache_key(&catalog_url, None);
         let req = self
             .http
@@ -121,7 +125,12 @@ impl Api {
         url.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("{base_url:?} cannot be used as a base address"))?
             .pop_if_empty()
-            .extend(["addon", name, "release", if version.is_empty() { "latest" } else { version }]);
+            .extend([
+                "addon",
+                name,
+                "release",
+                if version.is_empty() { "latest" } else { version },
+            ]);
         let response = self
             .http
             .get(url)
@@ -162,7 +171,10 @@ impl Api {
             bail!("{name} {} has no published checksum", release.tag_name);
         }
         if release.size_bytes > MAX_ZIP_BYTES {
-            bail!("{name} is larger than the {} allowed for an addon", human_limit(MAX_ZIP_BYTES));
+            bail!(
+                "{name} is larger than the {} allowed for an addon",
+                human_limit(MAX_ZIP_BYTES)
+            );
         }
         let base = parse_base(base_url)?;
         let mut url = base.clone();
@@ -193,7 +205,11 @@ impl Api {
                 .await
                 .with_context(|| format!("downloading {name} from {base_url}"))?;
             if response.status().is_redirection() {
-                let Some(loc) = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                let Some(loc) = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
                     bail!("{base_url} returned a redirect without a Location header for {name}");
                 };
                 let next = url

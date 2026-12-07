@@ -11,8 +11,8 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
     api, app, markdown, settings, AddonRow, AppWindow, ChangelogItem, Fact, FileEntry, ListItem, MarkdownBlock,
-    PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishSubmissionItem,
-    PublishSyncFileItem, SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
+    PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishSubmissionItem, PublishSyncFileItem,
+    SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
 };
 
 thread_local! {
@@ -33,8 +33,7 @@ pub fn cached_slint_image(img: &Arc<markdown::DecodedImage>) -> slint::Image {
         if cache.len() >= 256 {
             cache.retain(|_, (w, _)| w.strong_count() > 0);
         }
-        let buf =
-            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.width, img.height);
+        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.width, img.height);
         let slint_img = slint::Image::from_rgba8(buf);
         cache.insert(key, (Arc::downgrade(img), slint_img.clone()));
         slint_img
@@ -113,7 +112,11 @@ pub fn sync_update_preview_ui(ui: &AppWindow, entries: &[(app::PendingUpdate, bo
                 source_name: u.source_name.clone().into(),
                 old_version: u.old_version.clone().into(),
                 new_version: u.new_version.clone().into(),
-                size: if u.size > 0 { app::human_size(u.size).into() } else { "".into() },
+                size: if u.size > 0 {
+                    app::human_size(u.size).into()
+                } else {
+                    "".into()
+                },
                 summary: u.summary.clone().into(),
                 release_notes: u.release_notes.clone().into(),
                 release_notes_blocks: markdown_text_blocks(&u.release_notes),
@@ -123,13 +126,11 @@ pub fn sync_update_preview_ui(ui: &AppWindow, entries: &[(app::PendingUpdate, bo
         .collect();
     ui.set_update_preview_items(ModelRc::from(Rc::new(VecModel::from(items))));
     ui.set_update_preview_selected_count(selected_count as i32);
-    ui.set_update_preview_total_size(
-        if selected_bytes > 0 {
-            app::human_size(selected_bytes).into()
-        } else {
-            "".into()
-        },
-    );
+    ui.set_update_preview_total_size(if selected_bytes > 0 {
+        app::human_size(selected_bytes).into()
+    } else {
+        "".into()
+    });
 }
 
 pub fn set_status(ui: &AppWindow, text: &str, is_error: bool) {
@@ -184,11 +185,8 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
                     approved_at: c.approved_at.into(),
                 })
                 .collect();
-            let pending_collaborators: Vec<PublishCollabRequestItem> = a
-                .pending_collaborators
-                .into_iter()
-                .map(map_collab_req)
-                .collect();
+            let pending_collaborators: Vec<PublishCollabRequestItem> =
+                a.pending_collaborators.into_iter().map(map_collab_req).collect();
             let sync_files: Vec<PublishSyncFileItem> = a
                 .sync_files
                 .into_iter()
@@ -222,16 +220,8 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
             }
         })
         .collect();
-    let my_submissions: Vec<PublishSubmissionItem> = st
-        .my_submissions
-        .into_iter()
-        .map(map_submission)
-        .collect();
-    let pending_reviews: Vec<PublishSubmissionItem> = st
-        .pending_reviews
-        .into_iter()
-        .map(map_submission)
-        .collect();
+    let my_submissions: Vec<PublishSubmissionItem> = st.my_submissions.into_iter().map(map_submission).collect();
+    let pending_reviews: Vec<PublishSubmissionItem> = st.pending_reviews.into_iter().map(map_submission).collect();
     let pending_collabs: Vec<PublishCollabRequestItem> = st
         .pending_collaborator_reviews
         .into_iter()
@@ -246,12 +236,7 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
     ui.set_publish_pending_review_total(total_reviews);
 }
 
-pub fn apply_changelog(
-    ui: &AppWindow,
-    repo_url: &str,
-    releases: &[api::ChangelogRelease],
-    current_version: &str,
-) {
+pub fn apply_changelog(ui: &AppWindow, repo_url: &str, releases: &[api::ChangelogRelease], current_version: &str) {
     let mut marked_latest = false;
     let items: Vec<ChangelogItem> = releases
         .iter()
@@ -334,8 +319,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         let theme = ui.global::<Theme>();
         theme.set_accent(accent);
         // Dark text on light accents, white on dark ones.
-        let luminance =
-            0.2126 * accent.red() as f32 + 0.7152 * accent.green() as f32 + 0.0722 * accent.blue() as f32;
+        let luminance = 0.2126 * accent.red() as f32 + 0.7152 * accent.green() as f32 + 0.0722 * accent.blue() as f32;
         theme.set_on_accent(if luminance > 140.0 {
             slint::Color::from_rgb_u8(0, 0, 0)
         } else {
@@ -419,15 +403,13 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         .iter()
         .map(|src| {
             let auth = s.source_auth.get(&src.url);
-            let auth_status = auth
-                .and_then(|a| a.status.as_deref())
-                .unwrap_or_else(|| {
-                    if auth.is_some_and(|a| a.user.is_some()) {
-                        "ok"
-                    } else {
-                        ""
-                    }
-                });
+            let auth_status = auth.and_then(|a| a.status.as_deref()).unwrap_or_else(|| {
+                if auth.is_some_and(|a| a.user.is_some()) {
+                    "ok"
+                } else {
+                    ""
+                }
+            });
             SourceItem {
                 name: src.name.clone().into(),
                 url: src.url.clone().into(),
@@ -655,11 +637,8 @@ fn build_list_items(
                 });
             }
             app::Item::Source(h) => {
-                let needs_signin_card = !h.collapsed
-                    && h.auth_enabled
-                    && h.auth_required
-                    && h.auth_user.is_empty()
-                    && h.count == 0;
+                let needs_signin_card =
+                    !h.collapsed && h.auth_enabled && h.auth_required && h.auth_user.is_empty() && h.count == 0;
                 let heading_item = source_heading_item(h, signing_in);
                 if needs_signin_card {
                     let card = ListItem {
@@ -761,12 +740,7 @@ fn addon_row(r: app::Row) -> AddonRow {
                     .into_iter()
                     .map(|b| {
                         let (image, has_image, image_width, image_height) = match &b.image {
-                            Some(img) => (
-                                cached_slint_image(img),
-                                true,
-                                img.width as i32,
-                                img.height as i32,
-                            ),
+                            Some(img) => (cached_slint_image(img), true, img.width as i32, img.height as i32),
                             None => (slint::Image::default(), false, 0, 0),
                         };
                         MarkdownBlock {
@@ -895,7 +869,11 @@ fn list_item(item: app::Item, signing_in: &HashSet<String>) -> ListItem {
         app::Item::Source(h) => source_heading_item(h, signing_in),
         app::Item::Tag { name, count } => ListItem {
             kind: "tag".into(),
-            title: if name.is_empty() { "untagged".into() } else { name.into() },
+            title: if name.is_empty() {
+                "untagged".into()
+            } else {
+                name.into()
+            },
             detail: count.to_string().into(),
             ..empty
         },
@@ -1042,10 +1020,7 @@ mod tests {
                 grid_cols: 2,
                 section_first: true,
                 section_last: true,
-                grid_cards: ModelRc::from(Rc::new(VecModel::from(vec![
-                    sample_addon("a1"),
-                    sample_addon("a2"),
-                ]))),
+                grid_cards: ModelRc::from(Rc::new(VecModel::from(vec![sample_addon("a1"), sample_addon("a2")]))),
                 ..empty_list_item()
             },
         ];

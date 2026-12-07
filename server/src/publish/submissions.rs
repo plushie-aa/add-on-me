@@ -10,15 +10,9 @@ impl PublishService {
     ) -> Result<PublishSubmitResponse, PublishError> {
         self.check_can_submit(member)?;
         self.check_user_rate_limit("submit", &member.user.id, 20, Duration::from_secs(600))?;
-        let _submit_permit = self
-            .submit_semaphore
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                PublishError::too_many_requests(
-                    "Server is busy validating other addon uploads; please retry in a moment.",
-                )
-            })?;
+        let _submit_permit = self.submit_semaphore.clone().try_acquire_owned().map_err(|_| {
+            PublishError::too_many_requests("Server is busy validating other addon uploads; please retry in a moment.")
+        })?;
 
         let id = req.id.trim().to_string();
         if !is_valid_id(&id) || is_reserved_addon_id(&id) {
@@ -107,8 +101,8 @@ impl PublishService {
                     }
                     _ => None,
                 };
-                let validated = validate_publish_zip(&raw_zip)
-                    .map_err(|e| PublishError::bad_request(format!("{e:#}")))?;
+                let validated =
+                    validate_publish_zip(&raw_zip).map_err(|e| PublishError::bad_request(format!("{e:#}")))?;
                 Ok((Arc::new(raw_zip), zip_sha256, icon_data, validated))
             })
             .await
@@ -212,10 +206,7 @@ impl PublishService {
 
         if let Some(ref addon) = existing_addon {
             let is_owner = addon.owner_id == member.user.id;
-            let is_collab = addon
-                .collaborators
-                .iter()
-                .any(|c| c.discord_id == member.user.id);
+            let is_collab = addon.collaborators.iter().any(|c| c.discord_id == member.user.id);
             if !is_owner && !is_collab {
                 return Err(PublishError::forbidden(format!(
                     "You are not the owner or an approved collaborator on addon {id:?}."
@@ -246,11 +237,7 @@ impl PublishService {
                 }
             }
             if self.quotas.max_addons_per_user > 0 {
-                let owned_count = st
-                    .addons
-                    .values()
-                    .filter(|a| a.owner_id == member.user.id)
-                    .count();
+                let owned_count = st.addons.values().filter(|a| a.owner_id == member.user.id).count();
                 let pending_new_user = st
                     .submissions
                     .iter()
@@ -273,11 +260,7 @@ impl PublishService {
                     "Addon ID {id:?} is already taken on this server."
                 )));
             }
-            if st
-                .addons
-                .values()
-                .any(|a| a.path.eq_ignore_ascii_case(&path))
-            {
+            if st.addons.values().any(|a| a.path.eq_ignore_ascii_case(&path)) {
                 return Err(PublishError::conflict(format!(
                     "In-game folder name {path:?} is already used by another published addon."
                 )));
@@ -294,11 +277,12 @@ impl PublishService {
             let dir_check = (*app_state.dir).clone();
             let id_check = id.clone();
             let path_check = path.clone();
-            let collision =
-                tokio::task::spawn_blocking(move || catalog_has_id_or_path_collision(&dir_check, &id_check, &path_check))
-                    .await
-                    .map_err(|e| PublishError::internal(e.into()))?
-                    .map_err(PublishError::internal)?;
+            let collision = tokio::task::spawn_blocking(move || {
+                catalog_has_id_or_path_collision(&dir_check, &id_check, &path_check)
+            })
+            .await
+            .map_err(|e| PublishError::internal(e.into()))?
+            .map_err(PublishError::internal)?;
             if let Some(reason) = collision {
                 return Err(PublishError::conflict(reason));
             }
@@ -403,7 +387,10 @@ impl PublishService {
             self.commit_tx(st, move |tx| {
                 tx.upsert_addon(&updated_for_db)?;
                 tx.put_replay_sig(&sig_for_db, now_ts)?;
-                tx.prune_replay_sigs(now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2), MAX_REPLAY_ENTRIES)
+                tx.prune_replay_sigs(
+                    now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
+                    MAX_REPLAY_ENTRIES,
+                )
             })
             .await
             .map_err(PublishError::internal)?;
@@ -431,8 +418,7 @@ impl PublishService {
             .submissions
             .iter()
             .filter(|s| {
-                s.status == "pending"
-                    && !(s.addon_id.eq_ignore_ascii_case(&id) && s.submitter_id == member.user.id)
+                s.status == "pending" && !(s.addon_id.eq_ignore_ascii_case(&id) && s.submitter_id == member.user.id)
             })
             .count();
         if total_pending >= MAX_PENDING_SUBMISSIONS_TOTAL {
@@ -444,9 +430,7 @@ impl PublishService {
             .submissions
             .iter()
             .filter(|s| {
-                s.status == "pending"
-                    && s.submitter_id == member.user.id
-                    && !s.addon_id.eq_ignore_ascii_case(&id)
+                s.status == "pending" && s.submitter_id == member.user.id && !s.addon_id.eq_ignore_ascii_case(&id)
             })
             .count();
         if user_pending >= MAX_PENDING_SUBMISSIONS_PER_USER {
@@ -520,10 +504,11 @@ impl PublishService {
             review_note: String::new(),
         };
         st.submissions.push(new_sub.clone());
-        let dropped_ids: Vec<String> = prune_history(&mut st.submissions, MAX_SUBMISSIONS_HISTORY, |s| s.status != "pending")
-            .into_iter()
-            .map(|s| s.submission_id)
-            .collect();
+        let dropped_ids: Vec<String> =
+            prune_history(&mut st.submissions, MAX_SUBMISSIONS_HISTORY, |s| s.status != "pending")
+                .into_iter()
+                .map(|s| s.submission_id)
+                .collect();
         let now_ts = now_unix_secs();
         let sig_for_db = sig_key.clone();
         Self::record_processed_sig(&mut st, sig_key);
@@ -537,7 +522,10 @@ impl PublishService {
                 tx.delete_submission(old_id)?;
             }
             tx.put_replay_sig(&sig_for_db, now_ts)?;
-            tx.prune_replay_sigs(now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2), MAX_REPLAY_ENTRIES)
+            tx.prune_replay_sigs(
+                now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
+                MAX_REPLAY_ENTRIES,
+            )
         })
         .await
         .map_err(PublishError::internal)?;
@@ -581,9 +569,7 @@ impl PublishService {
             ));
         }
         if collab_id == member.user.id {
-            return Err(PublishError::bad_request(
-                "You are already the owner of this addon.",
-            ));
+            return Err(PublishError::bad_request("You are already the owner of this addon."));
         }
 
         let verified_name = if let Some(auth) = auth {
@@ -690,7 +676,10 @@ impl PublishService {
                 tx.delete_collab_request(old_id)?;
             }
             tx.put_replay_sig(&sig_for_db, now_ts)?;
-            tx.prune_replay_sigs(now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2), MAX_REPLAY_ENTRIES)
+            tx.prune_replay_sigs(
+                now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
+                MAX_REPLAY_ENTRIES,
+            )
         })
         .await
         .map_err(PublishError::internal)?;
@@ -709,9 +698,7 @@ impl PublishService {
         Ok(CollaboratorActionResponse {
             status: "pending_review".into(),
             request_id: Some(request_id),
-            message: format!(
-                "Requested collaborator {collab_id} for {addon_name} (awaiting moderator approval)."
-            ),
+            message: format!("Requested collaborator {collab_id} for {addon_name} (awaiting moderator approval)."),
         })
     }
 
@@ -773,11 +760,7 @@ impl PublishService {
         // Cancel revoked collaborator's pending updates so they cannot be approved later.
         if removed_active {
             for s in &mut st.submissions {
-                if s.addon_id == addon_id
-                    && s.is_update
-                    && s.submitter_id == collab_id
-                    && s.status == "pending"
-                {
+                if s.addon_id == addon_id && s.is_update && s.submitter_id == collab_id && s.status == "pending" {
                     s.status = "cancelled".into();
                     s.review_note = "Cancelled: collaborator access was revoked by the addon owner.".into();
                     updated_subs.push(s.clone());
@@ -805,7 +788,10 @@ impl PublishService {
                 tx.upsert_submission(s)?;
             }
             tx.put_replay_sig(&sig_for_db, now_ts)?;
-            tx.prune_replay_sigs(now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2), MAX_REPLAY_ENTRIES)
+            tx.prune_replay_sigs(
+                now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
+                MAX_REPLAY_ENTRIES,
+            )
         })
         .await
         .map_err(PublishError::internal)?;
@@ -915,10 +901,7 @@ impl PublishService {
                 )));
             };
             let still_authorized = addon.owner_id == sub.submitter_id
-                || addon
-                    .collaborators
-                    .iter()
-                    .any(|c| c.discord_id == sub.submitter_id);
+                || addon.collaborators.iter().any(|c| c.discord_id == sub.submitter_id);
             if !still_authorized {
                 return Err(PublishError::forbidden(format!(
                     "Submitter {} is no longer the owner or an approved collaborator on {:?}.",
@@ -936,11 +919,7 @@ impl PublishService {
                 )));
             }
             if self.quotas.max_addons_per_user > 0 {
-                let owned_count = st
-                    .addons
-                    .values()
-                    .filter(|a| a.owner_id == sub.submitter_id)
-                    .count();
+                let owned_count = st.addons.values().filter(|a| a.owner_id == sub.submitter_id).count();
                 if owned_count >= self.quotas.max_addons_per_user {
                     return Err(PublishError::too_many_requests(format!(
                         "Submitter has reached the per-account limit of {} published addons.",
@@ -948,19 +927,13 @@ impl PublishService {
                     )));
                 }
             }
-            if existing.is_some()
-                || st.addons.keys().any(|k| k.eq_ignore_ascii_case(&sub.addon_id))
-            {
+            if existing.is_some() || st.addons.keys().any(|k| k.eq_ignore_ascii_case(&sub.addon_id)) {
                 return Err(PublishError::conflict(format!(
                     "Addon ID {:?} already exists in the catalog.",
                     sub.addon_id
                 )));
             }
-            if st
-                .addons
-                .values()
-                .any(|a| a.path.eq_ignore_ascii_case(&sub.path))
-            {
+            if st.addons.values().any(|a| a.path.eq_ignore_ascii_case(&sub.path)) {
                 return Err(PublishError::conflict(format!(
                     "In-game folder {:?} is already used by another published addon.",
                     sub.path
@@ -969,11 +942,12 @@ impl PublishService {
             let dir_check = (*app_state.dir).clone();
             let id_check = sub.addon_id.clone();
             let path_check = sub.path.clone();
-            let collision =
-                tokio::task::spawn_blocking(move || catalog_has_id_or_path_collision(&dir_check, &id_check, &path_check))
-                    .await
-                    .map_err(|e| PublishError::internal(e.into()))?
-                    .map_err(PublishError::internal)?;
+            let collision = tokio::task::spawn_blocking(move || {
+                catalog_has_id_or_path_collision(&dir_check, &id_check, &path_check)
+            })
+            .await
+            .map_err(|e| PublishError::internal(e.into()))?
+            .map_err(PublishError::internal)?;
             if let Some(reason) = collision {
                 return Err(PublishError::conflict(reason));
             }
@@ -1105,10 +1079,7 @@ impl PublishService {
             return Ok(ReviewDecisionResponse {
                 status: "rejected".into(),
                 release: None,
-                message: format!(
-                    "Rejected collaborator {} for {}.",
-                    cr.collaborator_id, cr.addon_name
-                ),
+                message: format!("Rejected collaborator {} for {}.", cr.collaborator_id, cr.addon_name),
             });
         }
 
@@ -1120,8 +1091,7 @@ impl PublishService {
             == cr.owner_id;
         if !owner_matches {
             st.collaborator_requests[idx].status = "cancelled".into();
-            st.collaborator_requests[idx].review_note =
-                "Cancelled: addon ownership changed before review.".into();
+            st.collaborator_requests[idx].review_note = "Cancelled: addon ownership changed before review.".into();
             let cr_for_db = st.collaborator_requests[idx].clone();
             self.commit_tx(st, move |tx| tx.upsert_collab_request(&cr_for_db))
                 .await
@@ -1131,15 +1101,8 @@ impl PublishService {
             ));
         }
 
-        let addon = st
-            .addons
-            .get_mut(&cr.addon_id)
-            .expect("checked above");
-        if !addon
-            .collaborators
-            .iter()
-            .any(|c| c.discord_id == cr.collaborator_id)
-        {
+        let addon = st.addons.get_mut(&cr.addon_id).expect("checked above");
+        if !addon.collaborators.iter().any(|c| c.discord_id == cr.collaborator_id) {
             let username = if !cr.collaborator_name.is_empty() {
                 cr.collaborator_name.clone()
             } else {
@@ -1179,10 +1142,7 @@ impl PublishService {
         Ok(ReviewDecisionResponse {
             status: "approved".into(),
             release: None,
-            message: format!(
-                "Approved collaborator {} on {}.",
-                cr.collaborator_id, cr.addon_name
-            ),
+            message: format!("Approved collaborator {} on {}.", cr.collaborator_id, cr.addon_name),
         })
     }
 
@@ -1404,7 +1364,10 @@ impl PublishService {
             }
             if let Some(ref sk) = sig_for_db {
                 tx.put_replay_sig(sk, now_ts)?;
-                tx.prune_replay_sigs(now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2), MAX_REPLAY_ENTRIES)?;
+                tx.prune_replay_sigs(
+                    now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
+                    MAX_REPLAY_ENTRIES,
+                )?;
             }
             Ok(())
         })
@@ -1531,7 +1494,10 @@ impl PublishService {
             }
             if let Some(ref sk) = sig_for_db {
                 tx.put_replay_sig(sk, now_ts)?;
-                tx.prune_replay_sigs(now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2), MAX_REPLAY_ENTRIES)?;
+                tx.prune_replay_sigs(
+                    now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
+                    MAX_REPLAY_ENTRIES,
+                )?;
             }
             Ok(())
         })
@@ -1575,10 +1541,7 @@ impl PublishService {
                 .ok_or_else(|| PublishError::not_found(format!("Published addon {id:?} not found.")))?;
             let allowed = self.is_reviewer(member)
                 || addon.owner_id == member.user.id
-                || addon
-                    .collaborators
-                    .iter()
-                    .any(|c| c.discord_id == member.user.id);
+                || addon.collaborators.iter().any(|c| c.discord_id == member.user.id);
             if !allowed {
                 return Err(PublishError::forbidden(
                     "Only the addon owner, a collaborator, or a reviewer can view release history.",
@@ -1653,18 +1616,13 @@ impl PublishService {
             let zip_bytes = read_no_symlink(&zip_path)
                 .map_err(PublishError::internal)?
                 .ok_or_else(|| {
-                    PublishError::not_found(format!(
-                        "Archived release {target_rel} not found for addon {id_io:?}."
-                    ))
+                    PublishError::not_found(format!("Archived release {target_rel} not found for addon {id_io:?}."))
                 })?;
             let kdl_cfg = match read_no_symlink(&kdl_path).map_err(PublishError::internal)? {
                 Some(b) => {
                     let text = std::str::from_utf8(&b)
                         .map_err(|_| PublishError::internal(anyhow::anyhow!("archived KDL is not UTF-8")))?;
-                    Some(
-                        addon_shared::config::parse_config(text, &id_io)
-                            .map_err(PublishError::internal)?,
-                    )
+                    Some(addon_shared::config::parse_config(text, &id_io).map_err(PublishError::internal)?)
                 }
                 None => None,
             };
@@ -1719,7 +1677,10 @@ impl PublishService {
             tx.upsert_addon(&rolled_for_db)?;
             if let Some(ref sk) = sig_for_db {
                 tx.put_replay_sig(sk, now_ts)?;
-                tx.prune_replay_sigs(now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2), MAX_REPLAY_ENTRIES)?;
+                tx.prune_replay_sigs(
+                    now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
+                    MAX_REPLAY_ENTRIES,
+                )?;
             }
             Ok(())
         })

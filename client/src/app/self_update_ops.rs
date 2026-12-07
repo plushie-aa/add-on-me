@@ -8,12 +8,13 @@ use anyhow::{bail, Context, Result};
 use crate::{
     api::{normalize_url, parse_github_release_repo, Api},
     self_update::{self, CheckOutcome, CURRENT_VERSION},
+    MutexExt,
 };
 
 use super::Shared;
 pub async fn configure_self_update(shared: &Shared, api: &Api, url: &str, key: &str) -> Result<String> {
     if url.trim().is_empty() {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.lock_or_recover();
         app.settings.self_update.url = None;
         if !app.self_update_key_locked() {
             app.settings.self_update.key = None;
@@ -26,7 +27,7 @@ pub async fn configure_self_update(shared: &Shared, api: &Api, url: &str, key: &
         return Ok("App update server cleared.".into());
     }
     let (url, github_repo, github_web_url, baked_keys) = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         let normalized = normalize_url(url)?;
         app.check_self_update_url_allowed(&normalized)?;
         let github_repo = parse_github_release_repo(&normalized);
@@ -51,12 +52,9 @@ pub async fn configure_self_update(shared: &Shared, api: &Api, url: &str, key: &
     } else {
         match key.trim() {
             "" => match &github_repo {
-                Some(repo) => api
-                    .github_client_publisher_key(&github_web_url, repo)
-                    .await
-                    .context(
-                        "could not get the publisher key from GitHub Releases; paste the key the publisher gave you",
-                    )?,
+                Some(repo) => api.github_client_publisher_key(&github_web_url, repo).await.context(
+                    "could not get the publisher key from GitHub Releases; paste the key the publisher gave you",
+                )?,
                 None => api.client_publisher_key(&url).await.context(
                     "could not get the publisher key from the app update server; paste the key the publisher gave you",
                 )?,
@@ -70,7 +68,7 @@ pub async fn configure_self_update(shared: &Shared, api: &Api, url: &str, key: &
         }
     };
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.lock_or_recover();
         app.settings.self_update.url = Some(url.clone());
         app.settings.self_update.key = Some(pinned_key.clone());
         app.available_app_update = None;
@@ -79,14 +77,12 @@ pub async fn configure_self_update(shared: &Shared, api: &Api, url: &str, key: &
         app.last_app_update_check = None;
         app.save()?;
     }
-    Ok(format!(
-        "Saved app update source {url}. Pinned key: {pinned_key}."
-    ))
+    Ok(format!("Saved app update source {url}. Pinned key: {pinned_key}."))
 }
 
 pub async fn check_app_update(shared: &Shared, api: &Api) -> Result<String> {
     let (url, github_web_url, keys, min_release, token, allow_http) = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         let Some(url) = app.settings.self_update.url.clone() else {
             bail!("no app update source is configured (set one in Settings → Installing → App updates)");
         };
@@ -112,13 +108,11 @@ pub async fn check_app_update(shared: &Shared, api: &Api) -> Result<String> {
     };
     let result = match fetched {
         Ok(None) => Ok(CheckOutcome::UpToDate),
-        Ok(Some(release)) => {
-            self_update::evaluate_release(&release, &keys, CURRENT_VERSION, min_release, &target)
-        }
+        Ok(Some(release)) => self_update::evaluate_release(&release, &keys, CURRENT_VERSION, min_release, &target),
         Err(e) => Err(e),
     };
 
-    let mut app = shared.lock().unwrap();
+    let mut app = shared.lock_or_recover();
     app.last_app_update_check = Some(std::time::Instant::now());
     match result {
         Ok(CheckOutcome::UpToDate) => {
@@ -158,7 +152,7 @@ pub async fn check_app_update(shared: &Shared, api: &Api) -> Result<String> {
 /// Downloads, verifies, and atomically swaps `exe_path`; returns `(replaced_path, expected_sha256, status)` for pre-restart re-verification.
 pub async fn apply_app_update(shared: &Shared, api: &Api, exe_path: PathBuf) -> Result<(PathBuf, String, String)> {
     let (url, github_web_url, keys, min_release, token, allow_http) = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         if let Some(reason) = &app.save_blocked {
             bail!("{reason}");
         }
@@ -221,7 +215,7 @@ pub async fn apply_app_update(shared: &Shared, api: &Api, exe_path: PathBuf) -> 
 
     let ver = update.version.trim().trim_start_matches(['v', 'V']).to_string();
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.lock_or_recover();
         app.settings.self_update.min_release = app.settings.self_update.min_release.max(update.release);
         app.available_app_update = None;
         app.app_update_dismissed = false;
@@ -234,4 +228,3 @@ pub async fn apply_app_update(shared: &Shared, api: &Api, exe_path: PathBuf) -> 
         format!("Updated add on me to v{ver}. Restarting…"),
     ))
 }
-

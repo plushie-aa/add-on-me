@@ -96,10 +96,9 @@ impl<'a> RowIndex<'a> {
         let mut unmanaged_by_folder_lower: HashMap<String, &'a DetectedAddon> = HashMap::new();
         for d in &app.detected {
             let folder_lower = d.folder.to_ascii_lowercase();
-            let is_managed = managed_folders_lower.get(&folder_lower).is_some_and(|list| {
-                list.iter()
-                    .any(|m| app.same_dir_cached(&m.install_dir, &d.install_dir))
-            });
+            let is_managed = managed_folders_lower
+                .get(&folder_lower)
+                .is_some_and(|list| list.iter().any(|m| app.same_dir_cached(&m.install_dir, &d.install_dir)));
             if !is_managed {
                 unmanaged_detected.push(d);
                 unmanaged_by_folder_lower.entry(folder_lower).or_insert(d);
@@ -315,9 +314,7 @@ impl App {
                     }
                 })
                 .to_string();
-            let auth_message = auth
-                .and_then(|a| a.message.clone())
-                .unwrap_or_default();
+            let auth_message = auth.and_then(|a| a.message.clone()).unwrap_or_default();
             let auth_enabled = auth.is_some_and(|a| a.enabled);
             let auth_required = auth.is_some_and(|a| a.required);
             let auth_user = auth
@@ -573,11 +570,7 @@ impl App {
         pending
     }
 
-    pub(crate) fn single_card_readme_targets(
-        &self,
-        source_url: &str,
-        id: &str,
-    ) -> (String, String, Vec<ImageSource>) {
+    pub(crate) fn single_card_readme_targets(&self, source_url: &str, id: &str) -> (String, String, Vec<ImageSource>) {
         let allowed_hosts = self.allowed_image_hosts();
         let allow_http = self.allow_http_images();
         let mut details = Details::default();
@@ -795,10 +788,7 @@ impl App {
                 }
             }
         }
-        let mut rows: Vec<Row> = query_matched
-            .into_iter()
-            .filter(|r| self.filter.matches(r))
-            .collect();
+        let mut rows: Vec<Row> = query_matched.into_iter().filter(|r| self.filter.matches(r)).collect();
         if state.filtering && rows.is_empty() {
             return; // hide sections with no matches while searching or filtering
         }
@@ -813,8 +803,11 @@ impl App {
         for r in &rows {
             state.seen_shown.insert((r.source_url.clone(), r.id.clone()));
         }
-        let (sort, descending, installed_first) =
-            (self.settings.sort, self.settings.descending, self.settings.installed_first);
+        let (sort, descending, installed_first) = (
+            self.settings.sort,
+            self.settings.descending,
+            self.settings.installed_first,
+        );
         if sort != SortBy::Tag {
             sort_rows(&mut rows, sort, descending, installed_first);
             state.items.extend(rows.into_iter().map(Box::new).map(Item::Addon));
@@ -843,13 +836,19 @@ impl App {
         for (tag, indices) in tag_groups {
             let mut group: Vec<Row> = indices.into_iter().map(|i| rows[i].clone()).collect();
             sort_rows(&mut group, SortBy::Name, false, installed_first);
-            state.items.push(Item::Tag { name: tag, count: group.len() });
+            state.items.push(Item::Tag {
+                name: tag,
+                count: group.len(),
+            });
             state.items.extend(group.into_iter().map(Box::new).map(Item::Addon));
         }
         if !untagged_indices.is_empty() {
             let mut untagged: Vec<Row> = untagged_indices.into_iter().map(|i| rows[i].clone()).collect();
             sort_rows(&mut untagged, SortBy::Name, false, installed_first);
-            state.items.push(Item::Tag { name: String::new(), count: untagged.len() });
+            state.items.push(Item::Tag {
+                name: String::new(),
+                count: untagged.len(),
+            });
             state.items.extend(untagged.into_iter().map(Box::new).map(Item::Addon));
         }
     }
@@ -862,7 +861,11 @@ impl App {
             .iter()
             .filter(|m| which(m))
             .map(|m| Row {
-                status: if status.is_empty() { format!("From {}", m.source.name) } else { status.to_string() },
+                status: if status.is_empty() {
+                    format!("From {}", m.source.name)
+                } else {
+                    status.to_string()
+                },
                 ..self.record_row(m, idx)
             })
             .collect()
@@ -947,9 +950,7 @@ impl App {
                     || (b.len() >= 7 && b[..7].eq_ignore_ascii_case("http://"))
             }) {
                 let with_slash = format!("{}/", base.trim_end_matches('/'));
-                match reqwest::Url::parse(&with_slash)
-                    .and_then(|u| u.join(raw.trim_start_matches('/')))
-                {
+                match reqwest::Url::parse(&with_slash).and_then(|u| u.join(raw.trim_start_matches('/'))) {
                     Ok(joined) => std::borrow::Cow::Owned(joined.into()),
                     Err(_) => return (None, None),
                 }
@@ -1000,7 +1001,11 @@ impl App {
             FactItem::plain("addons.txt", if d.in_addons_txt { "Listed" } else { "Not listed" }),
         ];
         if let Some(problem) = d.main_lua_problem() {
-            let label = if problem.starts_with("Invalid Lua in ") { "Lua" } else { "main.lua" };
+            let label = if problem.starts_with("Invalid Lua in ") {
+                "Lua"
+            } else {
+                "main.lua"
+            };
             facts.push(FactItem::plain(label, problem));
         } else if let Some(warnings) = d.lua_warnings(remote.is_some_and(|r| r.info.library)) {
             facts.push(FactItem::plain("Lua check", warnings));
@@ -1057,12 +1062,8 @@ impl App {
         }
         facts.push(FactItem::plain("Id", d.folder.clone()));
 
-        let long_description = remote
-            .map(|r| r.info.long_description.clone())
-            .unwrap_or_default();
-        let release_notes = remote
-            .and_then(|r| r.info.release_notes.clone())
-            .unwrap_or_default();
+        let long_description = remote.map(|r| r.info.long_description.clone()).unwrap_or_default();
+        let release_notes = remote.and_then(|r| r.info.release_notes.clone()).unwrap_or_default();
 
         let mut files: Vec<DetailFile> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -1073,7 +1074,11 @@ impl App {
         for f in &d.files {
             if seen.insert(f.clone()) {
                 if let Some(&live) = remote_sync.get(f.as_str()) {
-                    files.push(DetailFile::syncable(f.clone(), !self.is_pre_sync_disabled(remote_id, f), live));
+                    files.push(DetailFile::syncable(
+                        f.clone(),
+                        !self.is_pre_sync_disabled(remote_id, f),
+                        live,
+                    ));
                 } else {
                     files.push(DetailFile::plain(f.clone()));
                 }
@@ -1233,7 +1238,11 @@ impl App {
                         } else {
                             d.folder.replace('_', " ")
                         };
-                        let alias = if name != d.folder { d.folder.clone() } else { String::new() };
+                        let alias = if name != d.folder {
+                            d.folder.clone()
+                        } else {
+                            String::new()
+                        };
                         let description = if !cam.description.trim().is_empty() {
                             cam.description.clone()
                         } else {
@@ -1262,7 +1271,11 @@ impl App {
                         let name = lua
                             .and_then(|l| l.name.clone())
                             .unwrap_or_else(|| d.folder.replace('_', " "));
-                        let alias = if name != d.folder { d.folder.clone() } else { String::new() };
+                        let alias = if name != d.folder {
+                            d.folder.clone()
+                        } else {
+                            String::new()
+                        };
                         let description = lua.and_then(|l| l.description.clone()).unwrap_or_default();
                         let version = lua.and_then(|l| l.version.clone()).unwrap_or_default();
                         let (status, tone) = if d.in_addons_txt {
@@ -1317,9 +1330,7 @@ impl App {
                     description,
                     tags: Vec::new(),
                     keywords: Vec::new(),
-                    warning: main_lua_problem
-                        .or_else(|| d.lua_warnings(false))
-                        .unwrap_or_default(),
+                    warning: main_lua_problem.or_else(|| d.lua_warnings(false)).unwrap_or_default(),
                     library: false,
                     icon,
                     icon_source,
@@ -1407,7 +1418,11 @@ impl App {
             }
         }
         files.sort_by(|a, b| a.path.cmp(&b.path));
-        let folder = if m.path.is_empty() { m.install_dir.clone() } else { m.install_dir.join(&m.path) };
+        let folder = if m.path.is_empty() {
+            m.install_dir.clone()
+        } else {
+            m.install_dir.join(&m.path)
+        };
         let source_fact = match m.source.local_path() {
             Some(zip) => FactItem::plain("Source", format!("zip file {}", zip.display())),
             None => {
@@ -1422,7 +1437,11 @@ impl App {
         let mut facts = vec![FactItem::plain("Folder", folder.display().to_string()), source_fact];
         let is_lib = remote_meta.map(|i| i.library).unwrap_or(m.library);
         if let Some(problem) = detected.and_then(|d| d.main_lua_problem()) {
-            let label = if problem.starts_with("Invalid Lua in ") { "Lua" } else { "main.lua" };
+            let label = if problem.starts_with("Invalid Lua in ") {
+                "Lua"
+            } else {
+                "main.lua"
+            };
             facts.push(FactItem::plain(label, problem));
         } else if let Some(warnings) = detected.and_then(|d| d.lua_warnings(is_lib)) {
             facts.push(FactItem::plain("Lua check", warnings));
@@ -1448,9 +1467,7 @@ impl App {
             .filter(|i| !i.long_description.is_empty())
             .map(|i| i.long_description.clone())
             .unwrap_or_else(|| m.long_description.clone());
-        let release_notes = remote_meta
-            .and_then(|i| i.release_notes.clone())
-            .unwrap_or_default();
+        let release_notes = remote_meta.and_then(|i| i.release_notes.clone()).unwrap_or_default();
         let mut details = Details {
             long_description,
             release_notes,
@@ -1646,13 +1663,8 @@ impl App {
                     row.description = desc.to_string();
                 }
             }
-            if let Some(note) = on_disk
-                .and_then(|d| d.main_lua_problem().or_else(|| d.lua_warnings(info.library)))
-            {
-                row.warning = combine_warnings(
-                    (!row.warning.is_empty()).then_some(row.warning.as_str()),
-                    Some(&note),
-                );
+            if let Some(note) = on_disk.and_then(|d| d.main_lua_problem().or_else(|| d.lua_warnings(info.library))) {
+                row.warning = combine_warnings((!row.warning.is_empty()).then_some(row.warning.as_str()), Some(&note));
             }
             let expanded = self.is_card_expanded(&source.url, &info.id);
             row.details = if !expanded {
@@ -1800,7 +1812,11 @@ impl App {
                         } else {
                             format!("From {}", m.source.name)
                         };
-                        row.tone = if m.source.url == source.url { Tone::Ok } else { Tone::Muted };
+                        row.tone = if m.source.url == source.url {
+                            Tone::Ok
+                        } else {
+                            Tone::Muted
+                        };
                         row.note = join_note([Some("no downloadable release listed".into()), place(m)]);
                     }
                 }
@@ -1833,7 +1849,11 @@ impl App {
                         }
                     }
                     DetectedOrigin::ClassicManager(cam) => {
-                        row.version = if cam.version.is_empty() { info.version.clone() } else { cam.version.clone() };
+                        row.version = if cam.version.is_empty() {
+                            info.version.clone()
+                        } else {
+                            cam.version.clone()
+                        };
                         row.status = "Classic Addon Manager".into();
                         row.tone = Tone::Ok;
                         row.note = join_note([Some(format!("this source has {}", info.version)), deps_note]);
@@ -1844,7 +1864,11 @@ impl App {
                         row.version = if lua_ver.is_empty() {
                             info.version.clone()
                         } else if info.version.is_empty() || same_version_label(lua_ver, &info.version) {
-                            if info.version.is_empty() { lua_ver.to_string() } else { info.version.clone() }
+                            if info.version.is_empty() {
+                                lua_ver.to_string()
+                            } else {
+                                info.version.clone()
+                            }
                         } else {
                             format!("{lua_ver} → {}", info.version)
                         };
@@ -1854,7 +1878,11 @@ impl App {
                             "Not in addons.txt".into()
                         };
                         row.tone = if d.main_lua_problem().is_some() {
-                            if d.in_addons_txt { Tone::Error } else { Tone::Attention }
+                            if d.in_addons_txt {
+                                Tone::Error
+                            } else {
+                                Tone::Attention
+                            }
                         } else if d.in_addons_txt {
                             Tone::Ok
                         } else {
@@ -1954,7 +1982,10 @@ impl App {
         // Installed from this source but no longer listed by it.
         for m in &self.settings.addons {
             if m.source.url == source.url && !listed_ids.contains(m.id.as_str()) {
-                rows.push(Row { status: "No longer offered".into(), ..self.record_row(m, idx) });
+                rows.push(Row {
+                    status: "No longer offered".into(),
+                    ..self.record_row(m, idx)
+                });
             }
         }
         rows
@@ -2093,7 +2124,11 @@ pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_fir
                 a.like_percentage.unwrap_or(0),
                 a.votes,
             )),
-            SortBy::Added => b.added_at.as_deref().unwrap_or("").cmp(a.added_at.as_deref().unwrap_or("")),
+            SortBy::Added => b
+                .added_at
+                .as_deref()
+                .unwrap_or("")
+                .cmp(a.added_at.as_deref().unwrap_or("")),
         };
         let primary = if descending { primary.reverse() } else { primary };
         let ord = primary.then_with(|| na.cmp(nb)).then_with(|| a.id.cmp(&b.id));
@@ -2155,7 +2190,10 @@ fn status_rank(row: &Row) -> u8 {
 
 /// True when both sources have the same pinned publisher key.
 pub(crate) fn same_publisher(a: &Source, b: &Source) -> bool {
-    match (a.key.as_deref().and_then(parse_public_key), b.key.as_deref().and_then(parse_public_key)) {
+    match (
+        a.key.as_deref().and_then(parse_public_key),
+        b.key.as_deref().and_then(parse_public_key),
+    ) {
         (Some(x), Some(y)) => x == y,
         _ => false,
     }
@@ -2315,7 +2353,10 @@ pub(super) fn push_metadata_facts(facts: &mut Vec<FactItem>, m: MetadataView<'_>
     match (m.like_percentage, m.votes) {
         (Some(pct), Some(v)) => {
             let label = if v == 1 { "vote" } else { "votes" };
-            facts.push(FactItem::plain("Rating", format!("{pct}% positive ({} {label})", format_count(v))));
+            facts.push(FactItem::plain(
+                "Rating",
+                format!("{pct}% positive ({} {label})", format_count(v)),
+            ));
         }
         (Some(pct), None) => {
             facts.push(FactItem::plain("Rating", format!("{pct}% positive")));
@@ -2441,4 +2482,3 @@ pub fn human_size(bytes: u64) -> String {
 pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
-

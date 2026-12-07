@@ -1,13 +1,13 @@
 //! Single-instance lock (`instance.lock`) and local wake IPC (Unix socket / Windows named pipe).
 
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
 #[cfg(unix)]
 use std::{
     io::{BufRead, BufReader, Read, Write},
     time::Duration,
-};
-use std::{
-    fs::File,
-    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
@@ -48,7 +48,10 @@ pub enum Claim {
 }
 
 fn paths(settings_path: &Path) -> (PathBuf, PathBuf) {
-    let dir = settings_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let dir = settings_path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     (dir.join("instance.lock"), dir.join("instance.sock"))
 }
 
@@ -57,9 +60,7 @@ fn pipe_name_for(lock_path: &Path) -> String {
     use sha2::{Digest, Sha256};
     // `lock_path` is created before calling this helper, so canonicalize()
     // consistently succeeds on both the first launch and later launches.
-    let canonical = lock_path
-        .canonicalize()
-        .unwrap_or_else(|_| lock_path.to_path_buf());
+    let canonical = lock_path.canonicalize().unwrap_or_else(|_| lock_path.to_path_buf());
     let mut hasher = Sha256::new();
     if let Ok(domain) = std::env::var("USERDOMAIN") {
         hasher.update(domain.to_ascii_lowercase().as_bytes());
@@ -129,7 +130,10 @@ pub fn claim(settings_path: &Path, show: bool, on_show: impl Fn() + Send + 'stat
             // Still the only instance; we just can't be woken by a second one.
             Err(e) => eprintln!("could not listen on {}: {e}", socket_path.display()),
         }
-        Ok(Claim::First(Guard { _lock: lock, socket: socket_path }))
+        Ok(Claim::First(Guard {
+            _lock: lock,
+            socket: socket_path,
+        }))
     }
     #[cfg(windows)]
     {
@@ -165,11 +169,7 @@ mod windows_pipe {
     use std::{io::Write, thread::JoinHandle, time::Duration};
 
     use anyhow::{Context, Result};
-    use tokio::{
-        io::AsyncReadExt,
-        net::windows::named_pipe::ServerOptions,
-        sync::oneshot,
-    };
+    use tokio::{io::AsyncReadExt, net::windows::named_pipe::ServerOptions, sync::oneshot};
 
     const ERROR_PIPE_BUSY: i32 = 231;
     const ERROR_NO_DATA: i32 = 232;
@@ -180,6 +180,7 @@ mod windows_pipe {
     ) -> Result<Option<(oneshot::Sender<()>, JoinHandle<()>)>> {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let pipe_name_thread = pipe_name.clone();
         let thread = std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
@@ -200,7 +201,7 @@ mod windows_pipe {
                         .max_instances(1)
                         .in_buffer_size(128)
                         .out_buffer_size(0)
-                        .create(&pipe_name)
+                        .create(&pipe_name_thread)
                     {
                         Ok(s) => {
                             let _ = ready_tx.send(Ok(()));
@@ -296,7 +297,11 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            assert_eq!(shown.load(Ordering::SeqCst), 1, "the first instance was asked to show itself");
+            assert_eq!(
+                shown.load(Ordering::SeqCst),
+                1,
+                "the first instance was asked to show itself"
+            );
         }
         assert!(matches!(claim(&settings, false, || {}).unwrap(), Claim::AlreadyRunning));
 

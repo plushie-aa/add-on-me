@@ -23,8 +23,8 @@ use crate::{
     auth::{AccessPolicy, DiscordAuth},
     publish::PublishService,
     routes::ApiError,
-    CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, CLIENT_SIGNATURE_FILE, DATA_KEY_FILE,
-    MAX_KDL_BYTES, MAX_SIG_BYTES, PUBLISHER_KEY_FILE,
+    CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, CLIENT_SIGNATURE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES,
+    MAX_SIG_BYTES, PUBLISHER_KEY_FILE,
 };
 
 pub(crate) const LIST_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -152,14 +152,12 @@ impl FileStamp {
     }
 }
 
-
 pub(crate) fn policy_of(config: &Config) -> AccessPolicy {
     AccessPolicy {
         require_auth: config.require_auth,
         require_roles: config.require_roles.clone(),
     }
 }
-
 
 pub(crate) async fn try_cached_listing(state: &AppState) -> Option<Arc<CachedListing>> {
     let entry = state.listing_cache.lock().unwrap().clone()?;
@@ -254,7 +252,9 @@ pub(crate) async fn scan_with_policies(
         if !is_valid_id(&id) {
             found.push((
                 path,
-                Err(anyhow::anyhow!("addon file names may only use letters, digits, '-', '_' and '.'")),
+                Err(anyhow::anyhow!(
+                    "addon file names may only use letters, digits, '-', '_' and '.'"
+                )),
             ));
             continue;
         }
@@ -348,11 +348,7 @@ pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -
         anyhow::bail!("{what} ({}) is not a regular file", path.display());
     }
     if meta.len() > max_bytes {
-        anyhow::bail!(
-            "{what} ({}) is larger than {} bytes",
-            path.display(),
-            max_bytes
-        );
+        anyhow::bail!("{what} ({}) is larger than {} bytes", path.display(), max_bytes);
     }
     let file = tokio::fs::File::open(path)
         .await
@@ -369,15 +365,13 @@ pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -
             max_bytes
         );
     }
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("{what} ({}) is not valid UTF-8", path.display()))?;
+    let text = String::from_utf8(bytes).with_context(|| format!("{what} ({}) is not valid UTF-8", path.display()))?;
     Ok(Some(text))
 }
 
 /// Resolves `rel` under `base`, rejecting symlinks along the path, and returns leaf metadata.
 pub(crate) async fn check_no_symlinks_under_meta(base: &Path, rel: &str) -> anyhow::Result<(PathBuf, Metadata)> {
-    let clean = clean_rel_path(rel)
-        .ok_or_else(|| anyhow::anyhow!("unsafe relative path {rel:?}"))?;
+    let clean = clean_rel_path(rel).ok_or_else(|| anyhow::anyhow!("unsafe relative path {rel:?}"))?;
     let base_meta = tokio::fs::symlink_metadata(base)
         .await
         .with_context(|| format!("inspecting {}", base.display()))?;
@@ -424,8 +418,7 @@ pub(crate) async fn load_client_release(
     let Some(text) = read_bounded_text(&config_path, MAX_KDL_BYTES, "client release config").await? else {
         return Ok(None);
     };
-    let config = parse_client_release_config(&text)
-        .with_context(|| format!("in {}", config_path.display()))?;
+    let config = parse_client_release_config(&text).with_context(|| format!("in {}", config_path.display()))?;
     let mut targets = Vec::with_capacity(config.targets.len());
     let mut files = Vec::with_capacity(config.targets.len());
     for (target, rel_file) in config.targets {
@@ -465,10 +458,7 @@ pub(crate) async fn load_client_release(
 
 pub(crate) async fn check_client_signature(state: &AppState, release: &ClientRelease) {
     let dedicated = state.dir.join(CLIENT_DIR).join(CLIENT_PUBLISHER_KEY_FILE);
-    let key_path = if tokio::fs::metadata(&dedicated)
-        .await
-        .is_ok_and(|m| m.is_file())
-    {
+    let key_path = if tokio::fs::metadata(&dedicated).await.is_ok_and(|m| m.is_file()) {
         dedicated
     } else {
         state.dir.join(PUBLISHER_KEY_FILE)
@@ -566,16 +556,18 @@ pub(crate) async fn find(state: &AppState, id: &str) -> Result<Option<(PathBuf, 
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => Ok(Some((path, meta))),
         Ok(_) => Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow::Error::from(e).context(format!("reading {}", path.display())).into()),
+        Err(e) => Err(anyhow::Error::from(e)
+            .context(format!("reading {}", path.display()))
+            .into()),
     }
 }
 
 pub(crate) fn addon_requires_auth(state: &AppState, policy: &AccessPolicy) -> bool {
-    state.auth.as_ref().is_some_and(|a| {
-        a.config().require_auth_all || policy.require_auth || !policy.require_roles.is_empty()
-    })
+    state
+        .auth
+        .as_ref()
+        .is_some_and(|a| a.config().require_auth_all || policy.require_auth || !policy.require_roles.is_empty())
 }
-
 
 pub(crate) fn files_dir(state: &AppState, id: &str) -> PathBuf {
     state.dir.join(id)
@@ -602,17 +594,11 @@ async fn read_data_signature(zip_path: &Path) -> anyhow::Result<Option<DataSigna
     let Some(text) = read_bounded_text(&sig_path, MAX_SIG_BYTES, "addon data signature").await? else {
         return Ok(None);
     };
-    let parsed = parse_data_signature_file(&text)
-        .with_context(|| format!("in {}", sig_path.display()))?;
+    let parsed = parse_data_signature_file(&text).with_context(|| format!("in {}", sig_path.display()))?;
     Ok(Some(parsed))
 }
 
-async fn load_info(
-    state: &AppState,
-    id: &str,
-    path: &Path,
-    meta: &Metadata,
-) -> anyhow::Result<AddonInfo> {
+async fn load_info(state: &AppState, id: &str, path: &Path, meta: &Metadata) -> anyhow::Result<AddonInfo> {
     Ok(load_info_with_policy(state, id, path, meta).await?.0)
 }
 
@@ -631,14 +617,20 @@ pub(crate) async fn load_info_with_policy(
     for entry in &config.sync {
         let file = &entry.path;
         let target = &entry.target;
-        let file_path = check_no_symlinks_under(&sync_root, file)
-            .await
-            .with_context(|| format!("the config syncs {file}, but {} is invalid or missing", sync_root.join(file).display()))?;
+        let file_path = check_no_symlinks_under(&sync_root, file).await.with_context(|| {
+            format!(
+                "the config syncs {file}, but {} is invalid or missing",
+                sync_root.join(file).display()
+            )
+        })?;
         let file_meta = tokio::fs::symlink_metadata(&file_path)
             .await
             .with_context(|| format!("the config syncs {file}, but {} is missing", file_path.display()))?;
         if file_meta.file_type().is_symlink() || !file_meta.is_file() {
-            anyhow::bail!("the config syncs {file}, but {} is not a regular file", file_path.display());
+            anyhow::bail!(
+                "the config syncs {file}, but {} is not a regular file",
+                file_path.display()
+            );
         }
         if entry.live {
             has_live = true;
@@ -839,8 +831,7 @@ async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow
 }
 
 fn sha256_file_with_stamp(path: &Path) -> anyhow::Result<(FileStamp, String)> {
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let meta = file.metadata().with_context(|| format!("stating {}", path.display()))?;
     let stamp = FileStamp::of(&meta);
     let mut hasher = Sha256::new();

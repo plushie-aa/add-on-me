@@ -77,7 +77,12 @@ impl Outcome {
         let mut parts = Vec::new();
         match &self.zip {
             None => {}
-            Some(None) => parts.push(format!("installed {} {} into {}", info.name, info.version, dest.display())),
+            Some(None) => parts.push(format!(
+                "installed {} {} into {}",
+                info.name,
+                info.version,
+                dest.display()
+            )),
             Some(Some(old)) if *old != info.version => {
                 parts.push(format!("updated {} from {old} to {}", info.name, info.version))
             }
@@ -116,11 +121,7 @@ pub(super) struct SyncFilesCtx<'a> {
     pub other_paths: &'a HashMap<String, String>,
 }
 
-pub(super) async fn sync_files(
-    ctx: &SyncFilesCtx<'_>,
-    record: &mut ManagedAddon,
-    outcome: &mut Outcome,
-) -> Result<()> {
+pub(super) async fn sync_files(ctx: &SyncFilesCtx<'_>, record: &mut ManagedAddon, outcome: &mut Outcome) -> Result<()> {
     let (api, source, info, auth_token, allow_http, owned_by_others, other_paths) = (
         ctx.api,
         ctx.source,
@@ -282,7 +283,7 @@ pub(super) async fn sync_files_only(
         return Ok(Outcome::default());
     }
     let (mut record, owned_by_others, other_paths, allow_http, auth_token) = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         app.check_url_allowed(&source.url)?;
         if let Trust::Rejected(why) = app.trust_uncached(source, info) {
             bail!("{} is {why}", info.name);
@@ -304,9 +305,8 @@ pub(super) async fn sync_files_only(
     if !record.install_dir.is_dir() {
         return Ok(Outcome::default());
     }
-    let zip_needed = record.files.is_empty()
-        || !record.sha256.eq_ignore_ascii_case(&info.sha256)
-        || record.path != info.path;
+    let zip_needed =
+        record.files.is_empty() || !record.sha256.eq_ignore_ascii_case(&info.sha256) || record.path != info.path;
 
     let mut outcome = Outcome::default();
     if !zip_needed {
@@ -331,10 +331,8 @@ pub(super) async fn sync_files_only(
         }
         record.source = source.clone();
         let changed_meta = outcome.changed()
-            || shared.lock().unwrap().settings.addon(&record.id).is_some_and(|cur| {
-                cur.release != record.release
-                    || cur.data_release != record.data_release
-                    || cur.synced != record.synced
+            || shared.lock_or_recover().settings.addon(&record.id).is_some_and(|cur| {
+                cur.release != record.release || cur.data_release != record.data_release || cur.synced != record.synced
             });
         if changed_meta {
             save_record(shared, &record)?;
@@ -350,10 +348,7 @@ pub(super) async fn sync_files_only(
         .filter(|f| {
             f.live
                 && !record.is_sync_disabled(&f.target)
-                && record
-                    .synced
-                    .iter()
-                    .any(|s| s.target.eq_ignore_ascii_case(&f.target))
+                && record.synced.iter().any(|s| s.target.eq_ignore_ascii_case(&f.target))
         })
         .cloned()
         .collect();
@@ -467,9 +462,11 @@ pub(super) async fn sync_files_only(
         record.data_release = Some(record.data_release.unwrap_or(0).max(dr));
     }
     let changed_meta = outcome.changed()
-        || shared.lock().unwrap().settings.addon(&record.id).is_some_and(|cur| {
-            cur.data_release != record.data_release || cur.synced != record.synced
-        });
+        || shared
+            .lock_or_recover()
+            .settings
+            .addon(&record.id)
+            .is_some_and(|cur| cur.data_release != record.data_release || cur.synced != record.synced);
     if changed_meta {
         save_record(shared, &record)?;
     }
@@ -479,7 +476,7 @@ pub(super) async fn sync_files_only(
 /// Silently syncs all changed synced files across currently fetched signed sources without prompting.
 pub async fn sync_all_changed_files(shared: &Shared, api: &Api) -> (Vec<String>, Vec<String>) {
     let jobs: Vec<(Source, RemoteAddon, ManagedAddon)> = {
-        let app = shared.lock().unwrap();
+        let app = shared.lock_or_recover();
         app.settings
             .addons
             .iter()
@@ -523,7 +520,7 @@ pub async fn set_file_sync(
     enabled: bool,
 ) -> Result<String> {
     let sync_job = {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.lock_or_recover();
         let Some(mut m) = app.settings.addon(id).cloned() else {
             let entry = app.pre_sync_disabled.entry(id.to_string()).or_default();
             if enabled {
@@ -555,7 +552,11 @@ pub async fn set_file_sync(
         }
 
         // Re-enabling sync on an installed addon: verify trust live (uncached) before syncing.
-        let src_url = if !m.source.url.is_empty() { m.source.url.as_str() } else { source_url };
+        let src_url = if !m.source.url.is_empty() {
+            m.source.url.as_str()
+        } else {
+            source_url
+        };
         let source = app.source_for(&m.source);
         let remote_file = app
             .remote
@@ -578,9 +579,7 @@ pub async fn set_file_sync(
             return Ok(format!("Enabled syncing for {target} (will sync on next update)."));
         };
 
-        if source.kind == SourceKind::Signed
-            && (m.source.url == source.url || same_publisher(&m.source, &source))
-        {
+        if source.kind == SourceKind::Signed && (m.source.url == source.url || same_publisher(&m.source, &source)) {
             match compare(&m, &info) {
                 Change::Older => bail!(
                     "{} offers an older release than the one installed; refusing to sync {target}",
@@ -599,13 +598,25 @@ pub async fn set_file_sync(
         let (owned_by_others, other_paths) = app.other_addon_ownership(id, &m.install_dir);
         let auth_token = app.credentials.get(&source.url);
         let allow_http = app.settings.allow_http;
-        (source, info, sync_file, m, owned_by_others, other_paths, auth_token, allow_http)
+        (
+            source,
+            info,
+            sync_file,
+            m,
+            owned_by_others,
+            other_paths,
+            auth_token,
+            allow_http,
+        )
     };
 
     let (source, info, sync_file, m, owned_by_others, other_paths, auth_token, allow_http) = sync_job;
     let dest = m.install_dir.clone();
     if !dest.is_dir() {
-        bail!("The folder {} is not there, so {target} was not synced.", dest.display());
+        bail!(
+            "The folder {} is not there, so {target} was not synced.",
+            dest.display()
+        );
     }
     if clean_rel_path(target).as_deref() != Some(target) {
         bail!("{}'s config asks to sync to an unsafe path: {target:?}", info.name);
@@ -662,7 +673,7 @@ pub async fn set_file_sync(
     }
 
     {
-        let mut app = shared.lock().unwrap();
+        let mut app = shared.lock_or_recover();
         if let Some(record) = app.settings.addons.iter_mut().find(|a| a.id == id) {
             record.set_sync_disabled(target, false);
             record.synced.retain(|s| !s.target.eq_ignore_ascii_case(target));
@@ -687,4 +698,3 @@ pub async fn set_file_sync(
         format!("Enabled syncing for {target} (already up to date).")
     })
 }
-
