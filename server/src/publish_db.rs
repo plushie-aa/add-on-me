@@ -240,14 +240,6 @@ impl PublishDb {
         self.write_tx(|tx| tx.insert_audit(entry))
     }
 
-    /// Returns the number of rows in `audit_log` (for observability/tests).
-    #[allow(dead_code)]
-    pub(crate) fn audit_entry_count(&self) -> anyhow::Result<u64> {
-        let conn = self.conn.lock().unwrap();
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
-        Ok(count.max(0) as u64)
-    }
-
     fn maybe_migrate_legacy_json(&self, state_dir: &Path) -> anyhow::Result<()> {
         let legacy_path = state_dir.join(LEGACY_STATE_JSON_FILE);
         let Some(bytes) = read_no_symlink(&legacy_path)? else {

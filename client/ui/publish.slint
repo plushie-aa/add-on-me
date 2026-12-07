@@ -5,7 +5,10 @@ import {
     Theme, Colors, SourceItem, PublishAddonItem, PublishSubmissionItem,
     PublishCollabRequestItem
 } from "theme.slint";
-import { AccentButton, SoftButton, Badge, SettingsTab, Card, Switch } from "components.slint";
+import {
+    AccentButton, SoftButton, Badge, SettingsTab, Card, Switch,
+    FieldLabel, FieldHint, FormSection, LabeledInput
+} from "components.slint";
 
 component ModeSegment inherits Rectangle {
     in property <bool> is-update;
@@ -67,53 +70,6 @@ component ModeSegment inherits Rectangle {
                 mouse-cursor: pointer;
                 clicked => { root.select(true); }
             }
-        }
-    }
-}
-
-component FieldLabel inherits Text {
-    color: Colors.text;
-    font-size: 12px;
-    font-weight: 600;
-}
-
-component FieldHint inherits Text {
-    color: Colors.muted;
-    font-size: 11px;
-    wrap: word-wrap;
-}
-
-component FormSection inherits VerticalLayout {
-    in property <string> title;
-    in property <string> hint;
-    spacing: 8px;
-
-    VerticalLayout {
-        spacing: 2px;
-        Text {
-            text: root.title;
-            color: Colors.text;
-            font-size: 14px;
-            font-weight: 700;
-        }
-        if root.hint != "": Text {
-            text: root.hint;
-            color: Colors.muted;
-            font-size: 11.5px;
-            wrap: word-wrap;
-        }
-    }
-
-    Rectangle {
-        background: Colors.card;
-        border-radius: 10px;
-        border-width: 1px;
-        border-color: Colors.border;
-
-        VerticalLayout {
-            padding: 18px;
-            spacing: 16px;
-            @children
         }
     }
 }
@@ -681,48 +637,36 @@ export component PublishPage inherits Rectangle {
                             // ID + Folder
                             HorizontalLayout {
                                 spacing: 14px;
-                                VerticalLayout {
+                                LabeledInput {
                                     horizontal-stretch: 1;
-                                    spacing: 6px;
-                                    FieldLabel { text: "Addon ID *"; }
-                                    LineEdit {
-                                        placeholder-text: "e.g. my-addon";
-                                        text <=> root.draft-id;
-                                    }
-                                    FieldHint { text: "Unique catalog slug — no spaces."; }
+                                    label: "Addon ID *";
+                                    placeholder: "e.g. my-addon";
+                                    hint: "Unique catalog slug — no spaces.";
+                                    text <=> root.draft-id;
                                 }
-                                VerticalLayout {
+                                LabeledInput {
                                     horizontal-stretch: 1;
-                                    spacing: 6px;
-                                    FieldLabel { text: "In-game folder name *"; }
-                                    LineEdit {
-                                        placeholder-text: "e.g. MyAddon";
-                                        text <=> root.draft-path;
-                                    }
-                                    FieldHint { text: "Folder extracted inside AAClassic/Addon/."; }
+                                    label: "In-game folder name *";
+                                    placeholder: "e.g. MyAddon";
+                                    hint: "Folder extracted inside AAClassic/Addon/.";
+                                    text <=> root.draft-path;
                                 }
                             }
 
                             // Display name + Version
                             HorizontalLayout {
                                 spacing: 14px;
-                                VerticalLayout {
+                                LabeledInput {
                                     horizontal-stretch: 2;
-                                    spacing: 6px;
-                                    FieldLabel { text: "Display name *"; }
-                                    LineEdit {
-                                        placeholder-text: "My Awesome Addon";
-                                        text <=> root.draft-name;
-                                    }
+                                    label: "Display name *";
+                                    placeholder: "My Awesome Addon";
+                                    text <=> root.draft-name;
                                 }
-                                VerticalLayout {
+                                LabeledInput {
                                     horizontal-stretch: 1;
-                                    spacing: 6px;
-                                    FieldLabel { text: "Version *"; }
-                                    LineEdit {
-                                        placeholder-text: "1.0.0";
-                                        text <=> root.draft-version;
-                                    }
+                                    label: "Version *";
+                                    placeholder: "1.0.0";
+                                    text <=> root.draft-version;
                                 }
                             }
 
@@ -806,24 +750,18 @@ export component PublishPage inherits Rectangle {
                             }
 
                             // Description
-                            VerticalLayout {
-                                spacing: 6px;
-                                FieldLabel { text: "Description"; }
-                                LineEdit {
-                                    placeholder-text: "One-line summary shown on the addon card";
-                                    text <=> root.draft-description;
-                                }
-                                FieldHint { text: "Short summary displayed on addon cards and in search results."; }
+                            LabeledInput {
+                                label: "Description";
+                                placeholder: "One-line summary shown on the addon card";
+                                hint: "Short summary displayed on addon cards and in search results.";
+                                text <=> root.draft-description;
                             }
 
                             // Author
-                            VerticalLayout {
-                                spacing: 6px;
-                                FieldLabel { text: "Author"; }
-                                LineEdit {
-                                    placeholder-text: "Defaults to main.lua or your Discord name";
-                                    text <=> root.draft-author;
-                                }
+                            LabeledInput {
+                                label: "Author";
+                                placeholder: "Defaults to main.lua or your Discord name";
+                                text <=> root.draft-author;
                             }
                         }
 
@@ -865,15 +803,12 @@ export component PublishPage inherits Rectangle {
                                     }
                                     FieldHint { text: "GitHub repository in user/repo form."; }
                                 }
-                                VerticalLayout {
+                                LabeledInput {
                                     horizontal-stretch: 1;
-                                    spacing: 6px;
-                                    FieldLabel { text: "Branch"; }
-                                    LineEdit {
-                                        placeholder-text: "main";
-                                        text <=> root.draft-branch;
-                                    }
-                                    FieldHint { text: "Optional branch name."; }
+                                    label: "Branch";
+                                    placeholder: "main";
+                                    hint: "Optional branch name.";
+                                    text <=> root.draft-branch;
                                 }
                             }
                         }
@@ -926,14 +861,11 @@ export component PublishPage inherits Rectangle {
                             }
 
                             // Keywords
-                            VerticalLayout {
-                                spacing: 6px;
-                                FieldLabel { text: "Keywords"; }
-                                LineEdit {
-                                    placeholder-text: "e.g. buff, timer, alert, dps";
-                                    text <=> root.draft-keywords;
-                                }
-                                FieldHint { text: "Optional comma-separated search keywords."; }
+                            LabeledInput {
+                                label: "Keywords";
+                                placeholder: "e.g. buff, timer, alert, dps";
+                                hint: "Optional comma-separated search keywords.";
+                                text <=> root.draft-keywords;
                             }
 
                             // Library toggle
@@ -954,37 +886,26 @@ export component PublishPage inherits Rectangle {
 
                             HorizontalLayout {
                                 spacing: 14px;
-                                VerticalLayout {
+                                LabeledInput {
                                     horizontal-stretch: 1;
-                                    spacing: 6px;
-                                    FieldLabel { text: "Dependencies"; }
-                                    LineEdit {
-                                        placeholder-text: "e.g. core-lib, ui-utils";
-                                        text <=> root.draft-dependencies;
-                                    }
-                                    FieldHint { text: "Comma-separated addon IDs installed alongside your addon."; }
+                                    label: "Dependencies";
+                                    placeholder: "e.g. core-lib, ui-utils";
+                                    hint: "Comma-separated addon IDs installed alongside your addon.";
+                                    text <=> root.draft-dependencies;
                                 }
-                                VerticalLayout {
+                                LabeledInput {
                                     horizontal-stretch: 1;
-                                    spacing: 6px;
-                                    FieldLabel { text: "Ko-fi username"; }
-                                    LineEdit {
-                                        placeholder-text: "yourname";
-                                        text <=> root.draft-kofi;
-                                    }
-                                    FieldHint { text: "Players can support you at ko-fi.com."; }
+                                    label: "Ko-fi username";
+                                    placeholder: "yourname";
+                                    hint: "Players can support you at ko-fi.com.";
+                                    text <=> root.draft-kofi;
                                 }
                             }
 
-                            VerticalLayout {
-                                spacing: 6px;
-                                FieldLabel {
-                                    text: root.draft-is-update ? "Release notes" : "Notes for reviewers";
-                                }
-                                LineEdit {
-                                    placeholder-text: "What changed or what reviewers should know";
-                                    text <=> root.draft-notes;
-                                }
+                            LabeledInput {
+                                label: root.draft-is-update ? "Release notes" : "Notes for reviewers";
+                                placeholder: "What changed or what reviewers should know";
+                                text <=> root.draft-notes;
                             }
                         }
 

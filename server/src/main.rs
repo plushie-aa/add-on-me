@@ -1,5 +1,7 @@
 //! CLI entrypoint for serving, packing, signing, and verifying addon repositories.
 
+#![forbid(unsafe_code)]
+
 mod server_config;
 
 use std::{
@@ -18,7 +20,7 @@ use addon_server::{
 use addon_shared::{format_public_key, format_secret_key, parse_secret_key};
 use anyhow::{bail, Context};
 use clap::{builder::BoolishValueParser, error::ErrorKind, Args, Parser, Subcommand};
-use server_config::{load_server_config, ServerFileConfig};
+use server_config::{load_server_config, ConfigSecrets, ServerFileConfig};
 use zeroize::Zeroizing;
 
 #[derive(Parser, Debug)]
@@ -473,9 +475,7 @@ struct ServeArgs {
     discord_cache_secs: u64,
     discord_grace_secs: u64,
     discord_client_id_from_cfg: Option<String>,
-    discord_client_secret_from_cfg: Option<Zeroizing<String>>,
-    discord_bot_token_from_cfg: Option<Zeroizing<String>>,
-    auth_session_secret_from_cfg: Option<Zeroizing<String>>,
+    cfg_secrets: ConfigSecrets,
     publish_key: Option<PathBuf>,
     publish_data_key: Option<PathBuf>,
     publish_reviewer_roles: Vec<String>,
@@ -485,7 +485,6 @@ struct ServeArgs {
     publish_quotas: PublishQuotaFlags,
     trusted_proxies: Vec<IpAddr>,
     metrics_token: Option<Zeroizing<String>>,
-    metrics_token_from_cfg: Option<Zeroizing<String>>,
     dev_auth: bool,
     dev_user: Option<String>,
     dev_user_id: Option<String>,
@@ -511,18 +510,7 @@ impl std::fmt::Debug for ServeArgs {
             .field("discord_cache_secs", &self.discord_cache_secs)
             .field("discord_grace_secs", &self.discord_grace_secs)
             .field("discord_client_id_from_cfg", &self.discord_client_id_from_cfg)
-            .field(
-                "discord_client_secret_from_cfg",
-                &self.discord_client_secret_from_cfg.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "discord_bot_token_from_cfg",
-                &self.discord_bot_token_from_cfg.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "auth_session_secret_from_cfg",
-                &self.auth_session_secret_from_cfg.as_ref().map(|_| "[REDACTED]"),
-            )
+            .field("cfg_secrets", &self.cfg_secrets)
             .field("publish_key", &self.publish_key)
             .field("publish_data_key", &self.publish_data_key)
             .field("publish_reviewer_roles", &self.publish_reviewer_roles)
@@ -532,10 +520,6 @@ impl std::fmt::Debug for ServeArgs {
             .field("publish_quotas", &self.publish_quotas)
             .field("trusted_proxies", &self.trusted_proxies)
             .field("metrics_token", &self.metrics_token.as_ref().map(|_| "[REDACTED]"))
-            .field(
-                "metrics_token_from_cfg",
-                &self.metrics_token_from_cfg.as_ref().map(|_| "[REDACTED]"),
-            )
             .field("dev_auth", &self.dev_auth)
             .field("dev_user", &self.dev_user)
             .field("dev_user_id", &self.dev_user_id)
@@ -666,9 +650,7 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                 discord_cache_secs: s.discord_cache_secs.or(cfg.discord_cache_secs).unwrap_or(300),
                 discord_grace_secs: s.discord_grace_secs.or(cfg.discord_grace_secs).unwrap_or(3600),
                 discord_client_id_from_cfg: cfg.discord_client_id.take(),
-                discord_client_secret_from_cfg: cfg.discord_client_secret.take().map(Zeroizing::new),
-                discord_bot_token_from_cfg: cfg.discord_bot_token.take().map(Zeroizing::new),
-                auth_session_secret_from_cfg: cfg.auth_session_secret.take().map(Zeroizing::new),
+                cfg_secrets: std::mem::take(&mut cfg.secrets),
                 publish_key: non_empty_path(s.publish_key).or_else(|| cfg.publish_key.take()),
                 publish_data_key: non_empty_path(s.publish_data_key)
                     .or_else(|| cfg.publish_data_key.take()),
@@ -688,7 +670,6 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                 publish_quotas,
                 trusted_proxies: merge_unique_ips(s.trusted_proxy, &cfg.trusted_proxies),
                 metrics_token: non_empty_str(s.metrics_token).map(Zeroizing::new),
-                metrics_token_from_cfg: cfg.metrics_token.take().map(Zeroizing::new),
                 dev_auth,
                 dev_user: non_empty_str(s.dev_user),
                 dev_user_id: non_empty_str(s.dev_user_id),
@@ -938,25 +919,13 @@ fn build_discord_auth(args: &mut ServeArgs) -> anyhow::Result<Option<Arc<Discord
         .or_else(|| args.discord_client_id_from_cfg.take())
         .context("Discord auth requires DISCORD_CLIENT_ID (or DISCORD_CLIENT_ID_FILE / discord-client-id in addon-server.kdl)")?;
     let client_secret = env_secret("DISCORD_CLIENT_SECRET")?
-        .or_else(|| {
-            args.discord_client_secret_from_cfg
-                .take()
-                .map(|mut z| std::mem::take(&mut *z))
-        })
+        .or_else(|| args.cfg_secrets.discord_client_secret.take())
         .context("Discord auth requires DISCORD_CLIENT_SECRET (or DISCORD_CLIENT_SECRET_FILE / discord-client-secret in addon-server.kdl)")?;
     let bot_token = env_secret("DISCORD_BOT_TOKEN")?
-        .or_else(|| {
-            args.discord_bot_token_from_cfg
-                .take()
-                .map(|mut z| std::mem::take(&mut *z))
-        })
+        .or_else(|| args.cfg_secrets.discord_bot_token.take())
         .context("Discord auth requires DISCORD_BOT_TOKEN (or DISCORD_BOT_TOKEN_FILE / discord-bot-token in addon-server.kdl)")?;
     let session_secret_str = env_secret("AUTH_SESSION_SECRET")?
-        .or_else(|| {
-            args.auth_session_secret_from_cfg
-                .take()
-                .map(|mut z| std::mem::take(&mut *z))
-        })
+        .or_else(|| args.cfg_secrets.auth_session_secret.take())
         .context("Discord auth requires AUTH_SESSION_SECRET (or AUTH_SESSION_SECRET_FILE / auth-session-secret in addon-server.kdl, at least 32 bytes)")?;
 
     let cfg = DiscordAuthConfig {
@@ -1389,7 +1358,7 @@ async fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
     let metrics_token = resolve_with_env_file(
         args.metrics_token.take().map(|mut z| std::mem::take(&mut *z)),
         "ADDON_METRICS_TOKEN",
-        args.metrics_token_from_cfg.take().map(|mut z| std::mem::take(&mut *z)),
+        args.cfg_secrets.metrics_token.take(),
     )?;
     let limits = Limits {
         max_connections: args.max_connections,
@@ -1559,9 +1528,7 @@ mod tests {
             discord_cache_secs: 300,
             discord_grace_secs: 3600,
             discord_client_id_from_cfg: None,
-            discord_client_secret_from_cfg: None,
-            discord_bot_token_from_cfg: None,
-            auth_session_secret_from_cfg: None,
+            cfg_secrets: ConfigSecrets::default(),
             publish_key: None,
             publish_data_key: None,
             publish_reviewer_roles: Vec::new(),
@@ -1571,7 +1538,6 @@ mod tests {
             publish_quotas: PublishQuotaFlags::default(),
             trusted_proxies: Vec::new(),
             metrics_token: None,
-            metrics_token_from_cfg: None,
             dev_auth: false,
             dev_user: None,
             dev_user_id: None,
@@ -1622,9 +1588,7 @@ mod tests {
             discord_cache_secs: 120,
             discord_grace_secs: 1800,
             discord_client_id_from_cfg: None,
-            discord_client_secret_from_cfg: None,
-            discord_bot_token_from_cfg: None,
-            auth_session_secret_from_cfg: None,
+            cfg_secrets: ConfigSecrets::default(),
             publish_key: None,
             publish_data_key: None,
             publish_reviewer_roles: Vec::new(),
@@ -1634,7 +1598,6 @@ mod tests {
             publish_quotas: PublishQuotaFlags::default(),
             trusted_proxies: Vec::new(),
             metrics_token: None,
-            metrics_token_from_cfg: None,
             dev_auth: false,
             dev_user: None,
             dev_user_id: None,

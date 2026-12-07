@@ -151,12 +151,6 @@ impl CredentialStore {
         self.set_author_key(source_url, &sk)?;
         Ok((sk, pub_text))
     }
-
-    #[allow(dead_code)]
-    pub fn delete_author_key(&self, source_url: &str) -> Result<()> {
-        let key = author_storage_key(source_url);
-        self.delete(&key)
-    }
 }
 
 fn delete_from_file(path: &Path, key: &str) -> Result<()> {

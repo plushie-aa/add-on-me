@@ -1,0 +1,422 @@
+use super::*;
+
+struct PublishPost<'a> {
+    base_url: &'a str,
+    path: &'a str,
+    auth_token: &'a str,
+    allow_http: bool,
+    what: &'a str,
+    timeout: Duration,
+}
+
+impl Api {
+    pub async fn publish_status(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+    ) -> Result<addon_shared::publish::PublishStatus> {
+        let url = parse_base(base_url)?
+            .join(addon_shared::publish::PUBLISH_STATUS_PATH.trim_start_matches('/'))
+            .context("building the publish status address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let mut req = self.http.get(url).timeout(Duration::from_secs(20));
+        if !auth_token.is_empty() {
+            req = req.bearer_auth(auth_token);
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on publish status; refusing");
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(addon_shared::publish::PublishStatus::default());
+        }
+        let body = read_publish_response(response, base_url, "publish status", 2 * 1024 * 1024).await?;
+        serde_json::from_slice(&body).with_context(|| format!("{base_url} sent invalid publish status"))
+    }
+
+    pub async fn publish_key_challenge(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+    ) -> Result<addon_shared::publish::KeyChallengeResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_KEY_CHALLENGE_PATH,
+                auth_token,
+                allow_http,
+                what: "key challenge",
+                timeout: Duration::from_secs(20),
+            },
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Registers a signed Ed25519 author public key (`POST /api/publish/key/register`).
+    pub async fn publish_key_register(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::RegisterKeyRequest,
+    ) -> Result<addon_shared::publish::RegisterKeyResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_KEY_REGISTER_PATH,
+                auth_token,
+                allow_http,
+                what: "key registration",
+                timeout: Duration::from_secs(20),
+            },
+            req,
+        )
+        .await
+    }
+
+    /// Uploads a signed addon zip for review or direct update (`POST /api/publish/submit`).
+    pub async fn publish_submit(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::PublishSubmitRequest,
+    ) -> Result<addon_shared::publish::PublishSubmitResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_SUBMIT_PATH,
+                auth_token,
+                allow_http,
+                what: "addon submission",
+                timeout: Duration::from_secs(120),
+            },
+            req,
+        )
+        .await
+    }
+
+    /// Requests adding a collaborator to an owned addon (`POST /api/publish/collaborators/request`).
+    pub async fn publish_request_collaborator(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::CollaboratorActionRequest,
+    ) -> Result<addon_shared::publish::CollaboratorActionResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_COLLAB_REQUEST_PATH,
+                auth_token,
+                allow_http,
+                what: "collaborator request",
+                timeout: Duration::from_secs(20),
+            },
+            req,
+        )
+        .await
+    }
+
+    /// Removes a collaborator or cancels a pending request (`POST /api/publish/collaborators/remove`).
+    pub async fn publish_remove_collaborator(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::CollaboratorActionRequest,
+    ) -> Result<addon_shared::publish::CollaboratorActionResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_COLLAB_REMOVE_PATH,
+                auth_token,
+                allow_http,
+                what: "collaborator removal",
+                timeout: Duration::from_secs(20),
+            },
+            req,
+        )
+        .await
+    }
+
+    /// Approves or rejects a pending addon submission (`POST /api/publish/review/submission`).
+    pub async fn publish_review_submission(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::ReviewDecisionRequest,
+    ) -> Result<addon_shared::publish::ReviewDecisionResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_REVIEW_SUBMISSION_PATH,
+                auth_token,
+                allow_http,
+                what: "submission review",
+                timeout: Duration::from_secs(60),
+            },
+            req,
+        )
+        .await
+    }
+
+    /// Approves or rejects a pending collaborator request (`POST /api/publish/review/collaborator`).
+    pub async fn publish_review_collaborator(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::ReviewDecisionRequest,
+    ) -> Result<addon_shared::publish::ReviewDecisionResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_REVIEW_COLLAB_PATH,
+                auth_token,
+                allow_http,
+                what: "collaborator review",
+                timeout: Duration::from_secs(20),
+            },
+            req,
+        )
+        .await
+    }
+
+    /// Lists files and text previews of a pending submission (`GET /api/publish/review/submission/{id}/files`).
+    #[cfg(test)]
+    pub async fn publish_inspect_submission_files(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        submission_id: &str,
+    ) -> Result<addon_shared::publish::SubmissionFilesResponse> {
+        let path = addon_shared::publish::publish_review_files_path(submission_id);
+        let url = parse_base(base_url)?
+            .join(path.trim_start_matches('/'))
+            .context("building submission inspection address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let mut req = self.http.get(url).timeout(Duration::from_secs(30));
+        if !auth_token.is_empty() {
+            req = req.bearer_auth(auth_token);
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on submission inspection; refusing");
+        }
+        let bytes = read_publish_response(response, base_url, "submission inspection", 4 * 1024 * 1024).await?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("{base_url} sent invalid submission inspection response"))
+    }
+
+    /// Downloads the staged zip of a pending submission (`GET /api/publish/review/submission/{id}/download`).
+    #[cfg(test)]
+    pub async fn publish_download_submission_zip(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        submission_id: &str,
+    ) -> Result<Vec<u8>> {
+        let path = addon_shared::publish::publish_review_download_path(submission_id);
+        let url = parse_base(base_url)?
+            .join(path.trim_start_matches('/'))
+            .context("building submission download address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let mut req = self.http.get(url).timeout(Duration::from_secs(60));
+        if !auth_token.is_empty() {
+            req = req.bearer_auth(auth_token);
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on submission download; refusing");
+        }
+        read_publish_response(
+            response,
+            base_url,
+            "submission download",
+            addon_shared::publish::MAX_PUBLISH_ZIP_BYTES as u64,
+        )
+        .await
+    }
+
+    /// Unpublishes (yanks) a live addon (`POST /api/publish/addon/unpublish`).
+    #[cfg(test)]
+    pub async fn publish_unpublish_addon(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::UnpublishAddonRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_UNPUBLISH_PATH,
+                auth_token,
+                allow_http,
+                what: "addon unpublish",
+                timeout: Duration::from_secs(30),
+            },
+            req,
+        )
+        .await
+    }
+
+    /// Transfers addon ownership (`POST /api/publish/addon/transfer`).
+    #[cfg(test)]
+    pub async fn publish_transfer_owner(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::TransferOwnerRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_TRANSFER_PATH,
+                auth_token,
+                allow_http,
+                what: "ownership transfer",
+                timeout: Duration::from_secs(20),
+            },
+            req,
+        )
+        .await
+    }
+
+    /// Lists archived releases available for rollback (`GET /api/publish/addon/{id}/history`).
+    #[cfg(test)]
+    pub async fn publish_addon_history(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        addon_id: &str,
+    ) -> Result<addon_shared::publish::AddonHistoryResponse> {
+        let path = addon_shared::publish::publish_addon_history_path(addon_id);
+        let url = parse_base(base_url)?
+            .join(path.trim_start_matches('/'))
+            .context("building addon history address")?;
+        ensure_auth_transport_safe(&url, allow_http)?;
+        let mut req = self.http.get(url).timeout(Duration::from_secs(20));
+        if !auth_token.is_empty() {
+            req = req.bearer_auth(auth_token);
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {base_url}"))?;
+        if response.status().is_redirection() {
+            bail!("{base_url} redirected on addon history; refusing");
+        }
+        let bytes = read_publish_response(response, base_url, "addon history", 1024 * 1024).await?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("{base_url} sent invalid addon history response"))
+    }
+
+    /// Rolls back an addon to a prior archived release (`POST /api/publish/addon/rollback`).
+    #[cfg(test)]
+    pub async fn publish_rollback_addon(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::RollbackAddonRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_ROLLBACK_PATH,
+                auth_token,
+                allow_http,
+                what: "addon rollback",
+                timeout: Duration::from_secs(30),
+            },
+            req,
+        )
+        .await
+    }
+
+    pub async fn publish_sync_file_upsert(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::PublishSyncFileUpsertRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_SYNC_UPSERT_PATH,
+                auth_token,
+                allow_http,
+                what: "synced file upload",
+                timeout: Duration::from_secs(60),
+            },
+            req,
+        )
+        .await
+    }
+
+    pub async fn publish_sync_file_remove(
+        &self,
+        base_url: &str,
+        auth_token: &str,
+        allow_http: bool,
+        req: &addon_shared::publish::PublishSyncFileRemoveRequest,
+    ) -> Result<addon_shared::publish::AddonManageResponse> {
+        self.publish_post_json(
+            &PublishPost {
+                base_url,
+                path: addon_shared::publish::PUBLISH_SYNC_REMOVE_PATH,
+                auth_token,
+                allow_http,
+                what: "synced file removal",
+                timeout: Duration::from_secs(30),
+            },
+            req,
+        )
+        .await
+    }
+
+    async fn publish_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+        &self,
+        post: &PublishPost<'_>,
+        body_req: &Req,
+    ) -> Result<Resp> {
+        let url = parse_base(post.base_url)?
+            .join(post.path.trim_start_matches('/'))
+            .with_context(|| format!("building {} address", post.what))?;
+        ensure_auth_transport_safe(&url, post.allow_http)?;
+        let mut req = self.http.post(url).json(body_req).timeout(post.timeout);
+        if !post.auth_token.is_empty() {
+            req = req.bearer_auth(post.auth_token);
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {}", post.base_url))?;
+        if response.status().is_redirection() {
+            bail!("{} redirected on {}; refusing", post.base_url, post.what);
+        }
+        let bytes = read_publish_response(response, post.base_url, post.what, 1024 * 1024).await?;
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} sent invalid {} response", post.base_url, post.what))
+    }
+}

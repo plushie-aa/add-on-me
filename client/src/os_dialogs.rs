@@ -65,70 +65,15 @@ pub fn open_external_url(raw: &str, allow_http: bool) -> Result<()> {
         other => anyhow::bail!("refusing to open non-web link: {other}"),
     }
     let url_str = url.as_str();
-    #[cfg(windows)]
-    {
-        use std::ptr::{null, null_mut};
-        use windows_sys::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-        };
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        let verb: Vec<u16> = "open\0".encode_utf16().collect();
-        let target: Vec<u16> = url_str.encode_utf16().chain(std::iter::once(0)).collect();
-        let com_hr = unsafe {
-            CoInitializeEx(
-                null(),
-                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-            )
-        };
-        let res = unsafe {
-            ShellExecuteW(
-                null_mut(),
-                verb.as_ptr(),
-                target.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if com_hr >= 0 {
-            unsafe { CoUninitialize() };
-        }
-        if (res as isize) <= 32 {
-            anyhow::bail!("could not open {url_str} in your browser");
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(url_str)
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("could not open {url_str}: {e}"))?;
-        Ok(())
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(url_str)
-            .spawn()
-            .map_err(|e| anyhow::anyhow!("could not open {url_str}: {e}"))?;
-        Ok(())
-    }
+    open::that_detached(url_str)
+        .map_err(|e| anyhow::anyhow!("could not open {url_str} in your browser: {e}"))?;
+    Ok(())
 }
 
 fn is_unsafe_folder_name(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    // Reject macOS executable/installer bundle suffixes and Windows Shell CLSID namespace folders.
-    const BUNDLE_EXTS: &[&str] = &[
-        ".app", ".workflow", ".action", ".pkg", ".mpkg", ".prefpane", ".bundle", ".command",
-    ];
-    if BUNDLE_EXTS.iter().any(|ext| lower.ends_with(ext)) {
-        return true;
-    }
-    lower.contains(".{") && lower.ends_with('}')
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(addon_shared::is_unsafe_bundle_name)
 }
 
 /// Opens a verified existing local directory (refusing symlinks, UNC paths, and bundle folders) in the OS file manager.
@@ -175,41 +120,14 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::ptr::{null, null_mut};
-        use windows_sys::Win32::System::Com::{
-            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-        };
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        // Strip Windows `\\?\` verbatim prefix that ShellExecuteW rejects.
+        // Strip Windows `\\?\` verbatim prefix that Explorer / ShellExecuteExW rejects.
         let win_str = canonical.to_string_lossy();
         let display_str = win_str.strip_prefix("\\\\?\\").unwrap_or(&win_str);
         if display_str.starts_with("\\\\") || display_str.starts_with("UNC\\") {
             anyhow::bail!("refusing to open network/UNC path {}", path.display());
         }
-        let verb: Vec<u16> = "explore\0".encode_utf16().collect();
-        let target: Vec<u16> = display_str.encode_utf16().chain(std::iter::once(0)).collect();
-        let com_hr = unsafe {
-            CoInitializeEx(
-                null(),
-                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-            )
-        };
-        let res = unsafe {
-            ShellExecuteW(
-                null_mut(),
-                verb.as_ptr(),
-                target.as_ptr(),
-                null(),
-                null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if com_hr >= 0 {
-            unsafe { CoUninitialize() };
-        }
-        if (res as isize) <= 32 {
-            anyhow::bail!("could not open folder {}", path.display());
-        }
+        open::with_detached(display_str, "explorer.exe")
+            .map_err(|e| anyhow::anyhow!("could not open folder {}: {e}", path.display()))?;
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -224,9 +142,7 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open")
-            .arg(&canonical)
-            .spawn()
+        open::that_detached(&canonical)
             .map_err(|e| anyhow::anyhow!("could not open folder {}: {e}", path.display()))?;
         Ok(())
     }

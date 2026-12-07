@@ -13,10 +13,40 @@ use std::{
 };
 
 use anyhow::{bail, Context, Result};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const DEFAULT_CONFIG_FILE: &str = "addon-server.kdl";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
+
+/// Inline secrets loaded from `addon-server.kdl`, automatically zeroized on drop and redacted in `Debug`.
+#[derive(Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct ConfigSecrets {
+    pub discord_client_secret: Option<String>,
+    pub discord_bot_token: Option<String>,
+    pub auth_session_secret: Option<String>,
+    pub metrics_token: Option<String>,
+}
+
+#[cfg(unix)]
+impl ConfigSecrets {
+    pub fn has_any(&self) -> bool {
+        self.discord_client_secret.is_some()
+            || self.discord_bot_token.is_some()
+            || self.auth_session_secret.is_some()
+            || self.metrics_token.is_some()
+    }
+}
+
+impl fmt::Debug for ConfigSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigSecrets")
+            .field("discord_client_secret", &self.discord_client_secret.as_ref().map(|_| "[REDACTED]"))
+            .field("discord_bot_token", &self.discord_bot_token.as_ref().map(|_| "[REDACTED]"))
+            .field("auth_session_secret", &self.auth_session_secret.as_ref().map(|_| "[REDACTED]"))
+            .field("metrics_token", &self.metrics_token.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
 
 #[derive(Default, PartialEq, Eq)]
 pub struct ServerFileConfig {
@@ -37,9 +67,6 @@ pub struct ServerFileConfig {
     pub discord_cache_secs: Option<u64>,
     pub discord_grace_secs: Option<u64>,
     pub discord_client_id: Option<String>,
-    pub discord_client_secret: Option<String>,
-    pub discord_bot_token: Option<String>,
-    pub auth_session_secret: Option<String>,
     pub publish_key: Option<PathBuf>,
     pub publish_data_key: Option<PathBuf>,
     pub publish_reviewer_roles: Vec<String>,
@@ -51,24 +78,7 @@ pub struct ServerFileConfig {
     pub publish_max_user_storage_mib: Option<u64>,
     pub publish_max_total_storage_mib: Option<u64>,
     pub publish_pending_ttl_hours: Option<u64>,
-    pub metrics_token: Option<String>,
-}
-
-impl Drop for ServerFileConfig {
-    fn drop(&mut self) {
-        if let Some(s) = &mut self.discord_client_secret {
-            s.zeroize();
-        }
-        if let Some(s) = &mut self.discord_bot_token {
-            s.zeroize();
-        }
-        if let Some(s) = &mut self.auth_session_secret {
-            s.zeroize();
-        }
-        if let Some(s) = &mut self.metrics_token {
-            s.zeroize();
-        }
-    }
+    pub secrets: ConfigSecrets,
 }
 
 impl fmt::Debug for ServerFileConfig {
@@ -82,20 +92,8 @@ impl fmt::Debug for ServerFileConfig {
             .field("dev_http", &self.dev_http)
             .field("discord_guild", &self.discord_guild)
             .field("public_url", &self.public_url)
-            .field("has_discord_client_secret", &self.discord_client_secret.is_some())
-            .field("has_discord_bot_token", &self.discord_bot_token.is_some())
-            .field("has_auth_session_secret", &self.auth_session_secret.is_some())
-            .field("has_metrics_token", &self.metrics_token.is_some())
+            .field("secrets", &self.secrets)
             .finish()
-    }
-}
-
-impl ServerFileConfig {
-    pub fn has_inline_secrets(&self) -> bool {
-        self.discord_client_secret.is_some()
-            || self.discord_bot_token.is_some()
-            || self.auth_session_secret.is_some()
-            || self.metrics_token.is_some()
     }
 }
 
@@ -154,7 +152,7 @@ pub fn load_from_path(path: &Path) -> Result<ServerFileConfig> {
     cfg.source_path = Some(path.to_path_buf());
 
     #[cfg(unix)]
-    if cfg.has_inline_secrets() {
+    if cfg.secrets.has_any() {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
@@ -292,9 +290,9 @@ pub fn parse_server_config(text: &str, base_dir: &Path) -> Result<ServerFileConf
                 cfg.discord_grace_secs = Some(n);
             }
             "discord-client-id" => cfg.discord_client_id = Some(req_str(node, name)?),
-            "discord-client-secret" => cfg.discord_client_secret = Some(req_str(node, name)?),
-            "discord-bot-token" => cfg.discord_bot_token = Some(req_str(node, name)?),
-            "auth-session-secret" => cfg.auth_session_secret = Some(req_str(node, name)?),
+            "discord-client-secret" => cfg.secrets.discord_client_secret = Some(req_str(node, name)?),
+            "discord-bot-token" => cfg.secrets.discord_bot_token = Some(req_str(node, name)?),
+            "auth-session-secret" => cfg.secrets.auth_session_secret = Some(req_str(node, name)?),
             "publish-key" => cfg.publish_key = Some(resolve_rel(base_dir, &req_str(node, name)?)),
             "publish-data-key" => cfg.publish_data_key = Some(resolve_rel(base_dir, &req_str(node, name)?)),
             "publish-reviewer-role" | "publish-reviewer-roles" => {
@@ -310,7 +308,7 @@ pub fn parse_server_config(text: &str, base_dir: &Path) -> Result<ServerFileConf
             "publish-max-user-storage-mib" => cfg.publish_max_user_storage_mib = Some(req_u64(node, name)?),
             "publish-max-total-storage-mib" => cfg.publish_max_total_storage_mib = Some(req_u64(node, name)?),
             "publish-pending-ttl-hours" => cfg.publish_pending_ttl_hours = Some(req_u64(node, name)?),
-            "metrics-token" => cfg.metrics_token = Some(req_str(node, name)?),
+            "metrics-token" => cfg.secrets.metrics_token = Some(req_str(node, name)?),
             "dev-auth" | "dev-user" | "dev-user-id" | "dev-no-reviewer" => {
                 bail!("{name} cannot be set in addon-server.kdl; pass --dev-auth flags on the command line for local development only");
             }

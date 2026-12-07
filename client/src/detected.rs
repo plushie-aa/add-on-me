@@ -161,8 +161,6 @@ struct RawCamAddon {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawVersionedManaged {
-    #[allow(dead_code)]
-    version: i64,
     #[serde(deserialize_with = "null_default")]
     addons: Vec<RawCamAddon>,
 }

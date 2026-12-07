@@ -400,7 +400,7 @@ impl Default for Settings {
 }
 
 /// Picks the highest numbered `AAClassic<N>` name (empty suffix = 0, loses ties).
-#[allow(dead_code)]
+#[cfg(any(windows, test))]
 pub fn pick_highest_install(names: &[String]) -> Option<String> {
     fn suffix(m: &str) -> Option<&str> {
         let rest = m.strip_prefix("AAClassic")?;
@@ -428,12 +428,12 @@ pub fn pick_highest_install(names: &[String]) -> Option<String> {
 }
 
 /// Steam/Proton ArcheAge Classic Documents directory relative to `$HOME` on Linux.
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 pub const LINUX_AAC_DOCS_SUBPATH: &str =
     ".local/share/AAClassic/steam-compatdata/pfx/drive_c/users/steamuser/Documents/AAClassic";
 
 /// Detects a Windows ArcheAge Classic addon folder (OneDrive, Documents, redirected, or `AAClassic*`).
-#[allow(dead_code)]
+#[cfg(any(windows, test))]
 pub fn detect_aac_addon_dir_windows(
     home_dir: Option<&Path>,
     document_dir: Option<&Path>,
@@ -475,7 +475,7 @@ pub fn detect_aac_addon_dir_windows(
 }
 
 /// Detects a Linux Steam/Proton ArcheAge Classic addon folder under `home_dir`.
-#[allow(dead_code)]
+#[cfg(any(target_os = "linux", test))]
 pub fn detect_aac_addon_dir_linux(home_dir: &Path) -> Option<PathBuf> {
     let docs = home_dir.join(LINUX_AAC_DOCS_SUBPATH);
     docs.is_dir().then(|| docs.join("Addon"))

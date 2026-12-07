@@ -1,0 +1,1033 @@
+//! General Slint UI callbacks (catalog, sources, settings, updates, details).
+
+use crate::*;
+
+pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {    ui.on_refresh({
+        let ctx = ctx.clone();
+        move || {
+            run(&ctx, "Fetching the addon list…".into(), |c| async move {
+                refresh_and_sync_files(&c).await
+            })
+        }
+    });
+
+    ui.on_refresh_source({
+        let ctx = ctx.clone();
+        move |key| {
+            let key = key.to_string();
+            run(&ctx, "Refreshing source…".into(), move |c| async move {
+                let mut msg = app::refresh_source(&c.shared, &c.api, &key).await?;
+                let (synced, sync_errs) = app::sync_all_changed_files(&c.shared, &c.api).await;
+                if !synced.is_empty() {
+                    msg = format!("{msg} {}", synced.join(" "));
+                }
+                if !sync_errs.is_empty() {
+                    anyhow::bail!("{msg} Sync problems: {}", sync_errs.join("; "));
+                }
+                Ok(msg)
+            })
+        }
+    });
+
+    ui.on_toggle_section({
+        let ctx = ctx.clone();
+        move |key| {
+            ctx.shared.lock().unwrap().toggle_section(&key);
+            refresh_view_and_icons(&ctx);
+        }
+    });
+
+    ui.on_set_sidebar_open({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move |open| {
+            let result = ctx.shared.lock().unwrap().set_sidebar_open(open);
+            if let Some(ui) = weak.upgrade() {
+                sync_grid_columns(&ctx, &ui, Some(open));
+            }
+            if let Err(e) = result {
+                show_result(&ctx, Err(e));
+            }
+        }
+    });
+
+    ui.on_select_source({
+        let ctx = ctx.clone();
+        move |key| {
+            let result = ctx.shared.lock().unwrap().set_selected_source(&key);
+            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+            refresh_view_and_icons(&ctx);
+            if let Err(e) = result {
+                show_result(&ctx, Err(e));
+            }
+        }
+    });
+
+    ui.on_select_source_index({
+        let ctx = ctx.clone();
+        move |idx| {
+            let key = WINDOW.with(|w| {
+                use slint::Model;
+                w.borrow()
+                    .as_ref()
+                    .and_then(|ui| ui.get_sidebar_sources().row_data(idx.max(0) as usize))
+                    .map(|item| item.key.to_string())
+            });
+            if let Some(key) = key {
+                let result = ctx.shared.lock().unwrap().set_selected_source(&key);
+                ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+                refresh_view_and_icons(&ctx);
+                if let Err(e) = result {
+                    show_result(&ctx, Err(e));
+                }
+            }
+        }
+    });
+
+    ui.on_add_source({
+        let ctx = ctx.clone();
+        move || {
+            let Some(ui) = WINDOW.with(|w| w.borrow().as_ref().map(|ui| ui.as_weak())).and_then(|w| w.upgrade()) else { return };
+            let (name, url, key) = (
+                ui.get_new_source_name().to_string(),
+                ui.get_new_source_url().to_string(),
+                ui.get_new_source_key().to_string(),
+            );
+            run(&ctx, "Adding the source…".into(), move |c| async move {
+                let message = app::add_source(&c.shared, &c.api, &name, &url, &key).await?;
+                // Clear the boxes, then show the new source's addons.
+                c.with_ui(|ui| {
+                    ui.set_new_source_name("".into());
+                    ui.set_new_source_url("".into());
+                    ui.set_new_source_key("".into());
+                });
+                let listed = app::refresh(&c.shared, &c.api).await.unwrap_or_else(|e| format!("{e:#}"));
+                Ok(format!("{message} {listed}"))
+            });
+        }
+    });
+
+    ui.on_add_classic_catalog({
+        let ctx = ctx.clone();
+        move || {
+            run(&ctx, "Adding the ArcheAge Classic catalog…".into(), move |c| async move {
+                let message =
+                    app::add_classic_source(&c.shared, &c.api, "ArcheAge Classic", api::CLASSIC_CATALOG_URL).await?;
+                let listed = app::refresh(&c.shared, &c.api).await.unwrap_or_else(|e| format!("{e:#}"));
+                Ok(format!("{message} {listed}"))
+            });
+        }
+    });
+
+    ui.on_remove_source({
+        let ctx = ctx.clone();
+        move |index| {
+            let result = ctx.shared.lock().unwrap().remove_source(index.max(0) as usize);
+            refresh_view(&ctx);
+            sync_publish_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_move_source({
+        let ctx = ctx.clone();
+        move |index, delta| {
+            let result = ctx
+                .shared
+                .lock()
+                .unwrap()
+                .move_source(index.max(0) as usize, delta as isize);
+            refresh_view(&ctx);
+            if let Ok(msg) = &result {
+                if !msg.is_empty() {
+                    show_result(&ctx, result);
+                }
+            } else {
+                show_result(&ctx, result);
+            }
+        }
+    });
+
+    ui.on_rename_source({
+        let ctx = ctx.clone();
+        move |index, name| {
+            let result = ctx.shared.lock().unwrap().rename_source(index.max(0) as usize, &name);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_set_source_auto_update({
+        let ctx = ctx.clone();
+        move |index, enabled| {
+            let result = ctx
+                .shared
+                .lock()
+                .unwrap()
+                .set_source_auto_update(index.max(0) as usize, enabled);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_discord_sign_in({
+        let ctx = ctx.clone();
+        move |source_url| {
+            let c = ctx.clone();
+            let source_url = source_url.to_string();
+            let attempt = {
+                let mut map = ctx.discord_logins.lock().unwrap();
+                let next = map.get(&source_url).copied().unwrap_or(0).wrapping_add(1);
+                map.insert(source_url.clone(), next);
+                next
+            };
+            ctx.signing_in.lock().unwrap().insert(source_url.clone());
+            refresh_view(&ctx);
+            fn is_current(c: &Ctx, url: &str, gen: u64) -> bool {
+                c.discord_logins.lock().unwrap().get(url).copied() == Some(gen)
+            }
+            fn clear_signing_in(c: &Ctx, url: &str, gen: u64) {
+                if is_current(c, url, gen) {
+                    c.signing_in.lock().unwrap().remove(url);
+                    refresh_view(c);
+                }
+            }
+            ctx.runtime.spawn(async move {
+                let (login_id, verifier, auth_url) = match app::begin_discord_login(&c.shared, &c.api, &source_url).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        clear_signing_in(&c, &source_url, attempt);
+                        if is_current(&c, &source_url, attempt) {
+                            show_result(&c, Err(e));
+                        }
+                        return;
+                    }
+                };
+                let open_res = tokio::task::spawn_blocking(move || open_external_url(&auth_url, false))
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("opening browser failed: {e}")));
+                if let Err(e) = open_res {
+                    clear_signing_in(&c, &source_url, attempt);
+                    if is_current(&c, &source_url, attempt) {
+                        show_result(&c, Err(e));
+                    }
+                    return;
+                }
+                if !is_current(&c, &source_url, attempt) {
+                    return;
+                }
+                show_result(
+                    &c,
+                    Ok("Opened Discord in your browser — complete sign-in there to connect this server.".into()),
+                );
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+                let mut transient_errors = 0u32;
+                while std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                    if !is_current(&c, &source_url, attempt) {
+                        return;
+                    }
+                    match app::poll_discord_login_once(&c.shared, &c.api, &source_url, &login_id, &verifier).await {
+                        Ok(None) => {
+                            transient_errors = 0;
+                        }
+                        Ok(Some(user)) => {
+                            if !is_current(&c, &source_url, attempt) {
+                                return;
+                            }
+                            c.signing_in.lock().unwrap().remove(&source_url);
+                            let listed = app::refresh(&c.shared, &c.api)
+                                .await
+                                .unwrap_or_else(|e| format!("{e:#}"));
+                            let _ = app::publish::fetch_publish_status(&c.shared, &c.api, &source_url).await;
+                            refresh_view(&c);
+                            sync_publish_view(&c);
+                            show_result(&c, Ok(format!("Signed in to Discord as @{}. {listed}", user.username)));
+                            return;
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            let is_transient = msg.contains("could not reach") || msg.contains("timed out");
+                            if is_transient && transient_errors < 5 {
+                                transient_errors += 1;
+                                continue;
+                            }
+                            clear_signing_in(&c, &source_url, attempt);
+                            if is_current(&c, &source_url, attempt) {
+                                show_result(&c, Err(e));
+                            }
+                            return;
+                        }
+                    }
+                }
+                clear_signing_in(&c, &source_url, attempt);
+                if is_current(&c, &source_url, attempt) {
+                    show_result(
+                        &c,
+                        Err(anyhow::anyhow!("Discord sign-in timed out after 5 minutes. Try again.")),
+                    );
+                }
+            });
+        }
+    });
+
+    ui.on_cancel_discord_sign_in({
+        let ctx = ctx.clone();
+        move |source_url| {
+            let source_url = source_url.to_string();
+            {
+                let mut map = ctx.discord_logins.lock().unwrap();
+                let next = map.get(&source_url).copied().unwrap_or(0).wrapping_add(1);
+                map.insert(source_url.clone(), next);
+            }
+            ctx.signing_in.lock().unwrap().remove(&source_url);
+            refresh_view(&ctx);
+            show_result(&ctx, Ok("Discord sign-in cancelled.".into()));
+        }
+    });
+
+    ui.on_discord_sign_out({
+        let ctx = ctx.clone();
+        move |source_url| {
+            let source_url = source_url.to_string();
+            // Cancel any in-flight sign-in poll for this source.
+            {
+                let mut map = ctx.discord_logins.lock().unwrap();
+                let next = map.get(&source_url).copied().unwrap_or(0).wrapping_add(1);
+                map.insert(source_url.clone(), next);
+            }
+            ctx.signing_in.lock().unwrap().remove(&source_url);
+            let res = ctx.shared.lock().unwrap().sign_out_source(&source_url);
+            refresh_view(&ctx);
+            sync_publish_view(&ctx);
+            match res {
+                Ok(msg) => {
+                    show_result(&ctx, Ok(msg));
+                    run(&ctx, "Refreshing after sign-out…".into(), move |c| async move {
+                        app::refresh(&c.shared, &c.api).await
+                    });
+                }
+                Err(e) => show_result(&ctx, Err(e)),
+            }
+        }
+    });
+
+    ui.on_set_install_dir({
+        let ctx = ctx.clone();
+        move |dir| {
+            let (result, saved) = {
+                let mut app = ctx.shared.lock().unwrap();
+                let r = app.set_install_dir(&dir);
+                let s = r.is_ok().then(|| app.install_dir_display());
+                (r, s)
+            };
+            if let Some(saved) = saved {
+                // Show the folder as saved (e.g. with ~ expanded).
+                ctx.with_ui(move |ui| ui.set_install_dir(saved.into()));
+            }
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_set_auto_detect_install_dir({
+        let ctx = ctx.clone();
+        move |on| {
+            let (result, saved) = {
+                let mut app = ctx.shared.lock().unwrap();
+                let r = app.set_auto_detect_install_dir(on);
+                let s = r.is_ok().then(|| app.install_dir_display());
+                (r, s)
+            };
+            if let Some(saved) = saved {
+                ctx.with_ui(move |ui| ui.set_install_dir(saved.into()));
+            }
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_install({
+        let ctx = ctx.clone();
+        move |source_url, id| {
+            let (source_url, id) = (source_url.to_string(), id.to_string());
+            run(&ctx, format!("Downloading {id}…"), move |c| async move {
+                app::install(&c.shared, &c.api, &source_url, &id).await
+            })
+        }
+    });
+
+    ui.on_install_local({
+        let ctx = ctx.clone();
+        move |path| {
+            let path = path.to_string();
+            ctx.with_ui(|ui| ui.set_local_error("".into()));
+            run(&ctx, "Installing from the zip…".into(), move |c| async move {
+                match app::install_local(&c.shared, &c.api, &path).await {
+                    Ok(message) => {
+                        c.with_ui(|ui| {
+                            ui.set_local_zip("".into());
+                            ui.set_show_local(false);
+                        });
+                        Ok(message)
+                    }
+                    Err(e) => {
+                        // Shown in the dialog, which stays open to try again.
+                        let why = format!("{e:#}");
+                        c.with_ui(move |ui| ui.set_local_error(why.into()));
+                        Err(e)
+                    }
+                }
+            })
+        }
+    });
+
+    ui.on_install_github({
+        let ctx = ctx.clone();
+        move |url, branch, folder| {
+            let (url, branch, folder) = (url.to_string(), branch.to_string(), folder.to_string());
+            ctx.with_ui(|ui| ui.set_local_error("".into()));
+            run(&ctx, "Downloading addon from GitHub…".into(), move |c| async move {
+                match app::install_github(&c.shared, &c.api, &url, &branch, &folder).await {
+                    Ok(message) => {
+                        c.with_ui(|ui| {
+                            ui.set_github_url("".into());
+                            ui.set_github_branch("".into());
+                            ui.set_github_folder("".into());
+                            ui.set_show_local(false);
+                        });
+                        Ok(message)
+                    }
+                    Err(e) => {
+                        let why = format!("{e:#}");
+                        c.with_ui(move |ui| ui.set_local_error(why.into()));
+                        Err(e)
+                    }
+                }
+            })
+        }
+    });
+
+    ui.on_browse({
+        let ctx = ctx.clone();
+        move || {
+            spawn_file_dialog(&ctx, ZIP_DIALOG, |ctx, path| {
+                ctx.with_ui(move |ui| {
+                    ui.set_local_zip(path.into());
+                    ui.set_local_error("".into());
+                });
+            });
+        }
+    });
+
+    ui.on_set_enabled({
+        let ctx = ctx.clone();
+        move |id, enabled| {
+            let id = id.to_string();
+            let verb = if enabled { "Enabling" } else { "Disabling" };
+            run(&ctx, format!("{verb} {id}…"), move |c| async move {
+                app::set_enabled(&c.shared, &id, enabled).await
+            })
+        }
+    });
+
+    ui.on_toggle_file_sync({
+        let ctx = ctx.clone();
+        move |source_url, id, target, enabled| {
+            let source_url = source_url.to_string();
+            let id = id.to_string();
+            let target = target.to_string();
+            let verb = if enabled { "Enabling sync for" } else { "Disabling sync for" };
+            run(&ctx, format!("{verb} {target}…"), move |c| async move {
+                app::set_file_sync(&c.shared, &c.api, &source_url, &id, &target, enabled).await
+            })
+        }
+    });
+
+    ui.on_remove({
+        let ctx = ctx.clone();
+        move |id| {
+            let id = id.to_string();
+            run(&ctx, format!("Removing {id}…"), move |c| async move { app::remove(&c.shared, &id).await })
+        }
+    });
+
+    ui.on_open_url({
+        let ctx = ctx.clone();
+        move |url| {
+            let url = url.to_string();
+            let allow_http = ctx.shared.lock().unwrap().settings.allow_http;
+            if let Err(e) = open_external_url(&url, allow_http) {
+                show_result(&ctx, Err(e));
+            }
+        }
+    });
+
+    ui.on_open_folder({
+        let ctx = ctx.clone();
+        move |path| {
+            let path = path.to_string();
+            if let Err(e) = open_local_folder(Path::new(&path)) {
+                show_result(&ctx, Err(e));
+            }
+        }
+    });
+
+    ui.on_set_auto_update({
+        let ctx = ctx.clone();
+        move |on, minutes| {
+            let result = ctx.shared.lock().unwrap().set_auto_update(on, minutes.max(1) as u32);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_set_tray_notifications({
+        let ctx = ctx.clone();
+        move |on| {
+            let result = ctx.shared.lock().unwrap().set_tray_notifications(on);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_set_autostart({
+        let ctx = ctx.clone();
+        move |on| {
+            let result = ctx.shared.lock().unwrap().set_autostart(on);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_respond_autostart_prompt({
+        let ctx = ctx.clone();
+        move |enable| {
+            let result = ctx.shared.lock().unwrap().respond_autostart_prompt(enable);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_export_profile({
+        let ctx = ctx.clone();
+        move || {
+            spawn_file_dialog(&ctx, SAVE_PROFILE_DIALOG, |ctx, path| {
+                let result = ctx.shared.lock().unwrap().export_profile(Path::new(&path));
+                show_result(&ctx, result);
+            });
+        }
+    });
+
+    ui.on_import_profile({
+        let ctx = ctx.clone();
+        move || {
+            spawn_file_dialog(&ctx, OPEN_PROFILE_DIALOG, |ctx, path| {
+                let c = ctx.clone();
+                let profile_path = PathBuf::from(path);
+                ctx.runtime.spawn(async move {
+                    match app::preview_import_profile(&c.shared, profile_path).await {
+                        Ok(preview) => {
+                            let display_path = preview.path.display().to_string();
+                            let items = preview.items.clone();
+                            let unpinned = preview.has_unpinned_sources;
+                            *c.pending_profile_import.lock().unwrap() = Some(preview);
+                            c.with_ui(move |ui| {
+                                ui.set_profile_import_path(display_path.into());
+                                ui.set_profile_import_items(ModelRc::from(Rc::new(VecModel::from(
+                                    items.into_iter().map(SharedString::from).collect::<Vec<_>>(),
+                                ))));
+                                ui.set_profile_import_unpinned(unpinned);
+                                ui.set_show_profile_import(true);
+                            });
+                        }
+                        Err(e) => show_result(&c, Err(e)),
+                    }
+                });
+            });
+        }
+    });
+
+    ui.on_confirm_import_profile({
+        let ctx = ctx.clone();
+        move || {
+            let Some(preview) = ctx.pending_profile_import.lock().unwrap().take() else {
+                return;
+            };
+            run(&ctx, "Importing addon profile…".into(), move |c| async move {
+                app::import_reviewed_profile(&c.shared, &c.api, preview).await
+            });
+        }
+    });
+
+    ui.on_cancel_import_profile({
+        let ctx = ctx.clone();
+        move || {
+            *ctx.pending_profile_import.lock().unwrap() = None;
+        }
+    });
+
+    ui.on_set_self_update_enabled({
+        let ctx = ctx.clone();
+        move |on| {
+            let result = ctx.shared.lock().unwrap().set_self_update_enabled(on);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+            if on && ctx.shared.lock().unwrap().app_update_check_due_with(&ctx.api) {
+                spawn_background_app_update_check(&ctx);
+            }
+        }
+    });
+
+    ui.on_save_self_update({
+        let ctx = ctx.clone();
+        move || {
+            let Some(ui) = WINDOW
+                .with(|w| w.borrow().as_ref().map(|ui| ui.as_weak()))
+                .and_then(|w| w.upgrade())
+            else {
+                return;
+            };
+            let (url, key) = (
+                ui.get_self_update_url().to_string(),
+                ui.get_self_update_key().to_string(),
+            );
+            run(&ctx, "Saving app update server…".into(), move |c| async move {
+                let message = app::configure_self_update(&c.shared, &c.api, &url, &key).await?;
+                let (saved_url, saved_key) = {
+                    let app = c.shared.lock().unwrap();
+                    (
+                        app.settings.self_update.url.clone().unwrap_or_default(),
+                        app.settings.self_update.key.clone().unwrap_or_default(),
+                    )
+                };
+                let check_now = !saved_url.is_empty();
+                c.with_ui(move |ui| {
+                    ui.set_self_update_url(saved_url.into());
+                    ui.set_self_update_key(saved_key.into());
+                });
+                if check_now {
+                    let checked = app::check_app_update(&c.shared, &c.api)
+                        .await
+                        .unwrap_or_else(|e| format!("{e:#}"));
+                    Ok(format!("{message} {checked}"))
+                } else {
+                    Ok(message)
+                }
+            });
+        }
+    });
+
+    ui.on_check_app_update({
+        let ctx = ctx.clone();
+        move || {
+            run(&ctx, "Checking for add on me updates…".into(), |c| async move {
+                app::check_app_update(&c.shared, &c.api).await
+            });
+        }
+    });
+
+    ui.on_apply_app_update({
+        let ctx = ctx.clone();
+        move || {
+            run(&ctx, "Downloading and verifying add on me update…".into(), |c| async move {
+                let exe = std::env::current_exe()
+                    .map_err(|e| anyhow::anyhow!("could not locate the running executable: {e}"))?;
+                let (replaced, expected_sha, message) = app::apply_app_update(&c.shared, &c.api, exe).await?;
+                *c.restart_exe.lock().unwrap() = Some((replaced, expected_sha));
+                let _ = slint::quit_event_loop();
+                Ok(message)
+            });
+        }
+    });
+
+    ui.on_dismiss_app_update({
+        let ctx = ctx.clone();
+        move || {
+            ctx.shared.lock().unwrap().dismiss_app_update();
+            refresh_view(&ctx);
+        }
+    });
+
+    ui.on_update_all({
+        let ctx = ctx.clone();
+        move || {
+            run(&ctx, "Checking for updates…".into(), |c| async move {
+                let (pending_all, mut warnings) = app::preview_updates(&c.shared, &c.api).await?;
+                // Synced files always update silently without prompting.
+                let (synced_msgs, sync_errs) = app::sync_all_changed_files(&c.shared, &c.api).await;
+                warnings.extend(sync_errs);
+                let pending: Vec<app::PendingUpdate> =
+                    pending_all.into_iter().filter(|u| !u.sync_only).collect();
+                if pending.is_empty() {
+                    let base = if synced_msgs.is_empty() {
+                        "Everything is up to date.".to_string()
+                    } else {
+                        synced_msgs.join(" ")
+                    };
+                    if warnings.is_empty() {
+                        return Ok(base);
+                    }
+                    anyhow::bail!("{base} Problems: {}", warnings.join("; "));
+                }
+                let count = pending.len();
+                let note = if warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!("Some sources could not be reached: {}", warnings.join("; "))
+                };
+                let entries: Vec<(app::PendingUpdate, bool)> =
+                    pending.into_iter().map(|u| (u, true)).collect();
+                *c.pending_updates.lock().unwrap() = entries.clone();
+                c.with_ui(move |ui| {
+                    sync_update_preview_ui(&ui, &entries);
+                    ui.set_update_preview_note(note.into());
+                    ui.set_show_update_preview(true);
+                });
+                let suffix = if synced_msgs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", synced_msgs.join(" "))
+                };
+                Ok(if count == 1 {
+                    format!("1 addon update available.{suffix}")
+                } else {
+                    format!("{count} addon updates available.{suffix}")
+                })
+            });
+        }
+    });
+
+    ui.on_toggle_update_preview_item({
+        let ctx = ctx.clone();
+        move |index| {
+            let entries = {
+                let mut list = ctx.pending_updates.lock().unwrap();
+                if let Some((_, sel)) = list.get_mut(index.max(0) as usize) {
+                    *sel = !*sel;
+                }
+                list.clone()
+            };
+            ctx.with_ui(move |ui| sync_update_preview_ui(&ui, &entries));
+        }
+    });
+
+    ui.on_select_all_update_preview({
+        let ctx = ctx.clone();
+        move |selected| {
+            let entries = {
+                let mut list = ctx.pending_updates.lock().unwrap();
+                for (_, sel) in list.iter_mut() {
+                    *sel = selected;
+                }
+                list.clone()
+            };
+            ctx.with_ui(move |ui| sync_update_preview_ui(&ui, &entries));
+        }
+    });
+
+    ui.on_confirm_update_all({
+        let ctx = ctx.clone();
+        move || {
+            let selected: HashSet<String> = ctx
+                .pending_updates
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, sel)| *sel)
+                .map(|(u, _)| u.id.clone())
+                .collect();
+            if selected.is_empty() {
+                return;
+            }
+            update_selected(&ctx, Some(selected));
+        }
+    });
+
+    ui.on_apply_bundled_config({
+        let ctx = ctx.clone();
+        move || {
+            let result = ctx.shared.lock().unwrap().accept_bundled_config();
+            if result.is_ok() {
+                let accent = ctx.shared.lock().unwrap().settings.accent.clone();
+                ctx.with_ui(move |ui| ui.set_accent_text(accent.into()));
+            }
+            refresh_view(&ctx);
+            let ok = result.is_ok();
+            show_result(&ctx, result);
+            if ok {
+                kick_off_startup_checks(&ctx);
+            }
+        }
+    });
+
+    ui.on_ignore_bundled_config({
+        let ctx = ctx.clone();
+        move || {
+            let result = ctx.shared.lock().unwrap().ignore_bundled_config();
+            refresh_view(&ctx);
+            let ok = result.is_ok();
+            show_result(&ctx, result);
+            if ok {
+                kick_off_startup_checks(&ctx);
+            }
+        }
+    });
+
+    ui.on_set_accent({
+        let ctx = ctx.clone();
+        move |text| {
+            let result = ctx.shared.lock().unwrap().set_accent(&text);
+            if result.is_ok() {
+                let accent = ctx.shared.lock().unwrap().settings.accent.clone();
+                ctx.with_ui(move |ui| ui.set_accent_text(accent.into()));
+            }
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_set_renderer({
+        let ctx = ctx.clone();
+        move |gpu| {
+            let renderer = if gpu { settings::Renderer::OpenGl } else { settings::Renderer::Software };
+            let result = ctx.shared.lock().unwrap().set_renderer(renderer);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_set_development({
+        let ctx = ctx.clone();
+        move |allow_http, allow_unsigned| {
+            let result = ctx.shared.lock().unwrap().set_development(allow_http, allow_unsigned);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.on_set_sort({
+        let ctx = ctx.clone();
+        move |index, descending| {
+            let sort = settings::SortBy::ALL[(index.max(0) as usize).min(settings::SortBy::ALL.len() - 1)];
+            let result = {
+                let mut app = ctx.shared.lock().unwrap();
+                let installed_first = app.settings.installed_first;
+                app.set_list_order(sort, descending, installed_first)
+            };
+            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+            refresh_view(&ctx);
+            if let Err(e) = result {
+                show_result(&ctx, Err(e));
+            }
+        }
+    });
+
+    ui.on_set_installed_first({
+        let ctx = ctx.clone();
+        move |installed_first| {
+            let result = {
+                let mut app = ctx.shared.lock().unwrap();
+                let (sort, descending) = (app.settings.sort, app.settings.descending);
+                app.set_list_order(sort, descending, installed_first)
+            };
+            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+            refresh_view(&ctx);
+            if let Err(e) = result {
+                show_result(&ctx, Err(e));
+            }
+        }
+    });
+
+    ui.on_set_view_mode({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move |grid| {
+            if let Some(ui) = weak.upgrade() {
+                let cols = window_grid_columns(&ui, None);
+                ctx.grid_columns.store(cols, Ordering::Relaxed);
+                ui.set_expanded_key("".into());
+                ui.invoke_reset_list_scroll();
+            }
+            let mode = if grid { settings::ViewMode::Grid } else { settings::ViewMode::List };
+            let result = {
+                let mut app = ctx.shared.lock().unwrap();
+                app.set_expanded_key(String::new());
+                app.set_view_mode(mode)
+            };
+            refresh_view(&ctx);
+            if let Err(e) = result {
+                show_result(&ctx, Err(e));
+            }
+        }
+    });
+
+    ui.on_set_filter({
+        let ctx = ctx.clone();
+        move |idx| {
+            ctx.shared.lock().unwrap().filter = app::FilterBy::from_index(idx);
+            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+            refresh_view_and_icons(&ctx);
+        }
+    });
+
+    // 80 ms debounce for search typing; clearing the search box applies immediately.
+    let search_timer = Rc::new(slint::Timer::default());
+    let pending_query = Rc::new(RefCell::new(String::new()));
+    ui.on_search_changed({
+        let ctx = ctx.clone();
+        let search_timer = search_timer.clone();
+        let pending_query = pending_query.clone();
+        move |text| {
+            let q = text.to_string();
+            if q.is_empty() {
+                search_timer.stop();
+                *pending_query.borrow_mut() = String::new();
+                ctx.shared.lock().unwrap().query.clear();
+                ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+                refresh_view_and_icons(&ctx);
+                return;
+            }
+            *pending_query.borrow_mut() = q;
+            let ctx = ctx.clone();
+            let pending_query = pending_query.clone();
+            search_timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(80),
+                move || {
+                    ctx.shared.lock().unwrap().query = pending_query.borrow().clone();
+                    ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+                    refresh_view_and_icons(&ctx);
+                },
+            );
+        }
+    });
+
+    ui.on_expanded_changed({
+        let ctx = ctx.clone();
+        move |key| {
+            ctx.shared.lock().unwrap().set_expanded_key(key.to_string());
+            refresh_view(&ctx);
+        }
+    });
+
+    ui.on_copied_to_clipboard({
+        let ctx = ctx.clone();
+        move || show_result(&ctx, Ok("Copied to clipboard.".into()))
+    });
+
+    ui.on_dismiss_status({
+        let ctx = ctx.clone();
+        move || ctx.with_ui(|ui| set_status(&ui, "", false))
+    });
+
+    ui.on_load_changelog({
+        let ctx = ctx.clone();
+        move |force| {
+            let repo = {
+                let app = ctx.shared.lock().unwrap();
+                app.settings
+                    .self_update
+                    .url
+                    .as_deref()
+                    .and_then(api::parse_github_release_repo)
+                    .unwrap_or_else(|| api::DEFAULT_CHANGELOG_REPO.to_string())
+            };
+            let repo_url = format!("{}/{repo}", api::GITHUB_WEB_URL);
+            if !force {
+                if let Some((cached_repo, cached_releases)) = ctx.changelog_cache.lock().unwrap().clone() {
+                    if cached_repo == repo {
+                        ctx.with_ui(move |ui| {
+                            apply_changelog(&ui, &repo_url, &cached_releases, self_update::CURRENT_VERSION);
+                        });
+                        return;
+                    }
+                }
+            }
+            if ctx
+                .loading_changelog
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let repo_url_ui = repo_url.clone();
+            ctx.with_ui(move |ui| {
+                ui.set_changelog_repo_url(repo_url_ui.into());
+                ui.set_changelog_loading(true);
+                ui.set_changelog_error("".into());
+            });
+            let ctx = ctx.clone();
+            ctx.runtime.clone().spawn(async move {
+                let res = ctx.api.github_releases(api::GITHUB_API_URL, &repo).await;
+                ctx.loading_changelog.store(false, Ordering::SeqCst);
+                match res {
+                    Ok(releases) => {
+                        *ctx.changelog_cache.lock().unwrap() = Some((repo, releases.clone()));
+                        ctx.with_ui(move |ui| {
+                            apply_changelog(&ui, &repo_url, &releases, self_update::CURRENT_VERSION);
+                        });
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        ctx.with_ui(move |ui| {
+                            ui.set_changelog_loading(false);
+                            ui.set_changelog_error(msg.into());
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    ui.on_open_details({
+        let ctx = ctx.clone();
+        move |source_url, id| {
+            let (source_url, id) = (source_url.to_string(), id.to_string());
+            let (repo, branch, initial_images) = app::readme_targets_for(&ctx.shared, &source_url, &id);
+            let readme_job = (!repo.is_empty())
+                .then(|| app::begin_readme_fetch(&ctx.shared, &repo, &branch))
+                .flatten();
+            let initial_image_jobs = if readme_job.is_none() {
+                app::begin_image_fetches(&ctx.shared, initial_images)
+            } else {
+                Vec::new()
+            };
+            if readme_job.is_none() && initial_image_jobs.is_empty() {
+                return;
+            }
+            refresh_view(&ctx);
+            let ctx = ctx.clone();
+            ctx.runtime.clone().spawn(async move {
+                let image_jobs = if let Some((raw_base, r, b)) = readme_job {
+                    app::finish_readme_fetch(&ctx.shared, &ctx.api, &raw_base, &r, &b).await;
+                    refresh_view(&ctx);
+                    let (_, _, images) = app::readme_targets_for(&ctx.shared, &source_url, &id);
+                    let jobs = app::begin_image_fetches(&ctx.shared, images);
+                    if !jobs.is_empty() {
+                        refresh_view(&ctx);
+                    }
+                    jobs
+                } else {
+                    initial_image_jobs
+                };
+                if image_jobs.is_empty() {
+                    return;
+                }
+                let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                let mut tasks = tokio::task::JoinSet::new();
+                for src in image_jobs {
+                    let permit = sem.clone().acquire_owned().await.ok();
+                    let shared = ctx.shared.clone();
+                    let api = ctx.api.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        app::finish_image_fetch(&shared, &api, src).await;
+                    });
+                }
+                while tasks.join_next().await.is_some() {
+                    refresh_view(&ctx);
+                }
+            });
+        }
+    });
+}

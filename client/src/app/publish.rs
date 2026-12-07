@@ -4,7 +4,6 @@ use std::{
     collections::HashSet,
     io::{Cursor, Read},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use addon_shared::{
@@ -423,8 +422,8 @@ fn inspect_draft_zip_file(zip_path: &Path) -> Result<DraftZipMeta> {
         }
     }
 
-    Ok(assemble_draft_meta(
-        false,
+    Ok(assemble_draft_meta(DraftSourceParts {
+        is_folder: false,
         root,
         default_id,
         lua,
@@ -432,7 +431,7 @@ fn inspect_draft_zip_file(zip_path: &Path) -> Result<DraftZipMeta> {
         icon_path,
         icon_source,
         icon_bytes,
-    ))
+    }))
 }
 
 fn inspect_draft_folder(dir_path: &Path) -> Result<DraftZipMeta> {
@@ -506,29 +505,40 @@ fn inspect_draft_folder(dir_path: &Path) -> Result<DraftZipMeta> {
         }
     }
 
-    Ok(assemble_draft_meta(
-        true,
+    Ok(assemble_draft_meta(DraftSourceParts {
+        is_folder: true,
         root,
         default_id,
-        &lua,
+        lua: &lua,
         extra,
         icon_path,
         icon_source,
         icon_bytes,
-    ))
+    }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn assemble_draft_meta(
+struct DraftSourceParts<'a> {
     is_folder: bool,
     root: String,
     default_id: String,
-    lua: &main_lua::MainLuaInfo,
+    lua: &'a main_lua::MainLuaInfo,
     extra: ExtraMetadata,
     icon_path: String,
     icon_source: Option<String>,
     icon_bytes: Option<Vec<u8>>,
-) -> DraftZipMeta {
+}
+
+fn assemble_draft_meta(parts: DraftSourceParts<'_>) -> DraftZipMeta {
+    let DraftSourceParts {
+        is_folder,
+        root,
+        default_id,
+        lua,
+        extra,
+        icon_path,
+        icon_source,
+        icon_bytes,
+    } = parts;
     let mut metadata_sources: Vec<String> = Vec::new();
     if lua.name.is_some()
         || lua.version.is_some()
@@ -1410,18 +1420,26 @@ pub async fn remove_collaborator(
     Ok(resp.message)
 }
 
+/// Parameters for uploading or updating a server-synced file on a catalog addon.
+pub struct SyncFileUpsertInput<'a> {
+    pub source_url: &'a str,
+    pub addon_id: &'a str,
+    pub addon_folder: &'a str,
+    pub local_file_path: &'a str,
+    pub target_input: &'a str,
+    pub live: bool,
+}
+
 /// Uploads or updates a server-synced file for an existing catalog addon.
-#[allow(clippy::too_many_arguments)]
-pub async fn upsert_sync_file(
-    shared: &Shared,
-    api: &Api,
-    source_url: &str,
-    addon_id: &str,
-    addon_folder: &str,
-    local_file_path: &str,
-    target_input: &str,
-    live: bool,
-) -> Result<String> {
+pub async fn upsert_sync_file(shared: &Shared, api: &Api, input: &SyncFileUpsertInput<'_>) -> Result<String> {
+    let (source_url, addon_id, addon_folder, local_file_path, target_input, live) = (
+        input.source_url,
+        input.addon_id,
+        input.addon_folder,
+        input.local_file_path,
+        input.target_input,
+        input.live,
+    );
     let cleaned_file = clean_user_path(local_file_path);
     if cleaned_file.is_empty() {
         bail!("Choose a local file to upload first.");
@@ -1675,27 +1693,7 @@ async fn ensure_ready_signing_key(
 }
 
 fn read_bounded_no_symlink(path: &Path, max_bytes: usize, what: &str) -> Result<Vec<u8>> {
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("could not inspect {what} {}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("refusing to follow symlink for {what} ({})", path.display());
-    }
-    if !meta.is_file() {
-        bail!("{} is not a regular file", path.display());
-    }
-    let file = std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("could not read {}", path.display()))?;
-    if bytes.len() > max_bytes {
-        bail!(
-            "{what} {} exceeds the {} MiB limit",
-            path.display(),
-            max_bytes / (1024 * 1024)
-        );
-    }
-    Ok(bytes)
+    addon_shared::read_bounded_no_symlink(path, max_bytes as u64, what)
 }
 
 fn sanitize_id(raw: &str) -> String {
@@ -1716,19 +1714,11 @@ fn sanitize_id(raw: &str) -> String {
 }
 
 fn has_valid_image_magic(ext: &str, bytes: &[u8]) -> bool {
-    match ext {
-        "png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
-        "jpg" | "jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
-        "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
-        _ => false,
-    }
+    addon_shared::has_valid_image_magic(ext, bytes)
 }
 
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    addon_shared::now_unix_secs()
 }
 
 #[cfg(test)]

@@ -284,7 +284,7 @@ fn collect_pack_files(
         if matches!(name, ".data" | ".git" | ".DS_Store" | "Thumbs.db" | "__MACOSX") {
             continue;
         }
-        if let Some(why) = crate::publish::zip_segment_problem(name) {
+        if let Some(why) = addon_shared::path_segment_problem(name) {
             anyhow::bail!("refusing to pack unsafe file name {name:?} in {}: {why}", dir.display());
         }
         let path = entry.path();

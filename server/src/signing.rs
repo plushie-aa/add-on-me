@@ -579,30 +579,8 @@ pub async fn sign_data_addons_with_expiry(
 
 fn validate_live_file_on_disk(file_path: &Path, target: &str) -> Result<(), String> {
     const MAX_LIVE_DATA_SIGN_BYTES: u64 = 16 * 1024 * 1024;
-    let meta = std::fs::symlink_metadata(file_path)
-        .map_err(|e| format!("reading metadata for {}: {e}", file_path.display()))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(format!("{} is not a regular file", file_path.display()));
-    }
-    if meta.len() > MAX_LIVE_DATA_SIGN_BYTES {
-        return Err(format!(
-            "exceeds maximum live data file size ({} MiB)",
-            MAX_LIVE_DATA_SIGN_BYTES / (1024 * 1024)
-        ));
-    }
-    use std::io::Read;
-    let file = std::fs::File::open(file_path)
-        .map_err(|e| format!("opening {}: {e}", file_path.display()))?;
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.take(MAX_LIVE_DATA_SIGN_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("reading {}: {e}", file_path.display()))?;
-    if bytes.len() as u64 > MAX_LIVE_DATA_SIGN_BYTES {
-        return Err(format!(
-            "exceeds maximum live data file size ({} MiB)",
-            MAX_LIVE_DATA_SIGN_BYTES / (1024 * 1024)
-        ));
-    }
+    let bytes = addon_shared::read_bounded_no_symlink(file_path, MAX_LIVE_DATA_SIGN_BYTES, "live data file")
+        .map_err(|e| e.to_string())?;
     addon_shared::validate_live_data_bytes(target, &bytes)
 }
 
@@ -626,9 +604,7 @@ fn acquire_data_sign_lock(dir: &Path) -> anyhow::Result<std::fs::File> {
 }
 
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+    addon_shared::now_unix_secs()
 }
 
 /// Snapshots `(size, mtime)` of `live=#true` files to detect active writes.

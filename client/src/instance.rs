@@ -18,9 +18,7 @@ pub struct Guard {
     #[cfg(unix)]
     socket: PathBuf,
     #[cfg(windows)]
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(windows)]
-    pipe_name: String,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     #[cfg(windows)]
     listener: Option<std::thread::JoinHandle<()>>,
 }
@@ -35,11 +33,10 @@ impl Drop for Guard {
 #[cfg(windows)]
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let Some(handle) = self.listener.take() else {
-            return;
-        };
-        if windows_pipe::send(&self.pipe_name, b"quit\n") {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.listener.take() {
             let _ = handle.join();
         }
     }
@@ -138,12 +135,13 @@ pub fn claim(settings_path: &Path, show: bool, on_show: impl Fn() + Send + 'stat
     {
         let _ = &socket_path;
         let pipe_name = pipe_name_for(&lock_path);
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let listener = windows_pipe::spawn_listener(pipe_name.clone(), stop.clone(), on_show)?;
+        let (stop, listener) = match windows_pipe::spawn_listener(pipe_name, on_show)? {
+            Some((tx, handle)) => (Some(tx), Some(handle)),
+            None => (None, None),
+        };
         Ok(Claim::First(Guard {
             _lock: lock,
             stop,
-            pipe_name,
             listener,
         }))
     }
@@ -164,147 +162,105 @@ fn ask_to_show(socket_path: &Path) {
 
 #[cfg(windows)]
 mod windows_pipe {
-    use std::{
-        ptr::{null, null_mut},
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        },
-        thread::JoinHandle,
-    };
+    use std::{io::Write, thread::JoinHandle, time::Duration};
 
     use anyhow::{Context, Result};
-    use windows_sys::Win32::{
-        Foundation::{
-            CloseHandle, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-            INVALID_HANDLE_VALUE,
-        },
-        Storage::FileSystem::{
-            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_WRITE_DATA, OPEN_EXISTING,
-            PIPE_ACCESS_INBOUND, ReadFile, SYNCHRONIZE, WriteFile,
-        },
-        System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
-        },
+    use tokio::{
+        io::AsyncReadExt,
+        net::windows::named_pipe::ServerOptions,
+        sync::oneshot,
     };
 
-    /// Owns an open named pipe handle and closes it when the listener exits.
-    struct PipeHandle(HANDLE);
-
-    // SAFETY: Windows kernel HANDLEs are process-wide and safe to move to the
-    // dedicated listener thread that exclusively uses this pipe.
-    unsafe impl Send for PipeHandle {}
-
-    impl PipeHandle {
-        fn raw(&self) -> HANDLE {
-            self.0
-        }
-    }
-
-    impl Drop for PipeHandle {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const ERROR_NO_DATA: i32 = 232;
 
     pub fn spawn_listener(
         pipe_name: String,
-        stop: Arc<AtomicBool>,
         on_show: impl Fn() + Send + 'static,
-    ) -> Result<Option<JoinHandle<()>>> {
-        let wide_name = wide(&pipe_name);
-        // Create synchronously before returning and reuse one handle so `FILE_FLAG_FIRST_PIPE_INSTANCE` holds.
-        let handle = unsafe {
-            CreateNamedPipeW(
-                wide_name.as_ptr(),
-                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                0,
-                128,
-                0,
-                null(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            eprintln!("could not listen on {pipe_name}: {}", std::io::Error::last_os_error());
-            return Ok(None);
-        }
-        let pipe = PipeHandle(handle);
+    ) -> Result<Option<(oneshot::Sender<()>, JoinHandle<()>)>> {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("single-instance".into())
-            .spawn(move || loop {
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let connected = unsafe {
-                    if ConnectNamedPipe(pipe.raw(), null_mut()) != 0 {
-                        true
-                    } else {
-                        // Fast clients can connect or write+close before ConnectNamedPipe runs.
-                        matches!(GetLastError(), ERROR_PIPE_CONNECTED | ERROR_NO_DATA)
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread().enable_io().build() {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
                     }
                 };
-                if !connected {
-                    break;
-                }
-                let mut buf = [0u8; 64];
-                let mut read: u32 = 0;
-                let ok = unsafe {
-                    ReadFile(pipe.raw(), buf.as_mut_ptr(), buf.len() as u32, &mut read, null_mut()) != 0
-                };
-                unsafe {
-                    DisconnectNamedPipe(pipe.raw());
-                }
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                if ok && read > 0 {
-                    let msg = String::from_utf8_lossy(&buf[..read as usize]);
-                    if msg.trim() == "show" {
-                        on_show();
+                rt.block_on(async move {
+                    // Create synchronously before signaling readiness and reuse one handle so
+                    // `first_pipe_instance` + `max_instances(1)` guarantees sole ownership.
+                    let mut server = match ServerOptions::new()
+                        .first_pipe_instance(true)
+                        .access_outbound(false)
+                        .reject_remote_clients(true)
+                        .max_instances(1)
+                        .in_buffer_size(128)
+                        .out_buffer_size(0)
+                        .create(&pipe_name)
+                    {
+                        Ok(s) => {
+                            let _ = ready_tx.send(Ok(()));
+                            s
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_rx => break,
+                            res = server.connect() => {
+                                // Fast clients can write+close before connect() runs (ERROR_NO_DATA).
+                                if let Err(e) = res {
+                                    if e.raw_os_error() != Some(ERROR_NO_DATA) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let mut buf = [0u8; 64];
+                        let read_res = tokio::select! {
+                            _ = &mut stop_rx => break,
+                            res = server.read(&mut buf) => res,
+                        };
+                        let _ = server.disconnect();
+                        if let Ok(n) = read_res {
+                            if n > 0 && String::from_utf8_lossy(&buf[..n]).trim() == "show" {
+                                on_show();
+                            }
+                        }
                     }
-                }
+                });
             })
             .context("starting the Windows single-instance listener")?;
-        Ok(Some(thread))
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Some((stop_tx, thread))),
+            Ok(Err(e)) => {
+                eprintln!("could not listen on {pipe_name}: {e}");
+                let _ = thread.join();
+                Ok(None)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Ok(None)
+            }
+        }
     }
 
     pub fn send(pipe_name: &str, msg: &[u8]) -> bool {
-        let wide_name = wide(pipe_name);
         for _ in 0..20 {
-            let handle = unsafe {
-                CreateFileW(
-                    wide_name.as_ptr(),
-                    FILE_WRITE_DATA | SYNCHRONIZE,
-                    0,
-                    null(),
-                    OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
-                    null_mut(),
-                )
-            };
-            if handle != INVALID_HANDLE_VALUE {
-                let mut written: u32 = 0;
-                let ok = unsafe { WriteFile(handle, msg.as_ptr(), msg.len() as u32, &mut written, null_mut()) != 0 };
-                unsafe {
-                    CloseHandle(handle);
+            match std::fs::OpenOptions::new().write(true).open(pipe_name) {
+                Ok(mut file) => return file.write_all(msg).is_ok(),
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    std::thread::sleep(Duration::from_millis(25));
                 }
-                return ok;
-            }
-            if unsafe { GetLastError() } == ERROR_PIPE_BUSY {
-                unsafe {
-                    WaitNamedPipeW(wide_name.as_ptr(), 100);
-                }
-            } else {
-                return false;
+                Err(_) => return false,
             }
         }
         false

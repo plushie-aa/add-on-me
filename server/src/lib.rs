@@ -1,5 +1,7 @@
 //! Axum router and HTTPS server for hosting signed addon archives and client updates.
 
+#![forbid(unsafe_code)]
+
 pub mod auth;
 mod catalog;
 pub mod metrics;

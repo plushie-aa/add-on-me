@@ -435,14 +435,18 @@ pub fn sign_submit(
     B64.encode(key.sign(&payload).to_bytes())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for verifying an author's signed addon submission payload.
+pub struct SubmitVerifyInput<'a> {
+    pub discord_user_id: &'a str,
+    pub addon_id: &'a str,
+    pub version: &'a str,
+    pub path: &'a str,
+    pub zip_sha256: &'a str,
+    pub timestamp: i64,
+}
+
 pub fn verify_submit(
-    discord_user_id: &str,
-    addon_id: &str,
-    version: &str,
-    path: &str,
-    zip_sha256: &str,
-    timestamp: i64,
+    input: &SubmitVerifyInput<'_>,
     signature_b64: &str,
     key: &VerifyingKey,
 ) -> Result<(), SignatureProblem> {
@@ -450,7 +454,14 @@ pub fn verify_submit(
         .decode(signature_b64.trim())
         .map_err(|_| SignatureProblem::Malformed)?;
     let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    let payload = submit_payload(discord_user_id, addon_id, version, path, zip_sha256, timestamp);
+    let payload = submit_payload(
+        input.discord_user_id,
+        input.addon_id,
+        input.version,
+        input.path,
+        input.zip_sha256,
+        input.timestamp,
+    );
     key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
 }
 
@@ -641,14 +652,18 @@ pub fn sign_sync_file_upsert(
     B64.encode(key.sign(&payload).to_bytes())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Parameters for verifying an author's signed synced-file upsert payload.
+pub struct SyncFileUpsertVerifyInput<'a> {
+    pub discord_user_id: &'a str,
+    pub addon_id: &'a str,
+    pub target: &'a str,
+    pub live: bool,
+    pub content_sha256: &'a str,
+    pub timestamp: i64,
+}
+
 pub fn verify_sync_file_upsert(
-    discord_user_id: &str,
-    addon_id: &str,
-    target: &str,
-    live: bool,
-    content_sha256: &str,
-    timestamp: i64,
+    input: &SyncFileUpsertVerifyInput<'_>,
     signature_b64: &str,
     key: &VerifyingKey,
 ) -> Result<(), SignatureProblem> {
@@ -656,7 +671,14 @@ pub fn verify_sync_file_upsert(
         .decode(signature_b64.trim())
         .map_err(|_| SignatureProblem::Malformed)?;
     let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    let payload = sync_file_upsert_payload(discord_user_id, addon_id, target, live, content_sha256, timestamp);
+    let payload = sync_file_upsert_payload(
+        input.discord_user_id,
+        input.addon_id,
+        input.target,
+        input.live,
+        input.content_sha256,
+        input.timestamp,
+    );
     key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
 }
 
@@ -730,23 +752,27 @@ mod tests {
 
         let sub_sig = sign_submit("123456789012345678", "hello", "1.0.0", "Hello", "deadbeef", 1_700_000_000, &key);
         assert!(verify_submit(
-            "123456789012345678",
-            "hello",
-            "1.0.0",
-            "Hello",
-            "DEADBEEF",
-            1_700_000_000,
+            &SubmitVerifyInput {
+                discord_user_id: "123456789012345678",
+                addon_id: "hello",
+                version: "1.0.0",
+                path: "Hello",
+                zip_sha256: "DEADBEEF",
+                timestamp: 1_700_000_000,
+            },
             &sub_sig,
             &vk,
         )
         .is_ok());
         assert!(verify_submit(
-            "123456789012345678",
-            "hello",
-            "1.0.1",
-            "Hello",
-            "deadbeef",
-            1_700_000_000,
+            &SubmitVerifyInput {
+                discord_user_id: "123456789012345678",
+                addon_id: "hello",
+                version: "1.0.1",
+                path: "Hello",
+                zip_sha256: "deadbeef",
+                timestamp: 1_700_000_000,
+            },
             &sub_sig,
             &vk,
         )
@@ -791,23 +817,27 @@ mod tests {
             &key,
         );
         assert!(verify_sync_file_upsert(
-            "123456789012345678",
-            "hello",
-            "Hello/prices.json",
-            true,
-            "ABCD1234",
-            1_700_000_000,
+            &SyncFileUpsertVerifyInput {
+                discord_user_id: "123456789012345678",
+                addon_id: "hello",
+                target: "Hello/prices.json",
+                live: true,
+                content_sha256: "ABCD1234",
+                timestamp: 1_700_000_000,
+            },
             &sync_up,
             &vk,
         )
         .is_ok());
         assert!(verify_sync_file_upsert(
-            "123456789012345678",
-            "hello",
-            "Hello/prices.json",
-            false,
-            "abcd1234",
-            1_700_000_000,
+            &SyncFileUpsertVerifyInput {
+                discord_user_id: "123456789012345678",
+                addon_id: "hello",
+                target: "Hello/prices.json",
+                live: false,
+                content_sha256: "abcd1234",
+                timestamp: 1_700_000_000,
+            },
             &sync_up,
             &vk,
         )

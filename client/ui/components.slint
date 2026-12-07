@@ -1,6 +1,6 @@
 // Reusable UI building blocks for add on me.
 
-import { ScrollView, Spinner } from "std-widgets.slint";
+import { LineEdit, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, MarkdownBlock, SidebarSourceItem } from "theme.slint";
 
 // A button filled with the accent colour, for the main action.
@@ -426,6 +426,70 @@ export component Card inherits Rectangle {
         }
         @children
     }
+}
+
+export component FieldLabel inherits Text {
+    color: Colors.text;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+export component FieldHint inherits Text {
+    color: Colors.muted;
+    font-size: 11px;
+    wrap: word-wrap;
+}
+
+// Grouped form section with heading, optional subtitle, and bordered card container.
+export component FormSection inherits VerticalLayout {
+    in property <string> title;
+    in property <string> hint;
+    spacing: 8px;
+
+    VerticalLayout {
+        spacing: 2px;
+        Text {
+            text: root.title;
+            color: Colors.text;
+            font-size: 14px;
+            font-weight: 700;
+        }
+        if root.hint != "": Text {
+            text: root.hint;
+            color: Colors.muted;
+            font-size: 11.5px;
+            wrap: word-wrap;
+        }
+    }
+
+    Rectangle {
+        background: Colors.card;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Colors.border;
+
+        VerticalLayout {
+            padding: 18px;
+            spacing: 16px;
+            @children
+        }
+    }
+}
+
+// Standard labeled LineEdit field with optional helper hint.
+export component LabeledInput inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> hint;
+    in-out property <string> text;
+    spacing: 6px;
+
+    FieldLabel { text: root.label; }
+    LineEdit {
+        placeholder-text: root.placeholder;
+        text <=> root.text;
+    }
+    if root.hint != "": FieldHint { text: root.hint; }
 }
 
 // Reusable modal dialog shell shared across all overlay dialogs.

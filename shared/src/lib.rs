@@ -1,5 +1,7 @@
 //! Shared protocol types, Ed25519 signing/verification, and validation helpers.
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod main_lua;
 pub mod publish;
@@ -546,65 +548,141 @@ pub fn has_live_sync(info: &AddonInfo) -> bool {
     info.sync.iter().any(|f| f.live)
 }
 
+/// Current UTC Unix timestamp in seconds.
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Returns true if `name` ends with a macOS executable/installer bundle suffix
+/// or a Windows Shell CLSID namespace suffix (`.{GUID}`).
+pub fn is_unsafe_bundle_name(name: &str) -> bool {
+    const BUNDLE_EXTS: &[&str] = &[
+        ".app", ".workflow", ".action", ".pkg", ".mpkg", ".prefpane", ".bundle", ".command",
+    ];
+    let lower = name.to_ascii_lowercase();
+    BUNDLE_EXTS.iter().any(|ext| lower.ends_with(ext))
+        || (lower.contains(".{") && lower.ends_with('}'))
+}
+
+/// Validates a single relative path segment across Windows, macOS, and Linux, returning a
+/// human-readable reason if it is unsafe or reserved.
+pub fn path_segment_problem(seg: &str) -> Option<&'static str> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return Some("empty or traversal segment");
+    }
+    if seg.len() > 255 {
+        return Some("longer than 255 bytes");
+    }
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return Some("ends with a dot or space");
+    }
+    let lower = seg.to_ascii_lowercase();
+    if lower.contains(".{") && lower.ends_with('}') {
+        return Some("uses a Windows shell CLSID folder name");
+    }
+    if is_unsafe_bundle_name(seg) {
+        return Some("uses a macOS bundle/executable extension");
+    }
+    const RESERVED_NAMES: &[&str] = &[
+        "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4",
+        "com5", "com6", "com7", "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
+        "lpt6", "lpt7", "lpt8", "lpt9",
+    ];
+    let stem = seg
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+        .replace('¹', "1")
+        .replace('²', "2")
+        .replace('³', "3");
+    if RESERVED_NAMES.contains(&stem.trim_end()) {
+        return Some("a name Windows reserves");
+    }
+    if seg.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
+            || matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{061C}'
+                    | '\u{115F}'
+                    | '\u{1160}'
+                    | '\u{180E}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{3164}'
+                    | '\u{FE00}'..='\u{FE0F}'
+                    | '\u{FEFF}'
+                    | '\u{FFA0}'
+                    | '\u{E0000}'..='\u{E0FFF}'
+            )
+    }) {
+        return Some("contains a character that is not allowed");
+    }
+    None
+}
+
+/// Checks whether `bytes` starts with valid magic bytes for the given lowercase image extension.
+pub fn has_valid_image_magic(ext: &str, bytes: &[u8]) -> bool {
+    match ext {
+        "png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "jpg" | "jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+/// Reads a regular, non-symlink file up to `max_bytes`.
+pub fn read_bounded_no_symlink(
+    path: &std::path::Path,
+    max_bytes: u64,
+    label: &str,
+) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| anyhow::anyhow!("reading metadata for {label} {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("refusing to read symlinked {label}: {}", path.display());
+    }
+    if !meta.is_file() {
+        anyhow::bail!("{label} {} is not a regular file", path.display());
+    }
+    if meta.len() > max_bytes {
+        anyhow::bail!(
+            "{label} {} exceeds the {} MiB limit",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        );
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|e| anyhow::anyhow!("opening {label} {}: {e}", path.display()))?;
+    let mut out = Vec::with_capacity(meta.len() as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| anyhow::anyhow!("reading {label} {}: {e}", path.display()))?;
+    if out.len() as u64 > max_bytes {
+        anyhow::bail!(
+            "{label} {} exceeds the {} MiB limit",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        );
+    }
+    Ok(out)
+}
+
 /// Strict allowlist for `live=#true` synced data paths (all path segments validated; `.lua` is
 /// allowed for pure literal data tables excluding `main.lua`, and requires [`validate_live_data_bytes`]).
 pub fn is_safe_live_data_path(path: &str) -> bool {
     let Some(clean) = clean_rel_path(path) else {
         return false;
     };
-    const RESERVED_NAMES: &[&str] = &[
-        "con", "prn", "aux", "nul", "conin$", "conout$", "com0", "com1", "com2", "com3", "com4",
-        "com5", "com6", "com7", "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
-        "lpt6", "lpt7", "lpt8", "lpt9",
-    ];
-    const BUNDLE_EXTS: &[&str] = &[
-        ".app", ".workflow", ".action", ".pkg", ".mpkg", ".prefpane", ".bundle", ".command",
-    ];
-    for seg in clean.split('/') {
-        if seg.is_empty() || seg.len() > 255 || seg.ends_with('.') || seg.ends_with(' ') {
-            return false;
-        }
-        let lower_seg = seg.to_ascii_lowercase();
-        if lower_seg.contains(".{") && lower_seg.ends_with('}') {
-            return false;
-        }
-        if BUNDLE_EXTS.iter().any(|ext| lower_seg.ends_with(ext)) {
-            return false;
-        }
-        let stem = seg
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .to_lowercase()
-            .replace('¹', "1")
-            .replace('²', "2")
-            .replace('³', "3");
-        if RESERVED_NAMES.contains(&stem.trim_end()) {
-            return false;
-        }
-        if seg.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
-                || matches!(
-                    c,
-                    '\u{00AD}'
-                        | '\u{034F}'
-                        | '\u{061C}'
-                        | '\u{115F}'
-                        | '\u{1160}'
-                        | '\u{180E}'
-                        | '\u{200B}'..='\u{200F}'
-                        | '\u{2028}'..='\u{202E}'
-                        | '\u{2060}'..='\u{2069}'
-                        | '\u{3164}'
-                        | '\u{FE00}'..='\u{FE0F}'
-                        | '\u{FEFF}'
-                        | '\u{FFA0}'
-                        | '\u{E0000}'..='\u{E0FFF}'
-                )
-        }) {
-            return false;
-        }
+    if clean.split('/').any(|seg| path_segment_problem(seg).is_some()) {
+        return false;
     }
     let leaf = clean.rsplit('/').next().unwrap_or("");
     let lower = leaf.to_ascii_lowercase();
@@ -638,25 +716,14 @@ pub fn validate_live_data_bytes(path: &str, bytes: &[u8]) -> Result<(), String> 
         .unwrap_or_default();
     match ext.as_str() {
         "lua" => main_lua::validate_lua_data_literal(bytes),
-        "png" => {
-            if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "png" | "jpg" | "jpeg" | "webp" => {
+            if has_valid_image_magic(&ext, bytes) {
                 Ok(())
             } else {
-                Err(format!("live file {path:?} does not have a valid PNG header"))
-            }
-        }
-        "jpg" | "jpeg" => {
-            if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                Ok(())
-            } else {
-                Err(format!("live file {path:?} does not have a valid JPEG header"))
-            }
-        }
-        "webp" => {
-            if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-                Ok(())
-            } else {
-                Err(format!("live file {path:?} does not have a valid WebP header"))
+                Err(format!(
+                    "live file {path:?} does not have a valid {} header",
+                    ext.to_ascii_uppercase()
+                ))
             }
         }
         _ => {

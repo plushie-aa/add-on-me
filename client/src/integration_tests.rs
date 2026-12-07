@@ -1573,106 +1573,45 @@ async fn local_dev_auth_publishing_without_discord() {
     let bad_lua = tmp.path().join("script.lua");
     std::fs::write(&bad_lua, b"return { run = function() os.execute('calc') end }").unwrap();
 
+    let upsert = |file: &std::path::Path, target: &'static str, live: bool| {
+        let shared = shared.clone();
+        let api = api.clone();
+        let server_url = server_url.clone();
+        let path_str = file.display().to_string();
+        async move {
+            app::publish::upsert_sync_file(
+                &shared,
+                &api,
+                &app::publish::SyncFileUpsertInput {
+                    source_url: &server_url,
+                    addon_id: "notify",
+                    addon_folder: "Notify",
+                    local_file_path: &path_str,
+                    target_input: target,
+                    live,
+                },
+            )
+            .await
+        }
+    };
+
     // Live synced files must refuse executable Lua (functions/calls/statements) and `main.lua`,
     // while native binaries like .exe must be refused even on non-live synced files.
-    assert!(
-        app::publish::upsert_sync_file(
-            &shared,
-            &api,
-            &server_url,
-            "notify",
-            "Notify",
-            &bad_lua.display().to_string(),
-            "script.lua",
-            true,
-        )
-        .await
-        .is_err()
-    );
+    assert!(upsert(&bad_lua, "script.lua", true).await.is_err());
     let pure_lua = tmp.path().join("live_away.lua");
     std::fs::write(&pure_lua, b"{ enabled = true, threshold = -5, msg = 'AFK' }").unwrap();
-    assert!(
-        app::publish::upsert_sync_file(
-            &shared,
-            &api,
-            &server_url,
-            "notify",
-            "Notify",
-            &pure_lua.display().to_string(),
-            "main.lua",
-            true,
-        )
-        .await
-        .is_err()
-    );
+    assert!(upsert(&pure_lua, "main.lua", true).await.is_err());
     // Pure data-literal `.lua` tables (like `away.lua` / `live_away.lua`) ARE accepted as live files.
-    app::publish::upsert_sync_file(
-        &shared,
-        &api,
-        &server_url,
-        "notify",
-        "Notify",
-        &pure_lua.display().to_string(),
-        "live_away.lua",
-        true,
-    )
-    .await
-    .unwrap();
+    upsert(&pure_lua, "live_away.lua", true).await.unwrap();
     let bad_exe = tmp.path().join("helper.exe");
     std::fs::write(&bad_exe, b"MZfake").unwrap();
-    assert!(
-        app::publish::upsert_sync_file(
-            &shared,
-            &api,
-            &server_url,
-            "notify",
-            "Notify",
-            &bad_exe.display().to_string(),
-            "helper.exe",
-            false,
-        )
-        .await
-        .is_err()
-    );
+    assert!(upsert(&bad_exe, "helper.exe", false).await.is_err());
 
     // `./notify/Motd.txt` normalizes without duplicating `Notify/`, and updating it to `motd.txt`
     // (case-only rename) keeps the file intact.
-    app::publish::upsert_sync_file(
-        &shared,
-        &api,
-        &server_url,
-        "notify",
-        "Notify",
-        &motd_file.display().to_string(),
-        "./notify/Motd.txt",
-        false,
-    )
-    .await
-    .unwrap();
-    app::publish::upsert_sync_file(
-        &shared,
-        &api,
-        &server_url,
-        "notify",
-        "Notify",
-        &motd_file.display().to_string(),
-        "motd.txt",
-        false,
-    )
-    .await
-    .unwrap();
-    app::publish::upsert_sync_file(
-        &shared,
-        &api,
-        &server_url,
-        "notify",
-        "Notify",
-        &prices_file.display().to_string(),
-        ".data/prices.json",
-        true,
-    )
-    .await
-    .unwrap();
+    upsert(&motd_file, "./notify/Motd.txt", false).await.unwrap();
+    upsert(&motd_file, "motd.txt", false).await.unwrap();
+    upsert(&prices_file, ".data/prices.json", true).await.unwrap();
 
     let st_after_sync = app::publish::fetch_publish_status(&shared, &api, &server_url)
         .await
@@ -1735,18 +1674,7 @@ async fn local_dev_auth_publishing_without_discord() {
 
     // Update the live file contents — main addon release must NOT bump, only live data signature updates.
     std::fs::write(&prices_file, br#"{"gold":250}"#).unwrap();
-    app::publish::upsert_sync_file(
-        &shared,
-        &api,
-        &server_url,
-        "notify",
-        "Notify",
-        &prices_file.display().to_string(),
-        "Notify/.data/prices.json",
-        true,
-    )
-    .await
-    .unwrap();
+    upsert(&prices_file, "Notify/.data/prices.json", true).await.unwrap();
     let st_after_live = app::publish::fetch_publish_status(&shared, &api, &server_url)
         .await
         .unwrap();
@@ -1821,18 +1749,7 @@ async fn local_dev_auth_publishing_without_discord() {
         Some(before_remove_data_rel)
     );
     // Re-add the live file: server must advance past `before_remove_data_rel` (not restart at 1).
-    app::publish::upsert_sync_file(
-        &shared,
-        &api,
-        &server_url,
-        "notify",
-        "Notify",
-        &prices_file.display().to_string(),
-        ".data/prices.json",
-        true,
-    )
-    .await
-    .unwrap();
+    upsert(&prices_file, ".data/prices.json", true).await.unwrap();
     let after_readd_data_rel = addon_server::read_addon(&served_verify, "notify")
         .await
         .unwrap()
@@ -1879,18 +1796,7 @@ async fn local_dev_auth_publishing_without_discord() {
 
     // Flipping `live: true -> false` must be rejected!
     assert!(
-        app::publish::upsert_sync_file(
-            &shared,
-            &api,
-            &server_url,
-            "notify",
-            "Notify",
-            &prices_file.display().to_string(),
-            "Notify/.data/prices.json",
-            false,
-        )
-        .await
-        .is_err(),
+        upsert(&prices_file, "Notify/.data/prices.json", false).await.is_err(),
         "flipping live: true -> false must not bypass external data-key protection"
     );
     // Removing the sole live file must ALSO be rejected!

@@ -641,10 +641,10 @@ fn build_list_items(
         match item {
             app::Item::Addon(first) if view_mode == settings::ViewMode::Grid => {
                 let mut cards = Vec::with_capacity(cols);
-                cards.push(addon_row(first));
+                cards.push(addon_row(*first));
                 while cards.len() < cols && matches!(iter.peek(), Some(app::Item::Addon(_))) {
                     if let Some(app::Item::Addon(next)) = iter.next() {
-                        cards.push(addon_row(next));
+                        cards.push(addon_row(*next));
                     }
                 }
                 out.push(ListItem {
@@ -901,7 +901,7 @@ fn list_item(item: app::Item, signing_in: &HashSet<String>) -> ListItem {
         },
         app::Item::Addon(r) => ListItem {
             kind: "addon".into(),
-            addon: addon_row(r),
+            addon: addon_row(*r),
             ..empty
         },
     }

@@ -4,7 +4,6 @@ use std::{
     cmp::Ordering,
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use addon_shared::{
@@ -51,7 +50,6 @@ pub fn baked_update_keys() -> Vec<String> {
     keys
 }
 
-#[allow(dead_code)]
 pub fn baked_update_key() -> Option<String> {
     baked_update_keys().into_iter().next()
 }
@@ -88,10 +86,7 @@ pub enum CheckOutcome {
 }
 
 fn now_unix_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    addon_shared::now_unix_secs()
 }
 
 /// Verifies Ed25519 signature, expiry, and monotonic version/release, selecting the target binary.

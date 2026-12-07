@@ -345,13 +345,11 @@ pub struct Details {
     pub files: Vec<DetailFile>,
 }
 
-// Most items are `Addon`, so boxing would not save memory.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     Source(SourceHeading),
     Tag { name: String, count: usize },
-    Addon(Row),
+    Addon(Box<Row>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -563,13 +561,13 @@ pub fn local_change(m: &ManagedAddon, info: &AddonInfo) -> Option<&'static str> 
 
 impl App {
     /// Loads settings (backing up unreadable files) and returns any startup warning.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn open(settings_path: PathBuf) -> (App, Option<String>) {
         Self::open_with_bundled(settings_path, None)
     }
 
     /// Loads settings, queues any unreviewed bundled config in `pending_bundled` for consent, and scans disk.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn open_with_bundled(settings_path: PathBuf, bundled_path: Option<&Path>) -> (App, Option<String>) {
         Self::open_with_bundled_inner(settings_path, bundled_path, true)
     }
