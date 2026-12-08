@@ -57,8 +57,7 @@ pub fn set_enabled_for_exe(exe: &Path, enable: bool) -> Result<()> {
     }
     let auto = build_auto_launch(exe)?;
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    if let Some(home) = dirs::home_dir() {
-        let config_dir = home.join(".config");
+    if let Some(config_dir) = dirs::config_dir() {
         let autostart_dir = config_dir.join("autostart");
         let desktop = autostart_dir.join(format!("{APP_NAME}.desktop"));
         for candidate in [&config_dir, &autostart_dir, &desktop] {

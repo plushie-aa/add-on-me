@@ -591,16 +591,26 @@ fn carry_over_addon_data(existing_addon_dir: &Path, stage_root: &Path) -> Result
 fn carry_over_synced_files(dest: &Path, addon_path: &str, keep_synced: &[String], stage_root: &Path) -> Result<()> {
     let prefix = format!("{addon_path}/");
     for rel in keep_synced {
-        let Some(sub) = rel.strip_prefix(&prefix) else {
+        let Some(clean) = addon_shared::clean_rel_path(rel) else {
             continue;
         };
-        if sub == ".data" || sub.starts_with(".data/") {
+        if clean != *rel
+            || clean
+                .split('/')
+                .any(|seg| addon_shared::path_segment_problem(seg).is_some())
+        {
             continue;
         }
-        if check_no_symlinks(dest, rel).is_err() {
+        let Some(sub) = clean.strip_prefix(&prefix) else {
+            continue;
+        };
+        if sub.is_empty() || sub == ".data" || sub.starts_with(".data/") {
             continue;
         }
-        let src = dest.join(rel);
+        if check_no_symlinks(dest, &clean).is_err() {
+            continue;
+        }
+        let src = dest.join(&clean);
         let Ok(meta) = fs::symlink_metadata(&src) else {
             continue;
         };

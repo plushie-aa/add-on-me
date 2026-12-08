@@ -216,11 +216,9 @@ pub(super) fn read_history_entries(history_dir: &Path, addon_id: &str) -> anyhow
             continue;
         };
         let zip_path = entry.path();
-        let Ok(Some(zip_bytes)) = read_no_symlink(&zip_path) else {
+        let Ok((size, sha256)) = stream_sha256_no_symlink(&zip_path) else {
             continue;
         };
-        let size = zip_bytes.len() as u64;
-        let sha256 = hex::encode(Sha256::digest(&zip_bytes));
         let kdl_path = history_dir.join(format!("r{release}.kdl"));
         let version = read_no_symlink(&kdl_path)
             .ok()
@@ -572,9 +570,31 @@ pub(super) fn is_safe_hex_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub(super) fn stream_sha256_no_symlink(path: &Path) -> anyhow::Result<(u64, String)> {
+    let meta = std::fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        bail!("{} is a symlink or not a regular file", path.display());
+    }
+    let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, hex::encode(hasher.finalize())))
+}
+
 pub(super) fn is_reserved_addon_id(id: &str) -> bool {
     let low = id.to_ascii_lowercase();
-    matches!(low.as_str(), "client" | "publisher" | "data")
+    matches!(low.as_str(), "client" | "publisher" | "data" | "_unpublished")
         || low.ends_with(".data")
         || path_segment_problem(id).is_some()
 }

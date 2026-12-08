@@ -17,7 +17,7 @@ component SettingsSourcesTab inherits ScrollView {
     property <string> rename-draft;
 
     horizontal-scrollbar-policy: always-off;
-    viewport-width: self.width;
+    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 18px;
         spacing: 14px;
@@ -101,8 +101,9 @@ component SettingsSourcesTab inherits ScrollView {
                             Switch {
                                 text: "Auto-update addons";
                                 checked: s.auto-update;
+                                controlled: true;
                                 enabled: !root.busy;
-                                toggled => { SettingsState.set-source-auto-update(i, self.checked); }
+                                toggled => { SettingsState.set-source-auto-update(i, !s.auto-update); }
                             }
                         }
                     }
@@ -265,7 +266,7 @@ component SettingsInstallingTab inherits ScrollView {
     callback copy-text(string);
 
     horizontal-scrollbar-policy: always-off;
-    viewport-width: self.width;
+    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 18px;
         spacing: 14px;
@@ -480,7 +481,7 @@ component SettingsAppearanceTab inherits ScrollView {
     ];
 
     horizontal-scrollbar-policy: always-off;
-    viewport-width: self.width;
+    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 18px;
         spacing: 14px;
@@ -540,7 +541,7 @@ component SettingsAdvancedTab inherits ScrollView {
     callback copy-text(string);
 
     horizontal-scrollbar-policy: always-off;
-    viewport-width: self.width;
+    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 18px;
         spacing: 14px;
@@ -612,7 +613,7 @@ component SettingsChangelogTab inherits ScrollView {
     callback open-url(string);
 
     horizontal-scrollbar-policy: always-off;
-    viewport-width: self.width;
+    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 18px;
         spacing: 14px;
@@ -741,7 +742,7 @@ component SettingsCreditsTab inherits ScrollView {
     callback open-url(string);
 
     horizontal-scrollbar-policy: always-off;
-    viewport-width: self.width;
+    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 18px;
         spacing: 14px;

@@ -220,7 +220,7 @@ impl Api {
                 }
                 match next.scheme() {
                     "https" => {}
-                    "http" if allow_http => {}
+                    "http" if allow_http && url.scheme() != "https" => {}
                     "http" => bail!("download for {name} redirected to plain http:// ({next}), which is not allowed"),
                     other => bail!("download for {name} redirected to unsupported scheme {other:?}"),
                 }

@@ -5,10 +5,17 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use anyhow::{bail, Context, Result};
 use zeroize::Zeroizing;
+
+static FILE_IO_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_creds_file() -> std::sync::MutexGuard<'static, ()> {
+    FILE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const MAX_CREDS_BYTES: u64 = 256 * 1024;
 const KEYRING_SERVICE: &str = "add-on-me";
@@ -61,10 +68,13 @@ impl CredentialStore {
                 match entry.get_password() {
                     Ok(secret) => return Some(secret),
                     Err(keyring::Error::NoEntry) => {
-                        // Smooth migration: check any legacy `credentials.json` entry.
+                        // Smooth migration: check any legacy `credentials.json` entry,
+                        // only deleting it from the file if the OS keyring actually accepted it.
+                        let _guard = lock_creds_file();
                         if let Some(legacy) = read_file_map(&self.file_path).ok().and_then(|mut m| m.remove(&key)) {
-                            let _ = entry.set_password(&legacy);
-                            let _ = delete_from_file(&self.file_path, &key);
+                            if entry.set_password(&legacy).is_ok() {
+                                let _ = delete_from_file_locked(&self.file_path, &key);
+                            }
                             return Some(legacy);
                         }
                         return None;
@@ -75,6 +85,7 @@ impl CredentialStore {
                 }
             }
         }
+        let _guard = lock_creds_file();
         read_file_map(&self.file_path).ok()?.remove(&key)
     }
 
@@ -83,7 +94,8 @@ impl CredentialStore {
         if self.use_os_keyring {
             match open_keyring_entry(&key).and_then(|e| e.set_password(token)) {
                 Ok(()) => {
-                    let _ = delete_from_file(&self.file_path, &key);
+                    let _guard = lock_creds_file();
+                    let _ = delete_from_file_locked(&self.file_path, &key);
                     return Ok(());
                 }
                 Err(e) => {
@@ -97,7 +109,8 @@ impl CredentialStore {
                 }
             }
         }
-        let mut map = read_file_map(&self.file_path).unwrap_or_default();
+        let _guard = lock_creds_file();
+        let mut map = read_file_map(&self.file_path)?;
         map.insert(key, token.to_string());
         write_file_map(&self.file_path, &map)
     }
@@ -105,14 +118,26 @@ impl CredentialStore {
     pub fn delete(&self, source_url: &str) -> Result<()> {
         let key = normalize_key(source_url);
         if self.use_os_keyring {
-            if let Ok(entry) = open_keyring_entry(&key) {
-                match entry.delete_credential() {
+            match open_keyring_entry(&key) {
+                Ok(entry) => match entry.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => {}
-                    Err(_) => {}
+                    Err(e) => {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        return Err(anyhow::anyhow!("failed to remove credential from OS keyring: {e}"));
+                        #[cfg(not(any(windows, target_os = "macos")))]
+                        let _ = e;
+                    }
+                },
+                Err(e) => {
+                    #[cfg(any(windows, target_os = "macos"))]
+                    return Err(anyhow::anyhow!("failed to open OS keyring entry for deletion: {e}"));
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    let _ = e;
                 }
             }
         }
-        delete_from_file(&self.file_path, &key)
+        let _guard = lock_creds_file();
+        delete_from_file_locked(&self.file_path, &key)
     }
 
     pub fn get_author_key(&self, source_url: &str) -> Option<ed25519_dalek::SigningKey> {
@@ -152,8 +177,8 @@ impl CredentialStore {
     }
 }
 
-fn delete_from_file(path: &Path, key: &str) -> Result<()> {
-    let mut map = read_file_map(path).unwrap_or_default();
+fn delete_from_file_locked(path: &Path, key: &str) -> Result<()> {
+    let mut map = read_file_map(path)?;
     if map.remove(key).is_some() {
         if map.is_empty() {
             let _ = std::fs::remove_file(path);
@@ -185,8 +210,10 @@ fn read_file_map(path: &Path) -> Result<BTreeMap<String, String>> {
         bail!("credentials file {} is invalid or too large", path.display());
     }
     let bytes = Zeroizing::new(std::fs::read(path).with_context(|| format!("reading {}", path.display()))?);
-    let map: BTreeMap<String, String> = serde_json::from_slice(&bytes).unwrap_or_default();
-    Ok(map)
+    if bytes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    Ok(serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
 fn write_file_map(path: &Path, map: &BTreeMap<String, String>) -> Result<()> {

@@ -22,14 +22,16 @@ pub async fn begin_discord_login(shared: &Shared, api: &Api, source_url: &str) -
     Ok((start.login_id, verifier, start.auth_url))
 }
 
-/// Polls a pending PKCE Discord login once (`Ok(None)` pending, `Ok(Some(user))` signed in).
-pub async fn poll_discord_login_once(
+/// Polls a pending PKCE Discord login once without committing credentials yet.
+/// Returns `Ok(None)` while pending, or `Ok(Some((token, user)))` when complete so callers can
+/// check cancellation / source-still-exists before calling [`commit_discord_login`].
+pub async fn poll_discord_login_raw(
     shared: &Shared,
     api: &Api,
     source_url: &str,
     login_id: &str,
     code_verifier: &str,
-) -> Result<Option<addon_shared::AuthUser>> {
+) -> Result<Option<(String, addon_shared::AuthUser)>> {
     let allow_http = shared.read_or_recover().settings.allow_http;
     let resp = api
         .poll_discord_login(source_url, login_id, code_verifier, allow_http)
@@ -39,26 +41,68 @@ pub async fn poll_discord_login_once(
         "ok" => {
             let token = resp.token.context("server returned ok without a session token")?;
             let user = resp.user.context("server returned ok without a user profile")?;
-            let mut app = shared.write_or_recover();
-            app.credentials.set(source_url, &token)?;
-            let entry = app
-                .source_auth
-                .entry(source_url.to_string())
-                .or_insert(addon_shared::AuthInfo {
-                    enabled: true,
-                    provider: Some("discord".into()),
-                    status: Some("ok".into()),
-                    ..addon_shared::AuthInfo::default()
-                });
-            entry.enabled = true;
-            entry.user = Some(user.clone());
-            entry.status = Some("ok".into());
-            entry.message = None;
-            Ok(Some(user))
+            Ok(Some((token, user)))
         }
         "error" => bail!("{}", resp.message.unwrap_or_else(|| "Discord sign-in failed.".into())),
         other => bail!("unexpected Discord login status {other:?}"),
     }
+}
+
+/// Commits a completed Discord login only if `source_url` is still configured on this app.
+pub fn commit_discord_login(
+    shared: &Shared,
+    source_url: &str,
+    token: &str,
+    user: &addon_shared::AuthUser,
+) -> Result<bool> {
+    let mut app = shared.write_or_recover();
+    if app.source_by_url(source_url).is_none() {
+        return Ok(false);
+    }
+    app.credentials.set(source_url, token)?;
+    let entry = app
+        .source_auth
+        .entry(source_url.to_string())
+        .or_insert(addon_shared::AuthInfo {
+            enabled: true,
+            provider: Some("discord".into()),
+            status: Some("ok".into()),
+            ..addon_shared::AuthInfo::default()
+        });
+    entry.enabled = true;
+    entry.user = Some(user.clone());
+    entry.status = Some("ok".into());
+    entry.message = None;
+    Ok(true)
+}
+
+/// Polls a pending PKCE Discord login once (`Ok(None)` pending, `Ok(Some(user))` signed in).
+pub async fn poll_discord_login_once(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    login_id: &str,
+    code_verifier: &str,
+) -> Result<Option<addon_shared::AuthUser>> {
+    let Some((token, user)) = poll_discord_login_raw(shared, api, source_url, login_id, code_verifier).await? else {
+        return Ok(None);
+    };
+    let mut app = shared.write_or_recover();
+    app.credentials.set(source_url, &token)?;
+    let entry = app
+        .source_auth
+        .entry(source_url.to_string())
+        .or_insert(addon_shared::AuthInfo {
+            enabled: true,
+            provider: Some("discord".into()),
+            status: Some("ok".into()),
+            ..addon_shared::AuthInfo::default()
+        });
+    entry.enabled = true;
+    entry.user = Some(user.clone());
+    entry.status = Some("ok".into());
+    entry.message = None;
+    Ok(Some(user))
 }
 
 pub(crate) fn collect_sources(app: &App, include_orphans: bool) -> Vec<Source> {

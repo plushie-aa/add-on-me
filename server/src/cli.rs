@@ -1,15 +1,16 @@
 //! CLI definitions, `addon-server.kdl` merging, and argument validation.
 
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
-use addon_server::{Limits, PackOptions, SignOptions};
+use addon_server::{Limits, PackOptions, SignOptions, TrustedProxyNet};
 use anyhow::bail;
 use clap::{builder::BoolishValueParser, error::ErrorKind, Args, Parser, Subcommand};
 use zeroize::Zeroizing;
+
+/// Wrapper allowing optional CLI/env values to treat blank env strings (`""`) as unset (`None`),
+/// preventing Docker Compose `${VAR:-}` empty defaults from failing startup parsing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Opt<T>(Option<T>);
 
 use crate::server_config::{load_server_config, ConfigSecrets, ServerFileConfig};
 
@@ -181,14 +182,14 @@ struct ServeCliArgs {
     #[arg(long, env = "ADDON_SERVER_BIND", value_name = "ADDRESS")]
     pub(crate) bind: Option<SocketAddr>,
     /// Maximum total concurrent connections (default: 512)
-    #[arg(long, env = "ADDON_SERVER_MAX_CONNECTIONS", value_name = "N", value_parser = parse_positive_usize)]
-    pub(crate) max_connections: Option<usize>,
+    #[arg(long, env = "ADDON_SERVER_MAX_CONNECTIONS", value_name = "N", value_parser = parse_opt_positive_usize)]
+    pub(crate) max_connections: Option<Opt<usize>>,
     /// Maximum concurrent connections per peer IP (default: 32; 0 behind a reverse proxy)
-    #[arg(long, env = "ADDON_SERVER_MAX_CONNECTIONS_PER_IP", value_name = "N")]
-    pub(crate) max_connections_per_ip: Option<usize>,
-    /// Trusted reverse-proxy IP address (repeatable, or comma-separated env)
-    #[arg(long, env = "ADDON_TRUSTED_PROXIES", value_delimiter = ',', value_name = "IP")]
-    trusted_proxy: Vec<IpAddr>,
+    #[arg(long, env = "ADDON_SERVER_MAX_CONNECTIONS_PER_IP", value_name = "N", value_parser = parse_opt_usize)]
+    pub(crate) max_connections_per_ip: Option<Opt<usize>>,
+    /// Trusted reverse-proxy IP address or CIDR subnet (repeatable, or comma-separated env)
+    #[arg(long, env = "ADDON_TRUSTED_PROXIES", value_delimiter = ',', value_name = "IP_OR_CIDR", value_parser = parse_opt_trusted_proxy)]
+    trusted_proxy: Vec<Opt<TrustedProxyNet>>,
     /// Certificate chain for HTTPS, PEM
     #[arg(long, env = "ADDON_SERVER_TLS_CERT", value_name = "FILE")]
     tls_cert: Option<PathBuf>,
@@ -201,9 +202,9 @@ struct ServeCliArgs {
         env = "ADDON_SERVER_DEV_HTTP",
         num_args = 0..=1,
         default_missing_value = "true",
-        value_parser = BoolishValueParser::new()
+        value_parser = parse_opt_bool
     )]
-    dev_http: Option<bool>,
+    dev_http: Option<Opt<bool>>,
     /// Local development auth bypass (no Discord required); requires --dev-http and loopback --bind
     #[arg(
         long,
@@ -238,27 +239,27 @@ struct ServeCliArgs {
         env = "ADDON_REQUIRE_AUTH",
         num_args = 0..=1,
         default_missing_value = "true",
-        value_parser = BoolishValueParser::new()
+        value_parser = parse_opt_bool
     )]
-    pub(crate) require_auth: Option<bool>,
+    pub(crate) require_auth: Option<Opt<bool>>,
     /// Also require Discord sign-in for /api/client/* updates
     #[arg(
         long,
         env = "ADDON_AUTH_CLIENT_UPDATES",
         num_args = 0..=1,
         default_missing_value = "true",
-        value_parser = BoolishValueParser::new()
+        value_parser = parse_opt_bool
     )]
-    pub(crate) auth_client_updates: Option<bool>,
+    pub(crate) auth_client_updates: Option<Opt<bool>>,
     /// External https:// URL used for the Discord OAuth2 callback
     #[arg(long, env = "ADDON_PUBLIC_URL", value_name = "URL")]
     pub(crate) public_url: Option<String>,
     /// How long to cache Discord roles in seconds (default: 300)
-    #[arg(long, env = "ADDON_SERVER_DISCORD_CACHE_SECS", value_name = "N", value_parser = clap::value_parser!(u64).range(5..=86_400))]
-    pub(crate) discord_cache_secs: Option<u64>,
+    #[arg(long, env = "ADDON_SERVER_DISCORD_CACHE_SECS", value_name = "N", value_parser = parse_opt_discord_cache_secs)]
+    pub(crate) discord_cache_secs: Option<Opt<u64>>,
     /// Outage grace window for cached members in seconds (default: 3600)
-    #[arg(long, env = "ADDON_SERVER_DISCORD_GRACE_SECS", value_name = "N", value_parser = clap::value_parser!(u64).range(0..=86_400))]
-    pub(crate) discord_grace_secs: Option<u64>,
+    #[arg(long, env = "ADDON_SERVER_DISCORD_GRACE_SECS", value_name = "N", value_parser = parse_opt_discord_grace_secs)]
+    pub(crate) discord_grace_secs: Option<Opt<u64>>,
     /// Enable per-server addon publishing & review (secret key used to counter-sign approved addons)
     #[arg(long, env = "ADDON_PUBLISH_SIGNING_KEY", value_name = "FILE")]
     pub(crate) publish_key: Option<PathBuf>,
@@ -277,27 +278,27 @@ struct ServeCliArgs {
         env = "PUBLISH_REVIEW_UPDATES",
         num_args = 0..=1,
         default_missing_value = "true",
-        value_parser = BoolishValueParser::new()
+        value_parser = parse_opt_bool
     )]
-    pub(crate) publish_review_updates: Option<bool>,
+    pub(crate) publish_review_updates: Option<Opt<bool>>,
     /// Directory for publishing state & pending zips (default: FOLDER/.publish)
     #[arg(long, env = "PUBLISH_STATE_DIR", value_name = "FOLDER")]
     pub(crate) publish_dir: Option<PathBuf>,
     /// Max published addons per author (default: 20, 0 = unlimited)
-    #[arg(long, env = "PUBLISH_MAX_ADDONS_PER_USER", value_name = "N")]
-    publish_max_addons_per_user: Option<usize>,
+    #[arg(long, env = "PUBLISH_MAX_ADDONS_PER_USER", value_name = "N", value_parser = parse_opt_usize)]
+    publish_max_addons_per_user: Option<Opt<usize>>,
     /// Max total published addons (default: 500, 0 = unlimited)
-    #[arg(long, env = "PUBLISH_MAX_TOTAL_ADDONS", value_name = "N")]
-    publish_max_total_addons: Option<usize>,
+    #[arg(long, env = "PUBLISH_MAX_TOTAL_ADDONS", value_name = "N", value_parser = parse_opt_usize)]
+    publish_max_total_addons: Option<Opt<usize>>,
     /// Max live+staged MiB per author (default: 256, 0 = unlimited)
-    #[arg(long, env = "PUBLISH_MAX_USER_STORAGE_MIB", value_name = "N")]
-    publish_max_user_storage_mib: Option<u64>,
+    #[arg(long, env = "PUBLISH_MAX_USER_STORAGE_MIB", value_name = "N", value_parser = parse_opt_u64)]
+    publish_max_user_storage_mib: Option<Opt<u64>>,
     /// Max total catalog+staged+history MiB (default: 4096, 0 = unlimited)
-    #[arg(long, env = "PUBLISH_MAX_TOTAL_STORAGE_MIB", value_name = "N")]
-    publish_max_total_storage_mib: Option<u64>,
+    #[arg(long, env = "PUBLISH_MAX_TOTAL_STORAGE_MIB", value_name = "N", value_parser = parse_opt_u64)]
+    publish_max_total_storage_mib: Option<Opt<u64>>,
     /// Expire abandoned pending submissions after N hours (default: 336)
-    #[arg(long, env = "PUBLISH_PENDING_TTL_HOURS", value_name = "N")]
-    publish_pending_ttl_hours: Option<u64>,
+    #[arg(long, env = "PUBLISH_PENDING_TTL_HOURS", value_name = "N", value_parser = parse_opt_u64)]
+    publish_pending_ttl_hours: Option<Opt<u64>>,
     /// Optional Discord webhook URL for moderator review & catalog alerts (prefer PUBLISH_WEBHOOK_URL_FILE, PUBLISH_WEBHOOK_URL, or mode-0600 addon-server.kdl)
     #[arg(long, env = "PUBLISH_WEBHOOK_URL", value_name = "URL")]
     pub(crate) publish_webhook_url: Option<String>,
@@ -306,14 +307,92 @@ struct ServeCliArgs {
     pub(crate) metrics_token: Option<String>,
 }
 
-fn parse_positive_usize(raw: &str) -> Result<usize, String> {
-    let n: usize = raw
+fn parse_opt_bool(raw: &str) -> Result<Opt<bool>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Opt(None));
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "y" | "on" => Ok(Opt(Some(true))),
+        "false" | "0" | "no" | "n" | "off" => Ok(Opt(Some(false))),
+        _ => Err(format!("invalid boolean value {raw:?} (expected true/false)")),
+    }
+}
+
+fn parse_opt_usize(raw: &str) -> Result<Opt<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Opt(None));
+    }
+    trimmed
+        .parse::<usize>()
+        .map(|n| Opt(Some(n)))
+        .map_err(|_| format!("invalid integer value {raw:?}"))
+}
+
+fn parse_opt_u64(raw: &str) -> Result<Opt<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Opt(None));
+    }
+    trimmed
+        .parse::<u64>()
+        .map(|n| Opt(Some(n)))
+        .map_err(|_| format!("invalid integer value {raw:?}"))
+}
+
+fn parse_opt_positive_usize(raw: &str) -> Result<Opt<usize>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Opt(None));
+    }
+    let n: usize = trimmed
         .parse()
         .map_err(|_| "--max-connections must be at least 1".to_string())?;
     if n < 1 {
         return Err("--max-connections must be at least 1".to_string());
     }
-    Ok(n)
+    Ok(Opt(Some(n)))
+}
+
+fn parse_opt_discord_cache_secs(raw: &str) -> Result<Opt<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Opt(None));
+    }
+    let n: u64 = trimmed
+        .parse()
+        .map_err(|_| "discord cache seconds must be between 5 and 86400".to_string())?;
+    if !(5..=86_400).contains(&n) {
+        return Err("discord cache seconds must be between 5 and 86400".to_string());
+    }
+    Ok(Opt(Some(n)))
+}
+
+fn parse_opt_discord_grace_secs(raw: &str) -> Result<Opt<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Opt(None));
+    }
+    let n: u64 = trimmed
+        .parse()
+        .map_err(|_| "discord grace seconds must be between 0 and 86400".to_string())?;
+    if n > 86_400 {
+        return Err("discord grace seconds must be between 0 and 86400".to_string());
+    }
+    Ok(Opt(Some(n)))
+}
+
+fn parse_opt_trusted_proxy(raw: &str) -> Result<Opt<TrustedProxyNet>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Opt(None));
+    }
+    trimmed.parse::<TrustedProxyNet>().map(|net| Opt(Some(net)))
+}
+
+fn unwrap_opt<T>(v: Option<Opt<T>>) -> Option<T> {
+    v.and_then(|o| o.0)
 }
 
 fn parse_utc_arg(raw: &str) -> Result<String, String> {
@@ -346,11 +425,11 @@ fn merge_unique_strings(primary: Vec<String>, fallback: &[String]) -> Vec<String
     out
 }
 
-fn merge_unique_ips(primary: Vec<IpAddr>, fallback: &[IpAddr]) -> Vec<IpAddr> {
+fn merge_unique_proxies(primary: Vec<Opt<TrustedProxyNet>>, fallback: &[TrustedProxyNet]) -> Vec<TrustedProxyNet> {
     let mut out = Vec::new();
-    for ip in primary.into_iter().chain(fallback.iter().copied()) {
-        if !out.contains(&ip) {
-            out.push(ip);
+    for net in primary.into_iter().filter_map(|o| o.0).chain(fallback.iter().copied()) {
+        if !out.contains(&net) {
+            out.push(net);
         }
     }
     out
@@ -477,7 +556,7 @@ pub(crate) struct ServeArgs {
     pub(crate) publish_dir: Option<PathBuf>,
     pub(crate) publish_quotas: PublishQuotaFlags,
     pub(crate) publish_webhook_url: Option<Zeroizing<String>>,
-    pub(crate) trusted_proxies: Vec<IpAddr>,
+    pub(crate) trusted_proxies: Vec<TrustedProxyNet>,
     pub(crate) metrics_token: Option<Zeroizing<String>>,
     pub(crate) dev_auth: bool,
     pub(crate) dev_user: Option<String>,
@@ -565,15 +644,13 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                 .or_else(|| cfg.dir.take())
                 .unwrap_or_else(|| PathBuf::from("addons"));
             let bind = s.bind.or(cfg.bind).unwrap_or_else(|| "127.0.0.1:3000".parse().unwrap());
-            let max_connections = s
-                .max_connections
+            let max_connections = unwrap_opt(s.max_connections)
                 .or(cfg.max_connections)
                 .unwrap_or(defaults.max_connections);
-            let max_connections_per_ip = s
-                .max_connections_per_ip
+            let max_connections_per_ip = unwrap_opt(s.max_connections_per_ip)
                 .or(cfg.max_connections_per_ip)
                 .unwrap_or(defaults.max_connections_per_ip);
-            let dev_http = s.dev_http.or(cfg.dev_http).unwrap_or(false);
+            let dev_http = unwrap_opt(s.dev_http).or(cfg.dev_http).unwrap_or(false);
             let cert = non_empty_path(s.tls_cert).or_else(|| cfg.tls_cert.take());
             let key = non_empty_path(s.tls_key).or_else(|| cfg.tls_key.take());
             let tls = match (cert, key, dev_http) {
@@ -606,18 +683,15 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                 }
             }
             let publish_quotas = PublishQuotaFlags {
-                max_addons_per_user: s.publish_max_addons_per_user.or(cfg.publish_max_addons_per_user),
-                max_total_addons: s.publish_max_total_addons.or(cfg.publish_max_total_addons),
-                max_user_storage_bytes: s
-                    .publish_max_user_storage_mib
+                max_addons_per_user: unwrap_opt(s.publish_max_addons_per_user).or(cfg.publish_max_addons_per_user),
+                max_total_addons: unwrap_opt(s.publish_max_total_addons).or(cfg.publish_max_total_addons),
+                max_user_storage_bytes: unwrap_opt(s.publish_max_user_storage_mib)
                     .or(cfg.publish_max_user_storage_mib)
                     .map(|mib| mib.saturating_mul(1024 * 1024)),
-                max_total_storage_bytes: s
-                    .publish_max_total_storage_mib
+                max_total_storage_bytes: unwrap_opt(s.publish_max_total_storage_mib)
                     .or(cfg.publish_max_total_storage_mib)
                     .map(|mib| mib.saturating_mul(1024 * 1024)),
-                pending_ttl: s
-                    .publish_pending_ttl_hours
+                pending_ttl: unwrap_opt(s.publish_pending_ttl_hours)
                     .or(cfg.publish_pending_ttl_hours)
                     .map(|h| Duration::from_secs(h.saturating_mul(3600))),
             };
@@ -631,23 +705,31 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                 discord_guild,
                 discord_guild_from_cfg,
                 discord_roles: merge_unique_strings(s.discord_role, &cfg.discord_roles),
-                require_auth: s.require_auth.or(cfg.require_auth).unwrap_or(false),
-                auth_client_updates: s.auth_client_updates.or(cfg.auth_client_updates).unwrap_or(false),
+                require_auth: unwrap_opt(s.require_auth).or(cfg.require_auth).unwrap_or(false),
+                auth_client_updates: unwrap_opt(s.auth_client_updates)
+                    .or(cfg.auth_client_updates)
+                    .unwrap_or(false),
                 public_url: non_empty_str(s.public_url),
                 public_url_from_cfg: cfg.public_url.take(),
-                discord_cache_secs: s.discord_cache_secs.or(cfg.discord_cache_secs).unwrap_or(300),
-                discord_grace_secs: s.discord_grace_secs.or(cfg.discord_grace_secs).unwrap_or(3600),
+                discord_cache_secs: unwrap_opt(s.discord_cache_secs)
+                    .or(cfg.discord_cache_secs)
+                    .unwrap_or(300),
+                discord_grace_secs: unwrap_opt(s.discord_grace_secs)
+                    .or(cfg.discord_grace_secs)
+                    .unwrap_or(3600),
                 discord_client_id_from_cfg: cfg.discord_client_id.take(),
                 cfg_secrets: std::mem::take(&mut cfg.secrets),
                 publish_key: non_empty_path(s.publish_key).or_else(|| cfg.publish_key.take()),
                 publish_data_key: non_empty_path(s.publish_data_key).or_else(|| cfg.publish_data_key.take()),
                 publish_reviewer_roles: merge_unique_strings(s.publish_reviewer_role, &cfg.publish_reviewer_roles),
                 publish_allowed_roles: merge_unique_strings(s.publish_allowed_role, &cfg.publish_allowed_roles),
-                publish_review_updates: s.publish_review_updates.or(cfg.publish_review_updates).unwrap_or(false),
+                publish_review_updates: unwrap_opt(s.publish_review_updates)
+                    .or(cfg.publish_review_updates)
+                    .unwrap_or(false),
                 publish_dir: non_empty_path(s.publish_dir).or_else(|| cfg.publish_dir.take()),
                 publish_quotas,
                 publish_webhook_url: non_empty_str(s.publish_webhook_url).map(Zeroizing::new),
-                trusted_proxies: merge_unique_ips(s.trusted_proxy, &cfg.trusted_proxies),
+                trusted_proxies: merge_unique_proxies(s.trusted_proxy, &cfg.trusted_proxies),
                 metrics_token: non_empty_str(s.metrics_token).map(Zeroizing::new),
                 dev_auth,
                 dev_user: non_empty_str(s.dev_user),

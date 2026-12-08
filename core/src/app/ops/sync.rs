@@ -36,27 +36,46 @@ fn check_sync_bounds(addon_name: &str, files: &[&addon_shared::SyncFile]) -> Res
     Ok(())
 }
 
-pub(crate) fn static_sync_out_of_date(m: &ManagedAddon, info: &AddonInfo) -> bool {
-    info.sync
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyncDiffState {
+    Same,
+    /// At least one enabled synced file is not yet recorded in `m.synced` (e.g., re-enabled opt-out).
+    Missing,
+    /// At least one already-synced file's expected SHA-256 differs from what is recorded.
+    HashMismatch,
+}
+
+fn classify_sync_diff(m: &ManagedAddon, info: &AddonInfo, live: bool) -> SyncDiffState {
+    let mut missing = false;
+    for f in info
+        .sync
         .iter()
-        .filter(|f| !f.live && !m.is_sync_disabled(&f.target))
-        .any(|f| {
-            !m.synced
-                .iter()
-                .any(|s| s.target.eq_ignore_ascii_case(&f.target) && s.sha256.eq_ignore_ascii_case(&f.sha256))
-        })
+        .filter(|f| f.live == live && !m.is_sync_disabled(&f.target))
+    {
+        match m.synced.iter().find(|s| s.target.eq_ignore_ascii_case(&f.target)) {
+            Some(s) if !s.sha256.eq_ignore_ascii_case(&f.sha256) => return SyncDiffState::HashMismatch,
+            Some(_) => {}
+            None => missing = true,
+        }
+    }
+    if missing {
+        SyncDiffState::Missing
+    } else {
+        SyncDiffState::Same
+    }
+}
+
+pub(crate) fn static_sync_diff(m: &ManagedAddon, info: &AddonInfo) -> SyncDiffState {
+    classify_sync_diff(m, info, false)
+}
+
+pub(crate) fn live_sync_diff(m: &ManagedAddon, info: &AddonInfo) -> SyncDiffState {
+    classify_sync_diff(m, info, true)
 }
 
 /// True when an enabled `live=#true` synced file differs from what was last written.
 pub(crate) fn live_sync_out_of_date(m: &ManagedAddon, info: &AddonInfo) -> bool {
-    info.sync
-        .iter()
-        .filter(|f| f.live && !m.is_sync_disabled(&f.target))
-        .any(|f| {
-            !m.synced
-                .iter()
-                .any(|s| s.target.eq_ignore_ascii_case(&f.target) && s.sha256.eq_ignore_ascii_case(&f.sha256))
-        })
+    live_sync_diff(m, info) != SyncDiffState::Same
 }
 
 /// What one call to [`apply`] changed.
@@ -121,16 +140,90 @@ pub(super) struct SyncFilesCtx<'a> {
     pub other_paths: &'a HashMap<String, String>,
 }
 
+/// Shared bounded download, live-data validation, and disk write loop for synced files.
+/// Updates `record.synced` and `outcome.synced_written` for every file successfully written
+/// before returning the first encountered error, so callers can always persist partial progress.
+async fn download_and_write_synced_files(
+    ctx: &SyncFilesCtx<'_>,
+    stale_files: Vec<addon_shared::SyncFile>,
+    record: &mut ManagedAddon,
+    outcome: &mut Outcome,
+) -> Result<()> {
+    if stale_files.is_empty() {
+        return Ok(());
+    }
+    let dest = record.install_dir.clone();
+    let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SYNC_DOWNLOADS));
+    let mut downloads = tokio::task::JoinSet::new();
+    for file in stale_files {
+        let sem = sem.clone();
+        let api = ctx.api.clone();
+        let url = ctx.source.url.clone();
+        let addon_id = ctx.info.id.clone();
+        let tok = ctx.auth_token.map(str::to_string);
+        let allow_http = ctx.allow_http;
+        downloads.spawn(async move {
+            let _permit = sem.acquire_owned().await;
+            let res = api
+                .download_synced_authed(&url, &addon_id, &file, tok.as_deref(), allow_http)
+                .await;
+            (file, res)
+        });
+    }
+    let mut first_err: Option<anyhow::Error> = None;
+    while let Some(done) = downloads.join_next().await {
+        let (file, res) = match done {
+            Ok(pair) => pair,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(anyhow::Error::from(e).context("a sync download task failed"));
+                }
+                continue;
+            }
+        };
+        let bytes = match res {
+            Ok(b) => b,
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                continue;
+            }
+        };
+        let (d, t, is_live) = (dest.clone(), file.target.clone(), file.live);
+        let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+            if is_live {
+                addon_shared::validate_live_data_bytes(&t, &bytes)
+                    .map_err(|why| anyhow::anyhow!("Refusing to write live synced file {t}: {why}"))?;
+            }
+            installer::write_synced(&d, &t, &bytes)
+        })
+        .await
+        .context("the sync task failed");
+        match write_res {
+            Ok(Ok(())) => {
+                outcome.synced_written += 1;
+                record.synced.retain(|s| !s.target.eq_ignore_ascii_case(&file.target));
+                record.synced.push(SyncedFile {
+                    target: file.target.clone(),
+                    sha256: file.sha256.to_ascii_lowercase(),
+                });
+            }
+            Ok(Err(e)) | Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
 pub(super) async fn sync_files(ctx: &SyncFilesCtx<'_>, record: &mut ManagedAddon, outcome: &mut Outcome) -> Result<()> {
-    let (api, source, info, auth_token, allow_http, owned_by_others, other_paths) = (
-        ctx.api,
-        ctx.source,
-        ctx.info,
-        ctx.auth_token,
-        ctx.allow_http,
-        ctx.owned_by_others,
-        ctx.other_paths,
-    );
+    let (info, owned_by_others, other_paths) = (ctx.info, ctx.owned_by_others, ctx.other_paths);
     let dest = record.install_dir.clone();
     let active: Vec<&addon_shared::SyncFile> = info
         .sync
@@ -180,56 +273,7 @@ pub(super) async fn sync_files(ctx: &SyncFilesCtx<'_>, record: &mut ManagedAddon
             });
         }
     }
-    if !stale_files.is_empty() {
-        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SYNC_DOWNLOADS));
-        let mut downloads = tokio::task::JoinSet::new();
-        for file in stale_files {
-            let sem = sem.clone();
-            let api = api.clone();
-            let url = source.url.clone();
-            let addon_id = info.id.clone();
-            let tok = auth_token.map(str::to_string);
-            downloads.spawn(async move {
-                let _permit = sem.acquire_owned().await;
-                let res = api
-                    .download_synced_authed(&url, &addon_id, &file, tok.as_deref(), allow_http)
-                    .await;
-                (file, res)
-            });
-        }
-        let mut first_err: Option<anyhow::Error> = None;
-        while let Some(done) = downloads.join_next().await {
-            let (file, res) = done.context("a sync download task failed")?;
-            let bytes = match res {
-                Ok(b) => b,
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                    continue;
-                }
-            };
-            let (d, t, is_live) = (dest.clone(), file.target.clone(), file.live);
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                if is_live {
-                    addon_shared::validate_live_data_bytes(&t, &bytes)
-                        .map_err(|why| anyhow::anyhow!("Refusing to write live synced file {t}: {why}"))?;
-                }
-                installer::write_synced(&d, &t, &bytes)
-            })
-            .await
-            .context("the sync task failed")??;
-            outcome.synced_written += 1;
-            record.synced.retain(|s| !s.target.eq_ignore_ascii_case(&file.target));
-            record.synced.push(SyncedFile {
-                target: file.target.clone(),
-                sha256: file.sha256.to_ascii_lowercase(),
-            });
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-    }
+    download_and_write_synced_files(ctx, stale_files, record, outcome).await?;
     // Files the config no longer syncs (excluding files the user opted out of syncing).
     let dropped: Vec<String> = record
         .synced
@@ -309,21 +353,23 @@ pub(super) async fn sync_files_only(
         record.files.is_empty() || !record.sha256.eq_ignore_ascii_case(&info.sha256) || record.path != info.path;
 
     let mut outcome = Outcome::default();
+    let ctx = SyncFilesCtx {
+        api,
+        source,
+        info,
+        auth_token: auth_token.as_deref(),
+        allow_http,
+        owned_by_others: &owned_by_others,
+        other_paths: &other_paths,
+    };
     if !zip_needed {
-        sync_files(
-            &SyncFilesCtx {
-                api,
-                source,
-                info,
-                auth_token: auth_token.as_deref(),
-                allow_http,
-                owned_by_others: &owned_by_others,
-                other_paths: &other_paths,
-            },
-            &mut record,
-            &mut outcome,
-        )
-        .await?;
+        if let Err(err) = sync_files(&ctx, &mut record, &mut outcome).await {
+            if outcome.changed() {
+                record.synced.sort_by(|a, b| a.target.cmp(&b.target));
+                let _ = save_record(shared, &record);
+            }
+            return Err(err);
+        }
         record.release = info.release;
         let floor = info.data_release.into_iter().chain(info.min_data_release).max();
         if let Some(dr) = floor {
@@ -405,57 +451,12 @@ pub(super) async fn sync_files_only(
             });
         }
     }
-    if !stale_files.is_empty() {
-        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SYNC_DOWNLOADS));
-        let mut downloads = tokio::task::JoinSet::new();
-        for file in stale_files {
-            let sem = sem.clone();
-            let api = api.clone();
-            let url = source.url.clone();
-            let addon_id = info.id.clone();
-            let tok = auth_token.clone();
-            downloads.spawn(async move {
-                let _permit = sem.acquire_owned().await;
-                let res = api
-                    .download_synced_authed(&url, &addon_id, &file, tok.as_deref(), allow_http)
-                    .await;
-                (file, res)
-            });
-        }
-        let mut first_err: Option<anyhow::Error> = None;
-        while let Some(done) = downloads.join_next().await {
-            let (file, res) = done.context("a sync download task failed")?;
-            let bytes = match res {
-                Ok(b) => b,
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                    continue;
-                }
-            };
-            let (d, t, is_live) = (dest.clone(), file.target.clone(), file.live);
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                if is_live {
-                    addon_shared::validate_live_data_bytes(&t, &bytes)
-                        .map_err(|why| anyhow::anyhow!("Refusing to write live synced file {t}: {why}"))?;
-                }
-                installer::write_synced(&d, &t, &bytes)
-            })
-            .await
-            .context("the sync task failed")??;
-            outcome.synced_written += 1;
-            record.synced.retain(|s| !s.target.eq_ignore_ascii_case(&file.target));
-            record.synced.push(SyncedFile {
-                target: file.target.clone(),
-                sha256: file.sha256.to_ascii_lowercase(),
-            });
-        }
-        if let Some(err) = first_err {
+    if let Err(err) = download_and_write_synced_files(&ctx, stale_files, &mut record, &mut outcome).await {
+        if outcome.changed() {
             record.synced.sort_by(|a, b| a.target.cmp(&b.target));
             let _ = save_record(shared, &record);
-            return Err(err);
         }
+        return Err(err);
     }
     record.synced.sort_by(|a, b| a.target.cmp(&b.target));
     if let Some(dr) = info.data_release {
@@ -519,6 +520,10 @@ pub async fn set_file_sync(
     target: &str,
     enabled: bool,
 ) -> Result<String> {
+    let target = clean_rel_path(target)
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("Unsafe synced file path: {target:?}"))?;
+    let target = target.as_str();
     let sync_job = {
         let mut app = shared.write_or_recover();
         let Some(mut m) = app.settings.addon(id).cloned() else {

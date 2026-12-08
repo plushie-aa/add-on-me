@@ -7,6 +7,10 @@ use slint::Model;
 use crate::*;
 
 static DRAFT_SYNC_GEN: AtomicU64 = AtomicU64::new(0);
+static PUBLISH_ICON_GEN: AtomicU64 = AtomicU64::new(0);
+static PUBLISH_SYNC_PICK_GEN: AtomicU64 = AtomicU64::new(0);
+static PUBLISH_INSPECT_SUB_GEN: AtomicU64 = AtomicU64::new(0);
+static PUBLISH_HISTORY_GEN: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
     // ---- Per-server Addon Publishing Studio & Moderator Review Queue
@@ -43,6 +47,11 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         move |url| {
             let url = url.to_string();
             *ctx.publish_server.lock_or_recover() = url.clone();
+            ctx.publish_inspect_seq.fetch_add(1, Ordering::SeqCst);
+            PUBLISH_ICON_GEN.fetch_add(1, Ordering::SeqCst);
+            PUBLISH_SYNC_PICK_GEN.fetch_add(1, Ordering::SeqCst);
+            PUBLISH_INSPECT_SUB_GEN.fetch_add(1, Ordering::SeqCst);
+            PUBLISH_HISTORY_GEN.fetch_add(1, Ordering::SeqCst);
             ctx.with_ui(|ui| {
                 ui.global::<PublishState>().set_collab_addon_id("".into());
                 ui.global::<PublishState>().set_collab_discord_id("".into());
@@ -125,19 +134,39 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    let source_debounce = Rc::new(slint::Timer::default());
     ui.global::<PublishState>().on_source_path_changed({
         let ctx = ctx.clone();
+        let source_debounce = source_debounce.clone();
         move |raw, explicit| {
-            inspect_publish_source_async(&ctx, raw.to_string(), false, explicit);
+            let raw_str = raw.to_string();
+            if explicit || raw_str.trim().is_empty() {
+                source_debounce.stop();
+                inspect_publish_source_async(&ctx, raw_str, false, explicit);
+            } else {
+                let c = ctx.clone();
+                source_debounce.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(250),
+                    move || inspect_publish_source_async(&c, raw_str.clone(), false, false),
+                );
+            }
         }
     });
 
     ui.global::<PublishState>().on_browse_icon({
         let ctx = ctx.clone();
         move || {
-            spawn_file_dialog(&ctx, ICON_DIALOG, |ctx, picked| {
+            let gen = PUBLISH_ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            let expected_server = resolve_publish_server(&ctx);
+            spawn_file_dialog(&ctx, ICON_DIALOG, move |ctx, picked| {
                 let preview_bytes = app::publish::read_icon_preview_bytes(&picked, "");
                 ctx.with_ui(move |ui| {
+                    if PUBLISH_ICON_GEN.load(Ordering::SeqCst) != gen
+                        || ui.global::<PublishState>().get_selected_server_url() != expected_server.as_str()
+                    {
+                        return;
+                    }
                     ui.global::<PublishState>().set_draft_icon(picked.into());
                     set_publish_icon_preview(&ui, preview_bytes.as_deref());
                 });
@@ -145,13 +174,17 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    let icon_debounce = Rc::new(slint::Timer::default());
     ui.global::<PublishState>().on_icon_path_changed({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
+        let icon_debounce = icon_debounce.clone();
         move |raw| {
+            let gen = PUBLISH_ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
             let raw_str = raw.to_string();
             let cleaned = app::publish::clean_user_path(&raw_str);
             if cleaned.is_empty() {
+                icon_debounce.stop();
                 ctx.with_ui(|ui| set_publish_icon_preview(&ui, None));
                 return;
             }
@@ -160,16 +193,28 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 .map(|ui| ui.global::<PublishState>().get_draft_zip().to_string())
                 .unwrap_or_default();
             let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let preview_bytes = app::publish::read_icon_preview_bytes(&cleaned, &zip_path);
-                ctx.with_ui(move |ui| {
-                    if app::publish::clean_user_path(ui.global::<PublishState>().get_draft_icon().as_str()) == cleaned
-                        && ui.global::<PublishState>().get_draft_zip().as_str() == zip_path
-                    {
-                        set_publish_icon_preview(&ui, preview_bytes.as_deref());
-                    }
-                });
-            });
+            icon_debounce.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(250),
+                move || {
+                    let c = ctx.clone();
+                    let rt = c.runtime.clone();
+                    let cleaned = cleaned.clone();
+                    let zip_path = zip_path.clone();
+                    rt.spawn_blocking(move || {
+                        let preview_bytes = app::publish::read_icon_preview_bytes(&cleaned, &zip_path);
+                        c.with_ui(move |ui| {
+                            if PUBLISH_ICON_GEN.load(Ordering::SeqCst) == gen
+                                && app::publish::clean_user_path(ui.global::<PublishState>().get_draft_icon().as_str())
+                                    == cleaned
+                                && ui.global::<PublishState>().get_draft_zip().as_str() == zip_path
+                            {
+                                set_publish_icon_preview(&ui, preview_bytes.as_deref());
+                            }
+                        });
+                    });
+                },
+            );
         }
     });
 
@@ -357,8 +402,10 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
     });
 
     ui.global::<PublishState>().on_reset_draft({
+        let ctx = ctx.clone();
         let weak = ui.as_weak();
         move || {
+            ctx.publish_inspect_seq.fetch_add(1, Ordering::SeqCst);
             let Some(ui) = weak.upgrade() else { return };
             clear_publish_draft(&ui);
         }
@@ -470,8 +517,15 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
 
     ui.global::<PublishState>().on_browse_sync_file({
         let ctx = ctx.clone();
+        let weak = ui.as_weak();
         move |addon_folder| {
             let folder = addon_folder.to_string();
+            let gen = PUBLISH_SYNC_PICK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            let expected_server = resolve_publish_server(&ctx);
+            let expected_addon_id = weak
+                .upgrade()
+                .map(|ui| ui.global::<PublishState>().get_sync_addon_id().to_string())
+                .unwrap_or_default();
             spawn_file_dialog(&ctx, SYNC_FILE_DIALOG, move |ctx, picked| {
                 let suggested = Path::new(&picked)
                     .file_name()
@@ -479,9 +533,16 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     .map(|fname| format!("{folder}/{fname}"))
                     .unwrap_or_default();
                 ctx.with_ui(move |ui| {
-                    ui.global::<PublishState>().set_sync_file_path(picked.into());
-                    if ui.global::<PublishState>().get_sync_target_path().trim().is_empty() && !suggested.is_empty() {
-                        ui.global::<PublishState>().set_sync_target_path(suggested.into());
+                    let ps = ui.global::<PublishState>();
+                    if PUBLISH_SYNC_PICK_GEN.load(Ordering::SeqCst) != gen
+                        || ps.get_selected_server_url() != expected_server.as_str()
+                        || ps.get_sync_addon_id() != expected_addon_id.as_str()
+                    {
+                        return;
+                    }
+                    ps.set_sync_file_path(picked.into());
+                    if ps.get_sync_target_path().trim().is_empty() && !suggested.is_empty() {
+                        ps.set_sync_target_path(suggested.into());
                     }
                 });
             });
@@ -598,6 +659,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             if url.is_empty() || sub_id.is_empty() {
                 return;
             }
+            let gen = PUBLISH_INSPECT_SUB_GEN.fetch_add(1, Ordering::SeqCst) + 1;
             ctx.with_ui(|ui| {
                 let ps = ui.global::<PublishState>();
                 ps.set_inspect_loading(true);
@@ -612,23 +674,32 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             let ctx = ctx.clone();
             ctx.runtime.clone().spawn(async move {
                 let res = app::publish::inspect_submission_files(&ctx.shared, &ctx.api, &url, &sub_id).await;
+                let sub_id_check = sub_id.clone();
+                let url_check = url.clone();
                 match res {
                     Ok(resp) => {
-                        let sub_id_check = sub_id.clone();
                         ctx.with_ui(move |ui| {
-                            if ui.global::<PublishState>().get_inspect_submission_id() == sub_id_check.as_str() {
+                            let ps = ui.global::<PublishState>();
+                            if PUBLISH_INSPECT_SUB_GEN.load(Ordering::SeqCst) == gen
+                                && ps.get_selected_server_url() == url_check.as_str()
+                                && ps.get_inspect_submission_id() == sub_id_check.as_str()
+                            {
                                 apply_submission_files_to_ui(&ui, resp);
                             }
                         });
                     }
                     Err(e) => {
-                        let sub_id_check = sub_id.clone();
+                        let msg = format!("{e:#}");
                         ctx.with_ui(move |ui| {
-                            if ui.global::<PublishState>().get_inspect_submission_id() == sub_id_check.as_str() {
-                                ui.global::<PublishState>().set_inspect_loading(false);
+                            let ps = ui.global::<PublishState>();
+                            if PUBLISH_INSPECT_SUB_GEN.load(Ordering::SeqCst) == gen
+                                && ps.get_selected_server_url() == url_check.as_str()
+                                && ps.get_inspect_submission_id() == sub_id_check.as_str()
+                            {
+                                ps.set_inspect_loading(false);
+                                set_status(&ui, &msg, true);
                             }
                         });
-                        show_result(&ctx, Err(e));
                     }
                 }
             });
@@ -686,16 +757,6 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 );
                 ctx.file_dialog_open.store(false, Ordering::SeqCst);
                 let Some(dest_str) = picked else { return };
-                if ctx.shared.read_or_recover().busy {
-                    ctx.with_ui(|ui| {
-                        set_status(
-                            &ui,
-                            "Another operation is in progress — click Download .zip again once it finishes.",
-                            true,
-                        );
-                    });
-                    return;
-                }
                 let dest_path = std::path::PathBuf::from(dest_str);
                 run(&ctx, "Downloading submission zip…".into(), move |c| async move {
                     app::publish::download_submission_zip(&c.shared, &c.api, &url, &sub_id, &dest_path).await
@@ -712,6 +773,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             if url.is_empty() || addon_id.is_empty() {
                 return;
             }
+            let gen = PUBLISH_HISTORY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
             ctx.with_ui(|ui| {
                 ui.global::<PublishState>().set_history_loading(true);
                 ui.global::<PublishState>()
@@ -720,6 +782,8 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             let ctx = ctx.clone();
             ctx.runtime.clone().spawn(async move {
                 let res = app::publish::fetch_addon_history(&ctx.shared, &ctx.api, &url, &addon_id).await;
+                let addon_id_check = addon_id.clone();
+                let url_check = url.clone();
                 match res {
                     Ok(resp) => {
                         let items: Vec<PublishHistoryItem> = resp
@@ -733,23 +797,29 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                                 archived_at: h.archived_at.into(),
                             })
                             .collect();
-                        let addon_id_check = addon_id.clone();
                         ctx.with_ui(move |ui| {
-                            if ui.global::<PublishState>().get_history_addon_id() == addon_id_check.as_str() {
-                                ui.global::<PublishState>()
-                                    .set_history_entries(ModelRc::new(VecModel::from(items)));
-                                ui.global::<PublishState>().set_history_loading(false);
+                            let ps = ui.global::<PublishState>();
+                            if PUBLISH_HISTORY_GEN.load(Ordering::SeqCst) == gen
+                                && ps.get_selected_server_url() == url_check.as_str()
+                                && ps.get_history_addon_id() == addon_id_check.as_str()
+                            {
+                                ps.set_history_entries(ModelRc::new(VecModel::from(items)));
+                                ps.set_history_loading(false);
                             }
                         });
                     }
                     Err(e) => {
-                        let addon_id_check = addon_id.clone();
+                        let msg = format!("{e:#}");
                         ctx.with_ui(move |ui| {
-                            if ui.global::<PublishState>().get_history_addon_id() == addon_id_check.as_str() {
-                                ui.global::<PublishState>().set_history_loading(false);
+                            let ps = ui.global::<PublishState>();
+                            if PUBLISH_HISTORY_GEN.load(Ordering::SeqCst) == gen
+                                && ps.get_selected_server_url() == url_check.as_str()
+                                && ps.get_history_addon_id() == addon_id_check.as_str()
+                            {
+                                ps.set_history_loading(false);
+                                set_status(&ui, &msg, true);
                             }
                         });
-                        show_result(&ctx, Err(e));
                     }
                 }
             });
@@ -1022,6 +1092,7 @@ fn draft_sync_files_to_ui(files: &[app::publish::DraftSyncFile]) -> ModelRc<Publ
 
 fn clear_publish_draft(ui: &AppWindow) {
     DRAFT_SYNC_GEN.fetch_add(1, Ordering::SeqCst);
+    PUBLISH_ICON_GEN.fetch_add(1, Ordering::SeqCst);
     ui.global::<PublishState>().set_draft_id("".into());
     ui.global::<PublishState>().set_draft_name("".into());
     ui.global::<PublishState>().set_draft_version("".into());
@@ -1178,7 +1249,7 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
         return;
     }
     let ctx = ctx.clone();
-    std::thread::spawn(move || {
+    ctx.runtime.clone().spawn_blocking(move || {
         let path = PathBuf::from(&cleaned);
         if !report_missing {
             let valid = std::fs::symlink_metadata(&path).ok().is_some_and(|meta| {
@@ -1416,14 +1487,29 @@ fn spawn_publish_status_refresh(ctx: &Ctx, url: String) {
         if url_allowed {
             if let Some(src) = source_opt {
                 if let Ok(info) = ctx.api.auth_info(&url, token.as_deref(), allow_http).await {
-                    ctx.shared.write_or_recover().apply_auth_info(&src, Some(info));
-                    refresh_view(&ctx);
+                    let applied = {
+                        let mut app = ctx.shared.write_or_recover();
+                        // Guard against signing out or removing the source while auth_info was in flight.
+                        let still_valid = app.source_by_url(&url).is_some()
+                            && (token.is_none() || app.credentials.get(&url).as_deref() == token.as_deref());
+                        if still_valid {
+                            app.apply_auth_info(&src, Some(info));
+                        }
+                        still_valid
+                    };
+                    if applied {
+                        refresh_view(&ctx);
+                    } else {
+                        sync_publish_view(&ctx);
+                        return;
+                    }
                 }
             }
         }
         let signed_in = {
             let app = ctx.shared.read_or_recover();
-            app.credentials.get(&url).is_some() || app::publish::is_dev_auth_session(&app, &url)
+            app.source_by_url(&url).is_some()
+                && (app.credentials.get(&url).is_some() || app::publish::is_dev_auth_session(&app, &url))
         };
         if !signed_in {
             sync_publish_view(&ctx);

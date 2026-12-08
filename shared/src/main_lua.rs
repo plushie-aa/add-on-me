@@ -319,9 +319,110 @@ fn decode_lua_source(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> 
     Ok(String::from_utf8_lossy(after_bom))
 }
 
+const MAX_PARSE_NESTING_DEPTH: usize = 128;
+
+/// Fast O(n) lexical check that rejects pathological delimiter nesting (`((((...))))` / `{{{{...}}}}`)
+/// before handing untrusted source to `full_moon::parse`'s recursive-descent parser.
+fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
+    let b = src.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < b.len() {
+        // Line or long comment `--` / `--[=[...]=]`
+        if b[i] == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
+            i += 2;
+            if let Some(eq_len) = match_long_bracket_open(b, i) {
+                i += 2 + eq_len;
+                i = skip_long_bracket_close(b, i, eq_len);
+            } else {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Single- or double-quoted string literal
+        if b[i] == b'\'' || b[i] == b'"' {
+            let quote = b[i];
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(b.len());
+                    continue;
+                }
+                if b[i] == quote {
+                    i += 1;
+                    break;
+                }
+                if b[i] == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Long bracket string literal `[=[...]=]`
+        if let Some(eq_len) = match_long_bracket_open(b, i) {
+            i += 2 + eq_len;
+            i = skip_long_bracket_close(b, i, eq_len);
+            continue;
+        }
+        match b[i] {
+            b'(' | b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_PARSE_NESTING_DEPTH {
+                    return Err(format!(
+                        "Lua source exceeds maximum delimiter nesting depth ({MAX_PARSE_NESTING_DEPTH})"
+                    ));
+                }
+            }
+            b')' | b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn match_long_bracket_open(b: &[u8], start: usize) -> Option<usize> {
+    if start >= b.len() || b[start] != b'[' {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < b.len() && b[j] == b'=' {
+        j += 1;
+    }
+    if j < b.len() && b[j] == b'[' {
+        Some(j - (start + 1))
+    } else {
+        None
+    }
+}
+
+fn skip_long_bracket_close(b: &[u8], mut i: usize, eq_len: usize) -> usize {
+    while i < b.len() {
+        if b[i] == b']' {
+            let mut j = i + 1;
+            let mut eq = 0usize;
+            while j < b.len() && b[j] == b'=' && eq < eq_len {
+                j += 1;
+                eq += 1;
+            }
+            if eq == eq_len && j < b.len() && b[j] == b']' {
+                return j + 1;
+            }
+        }
+        i += 1;
+    }
+    b.len()
+}
+
 fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
     let lossy = decode_lua_source(bytes)?;
     let src = lossy.strip_prefix('\u{FEFF}').unwrap_or(&lossy);
+    check_lua_nesting_depth(src)?;
     full_moon::parse(src).map_err(format_parse_errors)
 }
 
@@ -330,6 +431,7 @@ fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
 fn parse_lua_script_or_expr_ast(bytes: &[u8]) -> Result<Ast, String> {
     let lossy = decode_lua_source(bytes)?;
     let src = lossy.strip_prefix('\u{FEFF}').unwrap_or(&lossy);
+    check_lua_nesting_depth(src)?;
     match full_moon::parse(src) {
         Ok(ast) => Ok(ast),
         Err(orig_errs) => {
@@ -1529,5 +1631,20 @@ return { run = run }
 
         // main.lua itself must still be a statement chunk with a `return`.
         assert!(parse_and_validate(away_table).is_err());
+    }
+
+    #[test]
+    fn rejects_deep_nesting_before_recursive_parse() {
+        let deep_parens = format!("return {}1{}", "(".repeat(200), ")".repeat(200));
+        let err = validate_lua_syntax(deep_parens.as_bytes()).unwrap_err();
+        assert!(err.contains("nesting depth"), "{err}");
+
+        let deep_tables = format!("return {}1{}", "{".repeat(200), "}".repeat(200));
+        let err = validate_lua_data_literal(deep_tables.as_bytes()).unwrap_err();
+        assert!(err.contains("nesting depth"), "{err}");
+
+        // Strings and comments containing many delimiters must NOT trigger false positives.
+        let safe_str = format!("return {{ s = '{}', OnLoad = function() end }}\n", "(".repeat(300));
+        assert!(parse_and_validate(safe_str.as_bytes()).is_ok());
     }
 }

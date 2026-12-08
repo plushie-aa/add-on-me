@@ -177,9 +177,11 @@ fn main() -> Result<()> {
             };
             let _ = slint::invoke_from_event_loop(move || match event {
                 tray::TrayEvent::Open => open_window(&ctx),
-                tray::TrayEvent::CheckNow => run(&ctx, "Checking for updates…".into(), |c| async move {
-                    app::background_update_check(&c.shared, &c.api).await
-                }),
+                tray::TrayEvent::CheckNow => {
+                    run(&ctx, "Checking for updates…".into(), |c| async move {
+                        app::background_update_check(&c.shared, &c.api).await
+                    });
+                }
                 tray::TrayEvent::Quit => {
                     let _ = slint::quit_event_loop();
                 }
@@ -300,6 +302,10 @@ fn open_window(ctx: &Ctx) {
     if let Some(existing) = WINDOW.with(|w| w.borrow().as_ref().map(|ui| ui.as_weak())) {
         if let Some(ui) = existing.upgrade() {
             let _ = ui.show();
+            ui.window().with_winit_window(|w| {
+                w.set_minimized(false);
+                w.focus_window();
+            });
             return;
         }
     }
@@ -395,6 +401,7 @@ fn open_window(ctx: &Ctx) {
                 WindowEvent::DroppedFile(path) => {
                     ui.set_dragging_file(false);
                     if ui.get_busy()
+                        || ui.get_show_settings()
                         || ui.get_show_bundled_prompt()
                         || ui.get_show_autostart_prompt()
                         || ui.get_show_profile_import()
@@ -403,7 +410,16 @@ fn open_window(ctx: &Ctx) {
                     {
                         return EventResult::Propagate;
                     }
-                    if ui.get_show_publish() && !ui.get_show_settings() && !ui.get_show_local() {
+                    if os_dialogs::is_unc_path(path) {
+                        set_status(
+                            &ui,
+                            "Network/UNC paths cannot be dropped here; copy the addon locally first.",
+                            true,
+                        );
+                        return EventResult::Propagate;
+                    }
+                    let dropped = path.clone();
+                    if ui.get_show_publish() && !ui.get_show_local() {
                         let ps = ui.global::<PublishState>();
                         if !ps.get_server_publish_enabled() || !ps.get_server_signed_in() {
                             set_status(
@@ -413,28 +429,40 @@ fn open_window(ctx: &Ctx) {
                             );
                             return EventResult::Propagate;
                         }
-                        match validate_dropped_publish_path(path) {
-                            Ok(picked) => {
-                                ps.set_publish_tab(0);
-                                inspect_publish_source_async(&ctx, picked, true, true);
+                        let c = ctx.clone();
+                        ctx.runtime.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || validate_dropped_publish_path(&dropped))
+                                .await
+                                .unwrap_or_else(|_| Err("Failed to inspect dropped path.".into()));
+                            match res {
+                                Ok(picked) => {
+                                    c.with_ui(|ui| ui.global::<PublishState>().set_publish_tab(0));
+                                    inspect_publish_source_async(&c, picked, true, true);
+                                }
+                                Err(msg) => c.with_ui(move |ui| set_status(&ui, &msg, true)),
                             }
-                            Err(msg) => set_status(&ui, &msg, true),
-                        }
+                        });
                         return EventResult::Propagate;
                     }
                     let dialog_open = ui.get_show_local();
-                    match validate_dropped_zip_path(path) {
-                        Ok(zip_str) => {
-                            ui.set_local_install_mode(0);
-                            ui.set_local_zip(zip_str.into());
-                            ui.set_local_error("".into());
-                            ui.set_show_local(true);
-                        }
-                        Err(msg) if dialog_open => {
-                            ui.set_local_error(msg.into());
-                        }
-                        Err(_) => {}
-                    }
+                    let c = ctx.clone();
+                    ctx.runtime.spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || validate_dropped_zip_path(&dropped))
+                            .await
+                            .unwrap_or_else(|_| Err("Failed to inspect dropped file.".into()));
+                        c.with_ui(move |ui| match res {
+                            Ok(zip_str) => {
+                                ui.set_local_install_mode(0);
+                                ui.set_local_zip(zip_str.into());
+                                ui.set_local_error("".into());
+                                ui.set_show_local(true);
+                            }
+                            Err(msg) if dialog_open => {
+                                ui.set_local_error(msg.into());
+                            }
+                            Err(_) => {}
+                        });
+                    });
                 }
                 _ => {}
             }
@@ -569,7 +597,7 @@ fn kick_off_startup_checks(ctx: &Ctx) {
     }
 }
 
-fn update_selected(ctx: &Ctx, only_ids: Option<HashSet<String>>) {
+fn update_selected(ctx: &Ctx, only_ids: Option<HashSet<String>>) -> bool {
     let label = match &only_ids {
         Some(ids) if ids.len() == 1 => "Updating 1 selected addon…".into(),
         Some(ids) => format!("Updating {} selected addons…", ids.len()),
@@ -577,7 +605,7 @@ fn update_selected(ctx: &Ctx, only_ids: Option<HashSet<String>>) {
     };
     run(ctx, label, move |c| async move {
         app::update_selected(&c.shared, &c.api, only_ids.as_ref()).await
-    });
+    })
 }
 
 fn flush_window_size(ctx: &Ctx) {
@@ -628,7 +656,8 @@ fn spawn_background_app_update_check(ctx: &Ctx) {
 }
 
 /// Runs one serialized background task, updating busy/status state on start and finish.
-fn run<F, Fut>(ctx: &Ctx, busy_message: String, op: F)
+/// Returns `true` if the task was started, or `false` if another operation is already in progress.
+fn run<F, Fut>(ctx: &Ctx, busy_message: String, op: F) -> bool
 where
     F: FnOnce(Ctx) -> Fut,
     Fut: Future<Output = Result<String>> + Send + 'static,
@@ -636,7 +665,15 @@ where
     {
         let mut app = ctx.shared.write_or_recover();
         if app.busy {
-            return;
+            drop(app);
+            ctx.with_ui(|ui| {
+                set_status(
+                    &ui,
+                    "Another operation is in progress — please wait for it to finish.",
+                    true,
+                );
+            });
+            return false;
         }
         app.busy = true;
     }
@@ -706,6 +743,7 @@ where
         }
         show_result(&ctx, result);
     });
+    true
 }
 
 fn spawn_icon_fetches_for(ctx: &Ctx, targets: Vec<markdown::ImageSource>) {

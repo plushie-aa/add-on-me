@@ -11,6 +11,37 @@ pub async fn apply_remote(
     apply_from(shared, api, source, remote, force_zip, None, None).await
 }
 
+/// Validates source URL transport, signature trust, and anti-rollback before touching dependencies or disk.
+fn preflight_remote_trust_and_rollback(app: &App, source: &Source, remote: &RemoteAddon) -> Result<()> {
+    let info = &remote.info;
+    app.check_url_allowed(&source.url)?;
+    if let Trust::Rejected(why) = app.trust_uncached(source, info) {
+        bail!("{} is {why}", info.name);
+    }
+    if source.kind == SourceKind::Classic && !remote.has_release {
+        bail!("{} has no downloadable release on {}", info.name, source.name);
+    }
+    if let Some(m) = app.settings.addon(&info.id).filter(|m| {
+        source.kind == SourceKind::Signed && (m.source.url == source.url || same_publisher(&m.source, source))
+    }) {
+        match compare(m, info) {
+            Change::Older => bail!(
+                "{} offers an older release ({}) than the one installed ({}); downgrades are not installed",
+                source.name,
+                info.release.unwrap_or_default(),
+                m.release.unwrap_or_default()
+            ),
+            Change::ChangedWithoutNewRelease => bail!(
+                "{}'s files changed on {} without a new release number, so it was not installed",
+                info.name,
+                source.name
+            ),
+            Change::Same | Change::Newer => {}
+        }
+    }
+    Ok(())
+}
+
 /// Shared install/update core for remote downloads and local zips (`pre_scanned` skips re-scanning Lua).
 pub(crate) async fn apply_from(
     shared: &Shared,
@@ -26,13 +57,7 @@ pub(crate) async fn apply_from(
     let (mut record, owned_by_others, other_paths, allow_http, auth_token) = {
         let app = shared.read_or_recover();
         if local_zip.is_none() {
-            app.check_url_allowed(&source.url)?;
-            if let Trust::Rejected(why) = app.trust_uncached(source, info) {
-                bail!("{} is {why}", info.name);
-            }
-            if source.kind == SourceKind::Classic && !remote.has_release {
-                bail!("{} has no downloadable release on {}", info.name, source.name);
-            }
+            preflight_remote_trust_and_rollback(&app, source, remote)?;
         }
         let existing = app.settings.addon(&info.id).cloned();
         let pre_disabled = if existing.is_none() {
@@ -40,27 +65,6 @@ pub(crate) async fn apply_from(
         } else {
             Vec::new()
         };
-        // Enforce anti-rollback for signed sources with the same publisher key.
-        if let Some(m) = existing.as_ref().filter(|m| {
-            local_zip.is_none()
-                && source.kind == SourceKind::Signed
-                && (m.source.url == source.url || same_publisher(&m.source, source))
-        }) {
-            match compare(m, info) {
-                Change::Older => bail!(
-                    "{} offers an older release ({}) than the one installed ({}); downgrades are not installed",
-                    source.name,
-                    info.release.unwrap_or_default(),
-                    m.release.unwrap_or_default()
-                ),
-                Change::ChangedWithoutNewRelease => bail!(
-                    "{}'s files changed on {} without a new release number, so it was not installed",
-                    info.name,
-                    source.name
-                ),
-                Change::Same | Change::Newer => {}
-            }
-        }
         let dest =
             match &existing {
                 Some(m) => m.install_dir.clone(),
@@ -185,6 +189,11 @@ pub(crate) async fn apply_from(
     if zip_needed {
         let was_installed = (!record.files.is_empty()).then(|| record.version.clone());
         let old_path = (!record.path.is_empty() && record.path != info.path).then(|| record.path.clone());
+        // On case-insensitive filesystems (Windows/macOS), a case-only rename refers to the same directory;
+        // never treat it as a separate old directory to delete after installing.
+        let old_dir_distinct = old_path
+            .as_deref()
+            .is_some_and(|old| !old.eq_ignore_ascii_case(&info.path));
         let mut keep_synced: Vec<String> = record
             .synced
             .iter()
@@ -232,6 +241,7 @@ pub(crate) async fn apply_from(
         let dest_for_task = dest.clone();
         let addon_path = info.path.clone();
         let old_path_for_task = old_path.clone();
+        let old_prev_dir_for_task = old_dir_distinct.then(|| old_path.clone()).flatten();
         let shared_for_commit = shared.clone();
         let addon_name = info.name.clone();
         let was_fresh = was_installed.is_none();
@@ -280,7 +290,7 @@ pub(crate) async fn apply_from(
                 installer::InstallOptions {
                     dest: &dest_for_task,
                     addon_path: &addon_path,
-                    previous_path: old_path_for_task.as_deref(),
+                    previous_path: old_prev_dir_for_task.as_deref(),
                     keep_synced: &keep_synced,
                     other_paths: &owned_paths,
                     reserved: &reserved,
@@ -292,9 +302,11 @@ pub(crate) async fn apply_from(
         .await
         .context("the install task failed")??;
 
-        if let Some(old) = old_path {
-            let d = dest.clone();
-            let _ = tokio::task::spawn_blocking(move || installer::uninstall_dir(&d, &old)).await;
+        if old_dir_distinct {
+            if let Some(old) = old_path {
+                let d = dest.clone();
+                let _ = tokio::task::spawn_blocking(move || installer::uninstall_dir(&d, &old)).await;
+            }
         }
 
         if effective_version.trim().is_empty() {
@@ -366,7 +378,9 @@ pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> 
     if let Some(zip) = source_url.strip_prefix("file://") {
         return install_local(shared, api, zip).await;
     }
-    if source_url.starts_with("https://github.com/") && shared.read_or_recover().source_by_url(source_url).is_none() {
+    if crate::api::parse_github_url(source_url, "").is_ok()
+        && shared.read_or_recover().source_by_url(source_url).is_none()
+    {
         let folder = shared
             .read_or_recover()
             .settings
@@ -390,6 +404,8 @@ pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> 
             .find(|a| a.info.id == id)
             .cloned()
             .ok_or_else(|| anyhow!("{} does not offer {id}; press Refresh.", source.name))?;
+        // Validate the root addon's transport, signature trust, and anti-rollback BEFORE installing dependencies.
+        preflight_remote_trust_and_rollback(&app, &source, &remote)?;
         // Pressing the button on an up-to-date addon means "Reinstall".
         let existing = app.settings.addon(id);
         let force =
@@ -707,6 +723,10 @@ async fn update_selected_inner(
                 continue;
             }
             if compare_remote(&source, m, remote) == Change::Newer && !remote.info.dependencies.is_empty() {
+                if let Err(e) = preflight_remote_trust_and_rollback(&shared.read_or_recover(), &source, remote) {
+                    errors.push(format!("{}: {e:#}", m.name));
+                    continue;
+                }
                 if let Err(e) = install_missing_dependencies(shared, api, &source, remote, &list, &m.install_dir).await
                 {
                     errors.push(format!("{}: {e:#}", m.name));
@@ -817,6 +837,11 @@ pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<Str
     let (managed, detected_opt, dependents) = {
         let app = shared.read_or_recover();
         let managed = app.settings.addon(id).cloned();
+        if managed.is_some() {
+            if let Some(why) = &app.save_blocked {
+                bail!("{why}");
+            }
+        }
         let detected = if managed.is_none() {
             app.find_detected_unmanaged(id)
                 .or_else(|| {
@@ -927,6 +952,11 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
     let (managed, detected_opt) = {
         let app = shared.read_or_recover();
         let managed = app.settings.addon(id).cloned();
+        if managed.is_some() {
+            if let Some(why) = &app.save_blocked {
+                bail!("{why}");
+            }
+        }
         let detected = if managed.is_none() {
             app.find_detected_unmanaged(id)
                 .or_else(|| {

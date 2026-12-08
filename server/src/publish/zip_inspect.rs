@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn is_disallowed_native_executable(rel: &str) -> bool {
+pub(crate) fn is_disallowed_native_executable(rel: &str) -> bool {
     let Some(ext) = Path::new(rel).extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -241,8 +241,12 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
     let mut total_lua_bytes: u64 = main_bytes.len() as u64;
     let mut lua_script_count: usize = 1;
 
+    let mut exec_paths: Vec<String> = Vec::new();
     for (idx, rel) in &all_files {
         let sub = rel.strip_prefix(&prefix).expect("checked above");
+        if is_disallowed_native_executable(rel) {
+            exec_paths.push(sub.to_string());
+        }
         if sub.eq_ignore_ascii_case("main.lua") {
             sub_files.push(sub.to_string());
             continue;
@@ -286,8 +290,24 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
         }
     }
 
-    let main_lua = main_lua::finalize_addon_validation(&root_name, &main_bytes, &sub_files, extra_lints)
+    let mut main_lua = main_lua::finalize_addon_validation(&root_name, &main_bytes, &sub_files, extra_lints)
         .map_err(|why| anyhow::anyhow!("invalid ArcheAge Classic addon ({why})"))?;
+    if !exec_paths.is_empty() {
+        exec_paths.sort();
+        let preview: Vec<&str> = exec_paths.iter().take(5).map(String::as_str).collect();
+        let suffix = if exec_paths.len() > 5 {
+            format!(" (+{} more)", exec_paths.len() - 5)
+        } else {
+            String::new()
+        };
+        main_lua.warnings.insert(
+            0,
+            format!(
+                "Warning: directory contains executables ({}{suffix}) — only install/run if you trust this author.",
+                preview.join(", ")
+            ),
+        );
+    }
 
     Ok(ValidatedZip { root_name, main_lua })
 }
@@ -848,5 +868,26 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(entries[0].change.is_empty());
         assert!(entries[0].diff.is_empty());
+    }
+
+    #[test]
+    fn executables_in_zip_are_allowed_with_warning() {
+        let zip_bytes = build_zip(&[
+            (
+                "MyAddon/main.lua",
+                b"return { name = 'MyAddon', version = '1.0.0', OnLoad = function() end }\n",
+            ),
+            ("MyAddon/helper.exe", b"MZfake"),
+        ]);
+        let inspected = validate_publish_zip(&zip_bytes).expect("executables should warn, not fail");
+        assert!(
+            inspected
+                .main_lua
+                .warnings
+                .iter()
+                .any(|w| w.contains("directory contains executables") && w.contains("helper.exe")),
+            "expected executable warning, got: {:?}",
+            inspected.main_lua.warnings
+        );
     }
 }

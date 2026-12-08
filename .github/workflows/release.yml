@@ -152,6 +152,10 @@ jobs:
           ADDON_MANAGER_RELEASE: ${{ vars.ADDON_MANAGER_RELEASE != '' && vars.ADDON_MANAGER_RELEASE || github.run_number }}
         run: |
           if [ -z "$CLIENT_SIGNING_KEY" ]; then
+            if [ -n "$ADDON_MANAGER_UPDATE_KEYS" ]; then
+              echo "::error::ADDON_MANAGER_UPDATE_KEYS is set, so CLIENT_SIGNING_KEY secret must also be configured to sign client-release.json"
+              exit 1
+            fi
             echo "CLIENT_SIGNING_KEY secret is not set; skipping signed client-release.json generation."
             exit 0
           fi
@@ -261,12 +265,14 @@ jobs:
         if: steps.release-meta.outputs.has_existing_body == 'true' && steps.release-meta.outputs.has_smartscreen == 'true'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: artifacts/*
 
       - name: Upload assets & append SmartScreen note (preserve existing release notes)
         if: steps.release-meta.outputs.has_existing_body == 'true' && steps.release-meta.outputs.has_smartscreen != 'true'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           append_body: true
           body: |
 
@@ -277,6 +283,7 @@ jobs:
         if: steps.release-meta.outputs.has_existing_body != 'true'
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
             > **Note for Windows users:** The Windows `.exe` is currently unsigned (no paid Authenticode certificate), so Windows Defender SmartScreen may warn on first run. Click **More info → Run anyway** to launch it. In-app self-updates are still cryptographically verified with Ed25519 + SHA-256.
@@ -306,8 +313,8 @@ jobs:
           images: ghcr.io/${{ github.repository_owner }}/addon-server
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
 
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

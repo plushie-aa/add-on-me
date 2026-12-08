@@ -58,6 +58,7 @@ use crate::{
 pub(crate) use catalog_write::read_no_symlink;
 use catalog_write::*;
 use sync_files::*;
+pub(crate) use zip_inspect::is_disallowed_native_executable;
 use zip_inspect::*;
 const MAX_SYNC_FILES_PER_ADDON: usize = 32;
 
@@ -318,6 +319,8 @@ pub(crate) struct StoredSubmission {
     pub(crate) notes: String,
     pub(crate) submitter_id: String,
     pub(crate) submitter_name: String,
+    #[serde(default)]
+    pub(crate) submitter_key: String,
     pub(crate) is_update: bool,
     pub(crate) status: String,
     pub(crate) zip_size: u64,
@@ -678,6 +681,63 @@ impl PublishService {
         self.config.state_dir.join("history").join(addon_id)
     }
 
+    pub(super) fn unpublished_quarantine_dir(&self) -> PathBuf {
+        self.config.state_dir.join("unpublished")
+    }
+
+    /// Pre-body guard for `POST /api/publish/submit`: checks publish role, per-user rate limit,
+    /// linked author key, and acquires an owned validation semaphore permit BEFORE buffering 48 MiB.
+    pub(crate) async fn acquire_submit_precheck(
+        &self,
+        member: &VerifiedMember,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, PublishError> {
+        self.check_can_submit(member)?;
+        self.check_user_rate_limit("submit", &member.user.id, 20, Duration::from_secs(600))?;
+        {
+            let st = self.state.read().await;
+            if !st.keys.contains_key(&member.user.id) {
+                return Err(PublishError::forbidden(
+                    "No author signing key is linked to your Discord account on this server. Link a key first.",
+                ));
+            }
+        }
+        self.submit_semaphore.clone().try_acquire_owned().map_err(|_| {
+            PublishError::too_many_requests("Server is busy validating other addon uploads; please retry in a moment.")
+        })
+    }
+
+    /// Pre-body guard for `POST /api/publish/addon/sync/upsert`: checks publish role, per-user rate limit,
+    /// review-updates policy, author key presence for non-reviewers, and acquires a semaphore permit
+    /// BEFORE buffering 12 MiB.
+    pub(crate) async fn acquire_sync_upsert_precheck(
+        &self,
+        member: &VerifiedMember,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, PublishError> {
+        self.check_user_rate_limit("sync_file", &member.user.id, 30, Duration::from_secs(60))?;
+        self.check_can_submit(member)?;
+        let is_reviewer = self.is_reviewer(member);
+        if !is_reviewer && self.config.review_updates {
+            return Err(PublishError::forbidden(
+                "This server requires moderator review for addon updates; ask a server reviewer to manage synced files.",
+            ));
+        }
+        if !is_reviewer {
+            let st = self.state.read().await;
+            let reg = st
+                .keys
+                .get(&member.user.id)
+                .ok_or_else(|| PublishError::forbidden("Link an author signing key before managing synced files."))?;
+            if reg.force_review_next {
+                return Err(PublishError::forbidden(
+                    "Your author key was recently rotated and requires a moderator-approved submission before managing synced files.",
+                ));
+            }
+        }
+        self.submit_semaphore.clone().try_acquire_owned().map_err(|_| {
+            PublishError::too_many_requests("Server is busy validating other addon uploads; please retry in a moment.")
+        })
+    }
+
     async fn snapshot_state(&self) -> PersistedState {
         self.state.read().await.clone()
     }
@@ -744,7 +804,11 @@ impl PublishService {
     }
 
     /// Expires abandoned pending submissions older than `quotas.pending_ttl` and deletes their staged files.
+    /// Also prunes old quarantined directories under `state_dir/unpublished/`.
     pub async fn sweep_expired_submissions(&self) -> usize {
+        let unpublished_dir = self.unpublished_quarantine_dir();
+        let _ = tokio::task::spawn_blocking(move || prune_unpublished_quarantine(&unpublished_dir)).await;
+
         let _guard = self.write_lock.lock().await;
         let mut st = self.snapshot_state().await;
         let (expired_subs, cleanup_paths) = self.expire_stale_pending_in_state(&mut st);
@@ -1198,6 +1262,11 @@ impl PublishService {
             .keys
             .get(&member.user.id)
             .ok_or_else(|| PublishError::forbidden("Link an author signing key before managing collaborators."))?;
+        if !self.is_reviewer(member) && reg.force_review_next {
+            return Err(PublishError::forbidden(
+                "Your author key was recently rotated and requires a moderator-approved submission before managing collaborators.",
+            ));
+        }
         let vk = parse_public_key(&reg.public_key)
             .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
         verify_collaborator_action(
@@ -1235,6 +1304,11 @@ impl PublishService {
             .keys
             .get(&member.user.id)
             .ok_or_else(|| PublishError::forbidden("Link an author signing key before managing published addons."))?;
+        if !is_reviewer && reg.force_review_next {
+            return Err(PublishError::forbidden(
+                "Your author key was recently rotated and requires a moderator-approved submission before managing published addons.",
+            ));
+        }
         let vk = parse_public_key(&reg.public_key)
             .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
         verify_addon_manage_action(
@@ -1412,46 +1486,6 @@ impl PublishService {
             .with_context(|| format!("generated invalid KDL for {}", record.id))
             .map_err(PublishError::internal)?;
 
-        // Snapshot all live catalog files that we are about to mutate so we can restore
-        // the catalog cleanly if any write or signing step fails.
-        struct CatalogRollbackSnapshot {
-            top_level: Vec<(PathBuf, Option<Vec<u8>>)>,
-            sync_root: PathBuf,
-            sync_entries: Vec<(String, Option<Vec<u8>>)>,
-        }
-        impl CatalogRollbackSnapshot {
-            fn all_paths(&self) -> Vec<PathBuf> {
-                let mut out: Vec<PathBuf> = self.top_level.iter().map(|(p, _)| p.clone()).collect();
-                for (rel, _) in &self.sync_entries {
-                    out.push(self.sync_root.join(rel));
-                }
-                out
-            }
-
-            fn restore(self) {
-                for (path, old_bytes) in self.top_level {
-                    match old_bytes {
-                        Some(bytes) => {
-                            let _ = write_atomic_file(&path, &bytes, false);
-                        }
-                        None => {
-                            let _ = remove_no_symlink(&path);
-                        }
-                    }
-                }
-                for (rel, old_bytes) in self.sync_entries {
-                    match old_bytes {
-                        Some(bytes) => {
-                            let _ = write_sync_file_no_symlink(&self.sync_root, &rel, &bytes);
-                        }
-                        None => {
-                            let _ = remove_sync_file_and_prune_dirs(&self.sync_root, &rel);
-                        }
-                    }
-                }
-            }
-        }
-
         let dir_for_io = (*dir).clone();
         let id_for_io = id.clone();
         let snapshot_res = tokio::task::spawn_blocking({
@@ -1470,28 +1504,13 @@ impl PublishService {
                 for ext in ICON_EXTENSIONS {
                     top_paths.push(dir_snap.join(format!("{id_snap}.{ext}")));
                 }
-                let mut top_level = Vec::with_capacity(top_paths.len());
-                for p in top_paths {
-                    let old = read_no_symlink(&p)?;
-                    top_level.push((p, old));
-                }
                 let sync_root = dir_snap.join(&id_snap);
-                let mut sync_rels: Vec<String> = Vec::new();
-                for rel in sync_targets_snap.into_iter().chain(case_renames_snap).chain(prune_snap) {
-                    if !sync_rels.iter().any(|existing| existing == &rel) {
-                        sync_rels.push(rel);
-                    }
-                }
-                let mut sync_entries = Vec::with_capacity(sync_rels.len());
-                for rel in sync_rels {
-                    let old = read_no_symlink(&sync_root.join(&rel))?;
-                    sync_entries.push((rel, old));
-                }
-                Ok(CatalogRollbackSnapshot {
-                    top_level,
-                    sync_root,
-                    sync_entries,
-                })
+                let sync_rels: Vec<String> = sync_targets_snap
+                    .into_iter()
+                    .chain(case_renames_snap)
+                    .chain(prune_snap)
+                    .collect();
+                CatalogRollbackSnapshot::capture(&top_paths, sync_root, &sync_rels)
             }
         })
         .await
@@ -1566,6 +1585,105 @@ impl PublishService {
 
         app_state.invalidate_catalog_cache(&invalidate_paths);
         Ok(next_release)
+    }
+}
+
+/// Snapshots live catalog files before mutation so a failed write or signing step can roll back cleanly.
+pub(super) struct CatalogRollbackSnapshot {
+    top_level: Vec<(PathBuf, Option<Vec<u8>>)>,
+    sync_root: PathBuf,
+    sync_entries: Vec<(String, Option<Vec<u8>>)>,
+}
+
+impl CatalogRollbackSnapshot {
+    pub(super) fn capture(top_paths: &[PathBuf], sync_root: PathBuf, sync_rels: &[String]) -> anyhow::Result<Self> {
+        let mut top_level = Vec::with_capacity(top_paths.len());
+        for p in top_paths {
+            let old = read_no_symlink(p)?;
+            top_level.push((p.clone(), old));
+        }
+        let mut dedup_rels: Vec<String> = Vec::new();
+        for rel in sync_rels {
+            if !dedup_rels.iter().any(|existing| existing == rel) {
+                dedup_rels.push(rel.clone());
+            }
+        }
+        let mut sync_entries = Vec::with_capacity(dedup_rels.len());
+        for rel in dedup_rels {
+            let old = read_no_symlink(&sync_root.join(&rel))?;
+            sync_entries.push((rel, old));
+        }
+        Ok(Self {
+            top_level,
+            sync_root,
+            sync_entries,
+        })
+    }
+
+    pub(super) fn all_paths(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self.top_level.iter().map(|(p, _)| p.clone()).collect();
+        for (rel, _) in &self.sync_entries {
+            out.push(self.sync_root.join(rel));
+        }
+        out
+    }
+
+    pub(super) fn restore(self) {
+        for (path, old_bytes) in self.top_level {
+            match old_bytes {
+                Some(bytes) => {
+                    let _ = write_atomic_file(&path, &bytes, false);
+                }
+                None => {
+                    let _ = remove_no_symlink(&path);
+                }
+            }
+        }
+        for (rel, old_bytes) in self.sync_entries {
+            match old_bytes {
+                Some(bytes) => {
+                    let _ = write_sync_file_no_symlink(&self.sync_root, &rel, &bytes);
+                }
+                None => {
+                    let _ = remove_sync_file_and_prune_dirs(&self.sync_root, &rel);
+                }
+            }
+        }
+    }
+}
+
+/// Prunes quarantined unpublished history directories older than 30 days and caps total entries at 64.
+pub(super) fn prune_unpublished_quarantine(unpublished_root: &Path) {
+    const MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+    const MAX_ENTRIES: usize = 64;
+    let Ok(rd) = std::fs::read_dir(unpublished_root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&p);
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let expired = now.duration_since(mtime).is_ok_and(|age| age.as_secs() > MAX_AGE_SECS);
+        if expired {
+            let _ = remove_dir_no_symlink(&p);
+        } else {
+            kept.push((mtime, p));
+        }
+    }
+    if kept.len() > MAX_ENTRIES {
+        kept.sort_by_key(|(mtime, _)| *mtime);
+        let to_drop = kept.len() - MAX_ENTRIES;
+        for (_, p) in kept.into_iter().take(to_drop) {
+            let _ = remove_dir_no_symlink(&p);
+        }
     }
 }
 

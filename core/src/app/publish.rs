@@ -594,6 +594,29 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+fn check_no_symlinks_under(base: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(base) else {
+        return false;
+    };
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                    return false;
+                };
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn resolve_local_sync_file(addon_dir: &Path, root: &str, entry: &SyncConfigEntry) -> Option<(PathBuf, u64)> {
     let prefix = format!("{root}/");
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -612,6 +635,9 @@ fn resolve_local_sync_file(addon_dir: &Path, root: &str, entry: &SyncConfigEntry
         candidates.push(addon_dir.join(".data").join(leaf));
     }
     for cand in candidates {
+        if !check_no_symlinks_under(addon_dir, &cand) {
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(&cand) else {
             continue;
         };
@@ -1395,7 +1421,12 @@ pub async fn submit_addon(
             if sf.live && !is_safe_live_data_path(&target) {
                 bail!("Live synced file {target:?} must use an allowed data extension.");
             }
-            let bytes = read_bounded_no_symlink(Path::new(&fp), MAX_PUBLISH_SYNC_FILE_BYTES, "synced file")?;
+            let fp_path = Path::new(&fp);
+            let zp_base = Path::new(&zip_path_str);
+            if fp_path.starts_with(zp_base) && !check_no_symlinks_under(zp_base, fp_path) {
+                bail!("refusing to follow symlinked directory or file for synced file ({})", fp_path.display());
+            }
+            let bytes = read_bounded_no_symlink(fp_path, MAX_PUBLISH_SYNC_FILE_BYTES, "synced file")?;
             if sf.live {
                 addon_shared::validate_live_data_bytes(&target, &bytes)
                     .map_err(|why| anyhow!("Live synced file {target:?} rejected: {why}"))?;
@@ -1897,10 +1928,21 @@ pub async fn rollback_addon(
     if target_release == 0 {
         bail!("Select a valid release number to roll back to.");
     }
-    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
-    let timestamp = now_unix_secs();
-    let target_str = target_release.to_string();
-    let signature = sign_addon_manage_action("rollback", &discord_id, addon_id, &target_str, timestamp, &signing_key);
+    let is_reviewer = {
+        let app = shared.read_or_recover();
+        app.publish_status.get(source_url).is_some_and(|s| s.is_reviewer)
+            || app.source_auth.get(source_url).is_some_and(|a| a.is_reviewer)
+    };
+    let (token, allow_http, timestamp, signature) = if is_reviewer {
+        let (tok, http) = auth_context(shared, source_url)?;
+        (tok, http, 0, String::new())
+    } else {
+        let (tok, http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
+        let ts = now_unix_secs();
+        let target_str = target_release.to_string();
+        let sig = sign_addon_manage_action("rollback", &discord_id, addon_id, &target_str, ts, &signing_key);
+        (tok, http, ts, sig)
+    };
     let resp = api
         .publish_rollback_addon(
             source_url,
@@ -2315,5 +2357,27 @@ mod tests {
         let preview = read_icon_preview_bytes("zip:icon.png", &zip_path.to_string_lossy());
         assert_eq!(preview.as_deref(), Some(TINY_PNG));
         assert!(read_icon_preview_bytes("zip:missing.png", &zip_path.to_string_lossy()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_local_sync_file_rejects_intermediate_symlink_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        let addon_dir = tmp.path().join("MyAddon");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&addon_dir).unwrap();
+        std::fs::write(outside.join("secret.json"), br#"{"secret":1}"#).unwrap();
+        std::os::unix::fs::symlink(&outside, addon_dir.join(".data")).unwrap();
+
+        let entry = SyncConfigEntry {
+            path: "secret.json".into(),
+            target: "MyAddon/.data/secret.json".into(),
+            live: true,
+        };
+        assert!(
+            resolve_local_sync_file(&addon_dir, "MyAddon", &entry).is_none(),
+            "symlinked .data/ directory must be rejected"
+        );
     }
 }

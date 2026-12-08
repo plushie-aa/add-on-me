@@ -1,6 +1,11 @@
 //! HTTP routes and Axum handlers for `addon-server`.
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use addon_shared::config::parse_client_release_config;
 use addon_shared::publish::{
@@ -115,7 +120,9 @@ pub fn router_with_metrics(
             )
             .route(
                 PUBLISH_SUBMIT_PATH,
-                post(publish_submit).layer(DefaultBodyLimit::max(MAX_PUBLISH_SUBMIT_BYTES)),
+                post(publish_submit)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_SUBMIT_BYTES))
+                    .layer(middleware::from_fn(upload_timeout)),
             )
             .route(
                 PUBLISH_COLLAB_REQUEST_PATH,
@@ -157,7 +164,9 @@ pub fn router_with_metrics(
             )
             .route(
                 PUBLISH_SYNC_UPSERT_PATH,
-                post(publish_sync_file_upsert).layer(DefaultBodyLimit::max(MAX_PUBLISH_SYNC_BODY_BYTES)),
+                post(publish_sync_file_upsert)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_SYNC_BODY_BYTES))
+                    .layer(middleware::from_fn(upload_timeout)),
             )
             .route(
                 PUBLISH_SYNC_REMOVE_PATH,
@@ -411,12 +420,48 @@ async fn publish_key_register(
     Ok(Json(publish.register_key(&member, req).await?))
 }
 
+async fn upload_timeout(req: Request, next: Next) -> Response {
+    const UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+    match tokio::time::timeout(UPLOAD_REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(res) => res,
+        Err(_) => (StatusCode::REQUEST_TIMEOUT, "upload request timed out").into_response(),
+    }
+}
+
+/// Pre-body guard for `POST /api/publish/submit`: enforces auth, publish role, rate limit, linked key,
+/// and acquires a concurrency semaphore permit BEFORE Axum buffers up to 48 MiB of JSON body.
+struct PublishSubmitGuard(Arc<PublishService>, VerifiedMember, tokio::sync::OwnedSemaphorePermit);
+
+impl FromRequestParts<AppState> for PublishSubmitGuard {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let PublishFreshMember(publish, member) = PublishFreshMember::from_request_parts(parts, state).await?;
+        let permit = publish.acquire_submit_precheck(&member).await?;
+        Ok(PublishSubmitGuard(publish, member, permit))
+    }
+}
+
+/// Pre-body guard for `POST /api/publish/addon/sync/upsert`: enforces auth, publish role, rate limit,
+/// and acquires a concurrency semaphore permit BEFORE Axum buffers up to 12 MiB of JSON body.
+struct PublishSyncUpsertGuard(Arc<PublishService>, VerifiedMember, tokio::sync::OwnedSemaphorePermit);
+
+impl FromRequestParts<AppState> for PublishSyncUpsertGuard {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
+        let PublishFreshMember(publish, member) = PublishFreshMember::from_request_parts(parts, state).await?;
+        let permit = publish.acquire_sync_upsert_precheck(&member).await?;
+        Ok(PublishSyncUpsertGuard(publish, member, permit))
+    }
+}
+
 async fn publish_submit(
     State(state): State<AppState>,
-    PublishFreshMember(publish, member): PublishFreshMember,
+    PublishSubmitGuard(publish, member, permit): PublishSubmitGuard,
     Json(req): Json<PublishSubmitRequest>,
 ) -> Result<Json<addon_shared::publish::PublishSubmitResponse>, ApiError> {
-    Ok(Json(publish.submit(&state, &member, req).await?))
+    Ok(Json(publish.submit_with_permit(&state, &member, req, permit).await?))
 }
 
 async fn publish_collab_request(
@@ -531,10 +576,14 @@ async fn publish_addon_rollback(
 
 async fn publish_sync_file_upsert(
     State(state): State<AppState>,
-    PublishFreshMember(publish, member): PublishFreshMember,
+    PublishSyncUpsertGuard(publish, member, permit): PublishSyncUpsertGuard,
     Json(req): Json<PublishSyncFileUpsertRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    Ok(Json(publish.upsert_sync_file(&state, &member, req).await?))
+    Ok(Json(
+        publish
+            .upsert_sync_file_with_permit(&state, &member, req, permit)
+            .await?,
+    ))
 }
 
 async fn publish_sync_file_remove(

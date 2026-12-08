@@ -13,7 +13,7 @@ use addon_shared::config::{
     parse_client_release_config, parse_config, parse_data_signature_file, Config, DataSignatureFile,
 };
 use addon_shared::{
-    clean_rel_path, has_live_sync, icon_path, is_valid_id, parse_public_key, verify, verify_client_release,
+    clean_rel_path, has_live_sync, icon_path, is_valid_id, parse_public_key, verify, verify_client_release_at,
     verify_data_at, AddonInfo, ClientRelease, ClientTarget, SyncFile,
 };
 use anyhow::Context;
@@ -470,7 +470,7 @@ pub(crate) async fn check_client_signature(state: &AppState, release: &ClientRel
     let Some(key) = parse_public_key(&text) else {
         return;
     };
-    if let Err(problem) = verify_client_release(release, &key) {
+    if let Err(problem) = verify_client_release_at(release, &key, addon_shared::now_unix_secs()) {
         let digest = hex::encode(Sha256::digest(addon_shared::client_signing_payload(release)));
         state.warn_once(format!("client:{digest} {:?} {problem:?}", release.signature), || {
             format!(

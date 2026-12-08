@@ -17,7 +17,8 @@ use addon_server::{
     has_client_release, load_tls, pack_addon,
     publish::{PublishConfig, PublishQuotas, PublishService},
     serve_with_options, sign_addons_with_options, sign_client_release_with_options, sign_data_addons_with_expiry,
-    snapshot_live_files, verify_dir_with_publish, wait_for_stable_live_files, Limits, Transport, VerifyStatus,
+    sign_data_addons_with_rolling_expiry, snapshot_live_files, verify_dir_with_publish, wait_for_stable_live_files,
+    Limits, Transport, VerifyStatus,
 };
 use addon_shared::{format_public_key, format_secret_key, parse_secret_key};
 use anyhow::{bail, Context};
@@ -338,20 +339,23 @@ async fn run() -> anyhow::Result<()> {
                             eprintln!("watch-data: live files still changing, deferring signing to next tick");
                             continue;
                         }
-                        let rolling_exp = expires_in_days.map(|days| {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs() as i64;
-                            addon_shared::format_utc_timestamp_secs(now + (days as i64) * 86_400)
-                        });
-                        match sign_data_addons_with_expiry(
+                        let (rolling_exp, renew_threshold) = match expires_in_days {
+                            Some(days) => {
+                                let ttl_secs = (days as i64).saturating_mul(86_400);
+                                let now = addon_shared::now_unix_secs();
+                                let exp = addon_shared::format_utc_timestamp_secs(now.saturating_add(ttl_secs));
+                                (Some(exp), Some((ttl_secs / 2).max(1)))
+                            }
+                            None => (None, None),
+                        };
+                        match sign_data_addons_with_rolling_expiry(
                             &dir,
                             &secret,
                             &[],
                             replace_key,
                             false,
                             rolling_exp.as_deref(),
+                            renew_threshold,
                         )
                         .await
                         {
@@ -912,6 +916,30 @@ mod tests {
         assert!(dev_args.dev_auth);
         assert_eq!(dev_args.dev_user.as_deref(), Some("tester"));
         assert!(dev_args.dev_no_reviewer);
+
+        // Empty optional flag values (as produced by unset Docker env expansions) must resolve to defaults.
+        let empty_env_like = serve_args(
+            parse(&[
+                "--dev-http",
+                "--require-auth=",
+                "--auth-client-updates=",
+                "--publish-review-updates=",
+                "--max-connections=",
+                "--max-connections-per-ip=",
+                "--publish-max-addons-per-user=",
+                "--trusted-proxy=",
+            ])
+            .unwrap(),
+        );
+        assert!(!empty_env_like.require_auth);
+        assert_eq!(empty_env_like.max_connections, defaults.max_connections);
+        assert!(empty_env_like.trusted_proxies.is_empty());
+
+        // CIDR trusted proxies parse cleanly.
+        let cidr_args = serve_args(parse(&["--dev-http", "--trusted-proxy", "172.28.0.0/24"]).unwrap());
+        assert_eq!(cidr_args.trusted_proxies.len(), 1);
+        assert!(cidr_args.trusted_proxies[0].contains("172.28.0.42".parse().unwrap()));
+
         assert!(matches!(parse(&["--help"]).unwrap(), Command::Help(_)));
         assert!(matches!(parse(&["sign", "-h"]).unwrap(), Command::Help(_)));
         assert!(matches!(parse(&["help"]).unwrap(), Command::Help(_)));

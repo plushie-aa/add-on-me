@@ -4,6 +4,141 @@ import { LineEdit, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, MarkdownBlock, UpdatePreviewItem } from "theme.slint";
 import { AccentButton, SoftButton, CheckBox, Badge, ModalDialog, MarkdownView } from "components.slint";
 
+// Local .zip install pane with auto-focusing path input.
+component LocalZipForm inherits VerticalLayout {
+    in property <bool> busy;
+    in property <bool> can-browse;
+    in property <bool> dragging-file;
+    in property <int> focus-seq;
+    in-out property <string> local-zip;
+    callback browse();
+    callback install-local(string);
+
+    spacing: 12px;
+    init => { zip-path.focus(); }
+    changed focus-seq => { zip-path.focus(); }
+
+    Text {
+        text: "Drop an addon .zip here or choose one on this computer. It is unpacked into your addon folder and listed under This computer, where it can be updated and removed like the others.";
+        color: Colors.text-soft;
+        wrap: word-wrap;
+    }
+    Rectangle {
+        height: 68px;
+        border-radius: 10px;
+        border-width: root.dragging-file ? 2px : 1px;
+        border-color: root.dragging-file ? Theme.accent : Colors.border;
+        background: root.dragging-file
+            ? Theme.accent.with-alpha(0.16)
+            : drop-touch.has-hover && root.can-browse && !root.busy
+                ? Colors.card-hover
+                : Colors.inset;
+        animate background { duration: 100ms; }
+        VerticalLayout {
+            alignment: center;
+            spacing: 4px;
+            padding-left: 14px;
+            padding-right: 14px;
+            Text {
+                text: root.dragging-file
+                    ? "Release to select .zip file"
+                    : "Drag and drop a .zip file here";
+                color: root.dragging-file ? Theme.accent : Colors.text;
+                font-size: 13px;
+                font-weight: 600;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: root.can-browse
+                    ? "or click here to browse"
+                    : "or enter the full path below";
+                color: Colors.muted;
+                font-size: 11px;
+                horizontal-alignment: center;
+            }
+        }
+        drop-touch := TouchArea {
+            enabled: root.can-browse && !root.busy;
+            mouse-cursor: root.can-browse ? pointer : default;
+            clicked => { root.browse(); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        zip-path := LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Full path, e.g. /home/you/Downloads/my-addon.zip";
+            text <=> root.local-zip;
+            accepted => { if !root.busy && root.local-zip != "" { root.install-local(root.local-zip); } }
+        }
+        if root.can-browse: SoftButton { text: "Browse…"; enabled: !root.busy; clicked => { root.browse(); } }
+    }
+    Text {
+        text: "Optional: a file with the same name ending in .kdl next to the zip (my-addon.kdl) gives it a name, tags, a folder and a description.";
+        color: Colors.muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}
+
+// GitHub repository install pane with auto-focusing URL input.
+component GithubUrlForm inherits VerticalLayout {
+    in property <bool> busy;
+    in property <int> focus-seq;
+    in-out property <string> github-url;
+    in-out property <string> github-branch;
+    in-out property <string> github-folder;
+    callback install-github(string, string, string);
+
+    spacing: 10px;
+    init => { github-url-input.focus(); }
+    changed focus-seq => { github-url-input.focus(); }
+
+    Text {
+        text: "Paste a GitHub repository URL (or owner/repo). The archive is downloaded over HTTPS from GitHub, validated for main.lua, and installed into your addon folder while preserving any existing .data/.";
+        color: Colors.text-soft;
+        wrap: word-wrap;
+    }
+    github-url-input := LineEdit {
+        placeholder-text: "https://github.com/owner/repo (or owner/repo)";
+        text <=> root.github-url;
+        accepted => {
+            if !root.busy && root.github-url != "" {
+                root.install-github(root.github-url, root.github-branch, root.github-folder);
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Branch or tag (optional, defaults to repo default)";
+            text <=> root.github-branch;
+            accepted => {
+                if !root.busy && root.github-url != "" {
+                    root.install-github(root.github-url, root.github-branch, root.github-folder);
+                }
+            }
+        }
+        LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Folder name (optional, defaults to repo name)";
+            text <=> root.github-folder;
+            accepted => {
+                if !root.busy && root.github-url != "" {
+                    root.install-github(root.github-url, root.github-branch, root.github-folder);
+                }
+            }
+        }
+    }
+    Text {
+        text: "Also supports branch URLs (…/tree/dev) and tag URLs (…/releases/tag/v1.0). Installed addons appear under GitHub and can be reinstalled, disabled, or removed anytime.";
+        color: Colors.muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}
+
 // "Install from a file / GitHub URL" modal dialog with drag-and-drop highlight.
 export component InstallLocalDialog inherits ModalDialog {
     in property <bool> busy;
@@ -16,6 +151,7 @@ export component InstallLocalDialog inherits ModalDialog {
     in-out property <string> github-branch;
     in-out property <string> github-folder;
     in property <string> local-error;
+    property <int> focus-seq: 0;
     callback browse();
     callback install-local(string);
     callback install-github(string, string, string);
@@ -28,6 +164,7 @@ export component InstallLocalDialog inherits ModalDialog {
 
     public function focus-path() {
         dialog-focus.focus();
+        root.focus-seq += 1;
     }
 
     dialog-focus := FocusScope {
@@ -92,116 +229,23 @@ export component InstallLocalDialog inherits ModalDialog {
                 }
             }
 
-            if root.install-mode == 0: VerticalLayout {
-                spacing: 12px;
-                Text {
-                    text: "Drop an addon .zip here or choose one on this computer. It is unpacked into your addon folder and listed under This computer, where it can be updated and removed like the others.";
-                    color: Colors.text-soft;
-                    wrap: word-wrap;
-                }
-                Rectangle {
-                    height: 68px;
-                    border-radius: 10px;
-                    border-width: root.dragging-file ? 2px : 1px;
-                    border-color: root.dragging-file ? Theme.accent : Colors.border;
-                    background: root.dragging-file
-                        ? Theme.accent.with-alpha(0.16)
-                        : drop-touch.has-hover && root.can-browse && !root.busy
-                            ? Colors.card-hover
-                            : Colors.inset;
-                    animate background { duration: 100ms; }
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 4px;
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        Text {
-                            text: root.dragging-file
-                                ? "Release to select .zip file"
-                                : "Drag and drop a .zip file here";
-                            color: root.dragging-file ? Theme.accent : Colors.text;
-                            font-size: 13px;
-                            font-weight: 600;
-                            horizontal-alignment: center;
-                        }
-                        Text {
-                            text: root.can-browse
-                                ? "or click here to browse"
-                                : "or enter the full path below";
-                            color: Colors.muted;
-                            font-size: 11px;
-                            horizontal-alignment: center;
-                        }
-                    }
-                    drop-touch := TouchArea {
-                        enabled: root.can-browse && !root.busy;
-                        mouse-cursor: root.can-browse ? pointer : default;
-                        clicked => { root.browse(); }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    zip-path := LineEdit {
-                        horizontal-stretch: 1;
-                        placeholder-text: "Full path, e.g. /home/you/Downloads/my-addon.zip";
-                        text <=> root.local-zip;
-                        accepted => { if !root.busy && root.local-zip != "" { root.install-local(root.local-zip); } }
-                    }
-                    if root.can-browse: SoftButton { text: "Browse…"; enabled: !root.busy; clicked => { root.browse(); } }
-                }
-                Text {
-                    text: "Optional: a file with the same name ending in .kdl next to the zip (my-addon.kdl) gives it a name, tags, a folder and a description.";
-                    color: Colors.muted;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
+            if root.install-mode == 0: LocalZipForm {
+                busy: root.busy;
+                can-browse: root.can-browse;
+                dragging-file: root.dragging-file;
+                focus-seq: root.focus-seq;
+                local-zip <=> root.local-zip;
+                browse => { root.browse(); }
+                install-local(p) => { root.install-local(p); }
             }
 
-            if root.install-mode == 1: VerticalLayout {
-                spacing: 10px;
-                Text {
-                    text: "Paste a GitHub repository URL (or owner/repo). The archive is downloaded over HTTPS from GitHub, validated for main.lua, and installed into your addon folder while preserving any existing .data/.";
-                    color: Colors.text-soft;
-                    wrap: word-wrap;
-                }
-                github-url-input := LineEdit {
-                    placeholder-text: "https://github.com/owner/repo (or owner/repo)";
-                    text <=> root.github-url;
-                    accepted => {
-                        if !root.busy && root.github-url != "" {
-                            root.install-github(root.github-url, root.github-branch, root.github-folder);
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        placeholder-text: "Branch or tag (optional, defaults to repo default)";
-                        text <=> root.github-branch;
-                        accepted => {
-                            if !root.busy && root.github-url != "" {
-                                root.install-github(root.github-url, root.github-branch, root.github-folder);
-                            }
-                        }
-                    }
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        placeholder-text: "Folder name (optional, defaults to repo name)";
-                        text <=> root.github-folder;
-                        accepted => {
-                            if !root.busy && root.github-url != "" {
-                                root.install-github(root.github-url, root.github-branch, root.github-folder);
-                            }
-                        }
-                    }
-                }
-                Text {
-                    text: "Also supports branch URLs (…/tree/dev) and tag URLs (…/releases/tag/v1.0). Installed addons appear under GitHub and can be reinstalled, disabled, or removed anytime.";
-                    color: Colors.muted;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
+            if root.install-mode == 1: GithubUrlForm {
+                busy: root.busy;
+                focus-seq: root.focus-seq;
+                github-url <=> root.github-url;
+                github-branch <=> root.github-branch;
+                github-folder <=> root.github-folder;
+                install-github(u, b, f) => { root.install-github(u, b, f); }
             }
 
             if root.local-error != "": Rectangle {
@@ -262,7 +306,7 @@ export component ReadmeDialog inherits ModalDialog {
             ScrollView {
                 vertical-stretch: 1;
                 horizontal-scrollbar-policy: always-off;
-                viewport-width: self.width;
+                viewport-width: self.visible-width;
                 VerticalLayout {
                     padding: 4px;
                     padding-right: 12px;
@@ -359,7 +403,7 @@ export component UpdatePreviewDialog inherits ModalDialog {
             ScrollView {
                 vertical-stretch: 1;
                 horizontal-scrollbar-policy: always-off;
-                viewport-width: self.width;
+                viewport-width: self.visible-width;
                 VerticalLayout {
                     spacing: 8px;
                     padding-right: 8px;
@@ -525,7 +569,7 @@ export component BundledConfigDialog inherits ModalDialog {
         ScrollView {
             vertical-stretch: 1;
             horizontal-scrollbar-policy: always-off;
-            viewport-width: self.width;
+            viewport-width: self.visible-width;
             VerticalLayout {
                 spacing: 6px;
                 padding-right: 8px;
@@ -580,79 +624,93 @@ export component ProfileImportDialog inherits ModalDialog {
     accent-color: root.has-unpinned-sources ? Colors.attention : Theme.accent;
     card-border-color: root.has-unpinned-sources ? Colors.attention.with-alpha(0.55) : Colors.border;
 
-    VerticalLayout {
+    public function focus-dialog() {
+        profile-focus.focus();
+    }
+
+    profile-focus := FocusScope {
         vertical-stretch: 1;
-        spacing: 12px;
-        Rectangle {
-            background: (root.has-unpinned-sources ? Colors.attention : Theme.accent).with-alpha(0.12);
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: (root.has-unpinned-sources ? Colors.attention : Theme.accent).with-alpha(0.42);
-            VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
-                Text {
-                    text: root.has-unpinned-sources
-                        ? "Only import profiles from someone you trust."
-                        : "Review the sources and addons this profile will add.";
-                    color: root.has-unpinned-sources ? Colors.attention : Colors.text;
-                    font-size: 12px;
-                    font-weight: 600;
-                    wrap: word-wrap;
-                }
-                Text {
-                    text: "Importing a profile can add remote addon servers and install Lua addons into your game folder. Check every source URL and addon below before continuing.";
-                    color: Colors.text-soft;
-                    font-size: 12px;
-                    wrap: word-wrap;
+        key-pressed(event) => {
+            if event.text == Key.Escape && !root.busy {
+                root.close-requested();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 12px;
+            Rectangle {
+                background: (root.has-unpinned-sources ? Colors.attention : Theme.accent).with-alpha(0.12);
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: (root.has-unpinned-sources ? Colors.attention : Theme.accent).with-alpha(0.42);
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 4px;
+                    Text {
+                        text: root.has-unpinned-sources
+                            ? "Only import profiles from someone you trust."
+                            : "Review the sources and addons this profile will add.";
+                        color: root.has-unpinned-sources ? Colors.attention : Colors.text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "Importing a profile can add remote addon servers and install Lua addons into your game folder. Check every source URL and addon below before continuing.";
+                        color: Colors.text-soft;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
                 }
             }
-        }
-        Text {
-            text: "Planned changes:";
-            color: Colors.muted;
-            font-size: 12px;
-            font-weight: 600;
-        }
-        ScrollView {
-            vertical-stretch: 1;
-            horizontal-scrollbar-policy: always-off;
-            viewport-width: self.width;
-            VerticalLayout {
-                spacing: 6px;
-                padding-right: 8px;
-                alignment: start;
-                for item in root.items: Rectangle {
-                    background: Colors.inset;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: Colors.border;
-                    HorizontalLayout {
-                        padding: 8px;
-                        Text {
-                            text: item;
-                            color: Colors.text-soft;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
+            Text {
+                text: "Planned changes:";
+                color: Colors.muted;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.visible-width;
+                VerticalLayout {
+                    spacing: 6px;
+                    padding-right: 8px;
+                    alignment: start;
+                    for item in root.items: Rectangle {
+                        background: Colors.inset;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Colors.border;
+                        HorizontalLayout {
+                            padding: 8px;
+                            Text {
+                                text: item;
+                                color: Colors.text-soft;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                horizontal-stretch: 1;
+                            }
                         }
                     }
                 }
             }
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            padding-top: 4px;
-            SoftButton {
-                text: "Cancel";
-                enabled: !root.busy;
-                clicked => { root.close-requested(); }
-            }
-            AccentButton {
-                text: "Import profile";
-                enabled: !root.busy;
-                clicked => { root.confirm(); }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                padding-top: 4px;
+                SoftButton {
+                    text: "Cancel";
+                    enabled: !root.busy;
+                    clicked => { root.close-requested(); }
+                }
+                AccentButton {
+                    text: "Import profile";
+                    enabled: !root.busy;
+                    clicked => { root.confirm(); }
+                }
             }
         }
     }

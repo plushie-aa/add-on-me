@@ -1,4 +1,5 @@
 use super::*;
+use anyhow::anyhow;
 
 struct PublishPost<'a> {
     base_url: &'a str,
@@ -198,10 +199,11 @@ impl Api {
         allow_http: bool,
         submission_id: &str,
     ) -> Result<addon_shared::publish::SubmissionFilesResponse> {
-        let path = addon_shared::publish::publish_review_files_path(submission_id);
-        let url = parse_base(base_url)?
-            .join(path.trim_start_matches('/'))
-            .context("building submission inspection address")?;
+        let sub_id = validate_url_id_segment(submission_id, "submission ID")?;
+        let mut url = parse_base(base_url)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("base URL {base_url:?} cannot be a base"))?
+            .extend(["api", "publish", "review", "submission", sub_id, "files"]);
         ensure_auth_transport_safe(&url, allow_http)?;
         let mut req = self.http.get(url).timeout(Duration::from_secs(30));
         if !auth_token.is_empty() {
@@ -227,10 +229,11 @@ impl Api {
         allow_http: bool,
         submission_id: &str,
     ) -> Result<Vec<u8>> {
-        let path = addon_shared::publish::publish_review_download_path(submission_id);
-        let url = parse_base(base_url)?
-            .join(path.trim_start_matches('/'))
-            .context("building submission download address")?;
+        let sub_id = validate_url_id_segment(submission_id, "submission ID")?;
+        let mut url = parse_base(base_url)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("base URL {base_url:?} cannot be a base"))?
+            .extend(["api", "publish", "review", "submission", sub_id, "download"]);
         ensure_auth_transport_safe(&url, allow_http)?;
         let mut req = self.http.get(url).timeout(Duration::from_secs(60));
         if !auth_token.is_empty() {
@@ -304,10 +307,11 @@ impl Api {
         allow_http: bool,
         addon_id: &str,
     ) -> Result<addon_shared::publish::AddonHistoryResponse> {
-        let path = addon_shared::publish::publish_addon_history_path(addon_id);
-        let url = parse_base(base_url)?
-            .join(path.trim_start_matches('/'))
-            .context("building addon history address")?;
+        let aid = validate_url_id_segment(addon_id, "addon ID")?;
+        let mut url = parse_base(base_url)?;
+        url.path_segments_mut()
+            .map_err(|_| anyhow!("base URL {base_url:?} cannot be a base"))?
+            .extend(["api", "publish", "addon", aid, "history"]);
         ensure_auth_transport_safe(&url, allow_http)?;
         let mut req = self.http.get(url).timeout(Duration::from_secs(20));
         if !auth_token.is_empty() {
@@ -433,4 +437,20 @@ impl Api {
         let bytes = read_publish_response(response, post.base_url, post.what, 1024 * 1024).await?;
         serde_json::from_slice(&bytes).with_context(|| format!("{} sent invalid {} response", post.base_url, post.what))
     }
+}
+
+fn validate_url_id_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(char::is_control)
+    {
+        bail!("invalid {label} {raw:?}");
+    }
+    Ok(trimmed)
 }

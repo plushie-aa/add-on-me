@@ -227,7 +227,12 @@ mod windows_pipe {
                         let mut buf = [0u8; 64];
                         let read_res = tokio::select! {
                             _ = &mut stop_rx => break,
-                            res = server.read(&mut buf) => res,
+                            res = tokio::time::timeout(std::time::Duration::from_secs(2), server.read(&mut buf)) => {
+                                match res {
+                                    Ok(inner) => inner,
+                                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "pipe read timed out")),
+                                }
+                            }
                         };
                         let _ = server.disconnect();
                         if let Ok(n) = read_res {

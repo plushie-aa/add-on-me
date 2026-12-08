@@ -2,7 +2,9 @@
 
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    str::FromStr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -202,11 +204,143 @@ struct PendingLogin {
     outcome: LoginOutcome,
 }
 
+/// Single IP address or CIDR subnet trusted to supply `X-Forwarded-For` headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrustedProxyNet {
+    V4 { net: u32, prefix: u8 },
+    V6 { net: u128, prefix: u8 },
+}
+
+impl TrustedProxyNet {
+    pub fn from_ip(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => Self::V4 {
+                net: u32::from(v4),
+                prefix: 32,
+            },
+            IpAddr::V6(v6) => Self::V6 {
+                net: u128::from(v6),
+                prefix: 128,
+            },
+        }
+    }
+
+    pub fn contains(self, ip: IpAddr) -> bool {
+        match (self, ip.to_canonical()) {
+            (Self::V4 { net, prefix }, IpAddr::V4(v4)) => {
+                let mask = if prefix == 0 { 0u32 } else { u32::MAX << (32 - prefix) };
+                (u32::from(v4) & mask) == net
+            }
+            (Self::V6 { net, prefix }, IpAddr::V6(v6)) => {
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                (u128::from(v6) & mask) == net
+            }
+            _ => false,
+        }
+    }
+}
+
+impl From<IpAddr> for TrustedProxyNet {
+    fn from(ip: IpAddr) -> Self {
+        Self::from_ip(ip)
+    }
+}
+
+impl fmt::Display for TrustedProxyNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::V4 { net, prefix } => {
+                let ip = Ipv4Addr::from(net);
+                if prefix == 32 {
+                    write!(f, "{ip}")
+                } else {
+                    write!(f, "{ip}/{prefix}")
+                }
+            }
+            Self::V6 { net, prefix } => {
+                let ip = Ipv6Addr::from(net);
+                if prefix == 128 {
+                    write!(f, "{ip}")
+                } else {
+                    write!(f, "{ip}/{prefix}")
+                }
+            }
+        }
+    }
+}
+
+impl FromStr for TrustedProxyNet {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+            let ip: IpAddr = ip_part
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid IP address {ip_part:?} in CIDR {trimmed:?}"))?;
+            let prefix: u8 = prefix_part
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid prefix length {prefix_part:?} in CIDR {trimmed:?}"))?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    if prefix > 32 {
+                        return Err(format!("IPv4 CIDR prefix /{prefix} must be 0..=32"));
+                    }
+                    let mask = if prefix == 0 { 0u32 } else { u32::MAX << (32 - prefix) };
+                    Ok(Self::V4 {
+                        net: u32::from(v4) & mask,
+                        prefix,
+                    })
+                }
+                IpAddr::V6(v6) => {
+                    if prefix > 128 {
+                        return Err(format!("IPv6 CIDR prefix /{prefix} must be 0..=128"));
+                    }
+                    if let Some(v4) = v6.to_ipv4_mapped() {
+                        if prefix >= 96 {
+                            let v4_prefix = prefix - 96;
+                            let mask = if v4_prefix == 0 {
+                                0u32
+                            } else {
+                                u32::MAX << (32 - v4_prefix)
+                            };
+                            return Ok(Self::V4 {
+                                net: u32::from(v4) & mask,
+                                prefix: v4_prefix,
+                            });
+                        }
+                    }
+                    let mask = if prefix == 0 {
+                        0u128
+                    } else {
+                        u128::MAX << (128 - prefix)
+                    };
+                    Ok(Self::V6 {
+                        net: u128::from(v6) & mask,
+                        prefix,
+                    })
+                }
+            }
+        } else {
+            let ip: IpAddr = trimmed
+                .parse()
+                .map_err(|_| format!("invalid IP address or CIDR {trimmed:?}"))?;
+            Ok(Self::from_ip(ip))
+        }
+    }
+}
+
 pub struct DiscordAuth {
     config: DiscordAuthConfig,
     /// When `Some`, local development auth bypasses Discord OAuth/Bot APIs (strictly loopback + `--dev-http`).
     dev_member: Option<VerifiedMember>,
-    trusted_proxies: Vec<IpAddr>,
+    trusted_proxies: Vec<TrustedProxyNet>,
     http: reqwest::Client,
     members: Mutex<HashMap<String, CachedMember>>,
     /// Coalesces concurrent Bot API lookups per user after TTL expiry.
@@ -408,15 +542,23 @@ impl DiscordAuth {
         }
     }
 
-    pub fn with_trusted_proxies(mut self, proxies: Vec<IpAddr>) -> Self {
-        self.trusted_proxies = proxies.into_iter().map(|ip| ip.to_canonical()).collect();
+    pub fn with_trusted_proxies<I, T>(mut self, proxies: I) -> Self
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<TrustedProxyNet>,
+    {
+        self.trusted_proxies = proxies.into_iter().map(Into::into).collect();
         self
     }
 
-    /// Resolves the client IP, honoring `X-Forwarded-For` ONLY when the direct TCP peer is an explicitly configured trusted proxy.
+    fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|net| net.contains(ip))
+    }
+
+    /// Resolves the client IP, honoring `X-Forwarded-For` ONLY when the direct TCP peer matches a configured trusted proxy IP or CIDR.
     pub fn resolve_client_ip(&self, peer: Option<IpAddr>, headers: &HeaderMap) -> Option<IpAddr> {
         let peer_ip = peer?.to_canonical();
-        if self.trusted_proxies.is_empty() || !self.trusted_proxies.contains(&peer_ip) {
+        if self.trusted_proxies.is_empty() || !self.is_trusted_proxy(peer_ip) {
             return Some(peer_ip);
         }
         let values: Vec<&str> = headers
@@ -428,7 +570,7 @@ impl DiscordAuth {
             for part in xff.rsplit(',') {
                 if let Ok(ip) = part.trim().parse::<IpAddr>() {
                     let canon = ip.to_canonical();
-                    if !self.trusted_proxies.contains(&canon) {
+                    if !self.is_trusted_proxy(canon) {
                         return Some(canon);
                     }
                 }
@@ -954,6 +1096,16 @@ impl DiscordAuth {
             #[serde(default)]
             user: Option<MemberUser>,
         }
+        if self
+            .discord_backoff_until
+            .lock()
+            .unwrap()
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return Err(AuthFailure::Unavailable(
+                "temporarily backing off from Discord API rate limit",
+            ));
+        }
         let url = format!(
             "{}/guilds/{}/members/{}",
             self.config.discord_api_base.trim_end_matches('/'),
@@ -987,6 +1139,19 @@ impl DiscordAuth {
                 Ok(Some(name))
             }
             reqwest::StatusCode::NOT_FOUND => Ok(None),
+            reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                self.discord_429_total.fetch_add(1, Ordering::Relaxed);
+                let secs = res
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|s| s.clamp(1.0, 60.0))
+                    .unwrap_or(5.0);
+                *self.discord_backoff_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs_f64(secs));
+                Err(AuthFailure::Unavailable("Discord API rate limited member lookup"))
+            }
             _ => Err(AuthFailure::Unavailable("Discord API rejected member lookup")),
         }
     }
@@ -1304,4 +1469,30 @@ fn callback_html(ok: bool, message: &str) -> String {
          h1{{margin:0 0 12px;font-size:20px;color:{color};}}p{{margin:0;line-height:1.5;}}</style>\
          </head><body><div class=\"card\"><h1>{title}</h1><p>{msg}</p></div></body></html>"
     )
+}
+
+#[cfg(test)]
+mod trusted_proxy_tests {
+    use super::TrustedProxyNet;
+    use std::net::IpAddr;
+
+    #[test]
+    fn parses_single_ips_and_cidrs_and_matches_ipv4_mapped() {
+        let v4_net: TrustedProxyNet = "172.28.0.0/24".parse().unwrap();
+        assert!(v4_net.contains("172.28.0.5".parse::<IpAddr>().unwrap()));
+        assert!(v4_net.contains("::ffff:172.28.0.5".parse::<IpAddr>().unwrap()));
+        assert!(!v4_net.contains("172.28.1.5".parse::<IpAddr>().unwrap()));
+
+        let single: TrustedProxyNet = "127.0.0.1".parse().unwrap();
+        assert!(single.contains("127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!single.contains("127.0.0.2".parse::<IpAddr>().unwrap()));
+
+        let v6_net: TrustedProxyNet = "fd00:abcd::/32".parse().unwrap();
+        assert!(v6_net.contains("fd00:abcd::1".parse::<IpAddr>().unwrap()));
+        assert!(!v6_net.contains("fd00:abce::1".parse::<IpAddr>().unwrap()));
+
+        assert!("172.28.0.0/33".parse::<TrustedProxyNet>().is_err());
+        assert!("fd00::/129".parse::<TrustedProxyNet>().is_err());
+        assert!("not-an-ip".parse::<TrustedProxyNet>().is_err());
+    }
 }

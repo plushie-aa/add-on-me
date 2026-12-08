@@ -191,7 +191,7 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
                 if existing.sync_disabled != entry.sync_disabled {
                     existing.sync_disabled = entry.sync_disabled.clone();
                     for target in &entry.sync_disabled {
-                        existing.synced.retain(|s| s.target != *target);
+                        existing.synced.retain(|s| !s.target.eq_ignore_ascii_case(target));
                     }
                     let _ = app.save();
                     updated_state += 1;
@@ -202,7 +202,7 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
             }
         }
 
-        let (already_installed, resolved_source_url) = {
+        let (already_installed, resolved_source_url, effective_id) = {
             let app = shared.read_or_recover();
             let resolved = app
                 .settings
@@ -211,7 +211,17 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
                 .find(|s| s.url.eq_ignore_ascii_case(&entry.source_url))
                 .map(|s| s.url.clone())
                 .unwrap_or_else(|| entry.source_url.clone());
-            (app.settings.addon(&entry.id).is_some(), resolved)
+            let derived_id = if app.source_by_url(&resolved).is_none() {
+                crate::api::parse_github_url(&resolved, "")
+                    .ok()
+                    .map(|gh| super::local::github_addon_id(&gh.repo_name))
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or_else(|| entry.id.clone())
+            } else {
+                entry.id.clone()
+            };
+            let installed = app.settings.addon(&entry.id).is_some() || app.settings.addon(&derived_id).is_some();
+            (installed, resolved, derived_id)
         };
         if !already_installed {
             match install(shared, api, &resolved_source_url, &entry.id).await {
@@ -223,10 +233,18 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
             }
         }
 
-        let current_disabled = shared.read_or_recover().settings.addon(&entry.id).map(|m| m.disabled);
+        let lookup_id = {
+            let app = shared.read_or_recover();
+            if app.settings.addon(&entry.id).is_some() {
+                entry.id.as_str()
+            } else {
+                effective_id.as_str()
+            }
+        };
+        let current_disabled = shared.read_or_recover().settings.addon(lookup_id).map(|m| m.disabled);
         if let Some(cur) = current_disabled {
             if cur != entry.disabled {
-                if let Err(e) = set_enabled(shared, &entry.id, !entry.disabled).await {
+                if let Err(e) = set_enabled(shared, lookup_id, !entry.disabled).await {
                     notes.push(format!("{} toggle: {e:#}", entry.id));
                 } else {
                     updated_state += 1;

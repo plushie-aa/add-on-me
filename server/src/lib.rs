@@ -15,7 +15,7 @@ mod tls;
 #[cfg(test)]
 mod tests;
 
-pub use auth::{AccessPolicy, AuthFailure, DiscordAuth, DiscordAuthConfig, VerifiedMember};
+pub use auth::{AccessPolicy, AuthFailure, DiscordAuth, DiscordAuthConfig, TrustedProxyNet, VerifiedMember};
 pub use catalog::{read_addon, read_addons};
 pub use metrics::ServerMetrics;
 pub use pack::{pack_addon, PackOptions, PackReport};
@@ -23,8 +23,9 @@ pub use publish::{verify_publish_consistency, PublishConfig, PublishQuotas, Publ
 pub use routes::{router, router_with_auth, router_with_metrics, router_with_options};
 pub use signing::{
     has_client_release, sign_addons, sign_addons_with_options, sign_client_release, sign_client_release_with_options,
-    sign_data_addons, sign_data_addons_with_expiry, snapshot_live_files, verify_dir, verify_dir_with_publish,
-    wait_for_stable_live_files, SignDataReport, SignOptions, SignReport, VerifyEntry, VerifyReport, VerifyStatus,
+    sign_data_addons, sign_data_addons_with_expiry, sign_data_addons_with_rolling_expiry, snapshot_live_files,
+    verify_dir, verify_dir_with_publish, wait_for_stable_live_files, SignDataReport, SignOptions, SignReport,
+    VerifyEntry, VerifyReport, VerifyStatus,
 };
 pub use tls::{load_tls, serve, serve_with, serve_with_auth, serve_with_options, zeroize_bytes, Limits, Transport};
 

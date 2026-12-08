@@ -326,8 +326,7 @@ impl Api {
 
     fn cached_body(&self, cache_key: &str) -> Option<Vec<u8>> {
         self.cache
-            .lock()
-            .unwrap()
+            .lock_or_recover()
             .entries
             .get(cache_key)
             .map(|e| e.body.clone())

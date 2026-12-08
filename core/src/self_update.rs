@@ -142,6 +142,14 @@ pub fn evaluate_release_at(
     let ordering = compare_versions(&release.version, current_version)
         .with_context(|| format!("the server advertised an invalid app version {:?}", release.version))?;
 
+    if release.release < min_release {
+        bail!(
+            "the server offered release {}, which is older than the minimum accepted release \
+             {min_release}; refusing a possible rollback",
+            release.release
+        );
+    }
+
     match ordering {
         Ordering::Less | Ordering::Equal => return Ok(CheckOutcome::UpToDate),
         Ordering::Greater => {}
@@ -608,6 +616,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("rollback"), "{err}");
+
+        // Monotonic release rollback must be flagged even when `version <= current` (not silently UpToDate).
+        let err_rollback_same_ver = evaluate_release_at(
+            &rel,
+            std::slice::from_ref(&pub1),
+            "0.2.0",
+            3,
+            "windows-x86_64",
+            before_exp,
+        )
+        .unwrap_err();
+        assert!(
+            err_rollback_same_ver.to_string().contains("rollback"),
+            "{err_rollback_same_ver}"
+        );
 
         assert!(evaluate_release_at(
             &rel,

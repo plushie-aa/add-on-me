@@ -65,6 +65,7 @@ pub async fn pack_addon(
     if addon_path.contains('/')
         || addon_path.contains('\\')
         || clean_rel_path(&addon_path).as_deref() != Some(addon_path.as_str())
+        || addon_shared::path_segment_problem(&addon_path).is_some()
     {
         anyhow::bail!("invalid addon folder path {addon_path:?}");
     }
@@ -215,11 +216,32 @@ pub async fn pack_addon(
         None
     };
 
-    let warnings: Vec<String> = lua_meta
+    let mut warnings: Vec<String> = lua_meta
         .warnings_for(existing_cfg.library)
         .into_iter()
         .map(str::to_string)
         .collect();
+    let mut exec_paths: Vec<&str> = files
+        .iter()
+        .map(|(rel, _)| rel.as_str())
+        .filter(|rel| crate::publish::is_disallowed_native_executable(rel))
+        .collect();
+    if !exec_paths.is_empty() {
+        exec_paths.sort_unstable();
+        let preview: Vec<&str> = exec_paths.iter().take(5).copied().collect();
+        let suffix = if exec_paths.len() > 5 {
+            format!(" (+{} more)", exec_paths.len() - 5)
+        } else {
+            String::new()
+        };
+        warnings.insert(
+            0,
+            format!(
+                "Warning: directory contains executables ({}{suffix}) — only install/run if you trust this author.",
+                preview.join(", ")
+            ),
+        );
+    }
 
     Ok(PackReport {
         id,

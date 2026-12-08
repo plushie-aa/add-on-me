@@ -305,7 +305,15 @@ export component PublishReviewTab inherits VerticalLayout {
                                             text-size: 11px;
                                             pad-x: 8px;
                                             enabled: !PublishState.inspect-changed-only;
-                                            clicked => { PublishState.inspect-changed-only = true; }
+                                            clicked => {
+                                                PublishState.inspect-changed-only = true;
+                                                if PublishState.inspect-selected >= 0
+                                                    && PublishState.inspect-selected < PublishState.inspect-files.length
+                                                    && PublishState.inspect-files[PublishState.inspect-selected].change == "unchanged"
+                                                {
+                                                    PublishState.inspect-selected = 0;
+                                                }
+                                            }
                                         }
                                         SoftButton {
                                             text: "All (" + PublishState.inspect-files.length + ")";
@@ -318,68 +326,77 @@ export component PublishReviewTab inherits VerticalLayout {
                                     }
                                 }
                                 ScrollView {
-                                    height: min(150px, PublishState.inspect-files.length * 28px + 4px);
+                                    height: min(
+                                        150px,
+                                        ((PublishState.inspect-is-update && PublishState.inspect-changed-only)
+                                            ? PublishState.inspect-changed-count
+                                            : PublishState.inspect-files.length) * 28px + 4px
+                                    );
                                     horizontal-scrollbar-policy: always-off;
-                                    viewport-width: self.width;
+                                    viewport-width: self.visible-width;
                                     VerticalLayout {
-                                        spacing: 2px;
-                                        for f[idx] in PublishState.inspect-files: Rectangle {
-                                            visible: !(PublishState.inspect-is-update && PublishState.inspect-changed-only && f.change == "unchanged");
-                                            height: self.visible ? 26px : 0px;
-                                            border-radius: 5px;
-                                            background: PublishState.inspect-selected == idx
-                                                ? Theme.accent.with-alpha(0.18)
-                                                : (file-ta.has-hover ? #ffffff0e : transparent);
-                                            if self.visible: HorizontalLayout {
-                                                padding-left: 8px;
-                                                padding-right: 8px;
-                                                spacing: 8px;
-                                                if f.change != "": Text {
-                                                    width: 14px;
-                                                    text: f.change == "modified" ? "M" : (f.change == "added" ? "A" : (f.change == "removed" ? "D" : "·"));
-                                                    color: f.change == "modified" ? Colors.attention : (f.change == "added" ? Colors.ok : (f.change == "removed" ? Colors.error : Colors.muted));
-                                                    font-family: "monospace";
-                                                    font-size: 11px;
-                                                    font-weight: 700;
-                                                    horizontal-alignment: center;
-                                                    vertical-alignment: center;
-                                                }
-                                                Text {
-                                                    horizontal-stretch: 1;
-                                                    text: f.path;
-                                                    color: f.change == "removed"
-                                                        ? Colors.error
-                                                        : (PublishState.inspect-selected == idx ? Colors.text : Colors.text-soft);
-                                                    font-family: "monospace";
-                                                    font-size: 11.5px;
-                                                    vertical-alignment: center;
-                                                    overflow: elide;
-                                                }
-                                                if f.change == "modified" && f.has-diff: Text {
-                                                    text: "diff";
-                                                    color: Colors.attention;
-                                                    font-size: 10px;
-                                                    vertical-alignment: center;
-                                                }
-                                                if f.truncated: Text {
-                                                    text: "truncated";
-                                                    color: Colors.attention;
-                                                    font-size: 10px;
-                                                    vertical-alignment: center;
-                                                }
-                                                Text {
-                                                    text: f.size;
-                                                    color: Colors.muted;
-                                                    font-size: 11px;
-                                                    vertical-alignment: center;
-                                                }
-                                            }
-                                            file-ta := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => {
-                                                    PublishState.inspect-selected = idx;
-                                                    if f.has-diff {
-                                                        PublishState.inspect-show-diff = true;
+                                        spacing: 0px;
+                                        for f[idx] in PublishState.inspect-files: VerticalLayout {
+                                            if !(PublishState.inspect-is-update && PublishState.inspect-changed-only && f.change == "unchanged"): VerticalLayout {
+                                                padding-bottom: 2px;
+                                                Rectangle {
+                                                    height: 26px;
+                                                    border-radius: 5px;
+                                                    background: PublishState.inspect-selected == idx
+                                                        ? Theme.accent.with-alpha(0.18)
+                                                        : (file-ta.has-hover ? #ffffff0e : transparent);
+                                                    HorizontalLayout {
+                                                        padding-left: 8px;
+                                                        padding-right: 8px;
+                                                        spacing: 8px;
+                                                        if f.change != "": Text {
+                                                            width: 14px;
+                                                            text: f.change == "modified" ? "M" : (f.change == "added" ? "A" : (f.change == "removed" ? "D" : "·"));
+                                                            color: f.change == "modified" ? Colors.attention : (f.change == "added" ? Colors.ok : (f.change == "removed" ? Colors.error : Colors.muted));
+                                                            font-family: "monospace";
+                                                            font-size: 11px;
+                                                            font-weight: 700;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        Text {
+                                                            horizontal-stretch: 1;
+                                                            text: f.path;
+                                                            color: f.change == "removed"
+                                                                ? Colors.error
+                                                                : (PublishState.inspect-selected == idx ? Colors.text : Colors.text-soft);
+                                                            font-family: "monospace";
+                                                            font-size: 11.5px;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                        if f.change == "modified" && f.has-diff: Text {
+                                                            text: "diff";
+                                                            color: Colors.attention;
+                                                            font-size: 10px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        if f.truncated: Text {
+                                                            text: "truncated";
+                                                            color: Colors.attention;
+                                                            font-size: 10px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                        Text {
+                                                            text: f.size;
+                                                            color: Colors.muted;
+                                                            font-size: 11px;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    file-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => {
+                                                            PublishState.inspect-selected = idx;
+                                                            if f.has-diff {
+                                                                PublishState.inspect-show-diff = true;
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -447,7 +464,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                             ScrollView {
                                                 width: 100%;
                                                 height: 100%;
-                                                viewport-width: self.width;
+                                                viewport-width: self.visible-width;
                                                 VerticalLayout {
                                                     padding-top: 6px;
                                                     padding-bottom: 6px;
@@ -524,7 +541,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                             ScrollView {
                                                 width: 100%;
                                                 height: 100%;
-                                                viewport-width: self.width;
+                                                viewport-width: self.visible-width;
                                                 VerticalLayout {
                                                     padding: 10px;
                                                     Text {

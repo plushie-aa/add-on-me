@@ -174,8 +174,16 @@ fn normalize_go_time(raw: Option<&str>) -> Option<String> {
     }
 }
 
+const MAX_CAM_MANAGED_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Reads `classic-addon-manager`'s `managed_addons.json` (v1 or legacy array format); empty on error.
 pub fn load_cam_managed(path: &Path) -> HashMap<String, CamAddon> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return HashMap::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CAM_MANAGED_BYTES {
+        return HashMap::new();
+    }
     let Ok(bytes) = fs::read(path) else {
         return HashMap::new();
     };
@@ -286,7 +294,16 @@ pub fn scan_cached(install_dir: &Path, cam_managed_path: Option<&Path>, cache: &
         let in_addons_txt = addons_txt_names.contains(&folder) || addons_txt_lower.contains(&lower);
         let cam_entry = cam_managed.get(&folder).or_else(|| cam_by_lower.get(&lower).copied());
         let addon_dir = entry.path();
-        let main_lua_meta = fs::symlink_metadata(addon_dir.join("main.lua")).ok();
+        let main_lua_meta = fs::symlink_metadata(addon_dir.join("main.lua")).ok().or_else(|| {
+            fs::read_dir(&addon_dir).ok().and_then(|rd| {
+                rd.flatten().find_map(|e| {
+                    let name = e.file_name();
+                    name.to_str()
+                        .filter(|s| s.eq_ignore_ascii_case("main.lua"))
+                        .and_then(|_| fs::symlink_metadata(e.path()).ok())
+                })
+            })
+        });
         let has_main_lua = main_lua_meta.is_some();
 
         if !in_addons_txt && cam_entry.is_none() && !has_main_lua {
@@ -425,9 +442,16 @@ fn walk_addon_dir(install_dir: &Path, folder: &str, main_lua_meta: Option<&Metad
                     }
                 }
                 if !child_skipped {
-                    if !sub_rel.eq_ignore_ascii_case("main.lua") && main_lua::is_lua_rel_path(&sub_rel) {
+                    if main_lua::is_lua_rel_path(&sub_rel) {
                         if let Ok(meta) = fs::symlink_metadata(entry.path()) {
-                            lua_stamps.push((sub_rel.clone(), FileStamp::of(&meta)));
+                            let stamp_key = if sub_rel.eq_ignore_ascii_case("main.lua") {
+                                "main.lua".to_string()
+                            } else {
+                                sub_rel.clone()
+                            };
+                            if !lua_stamps.iter().any(|(k, _)| k == &stamp_key) {
+                                lua_stamps.push((stamp_key, FileStamp::of(&meta)));
+                            }
                         }
                     }
                     rel_files.push(sub_rel);

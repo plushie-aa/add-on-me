@@ -23,9 +23,9 @@ pub use ops::update_all;
 use ops::Outcome;
 pub use ops::{
     add_classic_source, add_source, background_update_check, begin_discord_login, begin_image_fetches,
-    begin_readme_fetch, finish_icon_fetch, finish_image_fetch, finish_readme_fetch, install, poll_discord_login_once,
-    preview_updates, readme_targets_for, refresh, refresh_source, remove, rescan_detected_async, set_enabled,
-    set_file_sync, sync_all_changed_files, update_selected,
+    begin_readme_fetch, commit_discord_login, finish_icon_fetch, finish_image_fetch, finish_readme_fetch, install,
+    poll_discord_login_once, poll_discord_login_raw, preview_updates, readme_targets_for, refresh, refresh_source,
+    remove, rescan_detected_async, set_enabled, set_file_sync, sync_all_changed_files, update_selected,
 };
 #[cfg(test)]
 pub use profile::import_profile;
@@ -56,7 +56,6 @@ use crate::{
 };
 
 use local::expand_tilde;
-use ops::{live_sync_out_of_date, static_sync_out_of_date};
 /// Separate cache for fetched READMEs and decoded icons/images so background
 /// media completions never need a write lock on [`App`].
 #[derive(Default)]
@@ -511,8 +510,14 @@ pub enum Change {
 
 /// Compares a signed release against the installed copy (`data_release` tracks `live=#true` files independently).
 pub fn compare(m: &ManagedAddon, info: &AddonInfo) -> Change {
-    let static_differs = !m.sha256.eq_ignore_ascii_case(&info.sha256) || static_sync_out_of_date(m, info);
-    let live_differs = live_sync_out_of_date(m, info);
+    let zip_differs = !m.sha256.eq_ignore_ascii_case(&info.sha256);
+    let static_diff = ops::static_sync_diff(m, info);
+    let live_diff = ops::live_sync_diff(m, info);
+    let static_tampered = zip_differs || static_diff == ops::SyncDiffState::HashMismatch;
+    let static_missing = static_diff == ops::SyncDiffState::Missing;
+    let live_tampered = live_diff == ops::SyncDiffState::HashMismatch;
+    let live_missing = live_diff == ops::SyncDiffState::Missing;
+    let live_differs = live_tampered || live_missing;
     match (m.release, info.release) {
         (Some(have), Some(offered)) if offered > have => {
             if let (Some(hd), Some(od)) = (m.data_release, info.data_release) {
@@ -523,7 +528,8 @@ pub fn compare(m: &ManagedAddon, info: &AddonInfo) -> Change {
             Change::Newer
         }
         (Some(have), Some(offered)) if offered < have => Change::Older,
-        (Some(_), Some(_)) if static_differs => Change::ChangedWithoutNewRelease,
+        (Some(_), Some(_)) if static_tampered => Change::ChangedWithoutNewRelease,
+        (Some(_), Some(_)) if static_missing => Change::Newer,
         (Some(_), Some(_)) => match (m.data_release, info.data_release) {
             (Some(hd), Some(od)) if od > hd => {
                 if live_differs {
@@ -533,13 +539,14 @@ pub fn compare(m: &ManagedAddon, info: &AddonInfo) -> Change {
                 }
             }
             (Some(hd), Some(od)) if od < hd => Change::Older,
-            (Some(_), Some(_)) if live_differs => Change::ChangedWithoutNewRelease,
+            (Some(_), Some(_)) if live_tampered => Change::ChangedWithoutNewRelease,
+            (Some(_), Some(_)) if live_missing => Change::Newer,
             (None, Some(_)) if live_differs => Change::Newer,
-            _ if live_differs && !addon_shared::has_live_sync(info) => Change::ChangedWithoutNewRelease,
+            _ if live_tampered && !addon_shared::has_live_sync(info) => Change::ChangedWithoutNewRelease,
             _ if live_differs => Change::Newer,
             _ => Change::Same,
         },
-        _ if static_differs || live_differs => Change::Newer,
+        _ if static_tampered || static_missing || live_differs => Change::Newer,
         _ => Change::Same,
     }
 }

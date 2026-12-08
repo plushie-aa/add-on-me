@@ -19,20 +19,20 @@ services:
     user: "${PUBLISH_UID:-65532}:${PUBLISH_GID:-65532}"
     mem_limit: 512m
     environment:
-      ADDON_PUBLISH_SIGNING_KEY: /run/secrets/publisher.key
+      - ADDON_PUBLISH_SIGNING_KEY=/run/secrets/publisher.key
       # Optional: mount `./keys/data.key:/run/secrets/data.key:ro` and set this to
       # keep live-data signing separate from the main publisher key:
-      ADDON_PUBLISH_DATA_SIGNING_KEY: ${ADDON_PUBLISH_DATA_SIGNING_KEY:-}
-      PUBLISH_STATE_DIR: /publish-state
-      PUBLISH_REVIEWER_ROLES: ${PUBLISH_REVIEWER_ROLES:-}
-      PUBLISH_ALLOWED_ROLES: ${PUBLISH_ALLOWED_ROLES:-}
-      PUBLISH_REVIEW_UPDATES: ${PUBLISH_REVIEW_UPDATES:-}
-      PUBLISH_WEBHOOK_URL: ${PUBLISH_WEBHOOK_URL:-}
-      PUBLISH_MAX_ADDONS_PER_USER: ${PUBLISH_MAX_ADDONS_PER_USER:-}
-      PUBLISH_MAX_TOTAL_ADDONS: ${PUBLISH_MAX_TOTAL_ADDONS:-}
-      PUBLISH_MAX_USER_STORAGE_MIB: ${PUBLISH_MAX_USER_STORAGE_MIB:-}
-      PUBLISH_MAX_TOTAL_STORAGE_MIB: ${PUBLISH_MAX_TOTAL_STORAGE_MIB:-}
-      PUBLISH_PENDING_TTL_HOURS: ${PUBLISH_PENDING_TTL_HOURS:-}
+      - ADDON_PUBLISH_DATA_SIGNING_KEY
+      - PUBLISH_STATE_DIR=/publish-state
+      - PUBLISH_REVIEWER_ROLES
+      - PUBLISH_ALLOWED_ROLES
+      - PUBLISH_REVIEW_UPDATES
+      - PUBLISH_WEBHOOK_URL
+      - PUBLISH_MAX_ADDONS_PER_USER
+      - PUBLISH_MAX_TOTAL_ADDONS
+      - PUBLISH_MAX_USER_STORAGE_MIB
+      - PUBLISH_MAX_TOTAL_STORAGE_MIB
+      - PUBLISH_PENDING_TTL_HOURS
     volumes:
       - ./addons:/addons
       - ./publish-state:/publish-state

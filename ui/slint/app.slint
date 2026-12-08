@@ -73,6 +73,8 @@ export component AppWindow inherits Window {
     changed show-update-preview => {
         if root.show-update-preview {
             update-preview-dialog.focus-dialog();
+        } else {
+            main-focus.focus();
         }
     }
     in property <[UpdatePreviewItem]> update-preview-items;
@@ -83,6 +85,13 @@ export component AppWindow inherits Window {
     in property <string> bundled-prompt-path;
     in property <[string]> bundled-prompt-items;
     in-out property <bool> show-profile-import: false;
+    changed show-profile-import => {
+        if root.show-profile-import {
+            profile-import-dialog.focus-dialog();
+        } else {
+            main-focus.focus();
+        }
+    }
     in property <string> profile-import-path;
     in property <[string]> profile-import-items;
     in property <bool> profile-import-unpinned: false;
@@ -102,6 +111,11 @@ export component AppWindow inherits Window {
     in-out property <bool> dragging-file: false;
     in-out property <string> local-error;
     in-out property <bool> show-readme: false;
+    changed show-readme => {
+        if !root.show-readme {
+            main-focus.focus();
+        }
+    }
     in-out property <string> readme-dialog-key;
     in-out property <string> readme-dialog-title;
     in-out property <string> readme-dialog-subtitle;
@@ -109,7 +123,7 @@ export component AppWindow inherits Window {
     in-out property <bool> show-settings: false;
     in-out property <bool> show-publish: false;
     in property <int> total-pending-reviews: 0;
-    property <string> confirm-remove-id;
+    property <string> confirm-remove-key;
     in-out property <string> expanded-key;
     in-out property <length> expanded-row-y: -1px;
     in-out property <length> expanded-base-viewport-h: 0px;
@@ -152,19 +166,23 @@ export component AppWindow inherits Window {
     callback dismiss-status();
     callback open-publish();
 
-    // Off-screen clipboard helper.
+    // Off-screen clipboard helper (disabled at rest so Tab focus never lands here).
     copy-helper := TextInput {
         x: -2000px;
         y: -2000px;
         width: 1px;
         height: 1px;
         opacity: 0;
+        enabled: false;
     }
 
     function copy-to-clipboard(value: string) {
+        copy-helper.enabled = true;
         copy-helper.text = value;
         copy-helper.select-all();
         copy-helper.copy();
+        copy-helper.text = "";
+        copy-helper.enabled = false;
         root.copied-to-clipboard();
     }
 
@@ -230,13 +248,13 @@ export component AppWindow inherits Window {
                 }
             }
             if event.modifiers.control && (event.text == "b" || event.text == "B") {
-                if !root.show-settings && !root.show-publish && !root.show-bundled-prompt && !root.show-autostart-prompt {
+                if !root.show-settings && !root.show-publish && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt {
                     root.sidebar-open = !root.sidebar-open;
                     root.set-sidebar-open(root.sidebar-open);
                     return accept;
                 }
             }
-            if event.modifiers.control && !root.show-settings && !root.show-publish && !root.show-bundled-prompt && !root.show-autostart-prompt {
+            if event.modifiers.control && !root.show-settings && !root.show-publish && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt {
                 if event.text == "1" { root.select-source-index(0); return accept; }
                 if event.text == "2" { root.select-source-index(1); return accept; }
                 if event.text == "3" { root.select-source-index(2); return accept; }
@@ -248,7 +266,7 @@ export component AppWindow inherits Window {
                 if event.text == "9" { root.select-source-index(8); return accept; }
             }
             if event.text == Key.F5 || (event.modifiers.control && (event.text == "r" || event.text == "R")) {
-                if !root.busy && !root.show-bundled-prompt && !root.show-autostart-prompt {
+                if !root.busy && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt {
                     root.refresh();
                     return accept;
                 }
@@ -393,14 +411,14 @@ export component AppWindow inherits Window {
                     if root.show-publish && !root.show-settings: SoftButton {
                         text: "← Back to addons";
                         clicked => {
-                            root.confirm-remove-id = "";
+                            root.confirm-remove-key = "";
                             root.show-publish = false;
                         }
                     }
                     if !root.show-publish: SoftButton {
                         text: root.show-settings ? "← Back to addons" : "Settings";
                         clicked => {
-                            root.confirm-remove-id = "";
+                            root.confirm-remove-key = "";
                             root.show-settings = !root.show-settings;
                             if root.show-settings && SettingsState.settings-tab == 4 {
                                 SettingsState.load-changelog(false);
@@ -480,7 +498,7 @@ export component AppWindow inherits Window {
                         SoftButton {
                             text: "Changelog";
                             clicked => {
-                                root.confirm-remove-id = "";
+                                root.confirm-remove-key = "";
                                 root.show-publish = false;
                                 SettingsState.settings-tab = 4;
                                 root.show-settings = true;
@@ -520,16 +538,16 @@ export component AppWindow inherits Window {
                         items: root.sidebar-sources;
                         has-servers: root.sidebar-has-servers;
                         has-local-group: root.sidebar-has-local;
-                        pending-review-count: max(root.total-pending-reviews, PublishState.pending-review-total);
+                        pending-review-count: root.total-pending-reviews;
                         select-source(key) => { root.select-source(key); }
                         open-publish => {
-                            root.confirm-remove-id = "";
+                            root.confirm-remove-key = "";
                             root.show-settings = false;
                             root.show-publish = true;
                             root.open-publish();
                         }
                         open-add-source => {
-                            root.confirm-remove-id = "";
+                            root.confirm-remove-key = "";
                             SettingsState.settings-tab = 0;
                             root.show-settings = true;
                         }
@@ -664,7 +682,7 @@ export component AppWindow inherits Window {
                             addon-list := ScrollView {
                                 visible: root.items.length > 0;
                                 horizontal-scrollbar-policy: always-off;
-                                viewport-width: self.width;
+                                viewport-width: self.visible-width;
                                 VerticalLayout {
                                     alignment: start;
                                     for item in root.items: row-box := VerticalLayout {
@@ -697,13 +715,13 @@ export component AppWindow inherits Window {
                                                 flat: true;
                                                 addon: item.addon;
                                                 busy: root.busy;
-                                                confirming: root.confirm-remove-id == item.addon.id;
+                                                confirming: root.confirm-remove-key == item.addon.source-url + "|" + item.addon.id;
                                                 expanded: root.expanded-key == item.addon.source-url + "|" + item.addon.id;
-                                                install => { root.confirm-remove-id = ""; root.install(item.addon.source-url, item.addon.id); }
-                                                set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(item.addon.id, on); }
-                                                ask-remove => { root.confirm-remove-id = item.addon.id; }
-                                                cancel-remove => { root.confirm-remove-id = ""; }
-                                                remove => { root.confirm-remove-id = ""; root.remove(item.addon.id); }
+                                                install => { root.confirm-remove-key = ""; root.install(item.addon.source-url, item.addon.id); }
+                                                set-enabled(on) => { root.confirm-remove-key = ""; root.set-enabled(item.addon.id, on); }
+                                                ask-remove => { root.confirm-remove-key = item.addon.source-url + "|" + item.addon.id; }
+                                                cancel-remove => { root.confirm-remove-key = ""; }
+                                                remove => { root.confirm-remove-key = ""; root.remove(item.addon.id); }
                                                 open-url(u) => { root.open-url(u); }
                                                 open-folder(p) => { root.open-folder(p); }
                                                 toggle-file-sync(path, on) => { root.toggle-file-sync(item.addon.source-url, item.addon.id, path, on); }
@@ -724,20 +742,20 @@ export component AppWindow inherits Window {
                                                 spacing: 8px;
                                                 alignment: start;
                                                 for card in item.grid-cards: AddonCard {
-                                                    width: max(160px, ((addon-list.width > 0px ? addon-list.width : root.content-width) - 52px - (max(1, item.grid-cols) - 1) * 8px) / max(1, item.grid-cols));
+                                                    width: max(160px, ((addon-list.visible-width > 0px ? addon-list.visible-width : root.content-width) - 52px - (max(1, item.grid-cols) - 1) * 8px) / max(1, item.grid-cols));
                                                     min-height: 112px;
                                                     compact: true;
                                                     flat: false;
                                                     inline-details: false;
                                                     addon: card;
                                                     busy: root.busy;
-                                                    confirming: root.confirm-remove-id == card.id;
+                                                    confirming: root.confirm-remove-key == card.source-url + "|" + card.id;
                                                     expanded: root.expanded-key == card.source-url + "|" + card.id;
-                                                    install => { root.confirm-remove-id = ""; root.install(card.source-url, card.id); }
-                                                    set-enabled(on) => { root.confirm-remove-id = ""; root.set-enabled(card.id, on); }
-                                                    ask-remove => { root.confirm-remove-id = card.id; }
-                                                    cancel-remove => { root.confirm-remove-id = ""; }
-                                                    remove => { root.confirm-remove-id = ""; root.remove(card.id); }
+                                                    install => { root.confirm-remove-key = ""; root.install(card.source-url, card.id); }
+                                                    set-enabled(on) => { root.confirm-remove-key = ""; root.set-enabled(card.id, on); }
+                                                    ask-remove => { root.confirm-remove-key = card.source-url + "|" + card.id; }
+                                                    cancel-remove => { root.confirm-remove-key = ""; }
+                                                    remove => { root.confirm-remove-key = ""; root.remove(card.id); }
                                                     open-url(u) => { root.open-url(u); }
                                                     open-folder(p) => { root.open-folder(p); }
                                                     toggle-file-sync(path, on) => { root.toggle-file-sync(card.source-url, card.id, path, on); }
@@ -791,6 +809,7 @@ export component AppWindow inherits Window {
                     can-browse: root.can-browse;
                     sources: root.sources;
                     discord-sign-in(url) => { root.discord-sign-in(url); }
+                    cancel-discord-sign-in(url) => { root.cancel-discord-sign-in(url); }
                     copy-text(val) => { root.copy-to-clipboard(val); }
                 }
             }
@@ -904,10 +923,7 @@ export component AppWindow inherits Window {
         total-size: root.update-preview-total-size;
         toggle-item(i) => { root.toggle-update-preview-item(i); }
         select-all(on) => { root.select-all-update-preview(on); }
-        confirm => {
-            root.show-update-preview = false;
-            root.confirm-update-all();
-        }
+        confirm => { root.confirm-update-all(); }
         close-requested => { root.show-update-preview = false; }
     }
 
@@ -919,16 +935,13 @@ export component AppWindow inherits Window {
         ignore => { root.ignore-bundled-config(); }
     }
 
-    ProfileImportDialog {
+    profile-import-dialog := ProfileImportDialog {
         open: root.show-profile-import;
         profile-path: root.profile-import-path;
         items: root.profile-import-items;
         has-unpinned-sources: root.profile-import-unpinned;
         busy: root.busy;
-        confirm => {
-            root.show-profile-import = false;
-            root.confirm-import-profile();
-        }
+        confirm => { root.confirm-import-profile(); }
         close-requested => {
             root.show-profile-import = false;
             root.cancel-import-profile();

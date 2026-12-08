@@ -472,6 +472,7 @@ pub fn detect_aac_addon_dir_windows(
     let mut names: Vec<String> = std::fs::read_dir(install_root)
         .ok()?
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("AAClassic"))
         .collect();
@@ -1498,7 +1499,7 @@ fn describe_kdl_error(e: &kdl::KdlError) -> String {
     let mut parts = Vec::new();
     for d in &e.diagnostics {
         let msg = d.message.clone().unwrap_or_else(|| "syntax error".into());
-        let line = e.input.chars().take(d.span.offset()).filter(|c| *c == '\n').count() + 1;
+        let line = e.input.bytes().take(d.span.offset()).filter(|b| *b == b'\n').count() + 1;
         parts.push(format!("{msg} on line {line}"));
     }
     if parts.is_empty() {

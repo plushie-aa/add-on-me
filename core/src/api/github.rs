@@ -82,6 +82,9 @@ impl Api {
                 let next = url
                     .join(loc)
                     .with_context(|| format!("invalid redirect {loc:?} while downloading {what}"))?;
+                if !next.username().is_empty() || next.password().is_some() {
+                    bail!("GitHub release download for {what} redirected to a URL with embedded credentials");
+                }
                 let next_host = next.host_str().unwrap_or_default();
                 if is_test_loopback {
                     if !same_origin(&next, &base) {
@@ -447,6 +450,9 @@ impl Api {
                 let next = url
                     .join(loc)
                     .with_context(|| format!("invalid redirect {loc:?} while downloading {what}"))?;
+                if !next.username().is_empty() || next.password().is_some() {
+                    bail!("GitHub release download for {what} redirected to a URL with embedded credentials");
+                }
                 let next_host = next.host_str().unwrap_or_default();
                 if is_test_loopback {
                     if !same_origin(&next, &base) {

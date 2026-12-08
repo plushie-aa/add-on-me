@@ -1,6 +1,6 @@
 // Per-server Addon Publishing Studio & Moderator Review Queue.
 
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, SourceItem } from "theme.slint";
 import { PublishState } from "state.slint";
 import { AccentButton, SoftButton, Badge, SettingsTab, Card } from "components.slint";
@@ -14,6 +14,7 @@ export component PublishPage inherits Rectangle {
     in property <[SourceItem]> sources;
 
     callback discord-sign-in(string);
+    callback cancel-discord-sign-in(string);
     callback copy-text(string);
 
     property <bool> publish-ready: PublishState.selected-server-url != ""
@@ -30,7 +31,7 @@ export component PublishPage inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 horizontal-scrollbar-policy: always-off;
-                viewport-width: self.width;
+                viewport-width: self.visible-width;
                 VerticalLayout {
                     padding: 10px;
                     padding-top: 14px;
@@ -173,7 +174,7 @@ export component PublishPage inherits Rectangle {
         ScrollView {
             horizontal-stretch: 1;
             horizontal-scrollbar-policy: always-off;
-            viewport-width: self.width;
+            viewport-width: self.visible-width;
             VerticalLayout {
                 padding: 20px;
                 spacing: 16px;
@@ -299,12 +300,35 @@ export component PublishPage inherits Rectangle {
                         font-size: 12.5px;
                         wrap: word-wrap;
                     }
-                    HorizontalLayout {
-                        alignment: start;
-                        AccentButton {
-                            text: "Sign in with Discord";
-                            enabled: !root.busy;
-                            clicked => { root.discord-sign-in(PublishState.selected-server-url); }
+                    VerticalLayout {
+                        spacing: 0px;
+                        for src in root.sources: VerticalLayout {
+                            if src.url == PublishState.selected-server-url: HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+                                if !src.signing-in: AccentButton {
+                                    text: "Sign in with Discord";
+                                    enabled: !root.busy;
+                                    clicked => { root.discord-sign-in(PublishState.selected-server-url); }
+                                }
+                                if src.signing-in: HorizontalLayout {
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Spinner { indeterminate: true; width: 14px; height: 14px; }
+                                    }
+                                    Text {
+                                        text: "Waiting for Discord sign-in in browser…";
+                                        color: Colors.text-soft;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                    SoftButton {
+                                        text: "Cancel sign-in";
+                                        clicked => { root.cancel-discord-sign-in(PublishState.selected-server-url); }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

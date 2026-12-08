@@ -12,11 +12,26 @@ export component AccentButton inherits Rectangle {
     callback clicked();
     height: 32px;
     border-radius: 6px;
+    border-width: fs.has-focus ? 1.5px : 0px;
+    border-color: Colors.text;
     background: !root.enabled ? Theme.accent.with-alpha(0.3)
         : touch.pressed ? Theme.accent.darker(0.25)
         : touch.has-hover ? Theme.accent.brighter(0.12)
         : Theme.accent;
     animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
     HorizontalLayout {
         padding-left: root.pad-x;
         padding-right: root.pad-x;
@@ -66,8 +81,20 @@ export component ViewToggleButton inherits Rectangle {
     height: 28px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: Colors.border;
+    border-color: fs.has-focus ? Theme.accent : Colors.border;
     background: Colors.inset;
+    accessible-role: button;
+    accessible-label: root.grid-view ? "Switch to list view" : "Switch to grid view";
+    accessible-action-default => { root.clicked(); }
+    fs := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
     HorizontalLayout {
         padding: 2px;
         spacing: 2px;
@@ -164,12 +191,25 @@ export component SoftButton inherits Rectangle {
     height: 32px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: Colors.border;
+    border-color: fs.has-focus ? Theme.accent : Colors.border;
     background: !root.enabled ? #ffffff08
         : touch.pressed ? #ffffff26
         : touch.has-hover ? #ffffff1c
         : #ffffff10;
     animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
     HorizontalLayout {
         padding-left: root.pad-x;
         padding-right: root.pad-x;
@@ -197,10 +237,23 @@ export component CheckBox inherits Rectangle {
     height: 18px;
     border-radius: 4px;
     border-width: 1.5px;
-    border-color: root.checked ? Theme.accent : Colors.muted;
+    border-color: fs.has-focus ? Colors.text : (root.checked ? Theme.accent : Colors.muted);
     background: root.checked ? Theme.accent : (touch.has-hover ? #ffffff14 : transparent);
     opacity: root.enabled ? 1.0 : 0.45;
     animate background { duration: 90ms; }
+    accessible-role: checkbox;
+    accessible-checked: root.checked;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.toggled();
+                return accept;
+            }
+            reject
+        }
+    }
     Path {
         visible: root.checked;
         width: 100%;
@@ -225,8 +278,34 @@ export component Switch inherits Rectangle {
     in-out property <bool> checked;
     in property <string> text;
     in property <bool> enabled: true;
+    // When true, the caller owns `checked` (e.g. bound to a model field) and updates it in `toggled`.
+    in property <bool> controlled: false;
     callback toggled();
     height: 24px;
+    accessible-role: switch;
+    accessible-label: root.text;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.enabled {
+            if !root.controlled {
+                root.checked = !root.checked;
+            }
+            root.toggled();
+        }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                if !root.controlled {
+                    root.checked = !root.checked;
+                }
+                root.toggled();
+                return accept;
+            }
+            reject
+        }
+    }
     HorizontalLayout {
         spacing: 10px;
         alignment: start;
@@ -236,6 +315,8 @@ export component Switch inherits Rectangle {
                 width: 38px;
                 height: 20px;
                 border-radius: 10px;
+                border-width: fs.has-focus ? 1.5px : 0px;
+                border-color: Colors.text;
                 background: root.checked ? Theme.accent : #ffffff24;
                 opacity: root.enabled ? 1.0 : 0.45;
                 animate background { duration: 120ms; }
@@ -256,7 +337,9 @@ export component Switch inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
-            root.checked = !root.checked;
+            if !root.controlled {
+                root.checked = !root.checked;
+            }
             root.toggled();
         }
     }
@@ -305,13 +388,26 @@ export component FilterPill inherits Rectangle {
     height: 22px;
     border-radius: 11px;
     border-width: 1px;
-    border-color: root.active ? Theme.accent.with-alpha(0.75)
+    border-color: fs.has-focus ? Colors.text
+        : root.active ? Theme.accent.with-alpha(0.75)
         : root.attention && root.count > 0 ? Colors.attention.with-alpha(0.45)
         : Colors.border;
     background: root.active ? Theme.accent.with-alpha(0.2)
         : touch.has-hover ? #ffffff18
         : #ffffff0a;
     animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.label + " (" + root.count + ")";
+    accessible-action-default => { root.clicked(); }
+    fs := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
     HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
@@ -347,10 +443,24 @@ export component SettingsTab inherits Rectangle {
     in property <bool> active;
     callback clicked();
     border-radius: 8px;
+    border-width: fs.has-focus ? 1px : 0px;
+    border-color: Theme.accent;
     background: root.active ? Theme.accent.with-alpha(0.14)
         : touch.has-hover ? #ffffff0d
         : transparent;
     animate background { duration: 90ms; }
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    fs := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
     HorizontalLayout {
         padding: 10px;
@@ -575,10 +685,13 @@ export component MarkdownView inherits VerticalLayout {
     in property <int> max-blocks: 0;
     in property <length> max-image-height: 360px;
     in property <bool> compact: false;
-    spacing: root.compact ? 4px : 6px;
+    spacing: 0px;
 
     for b[i] in root.blocks: VerticalLayout {
         if root.max-blocks == 0 || i < root.max-blocks: VerticalLayout {
+            padding-bottom: (i + 1 < root.blocks.length && (root.max-blocks == 0 || i + 1 < root.max-blocks))
+                ? (root.compact ? 4px : 6px)
+                : 0px;
             if b.kind == "h1": VerticalLayout {
                 padding-top: i == 0 ? 0px : (root.compact ? 4px : 6px);
                 spacing: root.compact ? 2px : 4px;
@@ -683,12 +796,24 @@ export component SidebarToggleButton inherits Rectangle {
     height: 32px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: root.open ? Theme.accent.with-alpha(0.55) : Colors.border;
+    border-color: fs.has-focus ? Colors.text : (root.open ? Theme.accent.with-alpha(0.55) : Colors.border);
     background: touch.pressed ? #ffffff26
         : touch.has-hover ? #ffffff1c
         : root.open ? Theme.accent.with-alpha(0.14)
         : #ffffff10;
     animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.open ? "Hide sources sidebar" : "Show sources sidebar";
+    accessible-action-default => { root.clicked(); }
+    fs := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
     Rectangle {
         x: 7px;
         y: 9px;
@@ -854,16 +979,21 @@ export component SourcesSidebar inherits Rectangle {
 
         ScrollView {
             vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            viewport-width: self.visible-width;
             VerticalLayout {
-                spacing: 3px;
+                spacing: 0px;
                 padding-right: 4px;
                 alignment: start;
 
                 // Overview ("All sources")
                 for item in root.items: VerticalLayout {
-                    if item.kind == "all": SidebarRow {
-                        item: item;
-                        clicked => { root.select-source(item.key); }
+                    if item.kind == "all": VerticalLayout {
+                        padding-bottom: 3px;
+                        SidebarRow {
+                            item: item;
+                            clicked => { root.select-source(item.key); }
+                        }
                     }
                 }
 
@@ -871,7 +1001,7 @@ export component SourcesSidebar inherits Rectangle {
                 if root.has-servers: VerticalLayout {
                     padding-top: 8px;
                     padding-left: 8px;
-                    padding-bottom: 2px;
+                    padding-bottom: 5px;
                     Text {
                         text: "SERVERS";
                         color: Colors.muted;
@@ -880,9 +1010,12 @@ export component SourcesSidebar inherits Rectangle {
                     }
                 }
                 for item in root.items: VerticalLayout {
-                    if item.kind == "server": SidebarRow {
-                        item: item;
-                        clicked => { root.select-source(item.key); }
+                    if item.kind == "server": VerticalLayout {
+                        padding-bottom: 3px;
+                        SidebarRow {
+                            item: item;
+                            clicked => { root.select-source(item.key); }
+                        }
                     }
                 }
 
@@ -890,7 +1023,7 @@ export component SourcesSidebar inherits Rectangle {
                 if root.has-local-group: VerticalLayout {
                     padding-top: 8px;
                     padding-left: 8px;
-                    padding-bottom: 2px;
+                    padding-bottom: 5px;
                     Text {
                         text: "LOCAL & DIRECT";
                         color: Colors.muted;
@@ -899,9 +1032,12 @@ export component SourcesSidebar inherits Rectangle {
                     }
                 }
                 for item in root.items: VerticalLayout {
-                    if item.kind == "github" || item.kind == "local" || item.kind == "other": SidebarRow {
-                        item: item;
-                        clicked => { root.select-source(item.key); }
+                    if item.kind == "github" || item.kind == "local" || item.kind == "other": VerticalLayout {
+                        padding-bottom: 3px;
+                        SidebarRow {
+                            item: item;
+                            clicked => { root.select-source(item.key); }
+                        }
                     }
                 }
             }

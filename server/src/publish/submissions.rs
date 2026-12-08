@@ -2,28 +2,29 @@ use super::*;
 
 impl PublishService {
     /// Validates and queues a signed upload, or publishes updates directly unless `review_updates` is set.
+    #[cfg(test)]
     pub(crate) async fn submit(
         &self,
         app_state: &AppState,
         member: &VerifiedMember,
-        mut req: PublishSubmitRequest,
+        req: PublishSubmitRequest,
     ) -> Result<PublishSubmitResponse, PublishError> {
-        self.check_can_submit(member)?;
-        self.check_user_rate_limit("submit", &member.user.id, 20, Duration::from_secs(600))?;
-        let _submit_permit = self.submit_semaphore.clone().try_acquire_owned().map_err(|_| {
-            PublishError::too_many_requests("Server is busy validating other addon uploads; please retry in a moment.")
-        })?;
+        let permit = self.acquire_submit_precheck(member).await?;
+        self.submit_with_permit(app_state, member, req, permit).await
+    }
 
+    pub(crate) async fn submit_with_permit(
+        &self,
+        app_state: &AppState,
+        member: &VerifiedMember,
+        mut req: PublishSubmitRequest,
+        _submit_permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<PublishSubmitResponse, PublishError> {
         let id = req.id.trim().to_string();
         if !is_valid_id(&id) || is_reserved_addon_id(&id) {
             return Err(PublishError::bad_request(
                 "Addon ID must be 1–64 safe characters (letters, digits, hyphens, underscores) and not a reserved name.",
             ));
-        }
-        // Reject stale/replayed requests before decoding base64 or running Lua validation.
-        {
-            let st_read = self.state.read().await;
-            Self::check_timestamp_and_not_replayed(&st_read, &member.user.id, req.timestamp, &req.signature)?;
         }
         let path = clean_rel_path(req.path.trim())
             .filter(|p| !p.is_empty() && !p.contains('/') && path_segment_problem(p).is_none())
@@ -61,7 +62,34 @@ impl PublishService {
             .filter(|d| is_valid_id(d))
             .collect();
 
-        // Move base64 decode, SHA-256, icon verification, and zip/Lua/sync validation off the async runtime.
+        // Pre-verify author key, timestamp/replay, and update ownership BEFORE decoding or parsing zip/Lua.
+        let pre_vk = {
+            let st_read = self.state.read().await;
+            let reg = st_read.keys.get(&member.user.id).ok_or_else(|| {
+                PublishError::forbidden(
+                    "No author signing key is linked to your Discord account on this server. Link a key first.",
+                )
+            })?;
+            Self::check_timestamp_and_not_replayed(&st_read, &member.user.id, req.timestamp, &req.signature)?;
+            if let Some(addon) = st_read.addons.get(&id) {
+                let is_owner = addon.owner_id == member.user.id;
+                let is_collab = addon.collaborators.iter().any(|c| c.discord_id == member.user.id);
+                if !is_owner && !is_collab {
+                    return Err(PublishError::forbidden(format!(
+                        "You are not the owner or an approved collaborator on addon {id:?}."
+                    )));
+                }
+                if addon.path != path {
+                    return Err(PublishError::bad_request(format!(
+                        "Updates cannot rename an addon's install folder (expected {:?}, got {:?}).",
+                        addon.path, path
+                    )));
+                }
+            }
+            parse_public_key(&reg.public_key)
+                .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?
+        };
+
         let zip_b64 = std::mem::take(&mut req.zip_base64);
         let icon_b64 = req.icon_base64.take();
         let icon_ext_raw = req.icon_ext.take();
@@ -71,9 +99,19 @@ impl PublishService {
                 "A submission can include at most {MAX_SYNC_FILES_PER_ADDON} synced files."
             )));
         }
+
+        // Phase 1: Bounded base64 decode + SHA-256 hashing ONLY, then verify the author's Ed25519
+        // signature BEFORE decompressing the zip or running the Lua AST parser.
         let path_for_sync = path.clone();
-        let (zip_bytes, zip_sha256, icon_data, validated, decoded_sync_files) =
+        let (raw_zip, zip_sha256, decoded_sync_files) =
             tokio::task::spawn_blocking(move || -> Result<_, PublishError> {
+                let max_zip_b64_len = (MAX_PUBLISH_ZIP_BYTES / 3 + 2) * 4 + 64;
+                if zip_b64.trim().len() > max_zip_b64_len {
+                    return Err(PublishError::bad_request(format!(
+                        "Addon zip must be between 1 byte and {} MiB.",
+                        MAX_PUBLISH_ZIP_BYTES / (1024 * 1024)
+                    )));
+                }
                 let raw_zip = B64
                     .decode(zip_b64.trim())
                     .map_err(|_| PublishError::bad_request("zip_base64 is not valid base64."))?;
@@ -85,34 +123,8 @@ impl PublishService {
                     )));
                 }
                 let zip_sha256 = hex::encode(Sha256::digest(&raw_zip));
-                let icon_data = match (icon_b64.as_deref(), icon_ext_raw.as_deref()) {
-                    (Some(b64), Some(ext)) if !b64.trim().is_empty() => {
-                        let ext_low = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-                        if !ICON_EXTENSIONS.contains(&ext_low.as_str()) {
-                            return Err(PublishError::bad_request(
-                                "Icon extension must be one of: png, webp, jpg, jpeg.",
-                            ));
-                        }
-                        let bytes = B64
-                            .decode(b64.trim())
-                            .map_err(|_| PublishError::bad_request("icon_base64 is not valid base64."))?;
-                        if bytes.is_empty() || bytes.len() > MAX_PUBLISH_ICON_BYTES {
-                            return Err(PublishError::bad_request("Icon must be between 1 byte and 2 MiB."));
-                        }
-                        if !has_valid_image_magic(&ext_low, &bytes) {
-                            return Err(PublishError::bad_request(format!(
-                                "Uploaded icon bytes do not match a valid .{ext_low} image header."
-                            )));
-                        }
-                        Some((ext_low, bytes))
-                    }
-                    _ => None,
-                };
-                let validated =
-                    validate_publish_zip(&raw_zip).map_err(|e| PublishError::bad_request(format!("{e:#}")))?;
 
                 let mut decoded_sync: Vec<(String, bool, String, Vec<u8>)> = Vec::with_capacity(raw_sync_files.len());
-                let mut sync_entries_check: Vec<SyncConfigEntry> = Vec::with_capacity(raw_sync_files.len());
                 let max_sync_b64_len = (MAX_PUBLISH_SYNC_FILE_BYTES / 3 + 2) * 4 + 64;
                 let required_prefix = format!("{path_for_sync}/");
                 for sf in raw_sync_files {
@@ -148,8 +160,8 @@ impl PublishService {
                     }
                     let t_low = target.to_ascii_lowercase();
                     let t_prefix = format!("{t_low}/");
-                    if sync_entries_check.iter().any(|existing| {
-                        let ol = existing.target.to_ascii_lowercase();
+                    if decoded_sync.iter().any(|(existing_target, _, _, _)| {
+                        let ol = existing_target.to_ascii_lowercase();
                         ol == t_low || ol.starts_with(&t_prefix) || t_low.starts_with(&format!("{ol}/"))
                     }) {
                         return Err(PublishError::bad_request(format!(
@@ -171,22 +183,83 @@ impl PublishService {
                             MAX_PUBLISH_SYNC_FILE_BYTES / (1024 * 1024)
                         )));
                     }
-                    if sf.live {
-                        addon_shared::validate_live_data_bytes(&target, &bytes).map_err(|why| {
+                    let sha256 = hex::encode(Sha256::digest(&bytes));
+                    decoded_sync.push((target, sf.live, sha256, bytes));
+                }
+                Ok((Arc::new(raw_zip), zip_sha256, decoded_sync))
+            })
+            .await
+            .map_err(|e| PublishError::internal(e.into()))??;
+
+        let pre_sync_digests: Vec<SubmitSyncDigestEntry<'_>> = decoded_sync_files
+            .iter()
+            .map(|(target, live, sha256, _)| SubmitSyncDigestEntry {
+                target: target.as_str(),
+                live: *live,
+                sha256: sha256.as_str(),
+            })
+            .collect();
+        verify_submit_with_sync(
+            &SubmitVerifyInput {
+                discord_user_id: &member.user.id,
+                addon_id: &id,
+                version: &version,
+                path: &path,
+                zip_sha256: &zip_sha256,
+                timestamp: req.timestamp,
+            },
+            &pre_sync_digests,
+            &req.signature,
+            &pre_vk,
+        )
+        .map_err(|p| PublishError::forbidden(format!("Author signature verification failed: {p}.")))?;
+
+        // Phase 2: Signature verified — now run zip decompression, icon validation, and Lua/sync checks.
+        let zip_bytes = Arc::clone(&raw_zip);
+        let (icon_data, validated, decoded_sync_files) =
+            tokio::task::spawn_blocking(move || -> Result<_, PublishError> {
+                let icon_data = match (icon_b64.as_deref(), icon_ext_raw.as_deref()) {
+                    (Some(b64), Some(ext)) if !b64.trim().is_empty() => {
+                        let ext_low = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+                        if !ICON_EXTENSIONS.contains(&ext_low.as_str()) {
+                            return Err(PublishError::bad_request(
+                                "Icon extension must be one of: png, webp, jpg, jpeg.",
+                            ));
+                        }
+                        let bytes = B64
+                            .decode(b64.trim())
+                            .map_err(|_| PublishError::bad_request("icon_base64 is not valid base64."))?;
+                        if bytes.is_empty() || bytes.len() > MAX_PUBLISH_ICON_BYTES {
+                            return Err(PublishError::bad_request("Icon must be between 1 byte and 2 MiB."));
+                        }
+                        if !has_valid_image_magic(&ext_low, &bytes) {
+                            return Err(PublishError::bad_request(format!(
+                                "Uploaded icon bytes do not match a valid .{ext_low} image header."
+                            )));
+                        }
+                        Some((ext_low, bytes))
+                    }
+                    _ => None,
+                };
+                let validated =
+                    validate_publish_zip(&raw_zip).map_err(|e| PublishError::bad_request(format!("{e:#}")))?;
+
+                let mut sync_entries_check: Vec<SyncConfigEntry> = Vec::with_capacity(decoded_sync_files.len());
+                for (target, live, _, bytes) in &decoded_sync_files {
+                    if *live {
+                        addon_shared::validate_live_data_bytes(target, bytes).map_err(|why| {
                             PublishError::bad_request(format!("Live synced file {target:?} rejected: {why}"))
                         })?;
-                    } else if main_lua::is_lua_rel_path(&target) {
-                        main_lua::validate_lua_syntax(&bytes).map_err(|why| {
+                    } else if main_lua::is_lua_rel_path(target) {
+                        main_lua::validate_lua_syntax(bytes).map_err(|why| {
                             PublishError::bad_request(format!("Synced Lua file {target:?} failed validation: {why}"))
                         })?;
                     }
-                    let sha256 = hex::encode(Sha256::digest(&bytes));
                     sync_entries_check.push(SyncConfigEntry {
                         path: target.clone(),
                         target: target.clone(),
-                        live: sf.live,
+                        live: *live,
                     });
-                    decoded_sync.push((target, sf.live, sha256, bytes));
                 }
                 if !sync_entries_check.is_empty() {
                     if let Some((zip_entry, sync_target)) =
@@ -197,7 +270,7 @@ impl PublishService {
                         )));
                     }
                 }
-                Ok((Arc::new(raw_zip), zip_sha256, icon_data, validated, decoded_sync))
+                Ok((icon_data, validated, decoded_sync_files))
             })
             .await
             .map_err(|e| PublishError::internal(e.into()))??;
@@ -737,6 +810,7 @@ impl PublishService {
             notes,
             submitter_id: member.user.id.clone(),
             submitter_name: member.user.username.clone(),
+            submitter_key: reg.public_key.clone(),
             is_update,
             status: "pending".into(),
             zip_size: zip_len,
@@ -822,6 +896,60 @@ impl PublishService {
         }
         if collab_id == member.user.id {
             return Err(PublishError::bad_request("You are already the owner of this addon."));
+        }
+
+        // Pre-verify ownership, limits, and author signature BEFORE calling Discord Bot API.
+        {
+            let st_pre = self.state.read().await;
+            self.verify_owner_collab_signature(
+                &st_pre,
+                member,
+                &SignedAction {
+                    action: "request",
+                    addon_id: &addon_id,
+                    target: &collab_id,
+                    timestamp: req.timestamp,
+                    signature: &req.signature,
+                },
+            )?;
+            let addon = st_pre
+                .addons
+                .get(&addon_id)
+                .ok_or_else(|| PublishError::not_found(format!("Published addon {addon_id:?} not found.")))?;
+            if addon.owner_id != member.user.id {
+                return Err(PublishError::forbidden(
+                    "Only the addon owner can request or remove collaborators.",
+                ));
+            }
+            if addon.collaborators.len() >= MAX_COLLABORATORS_PER_ADDON {
+                return Err(PublishError::bad_request(format!(
+                    "An addon can have at most {MAX_COLLABORATORS_PER_ADDON} collaborators."
+                )));
+            }
+            if addon.collaborators.iter().any(|c| c.discord_id == collab_id) {
+                return Err(PublishError::conflict(
+                    "That Discord user is already an approved collaborator on this addon.",
+                ));
+            }
+            if st_pre
+                .collaborator_requests
+                .iter()
+                .any(|r| r.addon_id == addon_id && r.collaborator_id == collab_id && r.status == "pending")
+            {
+                return Err(PublishError::conflict(
+                    "A collaborator request for that Discord user is already pending review.",
+                ));
+            }
+            let owner_pending = st_pre
+                .collaborator_requests
+                .iter()
+                .filter(|r| r.owner_id == member.user.id && r.status == "pending")
+                .count();
+            if owner_pending >= MAX_PENDING_COLLAB_PER_OWNER {
+                return Err(PublishError::too_many_requests(format!(
+                    "You already have {MAX_PENDING_COLLAB_PER_OWNER} pending collaborator requests."
+                )));
+            }
         }
 
         let verified_name = if let Some(auth) = auth {
@@ -1253,9 +1381,10 @@ impl PublishService {
         st.submissions[idx].status = "approved".into();
         st.submissions[idx].review_note = note.clone();
         let sub_for_db = st.submissions[idx].clone();
-        // Clear recovery-mode forced review once a moderator has approved a submission from this author.
+        // Clear recovery-mode forced review only if this submission was signed by the author's
+        // current key (or a legacy pre-field submission), so pre-rotation submissions cannot clear recovery mode.
         let updated_key = if let Some(key_rec) = st.keys.get_mut(&sub.submitter_id) {
-            if key_rec.force_review_next {
+            if key_rec.force_review_next && (sub.submitter_key.is_empty() || key_rec.public_key == sub.submitter_key) {
                 key_rec.force_review_next = false;
                 Some((sub.submitter_id.clone(), key_rec.clone()))
             } else {
@@ -1551,7 +1680,18 @@ impl PublishService {
 
         let _guard = self.write_lock.lock().await;
         let mut st = self.snapshot_state().await;
-        let tracked = st.addons.get(&addon_id).cloned();
+        let tracked_pair = find_tracked_addon_ci(&st, &addon_id);
+        let tracked = match tracked_pair {
+            Some((canon, addon)) => {
+                if canon != addon_id {
+                    return Err(PublishError::bad_request(format!(
+                        "Addon ID casing ({addon_id:?}) must match canonical ID ({canon:?})."
+                    )));
+                }
+                Some(addon)
+            }
+            None => None,
+        };
         let (addon_name, fallback_rel, sig_key) = match tracked {
             Some(addon) => {
                 let sig_key = self.verify_owner_or_reviewer_manage_action(
@@ -1574,13 +1714,19 @@ impl PublishService {
                         "Published addon {addon_id:?} not found."
                     )));
                 }
-                let zip_path = app_state.dir.join(format!("{addon_id}.zip"));
-                let exists = std::fs::symlink_metadata(&zip_path)
-                    .map(|m| !m.file_type().is_symlink() && m.is_file())
-                    .unwrap_or(false);
-                if !exists {
+                let dir_scan = (*app_state.dir).clone();
+                let raw_scan = addon_id.clone();
+                let disk_id = tokio::task::spawn_blocking(move || resolve_disk_addon_id(&dir_scan, &raw_scan))
+                    .await
+                    .map_err(|e| PublishError::internal(e.into()))?;
+                let Some(canon) = disk_id else {
                     return Err(PublishError::not_found(format!(
                         "Catalog addon {addon_id:?} not found."
+                    )));
+                };
+                if canon != addon_id {
+                    return Err(PublishError::bad_request(format!(
+                        "Addon ID casing ({addon_id:?}) must match canonical ID ({canon:?})."
                     )));
                 }
                 let kdl_path = app_state.dir.join(format!("{addon_id}.kdl"));
@@ -1600,7 +1746,7 @@ impl PublishService {
         let _listing_guard = app_state.listing_build.lock().await;
         let dir = (*app_state.dir).clone();
         let history_dir = self.history_addon_dir(&addon_id);
-        let unpublished_root = self.config.state_dir.join("history").join("_unpublished");
+        let unpublished_root = self.unpublished_quarantine_dir();
         let id_io = addon_id.clone();
         let ts_quarantine = now_unix_secs();
         tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
@@ -1713,9 +1859,12 @@ impl PublishService {
         req: TransferOwnerRequest,
     ) -> Result<AddonManageResponse, PublishError> {
         let auth = app_state.auth.as_deref();
+        if !self.is_reviewer(member) {
+            self.check_can_submit(member)?;
+        }
         self.check_user_rate_limit("manage", &member.user.id, 20, Duration::from_secs(600))?;
         let addon_id = req.addon_id.trim().to_string();
-        if !is_valid_id(&addon_id) {
+        if !is_valid_id(&addon_id) || is_reserved_addon_id(&addon_id) {
             return Err(PublishError::bad_request("Invalid addon ID."));
         }
         let new_owner_id = req.new_owner_id.trim().to_string();
@@ -1723,6 +1872,58 @@ impl PublishService {
             return Err(PublishError::bad_request(
                 "New owner must be a valid 15–22 digit Discord user ID.",
             ));
+        }
+
+        // Pre-verify canonical addon existence, caller authorization, and author signature BEFORE
+        // querying Discord Bot API so unauthenticated/unauthorized callers cannot exhaust bot quota.
+        {
+            let st_pre = self.state.read().await;
+            match find_tracked_addon_ci(&st_pre, &addon_id) {
+                Some((canon, addon_snapshot)) => {
+                    if canon != addon_id {
+                        return Err(PublishError::bad_request(format!(
+                            "Addon ID casing ({addon_id:?}) must match canonical ID ({canon:?})."
+                        )));
+                    }
+                    if addon_snapshot.owner_id == new_owner_id {
+                        return Err(PublishError::bad_request("That user already owns this addon."));
+                    }
+                    self.verify_owner_or_reviewer_manage_action(
+                        &st_pre,
+                        member,
+                        &addon_snapshot,
+                        &SignedAction {
+                            action: "transfer",
+                            addon_id: &addon_id,
+                            target: &new_owner_id,
+                            timestamp: req.timestamp,
+                            signature: &req.signature,
+                        },
+                    )?;
+                }
+                None => {
+                    if !self.is_reviewer(member) {
+                        return Err(PublishError::not_found(format!(
+                            "Published addon {addon_id:?} not found."
+                        )));
+                    }
+                    let dir_scan = (*app_state.dir).clone();
+                    let raw_scan = addon_id.clone();
+                    let disk_id = tokio::task::spawn_blocking(move || resolve_disk_addon_id(&dir_scan, &raw_scan))
+                        .await
+                        .map_err(|e| PublishError::internal(e.into()))?;
+                    let Some(canon) = disk_id else {
+                        return Err(PublishError::not_found(format!(
+                            "Catalog addon {addon_id:?} not found."
+                        )));
+                    };
+                    if canon != addon_id {
+                        return Err(PublishError::bad_request(format!(
+                            "Addon ID casing ({addon_id:?}) must match canonical ID ({canon:?})."
+                        )));
+                    }
+                }
+            }
         }
 
         let verified_name = if let Some(auth) = auth {
@@ -1751,7 +1952,19 @@ impl PublishService {
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| new_owner_id.clone());
 
-        let (addon_name, prev_owner, adopted, addon_for_db, sig_key) = match st.addons.get(&addon_id).cloned() {
+        let tracked_pair = find_tracked_addon_ci(&st, &addon_id);
+        let tracked_snapshot = match tracked_pair {
+            Some((canon, addon)) => {
+                if canon != addon_id {
+                    return Err(PublishError::bad_request(format!(
+                        "Addon ID casing ({addon_id:?}) must match canonical ID ({canon:?})."
+                    )));
+                }
+                Some(addon)
+            }
+            None => None,
+        };
+        let (addon_name, prev_owner, adopted, addon_for_db, sig_key) = match tracked_snapshot {
             Some(addon_snapshot) => {
                 if addon_snapshot.owner_id == new_owner_id {
                     return Err(PublishError::bad_request("That user already owns this addon."));
@@ -1783,16 +1996,26 @@ impl PublishService {
                 }
                 let dir = (*app_state.dir).clone();
                 let id_io = addon_id.clone();
-                let (cfg, detected_root) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let (cfg, detected_root) = tokio::task::spawn_blocking(move || -> Result<_, PublishError> {
+                    let Some(canon) = resolve_disk_addon_id(&dir, &id_io) else {
+                        return Err(PublishError::not_found(format!("Catalog addon {id_io:?} not found.")));
+                    };
+                    if canon != id_io {
+                        return Err(PublishError::bad_request(format!(
+                            "Addon ID casing ({id_io:?}) must match canonical ID ({canon:?})."
+                        )));
+                    }
                     let zip_path = dir.join(format!("{id_io}.zip"));
-                    let zip_bytes = read_no_symlink(&zip_path)?
-                        .ok_or_else(|| anyhow::anyhow!("Catalog addon {id_io:?} not found."))?;
+                    let zip_bytes = read_no_symlink(&zip_path)
+                        .map_err(PublishError::internal)?
+                        .ok_or_else(|| PublishError::not_found(format!("Catalog addon {id_io:?} not found.")))?;
                     let kdl_path = dir.join(format!("{id_io}.kdl"));
-                    let kdl_text = match read_no_symlink(&kdl_path)? {
+                    let kdl_text = match read_no_symlink(&kdl_path).map_err(PublishError::internal)? {
                         Some(b) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b).unwrap_or_default(),
                         _ => String::new(),
                     };
-                    let cfg = addon_shared::config::parse_config(&kdl_text, &id_io)?;
+                    let cfg = addon_shared::config::parse_config(&kdl_text, &id_io)
+                        .map_err(|e| PublishError::not_found(format!("{e:#}")))?;
                     let root = if cfg.path.is_empty() {
                         validate_publish_zip(&zip_bytes)
                             .map(|v| v.root_name)
@@ -1803,8 +2026,7 @@ impl PublishService {
                     Ok((cfg, root))
                 })
                 .await
-                .map_err(|e| PublishError::internal(e.into()))?
-                .map_err(|e| PublishError::not_found(format!("{e:#}")))?;
+                .map_err(|e| PublishError::internal(e.into()))??;
 
                 let record = PublishedAddonRecord {
                     id: addon_id.clone(),
@@ -1932,61 +2154,78 @@ impl PublishService {
         let id_io = addon_id.clone();
         let roles_io = roles.clone();
         let warning_io = warning.clone();
-        let warning_changed = tokio::task::spawn_blocking(move || -> Result<bool, PublishError> {
-            let zip_path = dir.join(format!("{id_io}.zip"));
-            let zip_ok = std::fs::symlink_metadata(&zip_path)
-                .map(|m| !m.file_type().is_symlink() && m.is_file())
-                .unwrap_or(false);
-            if !zip_ok {
-                return Err(PublishError::not_found(format!("Catalog addon {id_io:?} not found.")));
-            }
-            let kdl_path = dir.join(format!("{id_io}.kdl"));
-            let existing_kdl = match read_no_symlink(&kdl_path).map_err(PublishError::internal)? {
-                Some(b) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b)
-                    .map_err(|_| PublishError::bad_request("Addon .kdl file is not valid UTF-8."))?,
-                Some(_) => {
-                    return Err(PublishError::bad_request("Addon .kdl file exceeds maximum size."));
+        let expected_vk = self.config.signing_key.verifying_key();
+        let (warning_changed, snapshot) =
+            tokio::task::spawn_blocking(move || -> Result<(bool, CatalogRollbackSnapshot), PublishError> {
+                let Some(canon) = resolve_disk_addon_id(&dir, &id_io) else {
+                    return Err(PublishError::not_found(format!("Catalog addon {id_io:?} not found.")));
+                };
+                if canon != id_io {
+                    return Err(PublishError::bad_request(format!(
+                        "Addon ID casing ({id_io:?}) must match canonical ID ({canon:?})."
+                    )));
                 }
-                None => String::new(),
-            };
-            let prev_cfg = addon_shared::config::parse_config(&existing_kdl, &id_io)
-                .map_err(|e| PublishError::internal(e.context("parsing existing addon .kdl")))?;
-            let prev_warning = prev_cfg.warning.unwrap_or_default();
+                let kdl_path = dir.join(format!("{id_io}.kdl"));
+                let sig_path = dir.join(format!("{id_io}.sig"));
+                let existing_kdl = match read_no_symlink(&kdl_path).map_err(PublishError::internal)? {
+                    Some(b) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b)
+                        .map_err(|_| PublishError::bad_request("Addon .kdl file is not valid UTF-8."))?,
+                    Some(_) => {
+                        return Err(PublishError::bad_request("Addon .kdl file exceeds maximum size."));
+                    }
+                    None => String::new(),
+                };
+                let prev_cfg = addon_shared::config::parse_config(&existing_kdl, &id_io)
+                    .map_err(|e| PublishError::internal(e.context("parsing existing addon .kdl")))?;
+                let prev_warning = prev_cfg.warning.unwrap_or_default();
+                let warning_changed = prev_warning != warning_io;
+                if warning_changed && sig_path.is_file() {
+                    verify_publisher_key_matches(&dir, expected_vk)?;
+                }
 
-            let mut updated = addon_shared::config::remove_kdl_top_level_nodes(&existing_kdl, "require-auth");
-            updated = addon_shared::config::remove_kdl_top_level_nodes(&updated, "require-roles");
-            updated = addon_shared::config::remove_kdl_top_level_nodes(&updated, "warning");
+                let mut updated = addon_shared::config::remove_kdl_top_level_nodes(&existing_kdl, "require-auth");
+                updated = addon_shared::config::remove_kdl_top_level_nodes(&updated, "require-roles");
+                updated = addon_shared::config::remove_kdl_top_level_nodes(&updated, "warning");
 
-            if require_auth {
-                updated = set_top_level_kdl_node(&updated, "require-auth", "require-auth #true");
-            }
-            if !roles_io.is_empty() {
-                let role_args = roles_io.iter().map(|r| kdl_quote(r)).collect::<Vec<_>>().join(" ");
-                updated = set_top_level_kdl_node(&updated, "require-roles", &format!("require-roles {role_args}"));
-            }
-            if !warning_io.is_empty() {
-                updated = set_top_level_kdl_node(&updated, "warning", &format!("warning {}", kdl_quote(&warning_io)));
-            }
+                if require_auth {
+                    updated = set_top_level_kdl_node(&updated, "require-auth", "require-auth #true");
+                }
+                if !roles_io.is_empty() {
+                    let role_args = roles_io.iter().map(|r| kdl_quote(r)).collect::<Vec<_>>().join(" ");
+                    updated = set_top_level_kdl_node(&updated, "require-roles", &format!("require-roles {role_args}"));
+                }
+                if !warning_io.is_empty() {
+                    updated =
+                        set_top_level_kdl_node(&updated, "warning", &format!("warning {}", kdl_quote(&warning_io)));
+                }
 
-            addon_shared::config::parse_config(&updated, &id_io)
-                .map_err(|e| PublishError::internal(e.context("validating updated addon .kdl")))?;
-            crate::signing::write_replacing(&kdl_path, updated.as_bytes()).map_err(PublishError::internal)?;
-            Ok(prev_warning != warning_io)
-        })
-        .await
-        .map_err(|e| PublishError::internal(e.into()))??;
+                addon_shared::config::parse_config(&updated, &id_io)
+                    .map_err(|e| PublishError::internal(e.context("validating updated addon .kdl")))?;
+                let snapshot = CatalogRollbackSnapshot::capture(&[kdl_path.clone(), sig_path], dir.join(&id_io), &[])
+                    .map_err(PublishError::internal)?;
+                crate::signing::write_replacing(&kdl_path, updated.as_bytes()).map_err(PublishError::internal)?;
+                Ok((warning_changed, snapshot))
+            })
+            .await
+            .map_err(|e| PublishError::internal(e.into()))??;
 
         let dir_sign = (*app_state.dir).clone();
-        if warning_changed && dir_sign.join(format!("{addon_id}.sig")).is_file() {
-            let ids = vec![addon_id.clone()];
-            sign_addons_with_options(&dir_sign, &self.config.signing_key, &ids, &SignOptions::default())
-                .await
-                .map_err(|e| PublishError::internal(e.context("re-signing addon after updating warning")))?;
-        }
         let invalidated = vec![
             dir_sign.join(format!("{addon_id}.kdl")),
             dir_sign.join(format!("{addon_id}.sig")),
         ];
+        if warning_changed && dir_sign.join(format!("{addon_id}.sig")).is_file() {
+            let ids = vec![addon_id.clone()];
+            if let Err(e) =
+                sign_addons_with_options(&dir_sign, &self.config.signing_key, &ids, &SignOptions::default()).await
+            {
+                let _ = tokio::task::spawn_blocking(move || snapshot.restore()).await;
+                app_state.invalidate_catalog_cache(&invalidated);
+                return Err(PublishError::internal(
+                    e.context("re-signing addon after updating warning"),
+                ));
+            }
+        }
         app_state.invalidate_catalog_cache(&invalidated);
         drop(_listing_guard);
 
@@ -2084,11 +2323,21 @@ impl PublishService {
 
         let _guard = self.write_lock.lock().await;
         let mut st = self.snapshot_state().await;
-        let addon = st
-            .addons
-            .get(&addon_id)
-            .cloned()
-            .ok_or_else(|| PublishError::not_found(format!("Published addon {addon_id:?} not found.")))?;
+        let addon = match find_tracked_addon_ci(&st, &addon_id) {
+            Some((canon, addon)) => {
+                if canon != addon_id {
+                    return Err(PublishError::bad_request(format!(
+                        "Addon ID casing ({addon_id:?}) must match canonical ID ({canon:?})."
+                    )));
+                }
+                addon
+            }
+            None => {
+                return Err(PublishError::not_found(format!(
+                    "Published addon {addon_id:?} not found."
+                )));
+            }
+        };
         if req.target_release >= addon.release {
             return Err(PublishError::bad_request(format!(
                 "Target release {} must be older than current release {}.",

@@ -382,6 +382,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Limited<I> {
         match Pin::new(&mut this.io).poll_write(cx, buf) {
             Poll::Ready(res) => {
                 this.write_deadline = None;
+                if matches!(res, Ok(n) if n > 0) {
+                    this.read_deadline = None;
+                }
                 Poll::Ready(res)
             }
             Poll::Pending => match this.poll_write_timeout(cx) {
@@ -399,6 +402,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Limited<I> {
         match Pin::new(&mut this.io).poll_write_vectored(cx, bufs) {
             Poll::Ready(res) => {
                 this.write_deadline = None;
+                if matches!(res, Ok(n) if n > 0) {
+                    this.read_deadline = None;
+                }
                 Poll::Ready(res)
             }
             Poll::Pending => match this.poll_write_timeout(cx) {

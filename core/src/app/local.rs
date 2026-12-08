@@ -257,6 +257,21 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
     Ok(outcome.describe(&info, &dest))
 }
 
+pub(crate) fn github_addon_id(repo_name: &str) -> String {
+    repo_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_start_matches('.')
+        .to_ascii_lowercase()
+}
+
 /// Installs or updates an addon directly from a GitHub URL or `owner/repo[@branch]`.
 pub async fn install_github(
     shared: &Shared,
@@ -287,19 +302,7 @@ pub async fn install_github(
         }
         candidate.to_string()
     };
-    let id = target
-        .repo_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+    let id = github_addon_id(&target.repo_name);
     if !addon_shared::is_valid_id(&id) {
         bail!("could not derive a valid addon id from {:?}", target.repo_name);
     }

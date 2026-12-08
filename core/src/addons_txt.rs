@@ -1,7 +1,7 @@
 //! Manages `addons.txt` load order (one addon folder name per line).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs, io,
     io::Write,
     path::{Path, PathBuf},
@@ -80,7 +80,7 @@ pub fn add(dest: &Path, addon_name: &str) -> Result<()> {
     validate_entry(addon_name)?;
     let _guard = lock();
     let mut names = read_lines_or_empty(dest)?;
-    if names.iter().any(|n| n == addon_name) {
+    if names.iter().any(|n| n.eq_ignore_ascii_case(addon_name)) {
         // Still ensure the file exists if somehow empty/new.
         return Ok(());
     }
@@ -100,21 +100,21 @@ pub fn replace(dest: &Path, old_name: &str, new_name: &str) -> Result<()> {
     let mut replaced = false;
     let mut out = Vec::with_capacity(names.len() + 1);
     for n in names.drain(..) {
-        if n == old_name {
-            if !replaced && !new_name.is_empty() && !out.iter().any(|x| x == new_name) {
+        if n.eq_ignore_ascii_case(old_name) {
+            if !replaced && !new_name.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(new_name)) {
                 out.push(new_name.to_string());
             }
             replaced = true;
-        } else if n == new_name {
-            if !out.iter().any(|x| x == new_name) {
-                out.push(n);
+        } else if !new_name.is_empty() && n.eq_ignore_ascii_case(new_name) {
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(new_name)) {
+                out.push(new_name.to_string());
             }
             replaced = true;
         } else {
             out.push(n);
         }
     }
-    if !replaced && !new_name.is_empty() && !out.iter().any(|x| x == new_name) {
+    if !replaced && !new_name.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(new_name)) {
         out.push(new_name.to_string());
     }
     write_lines(dest, &out)
@@ -135,7 +135,7 @@ pub fn remove(dest: &Path, addon_name: &str) -> Result<()> {
         result => result.with_context(|| format!("reading {}", path(dest).display()))?,
     };
     let before = names.len();
-    names.retain(|n| n != addon_name);
+    names.retain(|n| !n.eq_ignore_ascii_case(addon_name));
     if names.len() == before {
         return Ok(());
     }
@@ -153,12 +153,13 @@ pub fn resolve_load_order(names: &[String], deps_by_name: &HashMap<String, Vec<S
     fn visit(
         name: &str,
         trail: &mut Vec<String>,
-        present: &HashSet<&str>,
-        deps: &HashMap<String, Vec<String>>,
+        canonical_by_lower: &HashMap<String, String>,
+        deps_lower: &HashMap<String, Vec<String>>,
         color: &mut HashMap<String, Color>,
         ordered: &mut Vec<String>,
     ) -> Result<()> {
-        match color.get(name).copied().unwrap_or(Color::White) {
+        let key = name.to_ascii_lowercase();
+        match color.get(&key).copied().unwrap_or(Color::White) {
             Color::Black => return Ok(()),
             Color::Gray => {
                 let mut cycle = trail.clone();
@@ -167,28 +168,47 @@ pub fn resolve_load_order(names: &[String], deps_by_name: &HashMap<String, Vec<S
             }
             Color::White => {}
         }
-        color.insert(name.to_string(), Color::Gray);
-        if let Some(list) = deps.get(name) {
+        color.insert(key.clone(), Color::Gray);
+        if let Some(list) = deps_lower.get(&key) {
             for dep in list {
-                if !present.contains(dep.as_str()) {
+                let Some(canon_dep) = canonical_by_lower.get(&dep.to_ascii_lowercase()) else {
                     continue;
-                }
+                };
                 trail.push(name.to_string());
-                let r = visit(dep, trail, present, deps, color, ordered);
+                let r = visit(canon_dep, trail, canonical_by_lower, deps_lower, color, ordered);
                 trail.pop();
                 r?;
             }
         }
-        color.insert(name.to_string(), Color::Black);
+        color.insert(key, Color::Black);
         ordered.push(name.to_string());
         Ok(())
     }
 
-    let present: HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut canonical_by_lower: HashMap<String, String> = HashMap::with_capacity(names.len());
+    for name in names {
+        canonical_by_lower
+            .entry(name.to_ascii_lowercase())
+            .or_insert_with(|| name.clone());
+    }
+    let mut deps_lower: HashMap<String, Vec<String>> = HashMap::with_capacity(deps_by_name.len());
+    for (k, v) in deps_by_name {
+        deps_lower
+            .entry(k.to_ascii_lowercase())
+            .or_default()
+            .extend(v.iter().cloned());
+    }
     let mut color = HashMap::new();
     let mut ordered = Vec::with_capacity(names.len());
     for name in names {
-        visit(name, &mut Vec::new(), &present, deps_by_name, &mut color, &mut ordered)?;
+        visit(
+            name,
+            &mut Vec::new(),
+            &canonical_by_lower,
+            &deps_lower,
+            &mut color,
+            &mut ordered,
+        )?;
     }
     Ok(ordered)
 }

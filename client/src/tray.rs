@@ -557,6 +557,7 @@ mod linux {
         struct Menu {
             window: Window,
             gc: Gcontext,
+            font: Option<x11rb::protocol::xproto::Font>,
             highlighted: Option<usize>,
             /// False until the pointer moved or a button was pressed after opening,
             /// so the release of the click that opened the menu doesn't choose.
@@ -585,12 +586,13 @@ mod linux {
                     .reply()
                     .ok()
                     .and_then(|r| r.value32().and_then(|mut v| v.next()));
-                let (depth, visual, alpha, aux) =
+                let (create_depth, actual_depth, visual, alpha, aux) =
                     match wanted_visual.and_then(|v| visual_depth(&screen, v).map(|d| (v, d))) {
                         Some((visual, 32)) => {
                             let colormap = conn.generate_id()?;
                             conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual)?;
                             (
+                                32,
                                 32,
                                 visual,
                                 0xff00_0000,
@@ -603,6 +605,7 @@ mod linux {
                         }
                         _ => (
                             COPY_DEPTH_FROM_PARENT,
+                            screen.root_depth,
                             COPY_FROM_PARENT,
                             0,
                             CreateWindowAux::new()
@@ -612,7 +615,7 @@ mod linux {
                     };
                 let window = conn.generate_id()?;
                 conn.create_window(
-                    depth,
+                    create_depth,
                     window,
                     screen.root,
                     0,
@@ -666,7 +669,7 @@ mod linux {
                     screen,
                     window,
                     gc,
-                    depth,
+                    depth: actual_depth,
                     width: 24,
                     height: 24,
                     accent,
@@ -875,8 +878,9 @@ mod linux {
                     .foreground(0xe6e6e6)
                     .background(0x2b2b2b)
                     .graphics_exposures(0);
-                if let Some(font) = self.font_id()? {
-                    aux = aux.font(font);
+                let font = self.font_id()?;
+                if let Some(f) = font {
+                    aux = aux.font(f);
                 }
                 conn.create_gc(gc, window, &aux)?;
                 conn.map_window(window)?;
@@ -899,6 +903,7 @@ mod linux {
                 self.menu = Some(Menu {
                     window,
                     gc,
+                    font,
                     highlighted: None,
                     armed: false,
                 });
@@ -920,6 +925,9 @@ mod linux {
                     self.conn.ungrab_pointer(CURRENT_TIME)?;
                     self.conn.destroy_window(menu.window)?;
                     self.conn.free_gc(menu.gc)?;
+                    if let Some(font) = menu.font {
+                        let _ = self.conn.close_font(font);
+                    }
                     self.conn.flush()?;
                 }
                 Ok(())
@@ -1003,6 +1011,7 @@ mod linux {
 mod win {
     use std::{
         cell::RefCell,
+        collections::VecDeque,
         ffi::c_void,
         mem::size_of,
         ptr::{null, null_mut},
@@ -1011,6 +1020,7 @@ mod win {
             Arc, Mutex,
         },
         thread,
+        time::Duration,
     };
 
     use windows_sys::Win32::{
@@ -1045,7 +1055,7 @@ mod win {
     pub(super) struct Shutdown {
         hwnd: Arc<AtomicUsize>,
         closing: Arc<AtomicBool>,
-        pending_notify: Arc<Mutex<Option<(String, String)>>>,
+        pending_notify: Arc<Mutex<VecDeque<(String, String)>>>,
         handle: Option<thread::JoinHandle<()>>,
     }
 
@@ -1058,7 +1068,13 @@ mod win {
             if h == 0 {
                 return;
             }
-            *self.pending_notify.lock_or_recover() = Some((title.to_string(), body.to_string()));
+            {
+                let mut q = self.pending_notify.lock_or_recover();
+                if q.len() >= 16 {
+                    q.pop_front();
+                }
+                q.push_back((title.to_string(), body.to_string()));
+            }
             unsafe {
                 PostMessageW(h as HWND, WM_NOTIFY_BALLOON, 0, 0);
             }
@@ -1080,9 +1096,11 @@ mod win {
 
     struct WinState {
         on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>,
-        pending_notify: Arc<Mutex<Option<(String, String)>>>,
+        available: Arc<AtomicBool>,
+        pending_notify: Arc<Mutex<VecDeque<(String, String)>>>,
         taskbar_created: u32,
         nid: NOTIFYICONDATAW,
+        icon_added: bool,
     }
 
     thread_local! {
@@ -1096,14 +1114,14 @@ mod win {
     ) -> Shutdown {
         let hwnd = Arc::new(AtomicUsize::new(0));
         let closing = Arc::new(AtomicBool::new(false));
-        let pending_notify: Arc<Mutex<Option<(String, String)>>> = Arc::default();
+        let pending_notify: Arc<Mutex<VecDeque<(String, String)>>> = Arc::default();
         let hwnd_t = hwnd.clone();
         let closing_t = closing.clone();
         let notify_t = pending_notify.clone();
         let handle = thread::Builder::new()
             .name("tray".into())
             .spawn(move || unsafe {
-                run_win_tray(accent, &available, &hwnd_t, &closing_t, notify_t, on_event);
+                run_win_tray(accent, available, &hwnd_t, &closing_t, notify_t, on_event);
             })
             .expect("spawning the tray thread");
         Shutdown {
@@ -1178,10 +1196,10 @@ mod win {
 
     unsafe fn run_win_tray(
         _accent: u32,
-        available: &AtomicBool,
+        available: Arc<AtomicBool>,
         hwnd_slot: &AtomicUsize,
         closing: &AtomicBool,
-        pending_notify: Arc<Mutex<Option<(String, String)>>>,
+        pending_notify: Arc<Mutex<VecDeque<(String, String)>>>,
         on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>,
     ) {
         let hinstance = GetModuleHandleW(null());
@@ -1225,24 +1243,37 @@ mod win {
         nid.szTip[..len].copy_from_slice(&tip[..len]);
 
         let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
-        if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
-            if !hicon.is_null() {
-                DestroyIcon(hicon);
+        // Retry briefly at login when Explorer's taskbar is still starting up, and keep the
+        // hidden message loop alive regardless so `TaskbarCreated` adds the icon as soon as it starts.
+        let mut icon_added = false;
+        for attempt in 0..5 {
+            if closing.load(Ordering::SeqCst) {
+                break;
             }
-            return;
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                icon_added = true;
+                break;
+            }
+            if attempt < 4 {
+                thread::sleep(Duration::from_millis(500));
+            }
         }
 
         STATE.with(|s| {
             *s.borrow_mut() = Some(WinState {
                 on_event: on_event.clone(),
+                available: available.clone(),
                 pending_notify,
                 taskbar_created,
                 nid,
+                icon_added,
             });
         });
         hwnd_slot.store(hwnd as usize, Ordering::SeqCst);
-        available.store(true, Ordering::Relaxed);
-        on_event(TrayEvent::Available(true));
+        if icon_added {
+            available.store(true, Ordering::Relaxed);
+            on_event(TrayEvent::Available(true));
+        }
 
         if !closing.load(Ordering::SeqCst) {
             let mut msg: MSG = std::mem::zeroed();
@@ -1253,7 +1284,10 @@ mod win {
         }
 
         hwnd_slot.store(0, Ordering::SeqCst);
-        Shell_NotifyIconW(NIM_DELETE, &nid);
+        let was_added = STATE.with(|s| s.borrow().as_ref().is_some_and(|st| st.icon_added));
+        if was_added {
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
         if !hicon.is_null() {
             DestroyIcon(hicon);
         }
@@ -1275,7 +1309,10 @@ mod win {
             let payload = STATE.with(|s| {
                 let borrow = s.borrow();
                 let st = borrow.as_ref()?;
-                let (title, body) = st.pending_notify.lock_or_recover().take()?;
+                if !st.icon_added {
+                    return None;
+                }
+                let (title, body) = st.pending_notify.lock_or_recover().pop_front()?;
                 Some((st.nid, title, body))
             });
             if let Some((mut nid, title, body)) = payload {
@@ -1338,7 +1375,18 @@ mod win {
                 .map(|st| st.nid)
         });
         if let Some(nid) = re_add {
-            Shell_NotifyIconW(NIM_ADD, &nid);
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                let notify_avail = STATE.with(|s| {
+                    let mut borrow = s.borrow_mut();
+                    let st = borrow.as_mut()?;
+                    st.icon_added = true;
+                    let was_avail = st.available.swap(true, Ordering::Relaxed);
+                    (!was_avail).then(|| st.on_event.clone())
+                });
+                if let Some(on_event) = notify_avail {
+                    on_event(TrayEvent::Available(true));
+                }
+            }
             return 0;
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)

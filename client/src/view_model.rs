@@ -19,6 +19,9 @@ thread_local! {
     /// UI-thread cache mapping live `Arc<DecodedImage>` pointers to `slint::Image` handles.
     static IMAGE_CACHE: RefCell<HashMap<usize, (Weak<markdown::DecodedImage>, slint::Image)>> =
         RefCell::new(HashMap::new());
+    /// Memoized parsed Markdown blocks for `app_update_notes` so repeated `apply()` calls avoid re-parsing.
+    static APP_UPDATE_NOTES_CACHE: RefCell<(String, ModelRc<MarkdownBlock>)> =
+        RefCell::new((String::new(), ModelRc::default()));
 }
 
 pub fn cached_slint_image(img: &Arc<markdown::DecodedImage>) -> slint::Image {
@@ -43,6 +46,20 @@ pub fn cached_slint_image(img: &Arc<markdown::DecodedImage>) -> slint::Image {
 /// Drops all cached Slint image handles (called when closing the window to tray).
 pub fn clear_image_cache() {
     IMAGE_CACHE.with(|c| c.borrow_mut().clear());
+    APP_UPDATE_NOTES_CACHE.with(|c| *c.borrow_mut() = (String::new(), ModelRc::default()));
+}
+
+fn cached_app_update_notes_blocks(raw: &str) -> ModelRc<MarkdownBlock> {
+    APP_UPDATE_NOTES_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 == raw {
+            return cache.1.clone();
+        }
+        let blocks = markdown_text_blocks(raw);
+        cache.0 = raw.to_string();
+        cache.1 = blocks.clone();
+        blocks
+    })
 }
 
 /// Responsive grid column count for the given logical window width and sidebar state.
@@ -387,7 +404,12 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         .collect();
     ui.set_sidebar_has_servers(has_servers);
     ui.set_sidebar_has_local(has_local);
-    ui.set_sidebar_sources(ModelRc::from(Rc::new(VecModel::from(sidebar_items))));
+    sync_vec_model(
+        ui.get_sidebar_sources(),
+        sidebar_items,
+        |a, b| a == b,
+        |m| ui.set_sidebar_sources(m),
+    );
     ui.set_filter_index(s.filter.index());
     ui.set_count_all(s.filter_counts.all as i32);
     ui.set_count_installed(s.filter_counts.installed as i32);
@@ -402,7 +424,8 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     ui.set_has_sources(!s.sources.is_empty());
     ss.set_has_classic_catalog(s.sources.iter().any(|src| src.url == api::CLASSIC_CATALOG_URL));
     ui.set_addon_count(s.shown_addon_count as i32);
-    let items: Vec<ListItem> = build_list_items(s.items, s.view_mode, grid_columns, signing_in);
+    let expanded_before = ui.get_expanded_key().to_string();
+    let items: Vec<ListItem> = build_list_items(s.items, s.view_mode, grid_columns, signing_in, &expanded_before);
     if ui.get_show_readme() {
         let open_key = ui.get_readme_dialog_key().to_string();
         let blocks = items.iter().find_map(|it| {
@@ -422,8 +445,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
             ui.set_readme_dialog_blocks(blocks);
         }
     }
-    let expanded = ui.get_expanded_key();
-    if !expanded.is_empty() && !items_contain_expanded(&items, expanded.as_str()) {
+    if !expanded_before.is_empty() && !items_contain_expanded(&items, &expanded_before) {
         ui.set_expanded_key("".into());
         ui.set_expanded_row_y(-1.0);
         ui.set_expanded_base_viewport_h(0.0);
@@ -470,7 +492,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
             }
         })
         .collect();
-    ui.set_sources(ModelRc::from(Rc::new(VecModel::from(sources))));
+    sync_vec_model(ui.get_sources(), sources, |a, b| a == b, |m| ui.set_sources(m));
     ui.set_total_pending_reviews(total_pending_reviews.min(i32::MAX as usize) as i32);
     ui.set_busy(s.busy);
     ss.set_settings_path(s.settings_path.into());
@@ -484,7 +506,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     ss.set_app_update_key_locked(s.app_update_key_locked);
     ss.set_app_update_status(s.app_update_status.into());
     ss.set_app_update_version(s.app_update_version.into());
-    ss.set_app_update_notes_blocks(markdown_text_blocks(&s.app_update_notes));
+    ss.set_app_update_notes_blocks(cached_app_update_notes_blocks(&s.app_update_notes));
     ss.set_app_update_notes(s.app_update_notes.into());
     ss.set_app_update_banner(s.app_update_banner);
     if let Some(prompt) = s.bundled_prompt {
@@ -593,20 +615,22 @@ fn list_item_eq(a: &ListItem, b: &ListItem) -> bool {
         && model_eq(&a.grid_cards, &b.grid_cards, addon_row_eq)
 }
 
-/// Patches the existing `VecModel<ListItem>` in place so unchanged rows are not torn down.
-fn sync_list_items(ui: &AppWindow, items: Vec<ListItem>) {
+/// Patches an existing `VecModel<T>` in place so unchanged rows/inputs are not torn down.
+fn sync_vec_model<T: Clone + 'static>(
+    existing: ModelRc<T>,
+    items: Vec<T>,
+    eq: impl Fn(&T, &T) -> bool,
+    set_new: impl FnOnce(ModelRc<T>),
+) {
     use slint::Model;
-    let existing = ui.get_items();
-    if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<ListItem>>() {
+    if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<T>>() {
         let old_len = vec_model.row_count();
         let new_len = items.len();
         let common = old_len.min(new_len);
         let mut iter = items.into_iter();
         for i in 0..common {
             if let Some(new_item) = iter.next() {
-                let unchanged = vec_model
-                    .row_data(i)
-                    .is_some_and(|old_item| list_item_eq(&old_item, &new_item));
+                let unchanged = vec_model.row_data(i).is_some_and(|old_item| eq(&old_item, &new_item));
                 if !unchanged {
                     vec_model.set_row_data(i, new_item);
                 }
@@ -620,8 +644,13 @@ fn sync_list_items(ui: &AppWindow, items: Vec<ListItem>) {
             vec_model.remove(last);
         }
     } else {
-        ui.set_items(ModelRc::from(Rc::new(VecModel::from(items))));
+        set_new(ModelRc::from(Rc::new(VecModel::from(items))));
     }
+}
+
+/// Patches the existing `VecModel<ListItem>` in place so unchanged rows are not torn down.
+fn sync_list_items(ui: &AppWindow, items: Vec<ListItem>) {
+    sync_vec_model(ui.get_items(), items, list_item_eq, |m| ui.set_items(m));
 }
 
 fn empty_list_item() -> ListItem {
@@ -657,6 +686,7 @@ fn build_list_items(
     view_mode: settings::ViewMode,
     grid_columns: usize,
     signing_in: &HashSet<String>,
+    expanded_key: &str,
 ) -> Vec<ListItem> {
     let cols = grid_columns.clamp(1, 4);
     let mut out = Vec::with_capacity(items.len());
@@ -665,10 +695,10 @@ fn build_list_items(
         match item {
             app::Item::Addon(first) if view_mode == settings::ViewMode::Grid => {
                 let mut cards = Vec::with_capacity(cols);
-                cards.push(addon_row(*first));
+                cards.push(addon_row(*first, expanded_key));
                 while cards.len() < cols && matches!(iter.peek(), Some(app::Item::Addon(_))) {
                     if let Some(app::Item::Addon(next)) = iter.next() {
-                        cards.push(addon_row(*next));
+                        cards.push(addon_row(*next, expanded_key));
                     }
                 }
                 out.push(ListItem {
@@ -696,7 +726,7 @@ fn build_list_items(
                     out.push(heading_item);
                 }
             }
-            other => out.push(list_item(other, signing_in)),
+            other => out.push(list_item(other, signing_in, expanded_key)),
         }
     }
     // Mark section panel boundaries so each source heading and its rows render
@@ -751,7 +781,7 @@ fn format_compact_metrics(like_percentage: Option<u8>, downloads: u64) -> String
 }
 
 /// Converts one [`app::Row`] into a Slint [`AddonRow`].
-fn addon_row(r: app::Row) -> AddonRow {
+fn addon_row(r: app::Row, expanded_key: &str) -> AddonRow {
     let (icon, has_icon) = match &r.icon {
         Some(img) => (cached_slint_image(img), true),
         None => (slint::Image::default(), false),
@@ -763,6 +793,16 @@ fn addon_row(r: app::Row) -> AddonRow {
     };
     let metrics = format_compact_metrics(r.like_percentage, r.downloads);
     let initial = addon_monogram(&r.name);
+    let is_expanded = !expanded_key.is_empty()
+        && expanded_key.len() == r.source_url.len() + 1 + r.id.len()
+        && expanded_key.starts_with(&r.source_url)
+        && expanded_key.as_bytes()[r.source_url.len()] == b'|'
+        && expanded_key[r.source_url.len() + 1..] == r.id;
+    let release_notes_blocks = if is_expanded {
+        markdown_text_blocks(&r.details.release_notes)
+    } else {
+        ModelRc::default()
+    };
     AddonRow {
         source_url: r.source_url.into(),
         id: r.id.into(),
@@ -771,7 +811,7 @@ fn addon_row(r: app::Row) -> AddonRow {
         author: r.author.into(),
         description: r.description.into(),
         long_description: r.details.long_description.into(),
-        release_notes_blocks: markdown_text_blocks(&r.details.release_notes),
+        release_notes_blocks,
         release_notes: r.details.release_notes.into(),
         readme_blocks: if r.details.readme_blocks.is_empty() {
             ModelRc::default()
@@ -905,7 +945,7 @@ fn source_heading_item(h: app::SourceHeading, signing_in: &HashSet<String>) -> L
 }
 
 /// One entry of the window's list model.
-fn list_item(item: app::Item, signing_in: &HashSet<String>) -> ListItem {
+fn list_item(item: app::Item, signing_in: &HashSet<String>, expanded_key: &str) -> ListItem {
     let empty = empty_list_item();
     match item {
         app::Item::Source(h) => source_heading_item(h, signing_in),
@@ -921,7 +961,7 @@ fn list_item(item: app::Item, signing_in: &HashSet<String>) -> ListItem {
         },
         app::Item::Addon(r) => ListItem {
             kind: "addon".into(),
-            addon: addon_row(*r),
+            addon: addon_row(*r, expanded_key),
             ..empty
         },
     }

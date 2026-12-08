@@ -356,6 +356,23 @@ pub fn sign_client_release(info: &ClientRelease, key: &SigningKey) -> String {
 }
 
 pub fn verify_client_release(info: &ClientRelease, key: &VerifyingKey) -> Result<(), SignatureProblem> {
+    verify_client_release_inner(info, key, None)
+}
+
+/// Like [`verify_client_release`], additionally enforcing `expires_at` against `now_unix_secs`.
+pub fn verify_client_release_at(
+    info: &ClientRelease,
+    key: &VerifyingKey,
+    now_unix_secs: i64,
+) -> Result<(), SignatureProblem> {
+    verify_client_release_inner(info, key, Some(now_unix_secs))
+}
+
+fn verify_client_release_inner(
+    info: &ClientRelease,
+    key: &VerifyingKey,
+    now_unix_secs: Option<i64>,
+) -> Result<(), SignatureProblem> {
     let encoded = info.signature.as_deref().ok_or(SignatureProblem::Missing)?;
     let bytes = B64.decode(encoded.trim()).map_err(|_| SignatureProblem::Malformed)?;
     let signature = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
@@ -363,6 +380,16 @@ pub fn verify_client_release(info: &ClientRelease, key: &VerifyingKey) -> Result
         .map_err(|_| SignatureProblem::Invalid)?;
     if info.release == 0 {
         return Err(SignatureProblem::NoRelease);
+    }
+    if let Some(raw_exp) = info.expires_at.as_deref().filter(|s| !s.is_empty()) {
+        let Some(exp_ts) = parse_utc_timestamp_secs(raw_exp) else {
+            return Err(SignatureProblem::Malformed);
+        };
+        if let Some(now) = now_unix_secs {
+            if now >= exp_ts {
+                return Err(SignatureProblem::Expired);
+            }
+        }
     }
     Ok(())
 }
@@ -719,12 +746,12 @@ pub fn is_safe_live_data_path(path: &str) -> bool {
 /// - For image extensions, requires valid image magic bytes.
 /// - For all other data extensions, rejects executable/bytecode headers (`PE`, `ELF`, `Mach-O`, `Lua/LuaJIT`, `#!`).
 pub fn validate_live_data_bytes(path: &str, bytes: &[u8]) -> Result<(), String> {
-    if !is_safe_live_data_path(path) {
+    let Some(clean) = clean_rel_path(path).filter(|c| is_safe_live_data_path(c)) else {
         return Err(format!(
             "live synced file {path:?} is not an allowed data path (allowed: .json, .csv, .tsv, .txt, .xml, .toml, .yaml, .yml, .ini, .cfg, .dat, .md, .png, .jpg, .webp, or pure-literal .lua excluding main.lua)"
         ));
-    }
-    let leaf = path.rsplit('/').next().unwrap_or(path);
+    };
+    let leaf = clean.rsplit('/').next().unwrap_or(&clean);
     let ext = leaf
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
@@ -1500,5 +1527,35 @@ mod tests {
         assert!(validate_live_data_bytes("Notify/script.ps1", b"Write-Host hi").is_err());
         assert!(validate_live_data_bytes("Notify/page.html", b"<html></html>").is_err());
         assert!(validate_live_data_bytes("Notify/Evil.app/prices.json", b"{}").is_err());
+        // Trailing slashes must normalize before extension matching so `.lua/` cannot bypass Lua AST checks.
+        assert!(validate_live_data_bytes("Notify/away.lua/", b"os.execute('calc')\nreturn {}").is_err());
+        assert!(validate_live_data_bytes("Notify/icon.png/", b"not a png").is_err());
+        assert!(validate_live_data_bytes("Notify/evil.exe/", b"hi").is_err());
+    }
+
+    #[test]
+    fn verify_client_release_at_enforces_expiry() {
+        let key = SigningKey::from_bytes(&[19u8; 32]);
+        let public = key.verifying_key();
+        let mut rel = ClientRelease {
+            version: "0.4.0".into(),
+            release: 4,
+            notes: "Release".into(),
+            expires_at: Some("2026-06-01T00:00:00Z".into()),
+            targets: vec![ClientTarget {
+                target: "linux-x86_64".into(),
+                size: 100,
+                sha256: "ab".repeat(32),
+            }],
+            signature: None,
+        };
+        rel.signature = Some(sign_client_release(&rel, &key));
+        let before = parse_utc_timestamp_secs("2026-05-31T23:59:59Z").unwrap();
+        let at_exp = parse_utc_timestamp_secs("2026-06-01T00:00:00Z").unwrap();
+        assert_eq!(verify_client_release_at(&rel, &public, before), Ok(()));
+        assert_eq!(
+            verify_client_release_at(&rel, &public, at_exp),
+            Err(SignatureProblem::Expired)
+        );
     }
 }

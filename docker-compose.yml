@@ -58,17 +58,18 @@ services:
     pids_limit: 128
     mem_limit: 256m
     environment:
-      ADDON_PUBLIC_URL: ${ADDON_PUBLIC_URL:-}
-      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
-      DISCORD_REQUIRED_ROLES: ${DISCORD_REQUIRED_ROLES:-}
-      ADDON_REQUIRE_AUTH: ${ADDON_REQUIRE_AUTH:-}
-      ADDON_AUTH_CLIENT_UPDATES: ${ADDON_AUTH_CLIENT_UPDATES:-}
-      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
-      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
-      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
-      AUTH_SESSION_SECRET: ${AUTH_SESSION_SECRET:-}
-      ADDON_METRICS_TOKEN: ${ADDON_METRICS_TOKEN:-}
-      RUST_LOG: ${RUST_LOG:-}
+      - ADDON_TRUSTED_PROXIES=${ADDON_TRUSTED_PROXIES:-172.28.0.0/24}
+      - ADDON_PUBLIC_URL
+      - DISCORD_GUILD_ID
+      - DISCORD_REQUIRED_ROLES
+      - ADDON_REQUIRE_AUTH
+      - ADDON_AUTH_CLIENT_UPDATES
+      - DISCORD_CLIENT_ID
+      - DISCORD_CLIENT_SECRET
+      - DISCORD_BOT_TOKEN
+      - AUTH_SESSION_SECRET
+      - ADDON_METRICS_TOKEN
+      - RUST_LOG
     volumes:
       - ./addons:/addons:ro
     command:
@@ -136,6 +137,9 @@ services:
 
 networks:
   internal:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   caddy_data:

@@ -8,10 +8,11 @@
 
 use std::{
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
+use addon_server::TrustedProxyNet;
 use anyhow::{bail, Context, Result};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -73,7 +74,7 @@ pub struct ServerFileConfig {
     pub dev_http: Option<bool>,
     pub max_connections: Option<usize>,
     pub max_connections_per_ip: Option<usize>,
-    pub trusted_proxies: Vec<IpAddr>,
+    pub trusted_proxies: Vec<TrustedProxyNet>,
     pub discord_guild: Option<String>,
     pub discord_roles: Vec<String>,
     pub require_auth: Option<bool>,
@@ -267,19 +268,19 @@ pub fn parse_server_config(text: &str, base_dir: &Path) -> Result<ServerFileConf
             "max-connections-per-ip" => cfg.max_connections_per_ip = Some(req_usize(node, name)?),
             "trusted-proxy" | "trusted-proxies" => {
                 if node.entries().is_empty() {
-                    bail!("{name} expects at least one IP address");
+                    bail!("{name} expects at least one IP address or CIDR");
                 }
                 for entry in node.entries() {
                     let raw = entry
                         .value()
                         .as_string()
-                        .with_context(|| format!("{name} expects quoted IP strings"))?;
-                    let ip: IpAddr = raw
+                        .with_context(|| format!("{name} expects quoted IP/CIDR strings"))?;
+                    let net: TrustedProxyNet = raw
                         .trim()
                         .parse()
-                        .with_context(|| format!("invalid IP {raw:?} in {name}"))?;
-                    if !cfg.trusted_proxies.contains(&ip) {
-                        cfg.trusted_proxies.push(ip);
+                        .map_err(|e: String| anyhow::anyhow!("invalid IP/CIDR {raw:?} in {name}: {e}"))?;
+                    if !cfg.trusted_proxies.contains(&net) {
+                        cfg.trusted_proxies.push(net);
                     }
                 }
             }

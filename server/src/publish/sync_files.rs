@@ -3,14 +3,13 @@ use super::*;
 impl PublishService {
     /// Adds or updates a server-synced file for an existing catalog addon, updates `<id>.kdl`,
     /// and counter-signs `<id>.sig` / `<id>.data.sig`.
-    pub(crate) async fn upsert_sync_file(
+    pub(crate) async fn upsert_sync_file_with_permit(
         &self,
         app_state: &AppState,
         member: &VerifiedMember,
         req: PublishSyncFileUpsertRequest,
+        _permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<AddonManageResponse, PublishError> {
-        self.check_user_rate_limit("sync_file", &member.user.id, 30, Duration::from_secs(60))?;
-        self.check_can_submit(member)?;
         let raw_addon_id = req.addon_id.trim().to_string();
         if !is_valid_id(&raw_addon_id) || is_reserved_addon_id(&raw_addon_id) {
             return Err(PublishError::bad_request("Invalid addon ID."));
@@ -93,12 +92,6 @@ impl PublishService {
                 Self::check_timestamp_and_not_replayed(&st_read, &member.user.id, req.timestamp, &req.signature)?;
             }
         }
-
-        let _permit = self
-            .submit_semaphore
-            .acquire()
-            .await
-            .map_err(|e| PublishError::internal(e.into()))?;
 
         let b64_raw = req.content_base64;
         let is_live = req.live;
@@ -407,83 +400,119 @@ impl PublishService {
             let min_data_rel_floor = cfg.min_data_release.unwrap_or(0).max(current_data_rel);
 
             let sync_root = dir_io.join(&addon_id_io);
-            let mut mutated_paths = Vec::new();
-            // Handle case-only rename safely on case-insensitive filesystems (NTFS/APFS) before writing:
-            // never prune `old_rel` after writing when `old_rel` matches `target_io` case-insensitively!
+            let mut snap_sync_rels = vec![target_io.clone()];
             if let Some(ref old_rel) = old_path_to_prune {
-                if old_rel.eq_ignore_ascii_case(&target_io) {
-                    let old_full = sync_root.join(old_rel);
-                    let new_full = sync_root.join(&target_io);
-                    if old_full != new_full {
-                        let _ = std::fs::rename(&old_full, &new_full);
+                snap_sync_rels.push(old_rel.clone());
+            }
+            let snapshot = CatalogRollbackSnapshot::capture(
+                &[
+                    kdl_path.clone(),
+                    dir_io.join(format!("{addon_id_io}.sig")),
+                    dir_io.join(format!("{addon_id_io}.data.sig")),
+                ],
+                sync_root.clone(),
+                &snap_sync_rels,
+            )
+            .map_err(PublishError::internal)?;
+
+            let mut mutated_paths = snapshot.all_paths();
+            let write_res = (|| -> Result<Option<u64>, PublishError> {
+                // Handle case-only rename safely on case-insensitive filesystems (NTFS/APFS) before writing:
+                // never prune `old_rel` after writing when `old_rel` matches `target_io` case-insensitively!
+                if let Some(ref old_rel) = old_path_to_prune {
+                    if old_rel.eq_ignore_ascii_case(&target_io) {
+                        let old_full = sync_root.join(old_rel);
+                        let new_full = sync_root.join(&target_io);
+                        if old_full != new_full {
+                            let _ = std::fs::rename(&old_full, &new_full);
+                        }
+                        mutated_paths.push(old_full);
                     }
-                    mutated_paths.push(old_full);
                 }
-            }
-            write_sync_file_no_symlink(&sync_root, &target_io, &content_bytes).map_err(PublishError::internal)?;
-            mutated_paths.push(sync_root.join(&target_io));
+                write_sync_file_no_symlink(&sync_root, &target_io, &content_bytes).map_err(PublishError::internal)?;
+                mutated_paths.push(sync_root.join(&target_io));
 
-            if let Some(ref old_rel) = old_path_to_prune {
-                let still_referenced = sync_entries.iter().any(|e| e.path.eq_ignore_ascii_case(old_rel));
-                if !old_rel.eq_ignore_ascii_case(&target_io) && !still_referenced {
-                    let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
-                    mutated_paths.push(sync_root.join(old_rel));
+                if let Some(ref old_rel) = old_path_to_prune {
+                    let still_referenced = sync_entries.iter().any(|e| e.path.eq_ignore_ascii_case(old_rel));
+                    if !old_rel.eq_ignore_ascii_case(&target_io) && !still_referenced {
+                        let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
+                        mutated_paths.push(sync_root.join(old_rel));
+                    }
                 }
-            }
 
-            let needs_data_key_node = any_live && cfg.data_key.as_deref() != Some(our_data_pub_io.as_str());
-            let needs_main_resign = !existed_identical_entry || !is_live || needs_data_key_node;
-            let new_release = if needs_main_resign {
-                let disk_rel = cfg.release.unwrap_or(0);
-                let next_rel = disk_rel.max(tracked_release).saturating_add(1).max(1);
-                let mut updated = set_top_level_kdl_sync_block(&existing_kdl, &sync_entries);
-                updated = set_top_level_kdl_node(&updated, "release", &format!("release {next_rel}"));
-                if needs_data_key_node {
-                    updated = set_top_level_kdl_node(
-                        &updated,
-                        "data-key",
-                        &format!("data-key {}", kdl_quote(&our_data_pub_io)),
-                    );
+                let needs_data_key_node = any_live && cfg.data_key.as_deref() != Some(our_data_pub_io.as_str());
+                let needs_main_resign = !existed_identical_entry || !is_live || needs_data_key_node;
+                let new_release = if needs_main_resign {
+                    let disk_rel = cfg.release.unwrap_or(0);
+                    let next_rel = disk_rel.max(tracked_release).saturating_add(1).max(1);
+                    let mut updated = set_top_level_kdl_sync_block(&existing_kdl, &sync_entries);
+                    updated = set_top_level_kdl_node(&updated, "release", &format!("release {next_rel}"));
+                    if needs_data_key_node {
+                        updated = set_top_level_kdl_node(
+                            &updated,
+                            "data-key",
+                            &format!("data-key {}", kdl_quote(&our_data_pub_io)),
+                        );
+                    }
+                    if min_data_rel_floor > 0 {
+                        updated = set_top_level_kdl_node(
+                            &updated,
+                            "min-data-release",
+                            &format!("min-data-release {min_data_rel_floor}"),
+                        );
+                    }
+                    addon_shared::config::parse_config(&updated, &addon_id_io)
+                        .map_err(|e| PublishError::internal(e.context("validating updated KDL")))?;
+                    write_atomic_file(&kdl_path, updated.as_bytes(), false).map_err(PublishError::internal)?;
+                    Some(next_rel)
+                } else {
+                    None
+                };
+
+                if !any_live {
+                    let _ = remove_no_symlink(&dir_io.join(format!("{addon_id_io}.data.sig")));
                 }
-                if min_data_rel_floor > 0 {
-                    updated = set_top_level_kdl_node(
-                        &updated,
-                        "min-data-release",
-                        &format!("min-data-release {min_data_rel_floor}"),
-                    );
+                Ok(new_release)
+            })();
+            let new_release = match write_res {
+                Ok(r) => r,
+                Err(e) => {
+                    snapshot.restore();
+                    return Err(e);
                 }
-                addon_shared::config::parse_config(&updated, &addon_id_io)
-                    .map_err(|e| PublishError::internal(e.context("validating updated KDL")))?;
-                write_atomic_file(&kdl_path, updated.as_bytes(), false).map_err(PublishError::internal)?;
-                Some(next_rel)
-            } else {
-                None
             };
-
-            if !any_live {
-                let _ = remove_no_symlink(&dir_io.join(format!("{addon_id_io}.data.sig")));
-            }
 
             Ok(SyncUpsertDiskOutcome {
                 new_release,
                 any_live,
                 existed,
                 mutated_paths,
+                snapshot,
             })
         })
         .await
         .map_err(|e| PublishError::internal(e.into()))??;
 
         let ids = vec![addon_id.clone()];
-        if outcome.any_live {
-            sign_data_addons(&dir, self.config.effective_data_signing_key(), &ids, false, true)
-                .await
-                .map_err(|e| PublishError::internal(e.context("signing live synced files")))?;
+        let sign_res: Result<(), PublishError> = async {
+            if outcome.any_live {
+                sign_data_addons(&dir, self.config.effective_data_signing_key(), &ids, false, true)
+                    .await
+                    .map_err(|e| PublishError::internal(e.context("signing live synced files")))?;
+            }
+            if outcome.new_release.is_some() {
+                sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
+                    .await
+                    .map_err(|e| PublishError::internal(e.context("signing addon synced files")))?;
+            }
+            Ok(())
         }
-        if outcome.new_release.is_some() {
-            sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
-                .await
-                .map_err(|e| PublishError::internal(e.context("signing addon synced files")))?;
+        .await;
+        if let Err(err) = sign_res {
+            let snapshot = outcome.snapshot;
+            let _ = tokio::task::spawn_blocking(move || snapshot.restore()).await;
+            app_state.invalidate_catalog_cache(&outcome.mutated_paths);
+            return Err(err);
         }
         app_state.invalidate_catalog_cache(&outcome.mutated_paths);
 
@@ -646,8 +675,8 @@ impl PublishService {
         let addon_id_io = addon_id.clone();
         let target_io = target.clone();
         let our_data_pub_io = our_data_pub.clone();
-        let (next_release, resign_live, removed_path_full) =
-            tokio::task::spawn_blocking(move || -> Result<(u64, bool, PathBuf), PublishError> {
+        let (next_release, resign_live, mutated_paths, snapshot) = tokio::task::spawn_blocking(
+            move || -> Result<(u64, bool, Vec<PathBuf>, CatalogRollbackSnapshot), PublishError> {
                 let zip_path = dir_io.join(format!("{addon_id_io}.zip"));
                 let zip_meta = std::fs::symlink_metadata(&zip_path).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::NotFound {
@@ -722,29 +751,62 @@ impl PublishService {
 
                 let sync_root = dir_io.join(&addon_id_io);
                 let still_referenced = sync_entries.iter().any(|e| e.path.eq_ignore_ascii_case(&removed.path));
-                if !still_referenced {
-                    let _ = remove_sync_file_and_prune_dirs(&sync_root, &removed.path);
-                }
-                write_atomic_file(&kdl_path, updated.as_bytes(), false).map_err(PublishError::internal)?;
+                let snap_sync = if still_referenced {
+                    Vec::new()
+                } else {
+                    vec![removed.path.clone()]
+                };
+                let snapshot = CatalogRollbackSnapshot::capture(
+                    &[
+                        kdl_path.clone(),
+                        dir_io.join(format!("{addon_id_io}.sig")),
+                        dir_io.join(format!("{addon_id_io}.data.sig")),
+                    ],
+                    sync_root.clone(),
+                    &snap_sync,
+                )
+                .map_err(PublishError::internal)?;
+                let mutated_paths = snapshot.all_paths();
 
-                if !any_live {
-                    let _ = remove_no_symlink(&dir_io.join(format!("{addon_id_io}.data.sig")));
+                let write_res = (|| -> Result<(), PublishError> {
+                    if !still_referenced {
+                        let _ = remove_sync_file_and_prune_dirs(&sync_root, &removed.path);
+                    }
+                    write_atomic_file(&kdl_path, updated.as_bytes(), false).map_err(PublishError::internal)?;
+                    if !any_live {
+                        let _ = remove_no_symlink(&dir_io.join(format!("{addon_id_io}.data.sig")));
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = write_res {
+                    snapshot.restore();
+                    return Err(e);
                 }
-                Ok((next_rel, any_live, sync_root.join(&removed.path)))
-            })
-            .await
-            .map_err(|e| PublishError::internal(e.into()))??;
+                Ok((next_rel, any_live, mutated_paths, snapshot))
+            },
+        )
+        .await
+        .map_err(|e| PublishError::internal(e.into()))??;
 
         let ids = vec![addon_id.clone()];
-        if resign_live {
-            sign_data_addons(&dir, self.config.effective_data_signing_key(), &ids, false, true)
+        let sign_res: Result<(), PublishError> = async {
+            if resign_live {
+                sign_data_addons(&dir, self.config.effective_data_signing_key(), &ids, false, true)
+                    .await
+                    .map_err(|e| PublishError::internal(e.context("re-signing remaining live synced files")))?;
+            }
+            sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
                 .await
-                .map_err(|e| PublishError::internal(e.context("re-signing remaining live synced files")))?;
+                .map_err(|e| PublishError::internal(e.context("re-signing addon after removing synced file")))?;
+            Ok(())
         }
-        sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
-            .await
-            .map_err(|e| PublishError::internal(e.context("re-signing addon after removing synced file")))?;
-        app_state.invalidate_catalog_cache(&[removed_path_full]);
+        .await;
+        if let Err(err) = sign_res {
+            let _ = tokio::task::spawn_blocking(move || snapshot.restore()).await;
+            app_state.invalidate_catalog_cache(&mutated_paths);
+            return Err(err);
+        }
+        app_state.invalidate_catalog_cache(&mutated_paths);
 
         let mut updated_addon_for_db: Option<PublishedAddonRecord> = None;
         if let Some(addon) = st.addons.get_mut(&addon_id) {
@@ -799,6 +861,7 @@ struct SyncUpsertDiskOutcome {
     any_live: bool,
     existed: bool,
     mutated_paths: Vec<PathBuf>,
+    snapshot: CatalogRollbackSnapshot,
 }
 
 pub(super) fn read_current_data_sig_release(catalog_dir: &Path, addon_id: &str) -> u64 {

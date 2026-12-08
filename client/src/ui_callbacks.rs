@@ -8,7 +8,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         move || {
             run(&ctx, "Fetching the addon list…".into(), |c| async move {
                 refresh_and_sync_files(&c).await
-            })
+            });
         }
     });
 
@@ -26,7 +26,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     anyhow::bail!("{msg} Sync problems: {}", sync_errs.join("; "));
                 }
                 Ok(msg)
-            })
+            });
         }
     });
 
@@ -137,7 +137,22 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     ui.global::<SettingsState>().on_remove_source({
         let ctx = ctx.clone();
         move |index| {
-            let result = ctx.shared.write_or_recover().remove_source(index.max(0) as usize);
+            let idx = index.max(0) as usize;
+            let removed_url = ctx
+                .shared
+                .read_or_recover()
+                .settings
+                .sources
+                .get(idx)
+                .map(|s| s.url.clone());
+            if let Some(url) = removed_url {
+                let mut map = ctx.discord_logins.lock_or_recover();
+                let next = map.get(&url).copied().unwrap_or(0).wrapping_add(1);
+                map.insert(url.clone(), next);
+                drop(map);
+                ctx.signing_in.lock_or_recover().remove(&url);
+            }
+            let result = ctx.shared.write_or_recover().remove_source(idx);
             refresh_view(&ctx);
             sync_publish_view(&ctx);
             show_result(&ctx, result);
@@ -223,11 +238,27 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 };
                 if let (true, Some(src)) = dev_probe {
                     if let Ok(info) = c.api.auth_info(&source_url, None, true).await {
+                        if !is_current(&c, &source_url, attempt) {
+                            return;
+                        }
                         if info.enabled && info.provider.as_deref() == Some("dev") {
                             if let Some(user) = info.user.clone() {
-                                c.shared.write_or_recover().apply_auth_info(&src, Some(info));
+                                let still_exists = {
+                                    let mut app = c.shared.write_or_recover();
+                                    if app.source_by_url(&source_url).is_some() {
+                                        app.apply_auth_info(&src, Some(info));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if !still_exists {
+                                    clear_signing_in(&c, &source_url, attempt);
+                                    return;
+                                }
                                 clear_signing_in(&c, &source_url, attempt);
                                 let _ = app::publish::fetch_publish_status(&c.shared, &c.api, &source_url).await;
+                                refresh_view_and_icons(&c);
                                 sync_publish_view(&c);
                                 show_result(&c, Ok(format!("Connected via --dev-auth as @{}.", user.username)));
                                 return;
@@ -271,22 +302,43 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     if !is_current(&c, &source_url, attempt) {
                         return;
                     }
-                    match app::poll_discord_login_once(&c.shared, &c.api, &source_url, &login_id, &verifier).await {
+                    match app::poll_discord_login_raw(&c.shared, &c.api, &source_url, &login_id, &verifier).await {
                         Ok(None) => {
                             transient_errors = 0;
                         }
-                        Ok(Some(user)) => {
+                        Ok(Some((token, user))) => {
                             if !is_current(&c, &source_url, attempt) {
                                 return;
                             }
+                            match app::commit_discord_login(&c.shared, &source_url, &token, &user) {
+                                Ok(false) => {
+                                    clear_signing_in(&c, &source_url, attempt);
+                                    return;
+                                }
+                                Err(e) => {
+                                    clear_signing_in(&c, &source_url, attempt);
+                                    show_result(&c, Err(e));
+                                    return;
+                                }
+                                Ok(true) => {}
+                            }
                             c.signing_in.lock_or_recover().remove(&source_url);
-                            let listed = app::refresh(&c.shared, &c.api)
-                                .await
-                                .unwrap_or_else(|e| format!("{e:#}"));
+                            let listed = if !c.shared.read_or_recover().busy {
+                                app::refresh(&c.shared, &c.api)
+                                    .await
+                                    .unwrap_or_else(|e| format!("{e:#}"))
+                            } else {
+                                String::new()
+                            };
                             let _ = app::publish::fetch_publish_status(&c.shared, &c.api, &source_url).await;
-                            refresh_view(&c);
+                            refresh_view_and_icons(&c);
                             sync_publish_view(&c);
-                            show_result(&c, Ok(format!("Signed in to Discord as @{}. {listed}", user.username)));
+                            let msg = if listed.is_empty() {
+                                format!("Signed in to Discord as @{}.", user.username)
+                            } else {
+                                format!("Signed in to Discord as @{}. {listed}", user.username)
+                            };
+                            show_result(&c, Ok(msg));
                             return;
                         }
                         Err(e) => {
@@ -397,7 +449,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             let (source_url, id) = (source_url.to_string(), id.to_string());
             run(&ctx, format!("Downloading {id}…"), move |c| async move {
                 app::install(&c.shared, &c.api, &source_url, &id).await
-            })
+            });
         }
     });
 
@@ -422,7 +474,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                         Err(e)
                     }
                 }
-            })
+            });
         }
     });
 
@@ -448,7 +500,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                         Err(e)
                     }
                 }
-            })
+            });
         }
     });
 
@@ -471,7 +523,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             let verb = if enabled { "Enabling" } else { "Disabling" };
             run(&ctx, format!("{verb} {id}…"), move |c| async move {
                 app::set_enabled(&c.shared, &id, enabled).await
-            })
+            });
         }
     });
 
@@ -488,7 +540,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             };
             run(&ctx, format!("{verb} {target}…"), move |c| async move {
                 app::set_file_sync(&c.shared, &c.api, &source_url, &id, &target, enabled).await
-            })
+            });
         }
     });
 
@@ -498,7 +550,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             let id = id.to_string();
             run(&ctx, format!("Removing {id}…"), move |c| async move {
                 app::remove(&c.shared, &id).await
-            })
+            });
         }
     });
 
@@ -562,7 +614,22 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, SAVE_PROFILE_DIALOG, |ctx, path| {
-                let result = ctx.shared.read_or_recover().export_profile(Path::new(&path));
+                // Build profile snapshot under read lock, then drop lock before disk I/O.
+                let profile = {
+                    let app = ctx.shared.read_or_recover();
+                    settings::AddonProfile::from_settings(&app.settings)
+                };
+                let dest = Path::new(&path);
+                let result = profile.save(dest).map(|()| {
+                    let s_n = profile.sources.len();
+                    let a_n = profile.addons.len();
+                    format!(
+                        "Exported {s_n} source{} and {a_n} addon{} to {}.",
+                        if s_n == 1 { "" } else { "s" },
+                        if a_n == 1 { "" } else { "s" },
+                        dest.display()
+                    )
+                });
                 show_result(&ctx, result);
             });
         }
@@ -603,9 +670,15 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             let Some(preview) = ctx.pending_profile_import.lock_or_recover().take() else {
                 return;
             };
-            run(&ctx, "Importing addon profile…".into(), move |c| async move {
+            let preview_backup = preview.clone();
+            let started = run(&ctx, "Importing addon profile…".into(), move |c| async move {
                 app::import_reviewed_profile(&c.shared, &c.api, preview).await
             });
+            if started {
+                ctx.with_ui(|ui| ui.set_show_profile_import(false));
+            } else {
+                *ctx.pending_profile_import.lock_or_recover() = Some(preview_backup);
+            }
         }
     });
 
@@ -782,8 +855,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         move || {
             let selected: HashSet<String> = ctx
                 .pending_updates
-                .lock()
-                .unwrap()
+                .lock_or_recover()
                 .iter()
                 .filter(|(_, sel)| *sel)
                 .map(|(u, _)| u.id.clone())
@@ -791,7 +863,9 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             if selected.is_empty() {
                 return;
             }
-            update_selected(&ctx, Some(selected));
+            if update_selected(&ctx, Some(selected)) {
+                ctx.with_ui(|ui| ui.set_show_update_preview(false));
+            }
         }
     });
 

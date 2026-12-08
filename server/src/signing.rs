@@ -10,7 +10,7 @@ use std::{
 use addon_shared::config::{format_data_signature_file_with_expiry, parse_client_release_config, parse_config};
 use addon_shared::{
     has_live_sync, is_valid_id, kdl_quote, parse_public_key, parse_utc_timestamp_secs, verify, verify_client_release,
-    verify_data, verify_data_at, AddonInfo, ClientRelease,
+    verify_client_release_at, verify_data, verify_data_at, AddonInfo, ClientRelease,
 };
 use anyhow::Context;
 
@@ -169,7 +169,7 @@ pub async fn verify_dir_with_publish(dir: &Path, publish_dir: Option<&Path>) -> 
         let state = AppState::new(dir.to_path_buf());
         Some(match load_client_release(&state).await {
             Ok(Some((rel, _))) => {
-                let status = match verify_client_release(&rel, &client_verifying) {
+                let status = match verify_client_release_at(&rel, &client_verifying, now_unix_secs()) {
                     Ok(()) => VerifyStatus::Ok,
                     Err(addon_shared::SignatureProblem::Missing) => VerifyStatus::Unsigned,
                     Err(problem) => VerifyStatus::Invalid(problem.to_string()),
@@ -403,6 +403,21 @@ pub async fn sign_data_addons_with_expiry(
     force: bool,
     expires_at: Option<&str>,
 ) -> anyhow::Result<SignDataReport> {
+    sign_data_addons_with_rolling_expiry(dir, key, ids, replace_key, force, expires_at, None).await
+}
+
+/// Like [`sign_data_addons_with_expiry`], but when `renew_if_remaining_secs` is `Some(threshold)`,
+/// an already-valid signature is kept until its remaining TTL drops below `threshold` instead of
+/// re-signing on every tick when the target timestamp advances.
+pub async fn sign_data_addons_with_rolling_expiry(
+    dir: &Path,
+    key: &ed25519_dalek::SigningKey,
+    ids: &[String],
+    replace_key: bool,
+    force: bool,
+    expires_at: Option<&str>,
+    renew_if_remaining_secs: Option<i64>,
+) -> anyhow::Result<SignDataReport> {
     let expires_clean = match expires_at.map(str::trim).filter(|s| !s.is_empty()) {
         Some(ts) => {
             if parse_utc_timestamp_secs(ts).is_none() {
@@ -485,10 +500,15 @@ pub async fn sign_data_addons_with_expiry(
                         continue;
                     }
                 }
-                if !force
-                    && info.data_expires_at.as_deref() == expires_clean.as_deref()
-                    && verify_data_at(&info, &verifying, now_unix).is_ok()
-                {
+                let expiry_fresh = match renew_if_remaining_secs {
+                    Some(threshold) if expires_clean.is_some() => info
+                        .data_expires_at
+                        .as_deref()
+                        .and_then(parse_utc_timestamp_secs)
+                        .is_some_and(|exp_ts| exp_ts.saturating_sub(now_unix) >= threshold),
+                    _ => info.data_expires_at.as_deref() == expires_clean.as_deref(),
+                };
+                if !force && expiry_fresh && verify_data_at(&info, &verifying, now_unix).is_ok() {
                     skipped.push(info.id);
                     continue;
                 }
@@ -696,7 +716,7 @@ pub async fn sign_client_release_with_options(
     if opts.only_changed
         && opts.version.is_none()
         && opts.expires_at.is_none()
-        && verify_client_release(&release, &verifying).is_ok()
+        && verify_client_release_at(&release, &verifying, now_unix_secs()).is_ok()
     {
         return Ok(None);
     }

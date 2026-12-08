@@ -387,7 +387,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                             ScrollView {
                                 height: min(124px, PublishState.guild-roles.length * 28px + 4px);
                                 horizontal-scrollbar-policy: always-off;
-                                viewport-width: self.width;
+                                viewport-width: self.visible-width;
                                 VerticalLayout {
                                     spacing: 2px;
                                     for role in PublishState.guild-roles: Rectangle {

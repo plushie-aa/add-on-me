@@ -26,7 +26,7 @@ pub fn resolve_missing_dependencies(
     installed: &HashSet<String>,
 ) -> Result<Vec<RemoteAddon>> {
     struct Walker<'a> {
-        by_name: HashMap<&'a str, &'a RemoteAddon>,
+        by_name: HashMap<String, &'a RemoteAddon>,
         deps: HashMap<String, (RemoteAddon, usize)>,
         trail: HashSet<String>,
     }
@@ -35,7 +35,7 @@ pub fn resolve_missing_dependencies(
             if depth > MAX_DEPENDENCY_DEPTH {
                 bail!("dependency chain is too deep (at {name})");
             }
-            let Some(&entry) = self.by_name.get(name) else {
+            let Some(&entry) = self.by_name.get(&name.to_ascii_lowercase()) else {
                 bail!("required dependency {name:?} was not found in the catalog");
             };
             let canonical_id = entry.info.id.clone();
@@ -57,13 +57,14 @@ pub fn resolve_missing_dependencies(
             Ok(())
         }
     }
-    let mut by_name: HashMap<&str, &RemoteAddon> = HashMap::new();
+    let mut by_name: HashMap<String, &RemoteAddon> = HashMap::new();
     for a in catalog {
-        by_name.insert(a.info.id.as_str(), a);
+        by_name.insert(a.info.id.to_ascii_lowercase(), a);
         if !a.info.path.is_empty() {
-            by_name.entry(a.info.path.as_str()).or_insert(a);
+            by_name.entry(a.info.path.to_ascii_lowercase()).or_insert(a);
         }
     }
+    let installed_lower: HashSet<String> = installed.iter().map(|s| s.to_ascii_lowercase()).collect();
     let mut walker = Walker {
         by_name,
         deps: HashMap::new(),
@@ -75,7 +76,10 @@ pub fn resolve_missing_dependencies(
     let mut ordered: Vec<(RemoteAddon, usize)> = walker
         .deps
         .into_values()
-        .filter(|(a, _)| !installed.contains(&a.info.id) && !installed.contains(&a.info.path))
+        .filter(|(a, _)| {
+            !installed_lower.contains(&a.info.id.to_ascii_lowercase())
+                && !installed_lower.contains(&a.info.path.to_ascii_lowercase())
+        })
         .collect();
     ordered.sort_by(|(a, da), (b, db)| db.cmp(da).then_with(|| a.info.id.cmp(&b.info.id)));
     Ok(ordered.into_iter().map(|(a, _)| a).collect())
@@ -88,26 +92,50 @@ async fn installed_names_in(shared: &Shared, dest: &Path) -> HashSet<String> {
         .addons
         .iter()
         .filter(|m| same_dir(&m.install_dir, dest))
-        .flat_map(|m| [m.id.clone(), m.path.clone()])
+        .flat_map(|m| [m.id.to_ascii_lowercase(), m.path.to_ascii_lowercase()])
         .filter(|s| !s.is_empty())
         .collect();
     let d = dest.to_path_buf();
     if let Ok(Ok(lines)) = tokio::task::spawn_blocking(move || addons_txt::list(&d)).await {
-        set.extend(lines);
+        set.extend(lines.into_iter().map(|s| s.to_ascii_lowercase()));
     }
     set
 }
 
 /// Best-effort topological sort of `dest/addons.txt` (logs errors without failing installs).
 pub(crate) async fn sort_addons_txt_for(shared: &Shared, dest: &Path) {
-    let deps_by_name: HashMap<String, Vec<String>> = shared
-        .read_or_recover()
-        .settings
-        .addons
-        .iter()
-        .filter(|m| same_dir(&m.install_dir, dest) && !m.path.is_empty() && !m.dependencies.is_empty())
-        .map(|m| (m.path.clone(), m.dependencies.clone()))
-        .collect();
+    let deps_by_name: HashMap<String, Vec<String>> = {
+        let app = shared.read_or_recover();
+        let in_dir: Vec<_> = app
+            .settings
+            .addons
+            .iter()
+            .filter(|m| same_dir(&m.install_dir, dest) && !m.path.is_empty())
+            .collect();
+        // Resolve dependency IDs/names case-insensitively to their installed folder names.
+        let mut id_to_path: HashMap<String, String> = HashMap::new();
+        for m in &in_dir {
+            id_to_path.insert(m.id.to_ascii_lowercase(), m.path.clone());
+            id_to_path.insert(m.path.to_ascii_lowercase(), m.path.clone());
+        }
+        in_dir
+            .iter()
+            .filter(|m| !m.dependencies.is_empty())
+            .map(|m| {
+                let resolved_deps = m
+                    .dependencies
+                    .iter()
+                    .map(|dep| {
+                        id_to_path
+                            .get(&dep.to_ascii_lowercase())
+                            .cloned()
+                            .unwrap_or_else(|| dep.clone())
+                    })
+                    .collect();
+                (m.path.clone(), resolved_deps)
+            })
+            .collect()
+    };
     if deps_by_name.is_empty() {
         return;
     }

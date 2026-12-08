@@ -103,30 +103,29 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
     if !meta.is_dir() {
         anyhow::bail!("{} is not a folder", path.display());
     }
-    // Check ancestor directories for symlinks before invoking OS file manager.
-    let mut anc = path.parent();
-    while let Some(p) = anc {
-        if let Ok(m) = std::fs::symlink_metadata(p) {
-            if m.file_type().is_symlink() {
-                anyhow::bail!("refusing to open folder under symlink ancestor {}", p.display());
-            }
-        }
-        anc = p.parent();
-    }
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if is_unsafe_folder_name(&canonical) {
         anyhow::bail!("refusing to open shell-handled folder {}", canonical.display());
     }
     #[cfg(windows)]
     {
-        // Strip Windows `\\?\` verbatim prefix that Explorer / ShellExecuteExW rejects.
+        // Strip Windows `\\?\` verbatim prefix that Explorer / ShellExecuteW rejects.
         let win_str = canonical.to_string_lossy();
         let display_str = win_str.strip_prefix("\\\\?\\").unwrap_or(&win_str);
         if display_str.starts_with("\\\\") || display_str.starts_with("UNC\\") {
             anyhow::bail!("refusing to open network/UNC path {}", path.display());
         }
-        open::with_detached(display_str, "explorer.exe")
-            .map_err(|e| anyhow::anyhow!("could not open folder {}: {e}", path.display()))?;
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let verb: Vec<u16> = "explore\0".encode_utf16().collect();
+        let file: Vec<u16> = display_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // Invoke ShellExecuteW directly with the "explore" verb so Windows never resolves an
+        // unqualified `explorer.exe` path or parses commas in directory names as command arguments.
+        let res =
+            unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) } as isize;
+        if res <= 32 {
+            anyhow::bail!("could not open folder {} (ShellExecuteW code {res})", path.display());
+        }
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -201,9 +200,21 @@ pub fn choose_folder(title: &str) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+pub fn is_unc_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    raw.starts_with("\\\\") || raw.starts_with("//")
+}
+
 /// Validates a file path dropped onto the window for "Install from file".
 pub fn validate_dropped_zip_path(path: &Path) -> Result<String, String> {
-    if path.is_dir() {
+    if is_unc_path(path) {
+        return Err("Network/UNC paths cannot be dropped here; copy the file locally first.".into());
+    }
+    let meta = std::fs::symlink_metadata(path).ok();
+    if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+        return Err("Refusing to open a symlinked file.".into());
+    }
+    if meta.as_ref().is_some_and(|m| m.is_dir()) {
         return Err("Drop a .zip file, not a folder.".into());
     }
     let is_zip = path
@@ -218,7 +229,14 @@ pub fn validate_dropped_zip_path(path: &Path) -> Result<String, String> {
 
 /// Validates a `.zip` file or addon folder dropped onto Publish Studio.
 pub fn validate_dropped_publish_path(path: &Path) -> Result<String, String> {
-    if path.is_dir() {
+    if is_unc_path(path) {
+        return Err("Network/UNC paths cannot be dropped here; copy the addon locally first.".into());
+    }
+    let meta = std::fs::symlink_metadata(path).ok();
+    if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+        return Err("Refusing to open a symlinked file or folder.".into());
+    }
+    if meta.as_ref().is_some_and(|m| m.is_dir()) {
         return Ok(path.to_string_lossy().into_owned());
     }
     let is_zip = path
@@ -255,5 +273,12 @@ mod tests {
         assert!(validate_dropped_zip_path(tmp.path())
             .unwrap_err()
             .contains("not a folder"));
+
+        assert!(validate_dropped_zip_path(Path::new(r"\\evil.example\share\addon.zip"))
+            .unwrap_err()
+            .contains("Network/UNC"));
+        assert!(validate_dropped_publish_path(Path::new("//evil.example/share/MyAddon"))
+            .unwrap_err()
+            .contains("Network/UNC"));
     }
 }
