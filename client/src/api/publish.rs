@@ -220,7 +220,6 @@ impl Api {
     }
 
     /// Downloads the staged zip of a pending submission (`GET /api/publish/review/submission/{id}/download`).
-    #[cfg(test)]
     pub async fn publish_download_submission_zip(
         &self,
         base_url: &str,

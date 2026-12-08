@@ -1619,6 +1619,41 @@ pub async fn inspect_submission_files(
         .await
 }
 
+/// Reviewer action: download the staged `.zip` of a pending submission to disk for offline review.
+pub async fn download_submission_zip(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    submission_id: &str,
+    dest_path: &Path,
+) -> Result<String> {
+    let (token, allow_http) = auth_context(shared, source_url)?;
+    let bytes = api
+        .publish_download_submission_zip(source_url, &token, allow_http, submission_id)
+        .await?;
+    let dest = dest_path.to_path_buf();
+    let byte_len = bytes.len() as u64;
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to overwrite symbolic link {}", dest.display());
+            }
+            if meta.is_dir() {
+                bail!("{} is a directory", dest.display());
+            }
+        }
+        std::fs::write(&dest, &bytes).with_context(|| format!("writing {}", dest.display()))?;
+        Ok(())
+    })
+    .await
+    .context("saving downloaded submission zip")??;
+    Ok(format!(
+        "Saved submission zip ({}) to {}",
+        super::human_size(byte_len),
+        dest_path.display()
+    ))
+}
+
 /// Lists archived releases of a published addon available for rollback.
 pub async fn fetch_addon_history(
     shared: &Shared,

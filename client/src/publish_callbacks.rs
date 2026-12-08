@@ -450,6 +450,64 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    ui.global::<PublishState>().on_download_submission({
+        let ctx = ctx.clone();
+        move |sub_id, addon_id, version| {
+            let url = resolve_publish_server(&ctx);
+            let sub_id = sub_id.to_string();
+            if url.is_empty() || sub_id.is_empty() {
+                return;
+            }
+            if ctx
+                .file_dialog_open
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            let safe_id: String = addon_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let safe_ver: String = version
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let default_name = match (safe_id.trim_matches('-'), safe_ver.trim_matches('-')) {
+                ("", _) => format!("submission-{sub_id}.zip"),
+                (id, "") => format!("{id}.zip"),
+                (id, ver) => format!("{id}-v{ver}.zip"),
+            };
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let picked = os_dialogs::choose_save_file(
+                    "Save submission .zip for offline review",
+                    "Addon zips",
+                    &["zip"],
+                    &default_name,
+                );
+                ctx.file_dialog_open.store(false, Ordering::SeqCst);
+                let Some(dest_str) = picked else { return };
+                let dest_path = std::path::PathBuf::from(dest_str);
+                run(&ctx, "Downloading submission zip…".into(), move |c| async move {
+                    app::publish::download_submission_zip(&c.shared, &c.api, &url, &sub_id, &dest_path).await
+                });
+            });
+        }
+    });
+
     ui.global::<PublishState>().on_load_addon_history({
         let ctx = ctx.clone();
         move |addon_id| {

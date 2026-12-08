@@ -1325,6 +1325,12 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
         .await
         .unwrap();
     assert_eq!(staged_zip_bytes, std::fs::read(&zip_v1).unwrap());
+    let offline_zip = tmp.path().join("cool-addon-v1.0.0.zip");
+    let dl_msg = app::publish::download_submission_zip(&moderator, &api, &server_url, &submission_id, &offline_zip)
+        .await
+        .unwrap();
+    assert!(dl_msg.contains("Saved submission zip"), "{dl_msg}");
+    assert_eq!(std::fs::read(&offline_zip).unwrap(), staged_zip_bytes);
 
     let approve_msg = app::publish::review_submission(&moderator, &api, &server_url, &submission_id, true, "LGTM")
         .await

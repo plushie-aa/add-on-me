@@ -180,6 +180,20 @@ pub fn choose_file(spec: FileDialogSpec) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+/// Shows one native save-file dialog with a dynamic suggested filename via `rfd`.
+pub fn choose_save_file(title: &str, filter_name: &str, extensions: &[&str], default_name: &str) -> Option<String> {
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    if !extensions.is_empty() {
+        dialog = dialog.add_filter(filter_name, extensions);
+    }
+    if !default_name.is_empty() {
+        dialog = dialog.set_file_name(default_name);
+    }
+    let picked = dialog.save_file()?;
+    let path = picked.to_string_lossy().trim().to_string();
+    (!path.is_empty()).then_some(path)
+}
+
 /// Shows one native folder picker dialog via `rfd`.
 pub fn choose_folder(title: &str) -> Option<String> {
     let picked = rfd::FileDialog::new().set_title(title).pick_folder()?;
