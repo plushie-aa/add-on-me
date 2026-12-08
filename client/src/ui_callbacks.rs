@@ -215,7 +215,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     let app = c.shared.read_or_recover();
                     (
                         app.settings.allow_http
-                            && reqwest::Url::parse(&source_url).ok().is_some_and(|u| {
+                            && addon_core::Url::parse(&source_url).ok().is_some_and(|u| {
                                 u.scheme() == "http" && u.host_str().is_some_and(addon_shared::is_loopback_host)
                             }),
                         app.source_by_url(&source_url).cloned(),

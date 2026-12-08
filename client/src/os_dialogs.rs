@@ -55,7 +55,7 @@ pub const SYNC_FILE_DIALOG: FileDialogSpec = FileDialogSpec {
 
 /// Opens a validated `https://` URL (or `http://` when `allow_http`) in the default browser.
 pub fn open_external_url(raw: &str, allow_http: bool) -> Result<()> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(|_| anyhow::anyhow!("not a valid URL: {raw:?}"))?;
+    let url = addon_core::Url::parse(raw.trim()).map_err(|_| anyhow::anyhow!("not a valid URL: {raw:?}"))?;
     match url.scheme() {
         "https" => {}
         "http" if allow_http => {}

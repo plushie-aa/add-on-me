@@ -1,0 +1,762 @@
+// Publish Studio Tab 1: Published & Server Addons, Collaborators, Sync Files, History & Policy.
+
+import { LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme, Colors } from "theme.slint";
+import { PublishState } from "state.slint";
+import {
+    AccentButton, SoftButton, Badge, Card, Switch,
+    FieldLabel, FieldHint
+} from "components.slint";
+
+export component PublishAddonsTab inherits VerticalLayout {
+    in property <bool> busy;
+    in property <bool> can-browse;
+    in property <bool> wide;
+
+    spacing: 14px;
+
+    Card {
+        title: PublishState.is-reviewer ? "Published & Server Addons" : "My Published Addons";
+        hint: PublishState.is-reviewer
+            ? "Addons you own, collaborate on, or moderate on " + PublishState.selected-server-name + " (including catalog addons placed on disk)."
+            : "Addons you own or collaborate on for " + PublishState.selected-server-name + ".";
+
+        if PublishState.my-addons.length == 0: Text {
+            text: "No published addons yet. Submit a new addon from the Submit / Update tab.";
+            color: Colors.muted;
+            font-size: 12.5px;
+        }
+        for addon in PublishState.my-addons: Rectangle {
+            background: Colors.inset;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Colors.border;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: addon.name;
+                                color: Colors.text;
+                                font-size: 13.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Badge {
+                                    text: addon.is-owner ? "Owner"
+                                        : (addon.is-collaborator ? "Collaborator"
+                                            : (addon.is-server-catalog ? "Server disk" : "Catalog"));
+                                    tint: addon.is-owner ? Theme.accent
+                                        : (addon.is-collaborator ? Colors.members : Colors.muted);
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Badge {
+                                    text: "v" + addon.version + " · r" + addon.release;
+                                    tint: Colors.muted;
+                                }
+                            }
+                            if addon.require-roles-count > 0 || addon.require-auth || PublishState.is-reviewer: VerticalLayout {
+                                alignment: center;
+                                Badge {
+                                    text: addon.require-roles-count > 0
+                                        ? (addon.require-roles-count == 1 ? "1 role" : addon.require-roles-count + " roles")
+                                        : (addon.require-auth ? "Members only" : "Public");
+                                    tint: addon.require-roles-count > 0
+                                        ? Colors.attention
+                                        : (addon.require-auth ? Colors.members : Colors.muted);
+                                }
+                            }
+                        }
+                        Text {
+                            text: "ID: " + addon.id + "  ·  Folder: " + addon.path + "  ·  Owner: " + addon.owner-name;
+                            color: Colors.muted;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                        if addon.warning != "": Text {
+                            text: "Warning: " + addon.warning;
+                            color: Colors.attention;
+                            font-size: 11px;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if addon.is-owner || addon.is-collaborator: VerticalLayout {
+                        alignment: center;
+                        SoftButton {
+                            text: "Push update";
+                            height: 28px;
+                            text-size: 12px;
+                            pad-x: 10px;
+                            clicked => {
+                                PublishState.reset-draft();
+                                PublishState.draft-is-update = true;
+                                PublishState.draft-id = addon.id;
+                                PublishState.draft-name = addon.name;
+                                PublishState.draft-version = addon.version;
+                                PublishState.draft-path = addon.path;
+                                PublishState.draft-author = addon.author;
+                                PublishState.draft-description = addon.description;
+                                PublishState.draft-repo = addon.repo;
+                                PublishState.draft-branch = addon.branch;
+                                PublishState.draft-tags = addon.tags-csv;
+                                PublishState.tags-text-changed(addon.tags-csv);
+                                PublishState.draft-keywords = addon.keywords-csv;
+                                PublishState.draft-library = addon.library;
+                                PublishState.draft-dependencies = addon.dependencies-csv;
+                                PublishState.draft-kofi = addon.kofi;
+                                PublishState.draft-notes = "";
+                                PublishState.draft-zip = "";
+                                PublishState.draft-icon = "";
+                                PublishState.icon-path-changed("");
+                                PublishState.draft-warnings = "";
+                                PublishState.publish-tab = 0;
+                            }
+                        }
+                    }
+                }
+
+                // Approved collaborators list
+                if addon.collaborators.length > 0: VerticalLayout {
+                    padding-top: 2px;
+                    spacing: 4px;
+                    Text { text: "Collaborators (can push updates)"; color: Colors.text-soft; font-size: 11px; font-weight: 600; }
+                    for c in addon.collaborators: HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: c.username != "" ? c.username + " (" + c.discord-id + ")" : c.discord-id;
+                            color: Colors.text-soft;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if addon.is-owner: SoftButton {
+                            text: "Remove";
+                            danger: true;
+                            height: 26px;
+                            text-size: 11.5px;
+                            pad-x: 9px;
+                            enabled: !root.busy;
+                            clicked => { PublishState.remove-collaborator(addon.id, c.discord-id); }
+                        }
+                    }
+                }
+
+                // Pending collaborator requests
+                if addon.pending-collaborators.length > 0: VerticalLayout {
+                    padding-top: 2px;
+                    spacing: 4px;
+                    Text { text: "Pending collaborator requests (awaiting moderator approval)"; color: Colors.attention; font-size: 11px; font-weight: 600; }
+                    for pc in addon.pending-collaborators: HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: pc.collaborator-name != "" ? pc.collaborator-name + " (" + pc.collaborator-id + ")" : pc.collaborator-id;
+                            color: Colors.text-soft;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if addon.is-owner: SoftButton {
+                            text: "Cancel";
+                            danger: true;
+                            height: 26px;
+                            text-size: 11.5px;
+                            pad-x: 9px;
+                            enabled: !root.busy;
+                            clicked => { PublishState.remove-collaborator(addon.id, pc.collaborator-id); }
+                        }
+                    }
+                }
+
+                // Server-synced files list
+                if addon.sync-files.length > 0: VerticalLayout {
+                    padding-top: 2px;
+                    spacing: 4px;
+                    Text { text: "Server-synced files"; color: Colors.text-soft; font-size: 11px; font-weight: 600; }
+                    for sf in addon.sync-files: HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: sf.target + "  (" + sf.size + ")";
+                            color: Colors.text-soft;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if sf.live: VerticalLayout {
+                            alignment: center;
+                            Badge {
+                                text: "Live";
+                                tint: Colors.ok;
+                            }
+                        }
+                        SoftButton {
+                            text: "Update";
+                            height: 26px;
+                            text-size: 11.5px;
+                            pad-x: 9px;
+                            enabled: !root.busy;
+                            clicked => {
+                                PublishState.sync-addon-id = addon.id;
+                                PublishState.sync-file-path = "";
+                                PublishState.sync-target-path = sf.target;
+                                PublishState.sync-live = sf.live;
+                            }
+                        }
+                        SoftButton {
+                            text: "Remove";
+                            danger: true;
+                            height: 26px;
+                            text-size: 11.5px;
+                            pad-x: 9px;
+                            enabled: !root.busy;
+                            clicked => { PublishState.remove-sync-file(addon.id, sf.target); }
+                        }
+                    }
+                }
+
+                // Action buttons: responsive multi-row wrap without duplicating button subtrees
+                VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        SoftButton {
+                            text: PublishState.sync-addon-id == addon.id ? "Hide synced file form" : "+ Synced file";
+                            height: 28px;
+                            text-size: 12px;
+                            pad-x: 10px;
+                            clicked => {
+                                if PublishState.sync-addon-id == addon.id {
+                                    PublishState.sync-addon-id = "";
+                                } else {
+                                    PublishState.sync-addon-id = addon.id;
+                                    PublishState.sync-file-path = "";
+                                    PublishState.sync-target-path = "";
+                                    PublishState.sync-live = false;
+                                }
+                            }
+                        }
+                        if addon.is-owner: SoftButton {
+                            text: PublishState.collab-addon-id == addon.id ? "Hide collaborator form" : "+ Request collaborator";
+                            height: 28px;
+                            text-size: 12px;
+                            pad-x: 10px;
+                            clicked => {
+                                if PublishState.collab-addon-id == addon.id {
+                                    PublishState.collab-addon-id = "";
+                                } else {
+                                    PublishState.collab-addon-id = addon.id;
+                                    PublishState.collab-discord-id = "";
+                                    PublishState.collab-name = "";
+                                }
+                            }
+                        }
+                        if root.wide && (addon.is-owner || PublishState.is-reviewer): SoftButton {
+                            text: PublishState.history-addon-id == addon.id ? "Hide history" : "History / Rollback";
+                            height: 28px;
+                            text-size: 12px;
+                            pad-x: 10px;
+                            enabled: !root.busy;
+                            clicked => {
+                                if PublishState.history-addon-id == addon.id {
+                                    PublishState.history-addon-id = "";
+                                } else {
+                                    PublishState.history-addon-id = addon.id;
+                                    PublishState.manage-reason = "";
+                                    PublishState.load-addon-history(addon.id);
+                                }
+                            }
+                        }
+                    }
+                    if addon.is-owner || PublishState.is-reviewer: HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        if !root.wide: SoftButton {
+                            text: PublishState.history-addon-id == addon.id ? "Hide history" : "History / Rollback";
+                            height: 28px;
+                            text-size: 12px;
+                            pad-x: 10px;
+                            enabled: !root.busy;
+                            clicked => {
+                                if PublishState.history-addon-id == addon.id {
+                                    PublishState.history-addon-id = "";
+                                } else {
+                                    PublishState.history-addon-id = addon.id;
+                                    PublishState.manage-reason = "";
+                                    PublishState.load-addon-history(addon.id);
+                                }
+                            }
+                        }
+                        if PublishState.is-reviewer: SoftButton {
+                            text: PublishState.policy-addon-id == addon.id ? "Hide access" : "Access & Policy";
+                            height: 28px;
+                            text-size: 12px;
+                            pad-x: 10px;
+                            clicked => {
+                                if PublishState.policy-addon-id == addon.id {
+                                    PublishState.policy-addon-id = "";
+                                } else {
+                                    PublishState.policy-addon-id = addon.id;
+                                    PublishState.policy-require-auth = addon.require-auth;
+                                    PublishState.policy-roles-csv = addon.require-roles-csv;
+                                    PublishState.policy-warning = addon.warning;
+                                    PublishState.policy-roles-text-changed(addon.require-roles-csv);
+                                }
+                            }
+                        }
+                        if root.wide || !PublishState.is-reviewer: SoftButton {
+                            text: PublishState.manage-addon-id == addon.id
+                                ? "Hide manage"
+                                : (addon.is-server-catalog ? "Assign / Unpublish" : "Transfer / Unpublish");
+                            height: 28px;
+                            text-size: 12px;
+                            pad-x: 10px;
+                            clicked => {
+                                if PublishState.manage-addon-id == addon.id {
+                                    PublishState.manage-addon-id = "";
+                                    PublishState.unpublish-confirm-id = "";
+                                } else {
+                                    PublishState.manage-addon-id = addon.id;
+                                    PublishState.transfer-user-id = "";
+                                    PublishState.manage-reason = "";
+                                    PublishState.unpublish-confirm-id = "";
+                                }
+                            }
+                        }
+                    }
+                    if !root.wide && PublishState.is-reviewer: HorizontalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        SoftButton {
+                            text: PublishState.manage-addon-id == addon.id
+                                ? "Hide manage"
+                                : (addon.is-server-catalog ? "Assign / Unpublish" : "Transfer / Unpublish");
+                            height: 28px;
+                            text-size: 12px;
+                            pad-x: 10px;
+                            clicked => {
+                                if PublishState.manage-addon-id == addon.id {
+                                    PublishState.manage-addon-id = "";
+                                    PublishState.unpublish-confirm-id = "";
+                                } else {
+                                    PublishState.manage-addon-id = addon.id;
+                                    PublishState.transfer-user-id = "";
+                                    PublishState.manage-reason = "";
+                                    PublishState.unpublish-confirm-id = "";
+                                }
+                            }
+                        }
+                    }
+                }
+                if PublishState.is-reviewer && PublishState.policy-addon-id == addon.id: Rectangle {
+                    background: Colors.card;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+                        FieldLabel { text: "Access & Policy (" + addon.id + ")"; }
+                        VerticalLayout {
+                            spacing: 2px;
+                            Switch {
+                                text: "Require Discord sign-in (hide from public)";
+                                checked <=> PublishState.policy-require-auth;
+                            }
+                            FieldHint {
+                                text: "When enabled, only signed-in guild members (or the specific Discord roles below) can see or download this addon.";
+                            }
+                        }
+                        if PublishState.guild-roles.length > 0: VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel { text: "Restrict to Discord roles (click to toggle)"; }
+                            ScrollView {
+                                height: min(124px, PublishState.guild-roles.length * 28px + 4px);
+                                horizontal-scrollbar-policy: always-off;
+                                viewport-width: self.width;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    for role in PublishState.guild-roles: Rectangle {
+                                        height: 26px;
+                                        border-radius: 5px;
+                                        background: role.selected
+                                            ? Theme.accent.with-alpha(0.20)
+                                            : (role-ta.has-hover ? #ffffff0e : transparent);
+                                        HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            spacing: 8px;
+                                            Text {
+                                                width: 14px;
+                                                text: role.selected ? "✓" : "";
+                                                color: Theme.accent;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                                horizontal-alignment: center;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: "@" + role.name;
+                                                color: role.selected ? Colors.text : Colors.text-soft;
+                                                font-size: 12px;
+                                                font-weight: role.selected ? 600 : 400;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: role.id;
+                                                color: Colors.muted;
+                                                font-family: "monospace";
+                                                font-size: 10.5px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                        role-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { PublishState.toggle-policy-role(role.id); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel { text: "Allowed Discord Role IDs (optional, comma-separated)"; }
+                            LineEdit {
+                                placeholder-text: "e.g. 111111111111111111, 222222222222222222 (empty = any guild member when sign-in required)";
+                                text <=> PublishState.policy-roles-csv;
+                                edited(t) => { PublishState.policy-roles-text-changed(t); }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel { text: "Operator warning banner (optional)"; }
+                            LineEdit {
+                                placeholder-text: "Optional caution notice displayed to users on this addon card";
+                                text <=> PublishState.policy-warning;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle { horizontal-stretch: 1; }
+                            SoftButton {
+                                text: "Cancel";
+                                height: 28px;
+                                text-size: 12px;
+                                clicked => { PublishState.policy-addon-id = ""; }
+                            }
+                            AccentButton {
+                                text: "Save access & policy";
+                                height: 28px;
+                                text-size: 12px;
+                                enabled: !root.busy;
+                                clicked => {
+                                    PublishState.save-addon-policy(
+                                        addon.id,
+                                        PublishState.policy-require-auth,
+                                        PublishState.policy-roles-csv,
+                                        PublishState.policy-warning,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if PublishState.sync-addon-id == addon.id: Rectangle {
+                    background: Colors.card;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel { text: "Local file to upload *"; }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "Path to file (max 8 MiB)";
+                                    text <=> PublishState.sync-file-path;
+                                }
+                                if root.can-browse: SoftButton {
+                                    text: "Browse…";
+                                    height: 30px;
+                                    enabled: !root.busy;
+                                    clicked => { PublishState.browse-sync-file(addon.path); }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            FieldLabel { text: "Target path inside " + addon.path + "/"; }
+                            LineEdit {
+                                placeholder-text: addon.path + "/data.json (or just data.json / .data/prices.json)";
+                                text <=> PublishState.sync-target-path;
+                            }
+                            FieldHint {
+                                text: "Synced automatically to clients inside " + addon.path + "/. Must not collide with files in the addon .zip.";
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Switch {
+                                    text: "Live data file";
+                                    checked <=> PublishState.sync-live;
+                                }
+                                FieldHint {
+                                    text: "Pure data files only (.json, .txt, .csv, or literal-table .lua like away.lua — no functions/code); updates without bumping the addon release.";
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                AccentButton {
+                                    text: "Upload & sync";
+                                    height: 30px;
+                                    text-size: 12px;
+                                    enabled: !root.busy && !PublishState.author-key-mismatch;
+                                    clicked => {
+                                        PublishState.upsert-sync-file(
+                                            addon.id,
+                                            addon.path,
+                                            PublishState.sync-file-path,
+                                            PublishState.sync-target-path,
+                                            PublishState.sync-live,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if addon.is-owner && PublishState.collab-addon-id == addon.id: HorizontalLayout {
+                    spacing: 6px;
+                    LineEdit {
+                        horizontal-stretch: 2;
+                        placeholder-text: "Collaborator Discord User ID (18 digits)";
+                        text <=> PublishState.collab-discord-id;
+                    }
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Label / username (optional)";
+                        text <=> PublishState.collab-name;
+                    }
+                    AccentButton {
+                        text: "Request";
+                        height: 30px;
+                        text-size: 12px;
+                        enabled: !root.busy && !PublishState.author-key-mismatch;
+                        clicked => {
+                            PublishState.request-collaborator(addon.id, PublishState.collab-discord-id, PublishState.collab-name);
+                        }
+                    }
+                }
+                if (addon.is-owner || PublishState.is-reviewer) && PublishState.history-addon-id == addon.id: Rectangle {
+                    background: Colors.card;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            FieldLabel {
+                                horizontal-stretch: 1;
+                                text: "Archived Releases (current: r" + addon.release + ")";
+                            }
+                            SoftButton {
+                                text: "Reload";
+                                height: 24px;
+                                text-size: 11px;
+                                pad-x: 8px;
+                                enabled: !root.busy && !PublishState.history-loading;
+                                clicked => { PublishState.load-addon-history(addon.id); }
+                            }
+                        }
+                        LineEdit {
+                            placeholder-text: "Optional rollback reason (recorded in audit log)";
+                            text <=> PublishState.manage-reason;
+                        }
+                        if PublishState.history-loading: Text {
+                            text: "Loading archived releases…";
+                            color: Colors.muted;
+                            font-size: 12px;
+                        }
+                        if !PublishState.history-loading && PublishState.history-entries.length == 0: Text {
+                            text: "No archived releases available for rollback yet.";
+                            color: Colors.muted;
+                            font-size: 12px;
+                        }
+                        for h in PublishState.history-entries: HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: "r" + h.release + "  ·  v" + h.version + "  (" + h.size + ")  ·  " + h.archived-at;
+                                color: Colors.text-soft;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            SoftButton {
+                                text: "Roll back to r" + h.release;
+                                height: 26px;
+                                text-size: 11.5px;
+                                pad-x: 10px;
+                                enabled: !root.busy && !PublishState.author-key-mismatch;
+                                clicked => { PublishState.rollback-addon(addon.id, h.release, PublishState.manage-reason); }
+                            }
+                        }
+                    }
+                }
+                if (addon.is-owner || PublishState.is-reviewer) && PublishState.manage-addon-id == addon.id: Rectangle {
+                    background: Colors.card;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 6px;
+                            FieldLabel {
+                                text: addon.is-server-catalog
+                                    ? "Assign owner (adopt into in-app publishing)"
+                                    : "Transfer ownership";
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "Owner Discord User ID (15–22 digits)";
+                                    text <=> PublishState.transfer-user-id;
+                                }
+                                SoftButton {
+                                    text: addon.is-server-catalog ? "Assign owner" : "Transfer";
+                                    height: 30px;
+                                    text-size: 12px;
+                                    enabled: !root.busy && (PublishState.is-reviewer || !PublishState.author-key-mismatch);
+                                    clicked => { PublishState.transfer-addon-owner(addon.id, PublishState.transfer-user-id); }
+                                }
+                            }
+                            FieldHint {
+                                text: addon.is-server-catalog
+                                    ? "Imports this disk-only catalog addon into in-app publishing so the owner can push updates and manage collaborators."
+                                    : "Transfers catalog ownership of this addon to another verified Discord guild member.";
+                            }
+                        }
+                        Rectangle { height: 1px; background: Colors.border; }
+                        VerticalLayout {
+                            spacing: 6px;
+                            FieldLabel { text: "Unpublish from catalog"; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "Optional reason (recorded in audit log)";
+                                    text <=> PublishState.manage-reason;
+                                }
+                                if PublishState.unpublish-confirm-id != addon.id: SoftButton {
+                                    text: "Unpublish…";
+                                    danger: true;
+                                    height: 30px;
+                                    text-size: 12px;
+                                    enabled: !root.busy && (PublishState.is-reviewer || !PublishState.author-key-mismatch);
+                                    clicked => { PublishState.unpublish-confirm-id = addon.id; }
+                                }
+                                if PublishState.unpublish-confirm-id == addon.id: SoftButton {
+                                    text: "Cancel";
+                                    height: 30px;
+                                    text-size: 12px;
+                                    clicked => { PublishState.unpublish-confirm-id = ""; }
+                                }
+                                if PublishState.unpublish-confirm-id == addon.id: SoftButton {
+                                    text: "Confirm unpublish";
+                                    danger: true;
+                                    height: 30px;
+                                    text-size: 12px;
+                                    enabled: !root.busy && (PublishState.is-reviewer || !PublishState.author-key-mismatch);
+                                    clicked => {
+                                        PublishState.unpublish-confirm-id = "";
+                                        PublishState.unpublish-addon(addon.id, PublishState.manage-reason);
+                                    }
+                                }
+                            }
+                            FieldHint { text: "Archives the current release and removes this addon from the live server catalog."; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // My Submissions history
+    Card {
+        title: "Submission History";
+        hint: "Recent new-addon and update submissions on this server.";
+
+        if PublishState.my-submissions.length == 0: Text {
+            text: "No submissions yet on this server.";
+            color: Colors.muted;
+            font-size: 12.5px;
+        }
+        for sub in PublishState.my-submissions: Rectangle {
+            background: Colors.inset;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Colors.border;
+            VerticalLayout {
+                padding: 10px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 4px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: sub.name + " (" + sub.addon-id + ") v" + sub.version;
+                        color: Colors.text;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Badge {
+                            text: sub.status;
+                            tint: sub.status == "approved"
+                                ? Colors.ok
+                                : (sub.status == "rejected" ? Colors.error : Colors.attention);
+                        }
+                    }
+                }
+                if sub.review-note != "": Text {
+                    text: "Moderator note: " + sub.review-note;
+                    color: Colors.text-soft;
+                    font-size: 11.5px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

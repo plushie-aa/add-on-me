@@ -1,0 +1,44 @@
+[package]
+name = "addon-core"
+description = "Core non-GUI addon management, signing, publishing, and self-update library for add on me"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+addon-shared.workspace = true
+anyhow.workspace = true
+auto-launch = "0.6.1"
+base64.workspace = true
+dirs = "6"
+ed25519-dalek.workspace = true
+getrandom = "0.4"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+kdl.workspace = true
+keyring = "4"
+pulldown-cmark = { version = "0.13", default-features = false }
+reqwest = { version = "0.13", features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+zip.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+keyring-core = "1"
+tokio = { workspace = true, features = ["rt", "net", "io-util", "macros"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+addon-server = { path = "../server" }
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+tokio = { workspace = true, features = ["macros", "net"] }

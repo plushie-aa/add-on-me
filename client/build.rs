@@ -1,9 +1,6 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
-    let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
-    slint_build::compile_with_config("ui/app.slint", config).expect("compiling ui/app.slint");
-
     println!("cargo:rerun-if-changed=assets/icon.png");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=assets/icon_24.argb");

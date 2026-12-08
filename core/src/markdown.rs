@@ -1211,11 +1211,11 @@ Read [the guide][g].
             })
         );
 
-        let decoded = decode_image(include_bytes!("../assets/icon.png")).unwrap();
+        let decoded = decode_image(include_bytes!("../../client/assets/icon.png")).unwrap();
         assert_eq!((decoded.width, decoded.height), (155, 155));
         assert_eq!(decoded.rgba.len(), 155 * 155 * 4);
 
-        let icon = decode_icon(include_bytes!("../assets/icon.png")).unwrap();
+        let icon = decode_icon(include_bytes!("../../client/assets/icon.png")).unwrap();
         assert_eq!((icon.width, icon.height), (MAX_ICON_DIM, MAX_ICON_DIM));
         assert_eq!(icon.rgba.len(), (MAX_ICON_DIM * MAX_ICON_DIM * 4) as usize);
     }
@@ -1240,7 +1240,7 @@ Read [the guide][g].
         let addon = tmp.path().join("addon");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::create_dir_all(&addon).unwrap();
-        let png = include_bytes!("../assets/icon.png");
+        let png = include_bytes!("../../client/assets/icon.png");
         std::fs::write(outside.join("secret.png"), png).unwrap();
         std::fs::write(addon.join("good.png"), png).unwrap();
 

@@ -1,0 +1,19 @@
+[package]
+name = "addon-ui"
+description = "Compiled Slint UI components for add on me"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+# Generated Slint UI crate has no unit tests; skip building a duplicate `--test`
+# copy of the generated Slint code during `cargo test --workspace` / `clippy --all-targets`.
+test = false
+doctest = false
+
+[dependencies]
+slint.workspace = true
+
+[build-dependencies]
+slint-build = "1.16"

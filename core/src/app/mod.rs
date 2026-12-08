@@ -579,13 +579,11 @@ pub fn local_change(m: &ManagedAddon, info: &AddonInfo) -> Option<&'static str> 
 
 impl App {
     /// Loads settings (backing up unreadable files) and returns any startup warning.
-    #[cfg(test)]
     pub fn open(settings_path: PathBuf) -> (App, Option<String>) {
         Self::open_with_bundled(settings_path, None)
     }
 
     /// Loads settings, queues any unreviewed bundled config in `pending_bundled` for consent, and scans disk.
-    #[cfg(test)]
     pub fn open_with_bundled(settings_path: PathBuf, bundled_path: Option<&Path>) -> (App, Option<String>) {
         Self::open_with_bundled_inner(settings_path, bundled_path, true)
     }
@@ -1548,7 +1546,7 @@ impl App {
     }
 
     /// Updates Discord auth metadata; drops the bearer token only on explicit rejection (not `forbidden`/`unavailable`).
-    pub(crate) fn apply_auth_info(&mut self, source: &Source, auth_info: Option<addon_shared::AuthInfo>) {
+    pub fn apply_auth_info(&mut self, source: &Source, auth_info: Option<addon_shared::AuthInfo>) {
         if let Some(ai) = auth_info {
             let should_clear_token = ai.enabled
                 && self.credentials.get(&source.url).is_some()

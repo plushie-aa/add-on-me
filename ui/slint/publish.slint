@@ -1,0 +1,440 @@
+// Per-server Addon Publishing Studio & Moderator Review Queue.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Colors, SourceItem } from "theme.slint";
+import { PublishState } from "state.slint";
+import { AccentButton, SoftButton, Badge, SettingsTab, Card } from "components.slint";
+import { PublishSubmitTab } from "publish_submit.slint";
+import { PublishAddonsTab } from "publish_addons.slint";
+import { PublishKeyTab, PublishReviewTab } from "publish_review.slint";
+
+export component PublishPage inherits Rectangle {
+    in property <bool> busy;
+    in property <bool> can-browse;
+    in property <[SourceItem]> sources;
+
+    callback discord-sign-in(string);
+    callback copy-text(string);
+
+    property <bool> publish-ready: PublishState.selected-server-url != ""
+        && PublishState.server-signed-in
+        && PublishState.server-publish-enabled;
+
+    HorizontalLayout {
+        // ---- Left navigation rail: Server picker + Publish tabs
+        Rectangle {
+            horizontal-stretch: 0;
+            width: 214px;
+            background: Colors.bar;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.width;
+                VerticalLayout {
+                    padding: 10px;
+                    padding-top: 14px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    Text {
+                        text: "SERVERS";
+                        color: Colors.muted;
+                        font-size: 10px;
+                        font-weight: 700;
+                        letter-spacing: 0.8px;
+                    }
+                    VerticalLayout {
+                        spacing: 0px;
+                        for src in root.sources: VerticalLayout {
+                            padding-bottom: src.kind == "signed" ? 6px : 0px;
+                            if src.kind == "signed": Rectangle {
+                                height: 44px;
+                                border-radius: 8px;
+                                background: src.url == PublishState.selected-server-url
+                                    ? Theme.accent.with-alpha(0.16)
+                                    : (srv-ta.has-hover ? #ffffff0c : transparent);
+                                border-width: src.url == PublishState.selected-server-url ? 1px : 0px;
+                                border-color: Theme.accent.with-alpha(0.45);
+                                animate background { duration: 90ms; }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 10px;
+                                    spacing: 8px;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 3px;
+                                            height: 22px;
+                                            border-radius: 1.5px;
+                                            background: src.url == PublishState.selected-server-url ? Theme.accent : transparent;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text {
+                                            text: src.name;
+                                            color: src.url == PublishState.selected-server-url ? Colors.text : Colors.text-soft;
+                                            font-size: 12.5px;
+                                            font-weight: src.url == PublishState.selected-server-url ? 600 : 500;
+                                            overflow: elide;
+                                        }
+                                        HorizontalLayout {
+                                            spacing: 5px;
+                                            alignment: start;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Rectangle {
+                                                    width: 6px;
+                                                    height: 6px;
+                                                    border-radius: 3px;
+                                                    background: !src.auth-enabled ? Colors.muted
+                                                        : src.auth-user == "" ? Colors.attention
+                                                        : src.pending-reviews > 0 ? Colors.attention
+                                                        : src.publish-enabled ? Colors.ok
+                                                        : Colors.muted;
+                                                }
+                                            }
+                                            Text {
+                                                text: !src.auth-enabled ? "No Discord auth"
+                                                    : src.auth-user == "" ? "Sign in required"
+                                                    : !src.publish-enabled ? "Publishing off"
+                                                    : src.pending-reviews > 0 ? "@" + src.auth-user + " · " + src.pending-reviews + " to review"
+                                                    : src.is-reviewer ? "@" + src.auth-user + " · Reviewer"
+                                                    : "@" + src.auth-user;
+                                                color: src.pending-reviews > 0 ? Colors.attention
+                                                    : (src.auth-user != "" && src.publish-enabled ? Colors.ok : Colors.muted);
+                                                font-size: 10.5px;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+                                srv-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { PublishState.select-server(src.url); }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.publish-ready: VerticalLayout {
+                        padding-top: 6px;
+                        spacing: 4px;
+
+                        Rectangle { height: 1px; background: Colors.border; }
+
+                        VerticalLayout {
+                            padding-top: 6px;
+                            padding-bottom: 2px;
+                            Text {
+                                text: PublishState.is-reviewer ? "PUBLISH & REVIEW" : "PUBLISHING";
+                                color: Colors.muted;
+                                font-size: 10px;
+                                font-weight: 700;
+                                letter-spacing: 0.8px;
+                            }
+                        }
+                        SettingsTab {
+                            text: "Submit / Update";
+                            hint: "Upload an addon or release";
+                            active: PublishState.publish-tab == 0;
+                            clicked => { PublishState.publish-tab = 0; }
+                        }
+                        SettingsTab {
+                            text: PublishState.is-reviewer ? "Server & My Addons" : "My Addons";
+                            hint: PublishState.is-reviewer ? "Access gating, sync & releases" : "Owned, shared & collaborators";
+                            active: PublishState.publish-tab == 1;
+                            clicked => { PublishState.publish-tab = 1; }
+                        }
+                        SettingsTab {
+                            text: "Author Key";
+                            hint: "Ed25519 key for uploading";
+                            active: PublishState.publish-tab == 2;
+                            clicked => { PublishState.publish-tab = 2; }
+                        }
+                        if PublishState.is-reviewer: SettingsTab {
+                            text: PublishState.pending-review-total > 0
+                                ? "Review Queue (" + PublishState.pending-review-total + ")"
+                                : "Review Queue";
+                            hint: "Inspect diffs & approve submissions";
+                            active: PublishState.publish-tab == 3;
+                            clicked => { PublishState.publish-tab = 3; }
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { width: 1px; background: Colors.border; }
+
+        // ---- Main content area
+        ScrollView {
+            horizontal-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            viewport-width: self.width;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 16px;
+                alignment: start;
+
+                // Header bar for the selected server
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 3px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: PublishState.selected-server-name != ""
+                                    ? PublishState.selected-server-name
+                                    : "Publish & Review Addons";
+                                color: Colors.text;
+                                font-size: 19px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            if root.publish-ready: VerticalLayout {
+                                alignment: center;
+                                Badge {
+                                    text: "Publishing enabled";
+                                    tint: Colors.ok;
+                                }
+                            }
+                            if root.publish-ready && PublishState.is-reviewer: VerticalLayout {
+                                alignment: center;
+                                Badge {
+                                    text: PublishState.pending-review-total > 0
+                                        ? "Reviewer · " + PublishState.pending-review-total + " pending"
+                                        : "Reviewer";
+                                    tint: PublishState.pending-review-total > 0 ? Colors.attention : Colors.members;
+                                }
+                            }
+                            if PublishState.selected-server-url != "" && PublishState.server-signed-in && !PublishState.server-publish-enabled: VerticalLayout {
+                                alignment: center;
+                                Badge {
+                                    text: "Publishing disabled";
+                                    tint: Colors.muted;
+                                }
+                            }
+                        }
+                        Text {
+                            text: PublishState.selected-server-url != ""
+                                ? (PublishState.server-auth-user != ""
+                                    ? PublishState.selected-server-url + "  ·  Signed in as @" + PublishState.server-auth-user
+                                    : PublishState.selected-server-url)
+                                : "Add a signed addon server with Discord login in Settings → Sources.";
+                            color: Colors.muted;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                    }
+                    if PublishState.selected-server-url != "": VerticalLayout {
+                        alignment: center;
+                        SoftButton {
+                            text: "Refresh";
+                            height: 30px;
+                            pad-x: 12px;
+                            enabled: !root.busy;
+                            clicked => { PublishState.refresh-publish(); }
+                        }
+                    }
+                }
+
+                // Pending review callout banner when a reviewer is viewing another tab
+                if root.publish-ready && PublishState.is-reviewer && PublishState.pending-review-total > 0 && PublishState.publish-tab != 3: Rectangle {
+                    background: Colors.attention.with-alpha(0.12);
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Colors.attention.with-alpha(0.4);
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 12px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: PublishState.pending-review-total == 1
+                                ? "1 item is waiting in the moderator Review Queue."
+                                : PublishState.pending-review-total + " items are waiting in the moderator Review Queue.";
+                            color: Colors.text;
+                            font-size: 12.5px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                        AccentButton {
+                            text: "Open Review Queue →";
+                            height: 28px;
+                            clicked => { PublishState.publish-tab = 3; }
+                        }
+                    }
+                }
+
+                // Gate 1: No signed server selected
+                if PublishState.selected-server-url == "": Card {
+                    title: "No signed server configured";
+                    hint: "Publish addons or review pending submissions per server on a signed addon server with Discord login.";
+
+                    Text {
+                        text: "Open Settings → Sources to add a signed server first, then return here to upload addons or review moderator queue submissions.";
+                        color: Colors.text-soft;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // Gate 2: Not signed in with Discord
+                if PublishState.selected-server-url != "" && !PublishState.server-signed-in: Card {
+                    title: "Sign in with Discord to publish or review";
+                    hint: "Required to upload addons, manage collaborators, or review pending submissions on " + PublishState.selected-server-name + ".";
+
+                    Text {
+                        text: "Reviewers can inspect diffs and approve or reject submissions immediately after signing in. If you upload addons, add on me also generates a local Ed25519 signing key in your OS credential store and links its public half to your Discord account.";
+                        color: Colors.text-soft;
+                        font-size: 12.5px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        alignment: start;
+                        AccentButton {
+                            text: "Sign in with Discord";
+                            enabled: !root.busy;
+                            clicked => { root.discord-sign-in(PublishState.selected-server-url); }
+                        }
+                    }
+                }
+
+                // Gate 3: Signed in, but server doesn't have publishing enabled
+                if PublishState.selected-server-url != "" && PublishState.server-signed-in && !PublishState.server-publish-enabled: Card {
+                    title: "Publishing isn't enabled on this server";
+                    hint: PublishState.selected-server-name + " isn't accepting in-client addon submissions right now.";
+
+                    Rectangle {
+                        background: Colors.inset;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: Colors.border;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text {
+                                text: "For server admins";
+                                color: Colors.text;
+                                font-size: 12px;
+                                font-weight: 600;
+                            }
+                            Text {
+                                text: "Start addon-server with a signing key and reviewer role to enable author uploads and moderator reviews:";
+                                color: Colors.text-soft;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            Rectangle {
+                                background: Colors.window;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: Colors.border;
+                                HorizontalLayout {
+                                    padding: 8px;
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    Text {
+                                        text: "--publish-key <signing.key> --publish-reviewer-role <role-id>";
+                                        color: Theme.accent;
+                                        font-family: "monospace";
+                                        font-size: 11.5px;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: start;
+                        SoftButton {
+                            text: "Check again";
+                            height: 30px;
+                            enabled: !root.busy;
+                            clicked => { PublishState.refresh-publish(); }
+                        }
+                    }
+                }
+
+                // ---- Active Publish Tabs (when signed in & server supports publishing)
+                if root.publish-ready: VerticalLayout {
+                    spacing: 14px;
+
+                    // Compact key mismatch alert banner
+                    if PublishState.author-key-mismatch: Rectangle {
+                        background: Colors.attention.with-alpha(0.11);
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Colors.attention.with-alpha(0.45);
+                        HorizontalLayout {
+                            padding: 14px;
+                            spacing: 12px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 3px;
+                                Text {
+                                    text: "Different author key linked on this server";
+                                    color: Colors.attention;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                }
+                                Text {
+                                    text: "Your Discord account already has another device's Ed25519 key linked here. Rotate it to use this device.";
+                                    color: Colors.text-soft;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                AccentButton {
+                                    text: "Rotate & replace key";
+                                    height: 30px;
+                                    enabled: !root.busy;
+                                    clicked => { PublishState.link-author-key(true); }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==== TAB 0: SUBMIT NEW ADDON / PUSH UPDATE ====
+                    if PublishState.publish-tab == 0: PublishSubmitTab {
+                        busy: root.busy;
+                        can-browse: root.can-browse;
+                    }
+
+                    // ==== TAB 1: MY ADDONS, COLLABORATORS & SUBMISSIONS ====
+                    if PublishState.publish-tab == 1: PublishAddonsTab {
+                        busy: root.busy;
+                        can-browse: root.can-browse;
+                        wide: root.width >= 820px;
+                    }
+
+                    // ==== TAB 2: AUTHOR SIGNING KEY ====
+                    if PublishState.publish-tab == 2: PublishKeyTab {
+                        busy: root.busy;
+                        copy-text(t) => { root.copy-text(t); }
+                    }
+
+                    // ==== TAB 3: MODERATOR REVIEW QUEUE ====
+                    if PublishState.publish-tab == 3 && PublishState.is-reviewer: PublishReviewTab {
+                        busy: root.busy;
+                        can-browse: root.can-browse;
+                        wide: root.width >= 820px;
+                        copy-text(t) => { root.copy-text(t); }
+                    }
+                }
+            }
+        }
+    }
+}

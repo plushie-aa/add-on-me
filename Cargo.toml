@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["shared", "server", "client"]
+members = ["shared", "core", "ui", "server", "client"]
 
 [workspace.package]
 version = "0.3.2"
@@ -14,6 +14,9 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+[profile.dev.package.addon-ui]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -21,11 +24,14 @@ strip = "symbols"
 
 [workspace.dependencies]
 addon-shared = { path = "shared" }
+addon-core = { path = "core" }
+addon-ui = { path = "ui" }
 anyhow = "1"
 kdl = "6.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.10"
+slint = { version = "1.16", features = ["unstable-winit-030"] }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "time"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3"

@@ -11,11 +11,18 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY shared ./shared
 COPY server ./server
-# Workspace manifest lists `client`; include its Cargo.toml + minimal stubs
+# Workspace manifest lists `core`, `client`, and `ui`; include their Cargo.toml + minimal stubs
 # (including build.rs so Cargo's lockfile matches `[build-dependencies]`)
 # without downloading or compiling GUI crates for `--bin addon-server`.
+COPY core/Cargo.toml ./core/Cargo.toml
 COPY client/Cargo.toml ./client/Cargo.toml
-RUN mkdir -p client/src && printf 'fn main() {}\n' > client/src/main.rs && printf 'fn main() {}\n' > client/build.rs
+COPY ui/Cargo.toml ./ui/Cargo.toml
+RUN mkdir -p core/src client/src ui/src \
+    && printf '' > core/src/lib.rs \
+    && printf 'fn main() {}\n' > client/src/main.rs \
+    && printf 'fn main() {}\n' > client/build.rs \
+    && printf '' > ui/src/lib.rs \
+    && printf 'fn main() {}\n' > ui/build.rs
 
 RUN cargo build --release --locked --bin addon-server
 

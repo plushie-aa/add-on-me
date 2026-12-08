@@ -111,6 +111,25 @@ dependencies = [
 name = "add-on-me"
 version = "0.3.2"
 dependencies = [
+ "addon-core",
+ "addon-shared",
+ "addon-ui",
+ "anyhow",
+ "libc",
+ "open",
+ "rfd",
+ "slint",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
+ "x11rb",
+ "zbus",
+]
+
+[[package]]
+name = "addon-core"
+version = "0.3.2"
+dependencies = [
  "addon-server",
  "addon-shared",
  "anyhow",
@@ -127,21 +146,14 @@ dependencies = [
  "keyring",
  "keyring-core",
  "libc",
- "open",
  "pulldown-cmark",
  "rcgen",
  "reqwest",
- "rfd",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "slint",
- "slint-build",
  "tempfile",
  "tokio",
- "windows-sys 0.61.2",
- "x11rb",
- "zbus",
  "zeroize",
  "zip",
 ]
@@ -193,6 +205,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "addon-ui"
+version = "0.3.2"
+dependencies = [
+ "slint",
+ "slint-build",
 ]
 
 [[package]]

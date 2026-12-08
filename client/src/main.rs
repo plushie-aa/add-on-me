@@ -2,26 +2,19 @@
 
 //! Desktop GUI entrypoint (`add-on-me`), event loop, and system-tray lifecycle (`--tray`).
 
-mod addons_txt;
-mod api;
-mod app;
-mod autostart;
-mod credentials;
-mod detected;
-mod installer;
-mod instance;
-#[cfg(test)]
-mod integration_tests;
-mod markdown;
 mod os_dialogs;
 mod publish_callbacks;
-mod self_update;
-mod settings;
 mod tray;
 mod ui_callbacks;
 #[cfg(test)]
 mod ui_tests;
 mod view_model;
+
+pub use addon_core::{
+    addons_txt, api, app, autostart, credentials, detected, installer, instance, markdown, self_update, settings,
+    MutexExt, RwLockExt,
+};
+pub use addon_ui::*;
 
 use std::{
     cell::RefCell,
@@ -52,8 +45,6 @@ use crate::{
         window_grid_columns, PublishViewData,
     },
 };
-
-slint::include_modules!();
 
 type ChangelogCache = Option<(String, Vec<api::ChangelogRelease>)>;
 
@@ -93,34 +84,6 @@ struct Drawing {
 
 thread_local! {
     static WINDOW: RefCell<Option<AppWindow>> = const { RefCell::new(None) };
-}
-
-pub(crate) trait MutexExt<T> {
-    /// Acquires the mutex, recovering the inner guard if a previous holder panicked.
-    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T>;
-}
-
-impl<T> MutexExt<T> for Mutex<T> {
-    fn lock_or_recover(&self) -> std::sync::MutexGuard<'_, T> {
-        self.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-pub(crate) trait RwLockExt<T> {
-    /// Acquires a read lock, recovering the inner guard if a previous writer panicked.
-    fn read_or_recover(&self) -> std::sync::RwLockReadGuard<'_, T>;
-    /// Acquires a write lock, recovering the inner guard if a previous writer panicked.
-    fn write_or_recover(&self) -> std::sync::RwLockWriteGuard<'_, T>;
-}
-
-impl<T> RwLockExt<T> for RwLock<T> {
-    fn read_or_recover(&self) -> std::sync::RwLockReadGuard<'_, T> {
-        self.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn write_or_recover(&self) -> std::sync::RwLockWriteGuard<'_, T> {
-        self.write().unwrap_or_else(|e| e.into_inner())
-    }
 }
 
 impl Ctx {

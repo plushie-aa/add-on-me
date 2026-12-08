@@ -1654,7 +1654,7 @@ async fn loads_github_and_local_readmes_for_details() {
     std::fs::write(addons.join("LocalReadme/main.lua"), "-- local").unwrap();
     std::fs::write(
         addons.join("LocalReadme/shot.png"),
-        include_bytes!("../../assets/icon.png"),
+        include_bytes!("../../../client/assets/icon.png"),
     )
     .unwrap();
     std::fs::write(
@@ -1689,7 +1689,7 @@ async fn loads_github_and_local_readmes_for_details() {
         )
         .route(
             "/author/remote-addon/refs/heads/develop/docs/preview.png",
-            get(|| async { include_bytes!("../../assets/icon.png").as_slice() }),
+            get(|| async { include_bytes!("../../../client/assets/icon.png").as_slice() }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1828,7 +1828,7 @@ async fn signed_kdl_full_aac_metadata_dependencies_search_and_icon() {
     tokio::spawn(async move {
         let app = axum::Router::new().route(
             "/icon.png",
-            get(|| async { include_bytes!("../../assets/icon.png").as_slice() }),
+            get(|| async { include_bytes!("../../../client/assets/icon.png").as_slice() }),
         );
         axum::serve(icon_listener, app).await.unwrap();
     });

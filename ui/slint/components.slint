@@ -42,7 +42,7 @@ export component Chevron inherits Rectangle {
     in property <color> stroke-color: Colors.muted;
     width: 12px;
     height: 12px;
-    if root.direction == "down": Path {
+    Path {
         width: 100%;
         height: 100%;
         viewbox-x: 0;
@@ -51,35 +51,11 @@ export component Chevron inherits Rectangle {
         viewbox-height: 12;
         stroke: root.stroke-color;
         stroke-width: 1.8px;
-        MoveTo { x: 2.5; y: 4.25; }
-        LineTo { x: 6; y: 7.75; }
-        LineTo { x: 9.5; y: 4.25; }
-    }
-    if root.direction == "up": Path {
-        width: 100%;
-        height: 100%;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 12;
-        viewbox-height: 12;
-        stroke: root.stroke-color;
-        stroke-width: 1.8px;
-        MoveTo { x: 2.5; y: 7.75; }
-        LineTo { x: 6; y: 4.25; }
-        LineTo { x: 9.5; y: 7.75; }
-    }
-    if root.direction == "right": Path {
-        width: 100%;
-        height: 100%;
-        viewbox-x: 0;
-        viewbox-y: 0;
-        viewbox-width: 12;
-        viewbox-height: 12;
-        stroke: root.stroke-color;
-        stroke-width: 1.8px;
-        MoveTo { x: 4.25; y: 2.5; }
-        LineTo { x: 7.75; y: 6; }
-        LineTo { x: 4.25; y: 9.5; }
+        commands: root.direction == "up"
+            ? "M 2.5 7.75 L 6 4.25 L 9.5 7.75"
+            : root.direction == "right"
+                ? "M 4.25 2.5 L 7.75 6 L 4.25 9.5"
+                : "M 2.5 4.25 L 6 7.75 L 9.5 4.25";
     }
 }
 
@@ -225,7 +201,8 @@ export component CheckBox inherits Rectangle {
     background: root.checked ? Theme.accent : (touch.has-hover ? #ffffff14 : transparent);
     opacity: root.enabled ? 1.0 : 0.45;
     animate background { duration: 90ms; }
-    if root.checked: Path {
+    Path {
+        visible: root.checked;
         width: 100%;
         height: 100%;
         viewbox-x: 0;
@@ -234,9 +211,7 @@ export component CheckBox inherits Rectangle {
         viewbox-height: 16;
         stroke: Theme.on-accent;
         stroke-width: 2.2px;
-        MoveTo { x: 3.5; y: 8.2; }
-        LineTo { x: 6.7; y: 11.4; }
-        LineTo { x: 12.6; y: 4.8; }
+        commands: "M 3.5 8.2 L 6.7 11.4 L 12.6 4.8";
     }
     touch := TouchArea {
         enabled: root.enabled;
@@ -404,6 +379,18 @@ export component SettingsTab inherits Rectangle {
     }
 }
 
+component CardHeader inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> hint;
+    spacing: 10px;
+    Rectangle { width: 4px; border-radius: 2px; background: Theme.accent; }
+    VerticalLayout {
+        spacing: 3px;
+        if root.title != "": Text { text: root.title; font-size: 15px; font-weight: 700; color: Colors.text; }
+        if root.hint != "": Text { text: root.hint; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
+    }
+}
+
 // A card on the Settings page, with an accent bar beside its title.
 export component Card inherits Rectangle {
     in property <string> title;
@@ -415,14 +402,9 @@ export component Card inherits Rectangle {
     VerticalLayout {
         padding: 18px;
         spacing: 12px;
-        if root.title != "" || root.hint != "": HorizontalLayout {
-            spacing: 10px;
-            Rectangle { width: 4px; border-radius: 2px; background: Theme.accent; }
-            VerticalLayout {
-                spacing: 3px;
-                if root.title != "": Text { text: root.title; font-size: 15px; font-weight: 700; color: Colors.text; }
-                if root.hint != "": Text { text: root.hint; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
-            }
+        if root.title != "" || root.hint != "": CardHeader {
+            title: root.title;
+            hint: root.hint;
         }
         @children
     }
@@ -440,26 +422,33 @@ export component FieldHint inherits Text {
     wrap: word-wrap;
 }
 
+component FormSectionHeader inherits VerticalLayout {
+    in property <string> title;
+    in property <string> hint;
+    spacing: 2px;
+    Text {
+        text: root.title;
+        color: Colors.text;
+        font-size: 14px;
+        font-weight: 700;
+    }
+    if root.hint != "": Text {
+        text: root.hint;
+        color: Colors.muted;
+        font-size: 11.5px;
+        wrap: word-wrap;
+    }
+}
+
 // Grouped form section with heading, optional subtitle, and bordered card container.
 export component FormSection inherits VerticalLayout {
     in property <string> title;
     in property <string> hint;
     spacing: 8px;
 
-    VerticalLayout {
-        spacing: 2px;
-        Text {
-            text: root.title;
-            color: Colors.text;
-            font-size: 14px;
-            font-weight: 700;
-        }
-        if root.hint != "": Text {
-            text: root.hint;
-            color: Colors.muted;
-            font-size: 11.5px;
-            wrap: word-wrap;
-        }
+    FormSectionHeader {
+        title: root.title;
+        hint: root.hint;
     }
 
     Rectangle {
