@@ -162,6 +162,8 @@ pub struct SubmissionSummary {
     pub zip_sha256: String,
     #[serde(default)]
     pub lua_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_files: Vec<PublishedSyncFileSummary>,
     pub created_at: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub review_note: String,
@@ -330,6 +332,14 @@ pub struct RegisterKeyResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishSubmitSyncFile {
+    pub target: String,
+    #[serde(default)]
+    pub live: bool,
+    pub content_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishSubmitRequest {
     pub id: String,
     pub name: String,
@@ -363,6 +373,8 @@ pub struct PublishSubmitRequest {
     /// `"png"`, `"webp"`, `"jpg"`, or `"jpeg"` when `icon_base64` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon_ext: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_files: Vec<PublishSubmitSyncFile>,
     pub timestamp: i64,
     pub signature: String,
 }
@@ -498,6 +510,108 @@ pub fn sign_submit(
 ) -> String {
     let payload = submit_payload(discord_user_id, addon_id, version, path, zip_sha256, timestamp);
     B64.encode(key.sign(&payload).to_bytes())
+}
+
+/// Synced-file reference bound into a v2 submission signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SubmitSyncDigestEntry<'a> {
+    pub target: &'a str,
+    pub live: bool,
+    pub sha256: &'a str,
+}
+
+/// Domain-separated payload signed for a zip upload (uses v1 when `sync_files` is empty for backwards compatibility,
+/// and v2 binding sorted `(target, live, sha256)` entries when `sync_files` is non-empty).
+pub fn submit_payload_with_sync(
+    discord_user_id: &str,
+    addon_id: &str,
+    version: &str,
+    path: &str,
+    zip_sha256: &str,
+    sync_files: &[SubmitSyncDigestEntry<'_>],
+    timestamp: i64,
+) -> Vec<u8> {
+    if sync_files.is_empty() {
+        return submit_payload(discord_user_id, addon_id, version, path, zip_sha256, timestamp);
+    }
+    #[derive(Serialize)]
+    struct SyncEntry<'a> {
+        target: &'a str,
+        live: bool,
+        sha256: String,
+    }
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        discord_user_id: &'a str,
+        addon_id: &'a str,
+        version: &'a str,
+        path: &'a str,
+        zip_sha256: String,
+        sync_files: Vec<SyncEntry<'a>>,
+        timestamp: i64,
+    }
+    let mut sorted: Vec<SyncEntry<'_>> = sync_files
+        .iter()
+        .map(|s| SyncEntry {
+            target: s.target,
+            live: s.live,
+            sha256: s.sha256.to_ascii_lowercase(),
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.target.cmp(b.target));
+    let mut out = b"addon-manager-publish-submit-v2\n".to_vec();
+    out.extend_from_slice(
+        &serde_json::to_vec(&Payload {
+            discord_user_id,
+            addon_id,
+            version,
+            path,
+            zip_sha256: zip_sha256.to_ascii_lowercase(),
+            sync_files: sorted,
+            timestamp,
+        })
+        .expect("serializing publish submit v2 payload"),
+    );
+    out
+}
+
+pub fn sign_submit_with_sync(
+    input: &SubmitVerifyInput<'_>,
+    sync_files: &[SubmitSyncDigestEntry<'_>],
+    key: &SigningKey,
+) -> String {
+    let payload = submit_payload_with_sync(
+        input.discord_user_id,
+        input.addon_id,
+        input.version,
+        input.path,
+        input.zip_sha256,
+        sync_files,
+        input.timestamp,
+    );
+    B64.encode(key.sign(&payload).to_bytes())
+}
+
+pub fn verify_submit_with_sync(
+    input: &SubmitVerifyInput<'_>,
+    sync_files: &[SubmitSyncDigestEntry<'_>],
+    signature_b64: &str,
+    key: &VerifyingKey,
+) -> Result<(), SignatureProblem> {
+    let bytes = B64
+        .decode(signature_b64.trim())
+        .map_err(|_| SignatureProblem::Malformed)?;
+    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
+    let payload = submit_payload_with_sync(
+        input.discord_user_id,
+        input.addon_id,
+        input.version,
+        input.path,
+        input.zip_sha256,
+        sync_files,
+        input.timestamp,
+    );
+    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
 }
 
 /// Parameters for verifying an author's signed addon submission payload.

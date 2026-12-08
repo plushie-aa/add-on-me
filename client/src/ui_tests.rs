@@ -486,6 +486,7 @@ fn publish_studio_tabs_tags_and_server_switch_reset() {
                         zip_size: 2048,
                         zip_sha256: "abc123".into(),
                         lua_warnings: Vec::new(),
+                        sync_files: Vec::new(),
                         created_at: "2026-01-01T00:00:00Z".into(),
                     }],
                     pending_collaborator_reviews: Vec::new(),
@@ -567,6 +568,7 @@ fn review_queue_diff_viewer_renders_update_and_toggles() {
                         zip_size: 4096,
                         zip_sha256: "abc123".into(),
                         lua_warnings: Vec::new(),
+                        sync_files: Vec::new(),
                         created_at: "2026-01-01T00:00:00Z".into(),
                     }],
                     pending_collaborator_reviews: Vec::new(),
@@ -852,5 +854,83 @@ fn publish_access_policy_panel_and_role_picker_work() {
         assert!(!ps.get_policy_require_auth());
         assert_eq!(ps.get_policy_roles_csv().as_str(), "");
         assert_eq!(ps.get_policy_warning().as_str(), "");
+    });
+}
+
+#[test]
+fn publish_draft_sync_files_add_toggle_and_remove() {
+    run_on_ui_thread(|| {
+        let server_url = "https://guild.example".to_string();
+        let h = HeadlessHarness::new(|app| {
+            app.settings.sources.push(Source {
+                name: "Guild".into(),
+                url: server_url.clone(),
+                key: None,
+                kind: SourceKind::Signed,
+                auto_update: false,
+            });
+        });
+        h.ui.set_show_publish(true);
+        apply_publish(
+            &h.ui,
+            PublishViewData {
+                server_url: server_url.clone(),
+                server_name: "Guild".into(),
+                server_publish_enabled: true,
+                server_review_updates: true,
+                signed_in: true,
+                auth_user: "Author".into(),
+                is_reviewer: false,
+                local_key: "ed25519:authorkey".into(),
+                registered_key: "ed25519:authorkey".into(),
+                status: Some(PublishStatus {
+                    enabled: true,
+                    review_updates: true,
+                    is_reviewer: false,
+                    registered_key: Some("ed25519:authorkey".into()),
+                    my_addons: Vec::new(),
+                    my_submissions: Vec::new(),
+                    pending_reviews: Vec::new(),
+                    pending_collaborator_reviews: Vec::new(),
+                    guild_roles: Vec::new(),
+                }),
+            },
+        );
+
+        let ps = h.ui.global::<PublishState>();
+        ps.set_publish_tab(0);
+        ps.set_draft_path("xonme".into());
+        // Case-mismatched folder prefix + Windows backslashes must normalize cleanly to canonical `draft-path`.
+        ps.set_draft_sync_target_input("XONME\\.data\\synced\\GuildList.txt".into());
+        ps.set_draft_sync_live_input(true);
+        ps.invoke_add_draft_sync_file();
+        h.pump_and_render();
+
+        let model = ps.get_draft_sync_files();
+        assert_eq!(model.row_count(), 1);
+        let row = model.row_data(0).unwrap();
+        assert_eq!(row.target.as_str(), "xonme/.data/synced/GuildList.txt");
+        assert!(row.live);
+        assert!(
+            !row.included,
+            "manual row without local file should stay unchecked until browsed"
+        );
+
+        // Overlapping ancestor path must be rejected without adding a second row.
+        ps.set_draft_sync_target_input(".data/synced".into());
+        ps.invoke_add_draft_sync_file();
+        assert_eq!(ps.get_draft_sync_files().row_count(), 1);
+
+        // Toggle live mode off and back on.
+        ps.invoke_toggle_draft_sync_live(0);
+        assert!(!ps.get_draft_sync_files().row_data(0).unwrap().live);
+        ps.invoke_toggle_draft_sync_live(0);
+        assert!(ps.get_draft_sync_files().row_data(0).unwrap().live);
+        h.pump_and_render();
+
+        // Removing the row clears the list cleanly.
+        ps.invoke_remove_draft_sync_file(0);
+        h.pump_and_render();
+        assert_eq!(ps.get_draft_sync_files().row_count(), 0);
     });
 }

@@ -209,6 +209,15 @@ export struct PublishAddonItem {
     sync-files: [PublishSyncFileItem],
 }
 
+export struct PublishDraftSyncItem {
+    target: string,
+    live: bool,
+    file-path: string,
+    file-label: string,
+    size: string,
+    included: bool,
+}
+
 export struct PublishSubmissionItem {
     submission-id: string,
     addon-id: string,
@@ -222,6 +231,7 @@ export struct PublishSubmissionItem {
     is-update: bool,
     status: string,
     size: string,
+    sync-count: int,
     warnings: string,
     notes: string,
     created-at: string,

@@ -74,8 +74,8 @@ pub fn router_with_metrics(
 ) -> Router {
     const MAX_AUTH_POST_BYTES: usize = 4 * 1024;
     const MAX_PUBLISH_JSON_BYTES: usize = 32 * 1024;
-    // 16 MiB zip + 2 MiB icon base64-encoded (~24 MiB) + metadata JSON overhead.
-    const MAX_PUBLISH_SUBMIT_BYTES: usize = 28 * 1024 * 1024;
+    // 16 MiB zip + 2 MiB icon + optional synced files base64-encoded + metadata JSON overhead.
+    const MAX_PUBLISH_SUBMIT_BYTES: usize = 48 * 1024 * 1024;
     const MAX_PUBLISH_SYNC_BODY_BYTES: usize = 12 * 1024 * 1024;
     let mut app = Router::new()
         .route("/healthz", get(healthz))

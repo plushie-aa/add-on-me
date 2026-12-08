@@ -8,16 +8,17 @@ use std::{
 
 use addon_shared::{
     clean_rel_path,
-    config::parse_config,
+    config::{parse_config_with_default_path, SyncConfigEntry},
     is_safe_live_data_path, is_valid_discord_snowflake, is_valid_git_branch, is_valid_github_repo, is_valid_id,
     main_lua,
     publish::{
         key_registration_payload, sign_addon_manage_action, sign_collaborator_action, sign_key_registration,
-        sign_submit, sign_sync_file_remove, sign_sync_file_upsert, AddonHistoryResponse, CollaboratorActionRequest,
-        PublishStatus, PublishSubmitRequest, PublishSubmitResponse, PublishSyncFileRemoveRequest,
-        PublishSyncFileUpsertRequest, RegisterKeyRequest, ReviewDecisionRequest, RollbackAddonRequest,
-        SubmissionFilesResponse, TransferOwnerRequest, UnpublishAddonRequest, UpdateAddonPolicyRequest,
-        MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES,
+        sign_submit_with_sync, sign_sync_file_remove, sign_sync_file_upsert, AddonHistoryResponse,
+        CollaboratorActionRequest, PublishStatus, PublishSubmitRequest, PublishSubmitResponse, PublishSubmitSyncFile,
+        PublishSyncFileRemoveRequest, PublishSyncFileUpsertRequest, RegisterKeyRequest, ReviewDecisionRequest,
+        RollbackAddonRequest, SubmissionFilesResponse, SubmitSyncDigestEntry, SubmitVerifyInput, TransferOwnerRequest,
+        UnpublishAddonRequest, UpdateAddonPolicyRequest, MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES,
+        MAX_PUBLISH_ZIP_BYTES,
     },
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -36,6 +37,16 @@ const MAX_META_FILE_BYTES: usize = 256 * 1024;
 const MAX_FOLDER_PACK_FILES: usize = 20_000;
 const MAX_FOLDER_PACK_DEPTH: usize = 32;
 const MAX_FOLDER_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// One synced file attached to a Publish Studio draft (auto-populated from `addon.kdl` or added manually).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftSyncFile {
+    pub target: String,
+    pub live: bool,
+    pub file_path: String,
+    pub size: u64,
+    pub included: bool,
+}
 
 /// Form values submitted from the client's Publish Studio.
 #[derive(Debug, Clone, Default)]
@@ -56,6 +67,7 @@ pub struct PublishDraft {
     pub notes: String,
     pub zip_path: String,
     pub icon_path: String,
+    pub sync_files: Vec<DraftSyncFile>,
 }
 
 /// Auto-extracted metadata when an author selects a `.zip` file or addon folder to publish.
@@ -79,6 +91,8 @@ pub struct DraftZipMeta {
     pub icon_path: String,
     /// Raw bytes of the auto-detected icon for rendering a live preview thumbnail.
     pub icon_bytes: Option<Vec<u8>>,
+    /// Synced files declared in `addon.kdl` (with local paths auto-resolved when inspecting a folder).
+    pub sync_files: Vec<DraftSyncFile>,
     pub warnings: Vec<String>,
     pub metadata_sources: Vec<String>,
 }
@@ -118,6 +132,7 @@ pub fn inspect_draft_source(source_path: &Path) -> Result<DraftZipMeta> {
 #[derive(Debug, Default)]
 struct ExtraMetadata {
     id: Option<String>,
+    path: Option<String>,
     name: Option<String>,
     version: Option<String>,
     author: Option<String>,
@@ -130,6 +145,7 @@ struct ExtraMetadata {
     library: bool,
     kofi: Option<String>,
     icon_rel: Option<String>,
+    sync_entries: Vec<SyncConfigEntry>,
     sources: Vec<String>,
 }
 
@@ -168,10 +184,10 @@ struct JsonAddonManifest {
 }
 
 impl ExtraMetadata {
-    fn merge_kdl(&mut self, file_label: &str, text: &str, default_id: &str) {
+    fn merge_kdl(&mut self, file_label: &str, text: &str, default_id: &str, default_path: &str) {
         let declared_id = addon_shared::config::extract_kdl_declared_id(text);
         let parse_id = declared_id.as_deref().unwrap_or(default_id);
-        let Ok(cfg) = parse_config(text, parse_id) else {
+        let Ok(cfg) = parse_config_with_default_path(text, parse_id, default_path) else {
             return;
         };
         let mut contributed = false;
@@ -180,6 +196,10 @@ impl ExtraMetadata {
                 self.id = Some(id);
                 contributed = true;
             }
+        }
+        if self.path.is_none() && !cfg.path.is_empty() && !cfg.path.contains('/') && cfg.path != default_path {
+            self.path = Some(cfg.path.clone());
+            contributed = true;
         }
         if self.name.is_none() {
             if let Some(v) = cfg.name.filter(|s| !s.trim().is_empty()) {
@@ -258,6 +278,10 @@ impl ExtraMetadata {
                     contributed = true;
                 }
             }
+        }
+        if self.sync_entries.is_empty() && !cfg.sync.is_empty() {
+            self.sync_entries = cfg.sync;
+            contributed = true;
         }
         if contributed {
             self.sources.push(file_label.to_string());
@@ -390,7 +414,7 @@ fn inspect_draft_zip_file(zip_path: &Path) -> Result<DraftZipMeta> {
     for kdl_name in ["addon.kdl", root_kdl.as_str()] {
         if let Some((label, raw)) = read_zip_subfile_ci(&mut archive, &root, kdl_name, MAX_META_FILE_BYTES) {
             if let Ok(text) = std::str::from_utf8(&raw) {
-                extra.merge_kdl(&label, text, &default_id);
+                extra.merge_kdl(&label, text, &default_id, &root);
             }
         }
     }
@@ -425,6 +449,18 @@ fn inspect_draft_zip_file(zip_path: &Path) -> Result<DraftZipMeta> {
         }
     }
 
+    let sync_files: Vec<DraftSyncFile> = extra
+        .sync_entries
+        .iter()
+        .map(|entry| DraftSyncFile {
+            target: entry.target.clone(),
+            live: entry.live,
+            file_path: String::new(),
+            size: 0,
+            included: false,
+        })
+        .collect();
+
     Ok(assemble_draft_meta(DraftSourceParts {
         is_folder: false,
         root,
@@ -434,6 +470,7 @@ fn inspect_draft_zip_file(zip_path: &Path) -> Result<DraftZipMeta> {
         icon_path,
         icon_source,
         icon_bytes,
+        sync_files,
     }))
 }
 
@@ -471,7 +508,7 @@ fn inspect_draft_folder(dir_path: &Path) -> Result<DraftZipMeta> {
         if let Some((rel, full)) = find_folder_file_ci(&files, kdl_name) {
             if let Ok(raw) = read_bounded_no_symlink(full, MAX_META_FILE_BYTES, kdl_name) {
                 if let Ok(text) = std::str::from_utf8(&raw) {
-                    extra.merge_kdl(rel, text, &default_id);
+                    extra.merge_kdl(rel, text, &default_id, &root);
                 }
             }
         }
@@ -511,16 +548,82 @@ fn inspect_draft_folder(dir_path: &Path) -> Result<DraftZipMeta> {
         }
     }
 
+    let effective_root = extra.path.clone().unwrap_or(root);
+    let sync_files: Vec<DraftSyncFile> = extra
+        .sync_entries
+        .iter()
+        .map(|entry| {
+            let resolved = resolve_local_sync_file(&addon_dir, &effective_root, entry);
+            match resolved {
+                Some((full_path, size)) => DraftSyncFile {
+                    target: entry.target.clone(),
+                    live: entry.live,
+                    file_path: full_path.to_string_lossy().into_owned(),
+                    size,
+                    included: true,
+                },
+                None => DraftSyncFile {
+                    target: entry.target.clone(),
+                    live: entry.live,
+                    file_path: String::new(),
+                    size: 0,
+                    included: false,
+                },
+            }
+        })
+        .collect();
+
     Ok(assemble_draft_meta(DraftSourceParts {
         is_folder: true,
-        root,
+        root: effective_root,
         default_id,
         lua: &lua,
         extra,
         icon_path,
         icon_source,
         icon_bytes,
+        sync_files,
     }))
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn resolve_local_sync_file(addon_dir: &Path, root: &str, entry: &SyncConfigEntry) -> Option<(PathBuf, u64)> {
+    let prefix = format!("{root}/");
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(rel) = strip_prefix_ci(&entry.target, &prefix) {
+        candidates.push(addon_dir.join(rel));
+    }
+    if let Some((_, rel)) = entry.target.split_once('/') {
+        candidates.push(addon_dir.join(rel));
+    }
+    if let Some(rel) = strip_prefix_ci(&entry.path, &prefix) {
+        candidates.push(addon_dir.join(rel));
+    }
+    candidates.push(addon_dir.join(&entry.path));
+    candidates.push(addon_dir.join(".data").join(&entry.path));
+    if let Some(leaf) = entry.target.rsplit('/').next().filter(|s| !s.is_empty()) {
+        candidates.push(addon_dir.join(".data").join(leaf));
+    }
+    for cand in candidates {
+        let Ok(meta) = std::fs::symlink_metadata(&cand) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        if len <= MAX_PUBLISH_SYNC_FILE_BYTES as u64 {
+            return Some((cand, len));
+        }
+    }
+    None
 }
 
 struct DraftSourceParts<'a> {
@@ -532,6 +635,7 @@ struct DraftSourceParts<'a> {
     icon_path: String,
     icon_source: Option<String>,
     icon_bytes: Option<Vec<u8>>,
+    sync_files: Vec<DraftSyncFile>,
 }
 
 fn assemble_draft_meta(parts: DraftSourceParts<'_>) -> DraftZipMeta {
@@ -544,6 +648,7 @@ fn assemble_draft_meta(parts: DraftSourceParts<'_>) -> DraftZipMeta {
         icon_path,
         icon_source,
         icon_bytes,
+        sync_files,
     } = parts;
     let mut metadata_sources: Vec<String> = Vec::new();
     if lua.name.is_some() || lua.version.is_some() || lua.author.is_some() || lua.description.is_some() {
@@ -586,13 +691,32 @@ fn assemble_draft_meta(parts: DraftSourceParts<'_>) -> DraftZipMeta {
         kofi: extra.kofi.unwrap_or_default(),
         icon_path,
         icon_bytes,
+        sync_files,
         warnings: lua.warnings.clone(),
         metadata_sources,
     }
 }
 
 /// Packs a local addon folder into an in-memory `.zip` archive rooted at `<expected_folder>/...`.
+#[cfg(test)]
 pub fn pack_folder_to_zip_bytes(dir_path: &Path, expected_folder: &str) -> Result<Vec<u8>> {
+    pack_folder_to_zip_bytes_excluding(dir_path, expected_folder, &[])
+}
+
+fn sync_paths_overlap_ci(a: &str, b: &str) -> bool {
+    let al = a.trim_end_matches('/').to_ascii_lowercase();
+    let bl = b.trim_end_matches('/').to_ascii_lowercase();
+    al == bl || al.starts_with(&format!("{bl}/")) || bl.starts_with(&format!("{al}/"))
+}
+
+/// Packs a local addon folder into an in-memory `.zip` archive rooted at `<expected_folder>/...`,
+/// omitting any files whose packed path matches or overlaps `excluded_targets` (e.g. synced files
+/// uploaded separately so they do not collide with the zip archive).
+pub fn pack_folder_to_zip_bytes_excluding(
+    dir_path: &Path,
+    expected_folder: &str,
+    excluded_targets: &[String],
+) -> Result<Vec<u8>> {
     if expected_folder.is_empty()
         || expected_folder.contains('/')
         || expected_folder.contains('\\')
@@ -651,6 +775,12 @@ pub fn pack_folder_to_zip_bytes(dir_path: &Path, expected_folder: &str) -> Resul
                 rel.as_str()
             };
             let entry_name = format!("{expected_folder}/{pack_rel}");
+            if excluded_targets
+                .iter()
+                .any(|excl| sync_paths_overlap_ci(&entry_name, excl))
+            {
+                continue;
+            }
             writer
                 .start_file(&entry_name, options)
                 .with_context(|| format!("adding {entry_name} to zip"))?;
@@ -1205,6 +1335,9 @@ pub async fn submit_addon(
             if draft.icon_path.trim().is_empty() {
                 draft.icon_path = meta.icon_path;
             }
+            if draft.sync_files.is_empty() {
+                draft.sync_files = meta.sync_files;
+            }
         }
     }
     let id = draft.id.trim().to_string();
@@ -1226,10 +1359,52 @@ pub async fn submit_addon(
     // Ensure author key exists locally and is linked to Discord on this server.
     let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
 
-    // Read (or auto-zip folder) & validate archive + optional icon on a blocking thread.
+    // Read (or auto-zip folder) & validate archive, optional icon, and included synced files on a blocking thread.
     let icon_path_str = clean_user_path(&draft.icon_path);
     let expected_folder = folder.clone();
-    let (zip_bytes, icon_pair) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let draft_sync_files = draft.sync_files;
+    let (zip_bytes, icon_pair, prepared_sync) = tokio::task::spawn_blocking(move || -> Result<_> {
+        // Validate and read included synced files FIRST so folder packing can cleanly omit
+        // non-`.data/` synced files from the zip instead of colliding with them on the server.
+        let mut prepared_sync: Vec<(String, bool, String, String)> = Vec::new();
+        let required_prefix = format!("{expected_folder}/");
+        for sf in draft_sync_files {
+            if !sf.included {
+                continue;
+            }
+            let fp = clean_user_path(&sf.file_path);
+            if fp.is_empty() {
+                bail!("Synced file {:?} is checked for upload but has no local file chosen.", sf.target);
+            }
+            let normalized_raw = sf.target.trim().replace('\\', "/");
+            let trimmed_raw = normalized_raw.trim_start_matches('/');
+            let mut target = clean_rel_path(trimmed_raw)
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| anyhow!("Synced file target {:?} is not a safe relative path.", sf.target))?;
+            if let Some(tail) = strip_prefix_ci(&target, &required_prefix) {
+                target = format!("{expected_folder}/{tail}");
+            } else {
+                bail!("Synced file target {target:?} must be inside {expected_folder}/.");
+            }
+            if prepared_sync
+                .iter()
+                .any(|(existing, _, _, _)| sync_paths_overlap_ci(existing, &target))
+            {
+                bail!("Synced file target {target:?} duplicates or overlaps another synced file.");
+            }
+            if sf.live && !is_safe_live_data_path(&target) {
+                bail!("Live synced file {target:?} must use an allowed data extension.");
+            }
+            let bytes = read_bounded_no_symlink(Path::new(&fp), MAX_PUBLISH_SYNC_FILE_BYTES, "synced file")?;
+            if sf.live {
+                addon_shared::validate_live_data_bytes(&target, &bytes)
+                    .map_err(|why| anyhow!("Live synced file {target:?} rejected: {why}"))?;
+            }
+            let sha256 = hex::encode(Sha256::digest(&bytes));
+            prepared_sync.push((target, sf.live, sha256, B64.encode(bytes)));
+        }
+        let excluded_sync_targets: Vec<String> = prepared_sync.iter().map(|(t, _, _, _)| t.clone()).collect();
+
         let zp = PathBuf::from(&zip_path_str);
         let src_meta = std::fs::symlink_metadata(&zp)
             .with_context(|| format!("could not inspect addon source {}", zp.display()))?;
@@ -1237,7 +1412,7 @@ pub async fn submit_addon(
             bail!("refusing to follow symlink for addon source ({})", zp.display());
         }
         let zip_bytes = if src_meta.is_dir() {
-            pack_folder_to_zip_bytes(&zp, &expected_folder)
+            pack_folder_to_zip_bytes_excluding(&zp, &expected_folder, &excluded_sync_targets)
                 .with_context(|| format!("zipping addon folder {}", zp.display()))?
         } else if src_meta.is_file() {
             read_bounded_no_symlink(&zp, MAX_PUBLISH_ZIP_BYTES, "addon zip")?
@@ -1251,6 +1426,30 @@ pub async fn submit_addon(
                 scanned.root_name(),
                 expected_folder
             );
+        }
+        if !excluded_sync_targets.is_empty() {
+            let mut archive = ZipArchive::new(Cursor::new(zip_bytes.as_slice()))
+                .context("checking addon zip against synced files")?;
+            for i in 0..archive.len() {
+                let entry = archive.by_index(i).context("reading zip entry")?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let Some(rel) = entry
+                    .enclosed_name()
+                    .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
+                else {
+                    continue;
+                };
+                if let Some(target) = excluded_sync_targets
+                    .iter()
+                    .find(|t| sync_paths_overlap_ci(&rel, t))
+                {
+                    bail!(
+                        "Archive entry {rel:?} conflicts with synced file {target:?}; remove it from the .zip or uncheck the synced file."
+                    );
+                }
+            }
         }
         let icon_pair = if let Some(embedded_rel) = icon_path_str.strip_prefix(ZIP_ICON_PREFIX) {
             let clean_icon_rel = clean_rel_path(embedded_rel.trim())
@@ -1285,22 +1484,41 @@ pub async fn submit_addon(
         } else {
             None
         };
-        Ok((zip_bytes, icon_pair))
+        Ok((zip_bytes, icon_pair, prepared_sync))
     })
     .await
     .context("preparing addon archive failed")??;
 
     let zip_sha256 = hex::encode(Sha256::digest(&zip_bytes));
     let timestamp = now_unix_secs();
-    let signature = sign_submit(
-        &discord_id,
-        &id,
-        &version,
-        &folder,
-        &zip_sha256,
-        timestamp,
+    let sync_digest_refs: Vec<SubmitSyncDigestEntry<'_>> = prepared_sync
+        .iter()
+        .map(|(target, live, sha256, _)| SubmitSyncDigestEntry {
+            target: target.as_str(),
+            live: *live,
+            sha256: sha256.as_str(),
+        })
+        .collect();
+    let signature = sign_submit_with_sync(
+        &SubmitVerifyInput {
+            discord_user_id: &discord_id,
+            addon_id: &id,
+            version: &version,
+            path: &folder,
+            zip_sha256: &zip_sha256,
+            timestamp,
+        },
+        &sync_digest_refs,
         &signing_key,
     );
+    let sync_files: Vec<PublishSubmitSyncFile> = prepared_sync
+        .into_iter()
+        .map(|(target, live, _, content_base64)| PublishSubmitSyncFile {
+            target,
+            live,
+            content_base64,
+        })
+        .collect();
 
     let (icon_ext, icon_base64) = match icon_pair {
         Some((ext, b64)) => (Some(ext), Some(b64)),
@@ -1337,6 +1555,7 @@ pub async fn submit_addon(
         zip_base64: B64.encode(zip_bytes),
         icon_base64,
         icon_ext,
+        sync_files,
         timestamp,
         signature,
     };

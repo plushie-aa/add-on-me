@@ -878,6 +878,115 @@ export component PublishPage inherits Rectangle {
                             }
                         }
 
+                        // ---- Section 6: Synced Files (auto-populated from addon.kdl or added manually)
+                        FormSection {
+                            title: "Synced Files (" + PublishState.draft-sync-files.length + ")";
+                            hint: "Auto-detected from addon.kdl sync entries when picking a folder, or add files manually to upload alongside this release.";
+
+                            if PublishState.draft-sync-files.length == 0: FieldHint {
+                                text: "No synced files attached. Add a sync { ... } block in addon.kdl or add one below.";
+                            }
+
+                            for sf[idx] in PublishState.draft-sync-files: Rectangle {
+                                background: Colors.inset;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: sf.included ? Theme.accent.with-alpha(0.45) : Colors.border;
+                                VerticalLayout {
+                                    padding: 8px;
+                                    spacing: 6px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Rectangle {
+                                            width: 20px;
+                                            height: 20px;
+                                            border-radius: 4px;
+                                            border-width: 1px;
+                                            border-color: sf.included ? Theme.accent : Colors.border;
+                                            background: sf.included ? Theme.accent.with-alpha(0.22) : transparent;
+                                            Text {
+                                                text: sf.included ? "✓" : "";
+                                                color: Theme.accent;
+                                                font-size: 12px;
+                                                font-weight: 700;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { PublishState.toggle-draft-sync-included(idx); }
+                                            }
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: sf.target;
+                                            color: sf.included ? Colors.text : Colors.muted;
+                                            font-family: "monospace";
+                                            font-size: 11.5px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        SoftButton {
+                                            text: sf.live ? "Live" : "Static";
+                                            height: 24px;
+                                            text-size: 11px;
+                                            pad-x: 8px;
+                                            clicked => { PublishState.toggle-draft-sync-live(idx); }
+                                        }
+                                        if root.can-browse: SoftButton {
+                                            text: sf.file-path == "" ? "Browse…" : "Change…";
+                                            height: 24px;
+                                            text-size: 11px;
+                                            pad-x: 8px;
+                                            enabled: !root.busy;
+                                            clicked => { PublishState.browse-draft-sync-file(idx); }
+                                        }
+                                        SoftButton {
+                                            text: "×";
+                                            danger: true;
+                                            height: 24px;
+                                            text-size: 12px;
+                                            pad-x: 7px;
+                                            clicked => { PublishState.remove-draft-sync-file(idx); }
+                                        }
+                                    }
+                                    Text {
+                                        text: sf.file-path == ""
+                                            ? "Not found locally — click Browse… to pick a file (or leave unchecked to skip)"
+                                            : sf.file-label + (sf.size != "" ? "  (" + sf.size + ")" : "");
+                                        color: sf.file-path == "" ? Colors.attention : Colors.muted;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "Add target path (e.g. " + (PublishState.draft-path != "" ? PublishState.draft-path : "Addon") + "/.data/synced/GuildList.txt)";
+                                    text <=> PublishState.draft-sync-target-input;
+                                    accepted => { PublishState.add-draft-sync-file(); }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Switch {
+                                        text: "Live";
+                                        checked <=> PublishState.draft-sync-live-input;
+                                    }
+                                }
+                                SoftButton {
+                                    text: "+ Add";
+                                    height: 30px;
+                                    text-size: 12px;
+                                    pad-x: 10px;
+                                    enabled: !root.busy && PublishState.draft-sync-target-input != "";
+                                    clicked => { PublishState.add-draft-sync-file(); }
+                                }
+                            }
+                        }
+
                         // Submit footer
                         HorizontalLayout {
                             alignment: end;
@@ -981,6 +1090,7 @@ export component PublishPage inherits Rectangle {
                                                 text-size: 12px;
                                                 pad-x: 10px;
                                                 clicked => {
+                                                    PublishState.reset-draft();
                                                     PublishState.draft-is-update = true;
                                                     PublishState.draft-id = addon.id;
                                                     PublishState.draft-name = addon.name;
@@ -1108,8 +1218,8 @@ export component PublishPage inherits Rectangle {
                                         }
                                     }
 
-                                    // Action buttons: wrapped into two clean rows so buttons never clip on narrower windows
-                                    VerticalLayout {
+                                    // Action buttons: responsive multi-row wrap so buttons never clip even at 640px min-width
+                                    if root.width >= 820px: VerticalLayout {
                                         spacing: 6px;
                                         HorizontalLayout {
                                             alignment: start;
@@ -1182,6 +1292,104 @@ export component PublishPage inherits Rectangle {
                                                     }
                                                 }
                                             }
+                                            SoftButton {
+                                                text: PublishState.manage-addon-id == addon.id
+                                                    ? "Hide manage"
+                                                    : (addon.is-server-catalog ? "Assign / Unpublish" : "Transfer / Unpublish");
+                                                height: 28px;
+                                                text-size: 12px;
+                                                pad-x: 10px;
+                                                clicked => {
+                                                    if PublishState.manage-addon-id == addon.id {
+                                                        PublishState.manage-addon-id = "";
+                                                        PublishState.unpublish-confirm-id = "";
+                                                    } else {
+                                                        PublishState.manage-addon-id = addon.id;
+                                                        PublishState.transfer-user-id = "";
+                                                        PublishState.manage-reason = "";
+                                                        PublishState.unpublish-confirm-id = "";
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if root.width < 820px: VerticalLayout {
+                                        spacing: 6px;
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
+                                            SoftButton {
+                                                text: PublishState.sync-addon-id == addon.id ? "Hide synced file form" : "+ Synced file";
+                                                height: 28px;
+                                                text-size: 12px;
+                                                pad-x: 10px;
+                                                clicked => {
+                                                    if PublishState.sync-addon-id == addon.id {
+                                                        PublishState.sync-addon-id = "";
+                                                    } else {
+                                                        PublishState.sync-addon-id = addon.id;
+                                                        PublishState.sync-file-path = "";
+                                                        PublishState.sync-target-path = "";
+                                                        PublishState.sync-live = false;
+                                                    }
+                                                }
+                                            }
+                                            if addon.is-owner: SoftButton {
+                                                text: PublishState.collab-addon-id == addon.id ? "Hide collaborator form" : "+ Request collaborator";
+                                                height: 28px;
+                                                text-size: 12px;
+                                                pad-x: 10px;
+                                                clicked => {
+                                                    if PublishState.collab-addon-id == addon.id {
+                                                        PublishState.collab-addon-id = "";
+                                                    } else {
+                                                        PublishState.collab-addon-id = addon.id;
+                                                        PublishState.collab-discord-id = "";
+                                                        PublishState.collab-name = "";
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if addon.is-owner || PublishState.is-reviewer: HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
+                                            SoftButton {
+                                                text: PublishState.history-addon-id == addon.id ? "Hide history" : "History / Rollback";
+                                                height: 28px;
+                                                text-size: 12px;
+                                                pad-x: 10px;
+                                                enabled: !root.busy;
+                                                clicked => {
+                                                    if PublishState.history-addon-id == addon.id {
+                                                        PublishState.history-addon-id = "";
+                                                    } else {
+                                                        PublishState.history-addon-id = addon.id;
+                                                        PublishState.manage-reason = "";
+                                                        PublishState.load-addon-history(addon.id);
+                                                    }
+                                                }
+                                            }
+                                            if PublishState.is-reviewer: SoftButton {
+                                                text: PublishState.policy-addon-id == addon.id ? "Hide access" : "Access & Policy";
+                                                height: 28px;
+                                                text-size: 12px;
+                                                pad-x: 10px;
+                                                clicked => {
+                                                    if PublishState.policy-addon-id == addon.id {
+                                                        PublishState.policy-addon-id = "";
+                                                    } else {
+                                                        PublishState.policy-addon-id = addon.id;
+                                                        PublishState.policy-require-auth = addon.require-auth;
+                                                        PublishState.policy-roles-csv = addon.require-roles-csv;
+                                                        PublishState.policy-warning = addon.warning;
+                                                        PublishState.policy-roles-text-changed(addon.require-roles-csv);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if addon.is-owner || PublishState.is-reviewer: HorizontalLayout {
+                                            alignment: start;
+                                            spacing: 8px;
                                             SoftButton {
                                                 text: PublishState.manage-addon-id == addon.id
                                                     ? "Hide manage"
@@ -1744,6 +1952,13 @@ export component PublishPage inherits Rectangle {
                                             Badge {
                                                 text: sub.is-update ? "Update" : "New addon";
                                                 tint: sub.is-update ? Colors.attention : Theme.accent;
+                                            }
+                                        }
+                                        if sub.sync-count > 0: VerticalLayout {
+                                            alignment: center;
+                                            Badge {
+                                                text: sub.sync-count + (sub.sync-count == 1 ? " synced file" : " synced files");
+                                                tint: Colors.ok;
                                             }
                                         }
                                         VerticalLayout {

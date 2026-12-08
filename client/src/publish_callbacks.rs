@@ -1,6 +1,12 @@
 //! Publish Studio & Moderator Review Queue Slint callbacks and form helpers.
 
+use std::sync::atomic::AtomicU64;
+
+use slint::Model;
+
 use crate::*;
+
+static DRAFT_SYNC_GEN: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
     // ---- Per-server Addon Publishing Studio & Moderator Review Queue
@@ -183,6 +189,173 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    ui.global::<PublishState>().on_toggle_draft_sync_included({
+        let weak = ui.as_weak();
+        move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            if idx < 0 {
+                return;
+            }
+            let ps = ui.global::<PublishState>();
+            let model = ps.get_draft_sync_files();
+            let Some(cur) = model.row_data(idx as usize) else {
+                return;
+            };
+            if !cur.included && cur.file_path.is_empty() {
+                if ui.get_can_browse() {
+                    ps.invoke_browse_draft_sync_file(idx);
+                } else {
+                    set_status(
+                        &ui,
+                        "Choose a local file for this synced entry before including it.",
+                        true,
+                    );
+                }
+                return;
+            }
+            update_draft_sync_item(&ui, idx, |item| {
+                item.included = !item.included;
+            });
+        }
+    });
+
+    ui.global::<PublishState>().on_toggle_draft_sync_live({
+        let weak = ui.as_weak();
+        move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            update_draft_sync_item(&ui, idx, |item| {
+                item.live = !item.live;
+            });
+        }
+    });
+
+    ui.global::<PublishState>().on_browse_draft_sync_file({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            if idx < 0 {
+                return;
+            }
+            let ps = ui.global::<PublishState>();
+            let Some(cur) = ps.get_draft_sync_files().row_data(idx as usize) else {
+                return;
+            };
+            let expected_target = cur.target.to_string();
+            let gen = DRAFT_SYNC_GEN.load(Ordering::SeqCst);
+            spawn_file_dialog(&ctx, SYNC_FILE_DIALOG, move |ctx, picked| {
+                let size_str = std::fs::symlink_metadata(&picked)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| app::human_size(m.len()))
+                    .unwrap_or_default();
+                let label = Path::new(&picked)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| picked.clone());
+                ctx.with_ui(move |ui| {
+                    if DRAFT_SYNC_GEN.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    let ps = ui.global::<PublishState>();
+                    let model = ps.get_draft_sync_files();
+                    let mut items: Vec<PublishDraftSyncItem> =
+                        (0..model.row_count()).filter_map(|i| model.row_data(i)).collect();
+                    if let Some(item) = items.iter_mut().find(|it| it.target.as_str() == expected_target) {
+                        item.file_path = picked.clone().into();
+                        item.file_label = label.clone().into();
+                        item.size = size_str.clone().into();
+                        item.included = true;
+                        ps.set_draft_sync_files(ModelRc::new(VecModel::from(items)));
+                    }
+                });
+            });
+        }
+    });
+
+    ui.global::<PublishState>().on_remove_draft_sync_file({
+        let weak = ui.as_weak();
+        move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            let ps = ui.global::<PublishState>();
+            let model = ps.get_draft_sync_files();
+            let idx = idx as usize;
+            if idx >= model.row_count() {
+                return;
+            }
+            let mut items: Vec<PublishDraftSyncItem> = (0..model.row_count())
+                .filter(|&i| i != idx)
+                .filter_map(|i| model.row_data(i))
+                .collect();
+            items.shrink_to_fit();
+            ps.set_draft_sync_files(ModelRc::new(VecModel::from(items)));
+        }
+    });
+
+    ui.global::<PublishState>().on_add_draft_sync_file({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let ps = ui.global::<PublishState>();
+            let normalized = ps.get_draft_sync_target_input().trim().replace('\\', "/");
+            let trimmed = normalized.trim_start_matches('/');
+            let Some(mut clean_target) = addon_shared::clean_rel_path(trimmed).filter(|p| !p.is_empty()) else {
+                set_status(&ui, "Enter a valid relative target path for the synced file.", true);
+                return;
+            };
+            let draft_root_raw = ps.get_draft_path().trim().replace('\\', "/");
+            if let Some(draft_root) = addon_shared::clean_rel_path(draft_root_raw.trim_matches('/'))
+                .filter(|p| !p.is_empty() && !p.contains('/'))
+            {
+                let prefix = format!("{draft_root}/");
+                if clean_target.len() >= prefix.len()
+                    && clean_target.is_char_boundary(prefix.len())
+                    && clean_target[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                {
+                    clean_target = format!("{draft_root}/{}", &clean_target[prefix.len()..]);
+                } else {
+                    clean_target = format!("{draft_root}/{clean_target}");
+                }
+            }
+            if clean_target.split('/').any(|seg| {
+                seg.eq_ignore_ascii_case(".git")
+                    || seg.eq_ignore_ascii_case("__macosx")
+                    || addon_shared::path_segment_problem(seg).is_some()
+            }) {
+                set_status(&ui, "Synced file path contains a reserved or disallowed segment.", true);
+                return;
+            }
+            let live = ps.get_draft_sync_live_input();
+            let model = ps.get_draft_sync_files();
+            let mut items: Vec<PublishDraftSyncItem> =
+                (0..model.row_count()).filter_map(|i| model.row_data(i)).collect();
+            let new_low = clean_target.to_ascii_lowercase();
+            let new_prefix = format!("{new_low}/");
+            if items.iter().any(|x| {
+                let xl = x.target.to_ascii_lowercase();
+                xl == new_low || xl.starts_with(&new_prefix) || new_low.starts_with(&format!("{xl}/"))
+            }) {
+                set_status(
+                    &ui,
+                    &format!("Synced file {clean_target:?} duplicates or overlaps an existing entry."),
+                    true,
+                );
+                return;
+            }
+            items.push(PublishDraftSyncItem {
+                target: clean_target.into(),
+                live,
+                file_path: "".into(),
+                file_label: "".into(),
+                size: "".into(),
+                included: false,
+            });
+            ps.set_draft_sync_files(ModelRc::new(VecModel::from(items)));
+            ps.set_draft_sync_target_input("".into());
+        }
+    });
+
     ui.global::<PublishState>().on_reset_draft({
         let weak = ui.as_weak();
         move || {
@@ -207,6 +380,17 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     .filter(|t| !t.is_empty())
                     .collect()
             };
+            let sync_model = ui.global::<PublishState>().get_draft_sync_files();
+            let sync_files: Vec<app::publish::DraftSyncFile> = (0..sync_model.row_count())
+                .filter_map(|i| sync_model.row_data(i))
+                .map(|sf| app::publish::DraftSyncFile {
+                    target: sf.target.to_string(),
+                    live: sf.live,
+                    file_path: sf.file_path.to_string(),
+                    size: 0,
+                    included: sf.included,
+                })
+                .collect();
             let draft = app::publish::PublishDraft {
                 id: ui.global::<PublishState>().get_draft_id().to_string(),
                 name: ui.global::<PublishState>().get_draft_name().to_string(),
@@ -224,6 +408,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 notes: ui.global::<PublishState>().get_draft_notes().to_string(),
                 zip_path: ui.global::<PublishState>().get_draft_zip().to_string(),
                 icon_path: ui.global::<PublishState>().get_draft_icon().to_string(),
+                sync_files,
             };
             let is_update = ui.global::<PublishState>().get_draft_is_update();
             let label = if is_update {
@@ -485,7 +670,8 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     }
                 })
                 .collect();
-            let default_name = match (safe_id.trim_matches('-'), safe_ver.trim_matches('-')) {
+            let trimmed_ver = safe_ver.trim_matches('-').trim_start_matches(['v', 'V']);
+            let default_name = match (safe_id.trim_matches('-'), trimmed_ver) {
                 ("", _) => format!("submission-{sub_id}.zip"),
                 (id, "") => format!("{id}.zip"),
                 (id, ver) => format!("{id}-v{ver}.zip"),
@@ -500,6 +686,16 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 );
                 ctx.file_dialog_open.store(false, Ordering::SeqCst);
                 let Some(dest_str) = picked else { return };
+                if ctx.shared.read_or_recover().busy {
+                    ctx.with_ui(|ui| {
+                        set_status(
+                            &ui,
+                            "Another operation is in progress — click Download .zip again once it finishes.",
+                            true,
+                        );
+                    });
+                    return;
+                }
                 let dest_path = std::path::PathBuf::from(dest_str);
                 run(&ctx, "Downloading submission zip…".into(), move |c| async move {
                     app::publish::download_submission_zip(&c.shared, &c.api, &url, &sub_id, &dest_path).await
@@ -777,7 +973,55 @@ fn toggle_publish_tag(ui: &AppWindow, tag: &str) {
     sync_publish_tag_flags(ui, &joined);
 }
 
+fn update_draft_sync_item(ui: &AppWindow, idx: i32, f: impl FnOnce(&mut PublishDraftSyncItem)) {
+    if idx < 0 {
+        return;
+    }
+    let ps = ui.global::<PublishState>();
+    let model = ps.get_draft_sync_files();
+    let idx = idx as usize;
+    if idx >= model.row_count() {
+        return;
+    }
+    let mut items: Vec<PublishDraftSyncItem> = (0..model.row_count()).filter_map(|i| model.row_data(i)).collect();
+    if let Some(item) = items.get_mut(idx) {
+        f(item);
+    }
+    ps.set_draft_sync_files(ModelRc::new(VecModel::from(items)));
+}
+
+fn draft_sync_files_to_ui(files: &[app::publish::DraftSyncFile]) -> ModelRc<PublishDraftSyncItem> {
+    let items: Vec<PublishDraftSyncItem> = files
+        .iter()
+        .map(|sf| {
+            let label = if sf.file_path.is_empty() {
+                String::new()
+            } else {
+                Path::new(&sf.file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| sf.file_path.clone())
+            };
+            PublishDraftSyncItem {
+                target: sf.target.clone().into(),
+                live: sf.live,
+                file_path: sf.file_path.clone().into(),
+                file_label: label.into(),
+                size: if sf.file_path.is_empty() {
+                    "".into()
+                } else {
+                    app::human_size(sf.size).into()
+                },
+                included: sf.included,
+            }
+        })
+        .collect();
+    ModelRc::new(VecModel::from(items))
+}
+
 fn clear_publish_draft(ui: &AppWindow) {
+    DRAFT_SYNC_GEN.fetch_add(1, Ordering::SeqCst);
     ui.global::<PublishState>().set_draft_id("".into());
     ui.global::<PublishState>().set_draft_name("".into());
     ui.global::<PublishState>().set_draft_version("".into());
@@ -796,6 +1040,10 @@ fn clear_publish_draft(ui: &AppWindow) {
     ui.global::<PublishState>().set_draft_zip("".into());
     ui.global::<PublishState>().set_draft_icon("".into());
     set_publish_icon_preview(ui, None);
+    ui.global::<PublishState>()
+        .set_draft_sync_files(ModelRc::new(VecModel::<PublishDraftSyncItem>::default()));
+    ui.global::<PublishState>().set_draft_sync_target_input("".into());
+    ui.global::<PublishState>().set_draft_sync_live_input(true);
     ui.global::<PublishState>().set_draft_warnings("".into());
 }
 
@@ -814,6 +1062,7 @@ fn set_publish_icon_preview(ui: &AppWindow, bytes: Option<&[u8]>) {
 }
 
 fn apply_publish_draft_meta(ui: &AppWindow, m: app::publish::DraftZipMeta) {
+    DRAFT_SYNC_GEN.fetch_add(1, Ordering::SeqCst);
     let is_update = ui.global::<PublishState>().get_draft_is_update();
     if !is_update {
         ui.global::<PublishState>().set_draft_id(m.suggested_id.into());
@@ -894,6 +1143,8 @@ fn apply_publish_draft_meta(ui: &AppWindow, m: app::publish::DraftZipMeta) {
             }
         }
     }
+    ui.global::<PublishState>()
+        .set_draft_sync_files(draft_sync_files_to_ui(&m.sync_files));
     ui.global::<PublishState>()
         .set_draft_warnings(m.warnings.join(" • ").into());
 

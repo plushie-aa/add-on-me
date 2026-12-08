@@ -63,8 +63,14 @@ pub struct Config {
 const MAX_TAG_LEN: usize = 32;
 const MAX_KEYWORD_LEN: usize = 64;
 
-/// Parses `<id>.kdl` (empty text yields defaults).
+/// Parses `<id>.kdl` (empty text yields defaults, defaulting `path` to `id`).
 pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
+    parse_config_with_default_path(text, id, id)
+}
+
+/// Parses `<id>.kdl`, defaulting an omitted `path` node to `default_path` (e.g. a local folder's
+/// actual mixed-case name rather than the lowercased addon ID).
+pub fn parse_config_with_default_path(text: &str, id: &str, default_path: &str) -> anyhow::Result<Config> {
     let doc: KdlDocument = text.parse().map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let field = |key: &str| -> anyhow::Result<Option<String>> {
         match doc.get(key) {
@@ -113,7 +119,8 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
         Some(raw) => {
             clean_rel_path(&raw).with_context(|| format!("path {raw:?} is not a safe relative folder path"))?
         }
-        None => clean_rel_path(id).with_context(|| format!("{id:?} can't be used as the addon's folder; set path"))?,
+        None => clean_rel_path(default_path)
+            .with_context(|| format!("{default_path:?} can't be used as the addon's folder; set path"))?,
     };
 
     let mut tags = Vec::new();

@@ -324,6 +324,7 @@ fn map_submission(s: addon_shared::publish::SubmissionSummary) -> PublishSubmiss
         is_update: s.is_update,
         status: s.status.into(),
         size: app::human_size(s.zip_size).into(),
+        sync_count: s.sync_files.len() as i32,
         warnings: s.lua_warnings.join(" • ").into(),
         notes: s.notes.into(),
         created_at: s.created_at.into(),

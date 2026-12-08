@@ -61,11 +61,18 @@ impl PublishService {
             .filter(|d| is_valid_id(d))
             .collect();
 
-        // Move base64 decode, SHA-256, icon verification, and zip/Lua validation off the async runtime.
+        // Move base64 decode, SHA-256, icon verification, and zip/Lua/sync validation off the async runtime.
         let zip_b64 = std::mem::take(&mut req.zip_base64);
         let icon_b64 = req.icon_base64.take();
         let icon_ext_raw = req.icon_ext.take();
-        let (zip_bytes, zip_sha256, icon_data, validated) =
+        let raw_sync_files = std::mem::take(&mut req.sync_files);
+        if raw_sync_files.len() > MAX_SYNC_FILES_PER_ADDON {
+            return Err(PublishError::bad_request(format!(
+                "A submission can include at most {MAX_SYNC_FILES_PER_ADDON} synced files."
+            )));
+        }
+        let path_for_sync = path.clone();
+        let (zip_bytes, zip_sha256, icon_data, validated, decoded_sync_files) =
             tokio::task::spawn_blocking(move || -> Result<_, PublishError> {
                 let raw_zip = B64
                     .decode(zip_b64.trim())
@@ -103,7 +110,94 @@ impl PublishService {
                 };
                 let validated =
                     validate_publish_zip(&raw_zip).map_err(|e| PublishError::bad_request(format!("{e:#}")))?;
-                Ok((Arc::new(raw_zip), zip_sha256, icon_data, validated))
+
+                let mut decoded_sync: Vec<(String, bool, String, Vec<u8>)> = Vec::with_capacity(raw_sync_files.len());
+                let mut sync_entries_check: Vec<SyncConfigEntry> = Vec::with_capacity(raw_sync_files.len());
+                let max_sync_b64_len = (MAX_PUBLISH_SYNC_FILE_BYTES / 3 + 2) * 4 + 64;
+                let required_prefix = format!("{path_for_sync}/");
+                for sf in raw_sync_files {
+                    let target = clean_rel_path(sf.target.trim())
+                        .filter(|p| !p.is_empty())
+                        .ok_or_else(|| PublishError::bad_request("Synced file target must be a safe relative path."))?;
+                    for seg in target.split('/') {
+                        if let Some(why) = path_segment_problem(seg) {
+                            return Err(PublishError::bad_request(format!(
+                                "Synced file path {target:?} contains a disallowed segment: {why}"
+                            )));
+                        }
+                        if seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case("__macosx") {
+                            return Err(PublishError::bad_request(format!(
+                                "Synced file path {target:?} cannot use reserved directory {seg:?}."
+                            )));
+                        }
+                    }
+                    if !target.starts_with(&required_prefix) {
+                        return Err(PublishError::bad_request(format!(
+                            "Synced file target {target:?} must be inside addon folder {path_for_sync:?}."
+                        )));
+                    }
+                    if is_disallowed_native_executable(&target) {
+                        return Err(PublishError::bad_request(format!(
+                            "Synced file {target:?} uses a disallowed executable/script extension."
+                        )));
+                    }
+                    if sf.live && !is_safe_live_data_path(&target) {
+                        return Err(PublishError::bad_request(format!(
+                            "Live synced file {target:?} must use an allowed data extension."
+                        )));
+                    }
+                    let t_low = target.to_ascii_lowercase();
+                    let t_prefix = format!("{t_low}/");
+                    if sync_entries_check.iter().any(|existing| {
+                        let ol = existing.target.to_ascii_lowercase();
+                        ol == t_low || ol.starts_with(&t_prefix) || t_low.starts_with(&format!("{ol}/"))
+                    }) {
+                        return Err(PublishError::bad_request(format!(
+                            "Synced file target {target:?} duplicates or overlaps another synced file."
+                        )));
+                    }
+                    if sf.content_base64.trim().len() > max_sync_b64_len {
+                        return Err(PublishError::bad_request(format!(
+                            "Synced file {target:?} exceeds the {} MiB limit.",
+                            MAX_PUBLISH_SYNC_FILE_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    let bytes = B64.decode(sf.content_base64.trim()).map_err(|_| {
+                        PublishError::bad_request(format!("Synced file {target:?} content_base64 is not valid base64."))
+                    })?;
+                    if bytes.len() > MAX_PUBLISH_SYNC_FILE_BYTES {
+                        return Err(PublishError::bad_request(format!(
+                            "Synced file {target:?} exceeds the {} MiB limit.",
+                            MAX_PUBLISH_SYNC_FILE_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    if sf.live {
+                        addon_shared::validate_live_data_bytes(&target, &bytes).map_err(|why| {
+                            PublishError::bad_request(format!("Live synced file {target:?} rejected: {why}"))
+                        })?;
+                    } else if main_lua::is_lua_rel_path(&target) {
+                        main_lua::validate_lua_syntax(&bytes).map_err(|why| {
+                            PublishError::bad_request(format!("Synced Lua file {target:?} failed validation: {why}"))
+                        })?;
+                    }
+                    let sha256 = hex::encode(Sha256::digest(&bytes));
+                    sync_entries_check.push(SyncConfigEntry {
+                        path: target.clone(),
+                        target: target.clone(),
+                        live: sf.live,
+                    });
+                    decoded_sync.push((target, sf.live, sha256, bytes));
+                }
+                if !sync_entries_check.is_empty() {
+                    if let Some((zip_entry, sync_target)) =
+                        zip_bytes_conflicts_with_sync(&raw_zip, &sync_entries_check).map_err(PublishError::internal)?
+                    {
+                        return Err(PublishError::bad_request(format!(
+                            "Archive entry {zip_entry:?} conflicts with synced file {sync_target:?}; omit it from the zip."
+                        )));
+                    }
+                }
+                Ok((Arc::new(raw_zip), zip_sha256, icon_data, validated, decoded_sync))
             })
             .await
             .map_err(|e| PublishError::internal(e.into()))??;
@@ -154,7 +248,16 @@ impl PublishService {
             owner_name: member.user.username.clone(),
             collaborators: Vec::new(),
         };
-        let preview_kdl = build_addon_kdl(&preview_record, None, icon_data.is_some(), None);
+        let preview_kdl = build_addon_kdl(
+            &preview_record,
+            &BuildKdlOptions {
+                existing: None,
+                new_icon_uploaded: icon_data.is_some(),
+                min_data_release: None,
+                sync_override: None,
+                data_key_override: None,
+            },
+        );
         addon_shared::config::parse_config(&preview_kdl, &id)
             .map_err(|e| PublishError::bad_request(format!("Invalid addon metadata: {e}")))?;
 
@@ -168,7 +271,15 @@ impl PublishService {
         })?;
         let vk = parse_public_key(&reg.public_key)
             .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
-        verify_submit(
+        let sync_digest_entries: Vec<SubmitSyncDigestEntry<'_>> = decoded_sync_files
+            .iter()
+            .map(|(target, live, sha256, _)| SubmitSyncDigestEntry {
+                target: target.as_str(),
+                live: *live,
+                sha256: sha256.as_str(),
+            })
+            .collect();
+        verify_submit_with_sync(
             &SubmitVerifyInput {
                 discord_user_id: &member.user.id,
                 addon_id: &id,
@@ -177,6 +288,7 @@ impl PublishService {
                 zip_sha256: &zip_sha256,
                 timestamp: req.timestamp,
             },
+            &sync_digest_entries,
             &req.signature,
             &vk,
         )
@@ -288,8 +400,75 @@ impl PublishService {
             }
         }
 
+        // Validate sync-file merge compatibility, zip conflicts, and live data-key policy BEFORE
+        // staging files or superseding any existing pending submission.
+        if is_update || !decoded_sync_files.is_empty() {
+            let dir_check = (*app_state.dir).clone();
+            let id_check = id.clone();
+            let incoming_sync_meta: Vec<(String, bool)> = decoded_sync_files
+                .iter()
+                .map(|(t, live, _, _)| (t.clone(), *live))
+                .collect();
+            let zip_check = Arc::clone(&zip_bytes);
+            let expected_data_vk = self.config.effective_data_signing_key().verifying_key();
+            tokio::task::spawn_blocking(move || -> Result<(), PublishError> {
+                let kdl_check = dir_check.join(format!("{id_check}.kdl"));
+                let existing_cfg = match read_no_symlink(&kdl_check).map_err(PublishError::internal)? {
+                    Some(bytes) if bytes.len() <= crate::MAX_KDL_BYTES as usize => {
+                        let text = std::str::from_utf8(&bytes).map_err(|e| {
+                            PublishError::internal(anyhow::anyhow!("{} is not valid UTF-8: {e}", kdl_check.display()))
+                        })?;
+                        Some(
+                            addon_shared::config::parse_config(text, &id_check)
+                                .map_err(PublishError::internal)?,
+                        )
+                    }
+                    Some(_) => {
+                        return Err(PublishError::internal(anyhow::anyhow!(
+                            "{} exceeds maximum KDL size",
+                            kdl_check.display()
+                        )));
+                    }
+                    None => None,
+                };
+                let existing_sync = existing_cfg
+                    .as_ref()
+                    .map(|c| c.sync.as_slice())
+                    .unwrap_or(&[]);
+                let plan = plan_sync_merge(existing_sync, &incoming_sync_meta)?;
+                let any_live_after = plan.merged_sync.iter().any(|e| e.live);
+                let has_existing_data_sig = read_no_symlink(&dir_check.join(format!("{id_check}.data.sig")))
+                    .map_err(PublishError::internal)?
+                    .is_some();
+                let need_data_key_check =
+                    plan.touched_live || (!incoming_sync_meta.is_empty() && any_live_after && !has_existing_data_sig);
+                if need_data_key_check {
+                    if let Some(ref cfg) = existing_cfg {
+                        verify_live_data_key_compatible(&dir_check, cfg, expected_data_vk)?;
+                    } else {
+                        let dummy_cfg = Config::default();
+                        verify_live_data_key_compatible(&dir_check, &dummy_cfg, expected_data_vk)?;
+                    }
+                }
+                if !plan.merged_sync.is_empty() {
+                    if let Some((zip_entry, sync_target)) =
+                        zip_bytes_conflicts_with_sync(&zip_check, &plan.merged_sync).map_err(PublishError::internal)?
+                    {
+                        return Err(PublishError::conflict(format!(
+                            "Archive entry {zip_entry:?} conflicts with synced file {sync_target:?}; remove the synced file or omit it from the zip."
+                        )));
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| PublishError::internal(e.into()))??;
+        }
+
         // Enforce per-user and global storage quotas before writing anything to disk.
-        let incoming_bytes = zip_bytes.len() as u64 + icon_data.as_ref().map_or(0, |(_, b)| b.len() as u64);
+        let sync_incoming_bytes: u64 = decoded_sync_files.iter().map(|(_, _, _, b)| b.len() as u64).sum();
+        let incoming_bytes =
+            zip_bytes.len() as u64 + icon_data.as_ref().map_or(0, |(_, b)| b.len() as u64) + sync_incoming_bytes;
         if self.quotas.max_user_storage_bytes > 0 || self.quotas.max_total_storage_bytes > 0 {
             let quota_owner_id = existing_addon
                 .as_ref()
@@ -313,12 +492,17 @@ impl PublishService {
                         .map_or(s.submitter_id.as_str(), |a| a.owner_id.as_str());
                     sub_owner == quota_owner_id
                 })
-                .map(|s| s.zip_size)
+                .map(|s| {
+                    s.zip_size
+                        .saturating_add(s.sync_files.iter().map(|f| f.size).sum::<u64>())
+                })
                 .sum();
             let catalog_dir = (*app_state.dir).clone();
             let state_dir = self.config.state_dir.clone();
             let staged_dir = self.config.state_dir.join("staged");
             let history_dir = self.config.state_dir.join("history");
+            let current_id_for_quota = is_update.then(|| id.clone());
+            let replacing_sync_targets: Vec<String> = decoded_sync_files.iter().map(|(t, _, _, _)| t.clone()).collect();
             let (user_live_bytes, total_bytes) = tokio::task::spawn_blocking(move || {
                 let mut user_live = 0u64;
                 for aid in &owned_ids {
@@ -326,6 +510,18 @@ impl PublishService {
                         user_live = user_live.saturating_add(m.len());
                     }
                     user_live = user_live.saturating_add(dir_total_bytes(&catalog_dir.join(aid), None));
+                }
+                if let Some(ref cur_id) = current_id_for_quota {
+                    let sync_root = catalog_dir.join(cur_id);
+                    let mut retained_sync = dir_total_bytes(&sync_root, None);
+                    for target in &replacing_sync_targets {
+                        if let Ok(m) = std::fs::symlink_metadata(sync_root.join(target)) {
+                            if !m.file_type().is_symlink() && m.is_file() {
+                                retained_sync = retained_sync.saturating_sub(m.len());
+                            }
+                        }
+                    }
+                    user_live = user_live.saturating_add(retained_sync);
                 }
                 let total = dir_total_bytes(&catalog_dir, Some(&state_dir))
                     .saturating_add(dir_total_bytes(&staged_dir, None))
@@ -376,8 +572,19 @@ impl PublishService {
                 owner_name: addon.owner_name,
                 collaborators: addon.collaborators,
             };
+            let sync_for_publish: Vec<(String, bool, Vec<u8>)> = decoded_sync_files
+                .into_iter()
+                .map(|(t, live, _, b)| (t, live, b))
+                .collect();
+            let sync_count = sync_for_publish.len();
             let next_release = self
-                .publish_into_catalog(app_state, &mut updated, Arc::clone(&zip_bytes), icon_data)
+                .publish_into_catalog(
+                    app_state,
+                    &mut updated,
+                    Arc::clone(&zip_bytes),
+                    icon_data,
+                    sync_for_publish,
+                )
                 .await?;
             let updated_for_db = updated.clone();
             st.addons.insert(id.clone(), updated);
@@ -409,7 +616,11 @@ impl PublishService {
                 status: "published".into(),
                 submission_id: None,
                 release: Some(next_release),
-                message: format!("Published {name} {version_eff} (release {next_release})."),
+                message: if sync_count > 0 {
+                    format!("Published {name} {version_eff} (release {next_release}) with {sync_count} synced file(s).")
+                } else {
+                    format!("Published {name} {version_eff} (release {next_release}).")
+                },
             });
         }
 
@@ -448,16 +659,51 @@ impl PublishService {
             .map(|(ext, _)| (ext.clone(), self.staged_icon_path(&submission_id, ext)));
         let icon_ext = staged_icon_info.as_ref().map(|(ext, _)| ext.clone());
         let icon_write = icon_data.map(|(_, b)| b);
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let staged_sync_dir = self.staged_sync_dir(&submission_id);
+        let mut staged_sync_meta: Vec<StagedSyncFile> = Vec::with_capacity(decoded_sync_files.len());
+        let mut sync_writes: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(decoded_sync_files.len());
+        for (idx, (target, live, sha256, bytes)) in decoded_sync_files.into_iter().enumerate() {
+            let staged_name = format!("{idx}.bin");
+            let size = bytes.len() as u64;
+            sync_writes.push((staged_sync_dir.join(&staged_name), bytes));
+            staged_sync_meta.push(StagedSyncFile {
+                target,
+                live,
+                size,
+                sha256,
+                staged_name,
+            });
+        }
+        let sync_count_queued = staged_sync_meta.len();
+        let mut new_staged_cleanup: Vec<PathBuf> = vec![staged_zip.clone()];
+        if let Some((_, ref icon_path)) = staged_icon_info {
+            new_staged_cleanup.push(icon_path.clone());
+        }
+        if !staged_sync_meta.is_empty() {
+            new_staged_cleanup.push(staged_sync_dir.clone());
+        }
+        let stage_res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             write_atomic_file(&staged_zip, &zip_write, true)?;
             if let (Some((_, icon_path)), Some(bytes)) = (staged_icon_info, icon_write) {
                 write_atomic_file(&icon_path, &bytes, true)?;
             }
+            for (dest, bytes) in sync_writes {
+                write_atomic_file(&dest, &bytes, true)?;
+            }
             Ok(())
         })
-        .await
-        .map_err(|e| PublishError::internal(e.into()))?
-        .map_err(PublishError::internal)?;
+        .await;
+        match stage_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                remove_files_best_effort(new_staged_cleanup).await;
+                return Err(PublishError::internal(e));
+            }
+            Err(e) => {
+                remove_files_best_effort(new_staged_cleanup).await;
+                return Err(PublishError::internal(e.into()));
+            }
+        }
 
         let mut superseded_paths: Vec<PathBuf> = Vec::new();
         let mut superseded_subs: Vec<StoredSubmission> = Vec::new();
@@ -468,10 +714,7 @@ impl PublishService {
             {
                 prev.status = "superseded".into();
                 superseded_subs.push(prev.clone());
-                superseded_paths.push(self.staged_zip_path(&prev.submission_id));
-                if let Some(ref ext) = prev.icon_ext {
-                    superseded_paths.push(self.staged_icon_path(&prev.submission_id, ext));
-                }
+                self.collect_staged_cleanup_paths(prev, &mut superseded_paths);
             }
         }
 
@@ -500,6 +743,7 @@ impl PublishService {
             zip_sha256,
             icon_ext,
             lua_warnings,
+            sync_files: staged_sync_meta,
             created_at: format_utc_timestamp_secs(now_unix_secs()),
             review_note: String::new(),
         };
@@ -513,22 +757,26 @@ impl PublishService {
         let sig_for_db = sig_key.clone();
         Self::record_processed_sig(&mut st, sig_key);
         // Always persist state BEFORE removing superseded staged files so a crash never leaves dangling refs.
-        self.commit_tx(st, move |tx| {
-            for prev in &superseded_subs {
-                tx.upsert_submission(prev)?;
-            }
-            tx.upsert_submission(&new_sub)?;
-            for old_id in &dropped_ids {
-                tx.delete_submission(old_id)?;
-            }
-            tx.put_replay_sig(&sig_for_db, now_ts)?;
-            tx.prune_replay_sigs(
-                now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
-                MAX_REPLAY_ENTRIES,
-            )
-        })
-        .await
-        .map_err(PublishError::internal)?;
+        if let Err(e) = self
+            .commit_tx(st, move |tx| {
+                for prev in &superseded_subs {
+                    tx.upsert_submission(prev)?;
+                }
+                tx.upsert_submission(&new_sub)?;
+                for old_id in &dropped_ids {
+                    tx.delete_submission(old_id)?;
+                }
+                tx.put_replay_sig(&sig_for_db, now_ts)?;
+                tx.prune_replay_sigs(
+                    now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
+                    MAX_REPLAY_ENTRIES,
+                )
+            })
+            .await
+        {
+            remove_files_best_effort(new_staged_cleanup).await;
+            return Err(PublishError::internal(e));
+        }
         remove_files_best_effort(superseded_paths).await;
         self.append_audit_log(AuditEntry {
             timestamp: format_utc_timestamp_secs(now_unix_secs()),
@@ -546,7 +794,11 @@ impl PublishService {
             status: "pending_review".into(),
             submission_id: Some(submission_id),
             release: None,
-            message: format!("Submitted {name} {version_eff} for moderator review."),
+            message: if sync_count_queued > 0 {
+                format!("Submitted {name} {version_eff} with {sync_count_queued} synced file(s) for moderator review.")
+            } else {
+                format!("Submitted {name} {version_eff} for moderator review.")
+            },
         })
     }
 
@@ -764,10 +1016,7 @@ impl PublishService {
                     s.status = "cancelled".into();
                     s.review_note = "Cancelled: collaborator access was revoked by the addon owner.".into();
                     updated_subs.push(s.clone());
-                    cleanup_paths.push(self.staged_zip_path(&s.submission_id));
-                    if let Some(ref ext) = s.icon_ext {
-                        cleanup_paths.push(self.staged_icon_path(&s.submission_id, ext));
-                    }
+                    self.collect_staged_cleanup_paths(s, &mut cleanup_paths);
                 }
             }
         }
@@ -837,10 +1086,8 @@ impl PublishService {
         let sub = st.submissions[idx].clone();
         let note = sanitize_multiline(&req.note, 500);
 
-        let mut cleanup_paths = vec![self.staged_zip_path(&sub.submission_id)];
-        if let Some(ref ext) = sub.icon_ext {
-            cleanup_paths.push(self.staged_icon_path(&sub.submission_id, ext));
-        }
+        let mut cleanup_paths = Vec::new();
+        self.collect_staged_cleanup_paths(&sub, &mut cleanup_paths);
 
         if !req.approve {
             st.submissions[idx].status = "rejected".into();
@@ -874,8 +1121,10 @@ impl PublishService {
             .icon_ext
             .as_ref()
             .map(|ext| (ext.clone(), self.staged_icon_path(&sub.submission_id, ext)));
+        let sync_dir = self.staged_sync_dir(&sub.submission_id);
+        let sync_reqs = sub.sync_files.clone();
         let sub_id_for_err = sub.submission_id.clone();
-        let (zip_bytes, icon_data) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let (zip_bytes, icon_data, staged_sync_files) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let zip_bytes = read_no_symlink(&zip_path)?
                 .ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
             let actual_sha256 = hex::encode(Sha256::digest(&zip_bytes));
@@ -886,7 +1135,18 @@ impl PublishService {
                 Some((ext, icon_path)) => read_no_symlink(&icon_path).ok().flatten().map(|b| (ext, b)),
                 None => None,
             };
-            Ok((Arc::new(zip_bytes), icon_data))
+            let mut staged_sync = Vec::with_capacity(sync_reqs.len());
+            for sf in sync_reqs {
+                let sf_path = sync_dir.join(&sf.staged_name);
+                let bytes = read_no_symlink(&sf_path)?
+                    .ok_or_else(|| anyhow::anyhow!("staged sync file {} missing", sf_path.display()))?;
+                let actual_sf_sha = hex::encode(Sha256::digest(&bytes));
+                if !actual_sf_sha.eq_ignore_ascii_case(&sf.sha256) {
+                    bail!("staged sync file hash mismatch for {:?}", sf.target);
+                }
+                staged_sync.push((sf.target, sf.live, bytes));
+            }
+            Ok((Arc::new(zip_bytes), icon_data, staged_sync))
         })
         .await
         .map_err(|e| PublishError::internal(e.into()))?
@@ -985,7 +1245,7 @@ impl PublishService {
         };
 
         let next_release = self
-            .publish_into_catalog(app_state, &mut record, zip_bytes, icon_data)
+            .publish_into_catalog(app_state, &mut record, zip_bytes, icon_data, staged_sync_files)
             .await?;
 
         let record_for_db = record.clone();
@@ -1178,8 +1438,19 @@ impl PublishService {
         let expected_sha = sub.zip_sha256.clone();
         let is_update = sub.is_update || existing_addon.is_some();
         let live_zip_path = is_update.then(|| app_state.dir.join(format!("{}.zip", sub.addon_id)));
-        let (files, diff_summary) = tokio::task::spawn_blocking(move || {
-            inspect_zip_files_with_diff(&zip_path, &expected_sha, live_zip_path.as_deref())
+        let live_catalog_dir = is_update.then(|| ((*app_state.dir).clone(), sub.addon_id.clone()));
+        let sync_dir = self.staged_sync_dir(&sub.submission_id);
+        let sync_meta = sub.sync_files.clone();
+        let (files, diff_summary) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let live_cat_ref = live_catalog_dir.as_ref().map(|(d, id)| (d.as_path(), id.as_str()));
+            inspect_submission_files_with_diff(
+                &zip_path,
+                &expected_sha,
+                live_zip_path.as_deref(),
+                (!sync_meta.is_empty()).then_some(sync_dir.as_path()),
+                &sync_meta,
+                live_cat_ref,
+            )
         })
         .await
         .map_err(|e| PublishError::internal(e.into()))?
@@ -1374,10 +1645,7 @@ impl PublishService {
                 s.status = "cancelled".into();
                 s.review_note = "Cancelled: addon was unpublished.".into();
                 updated_subs.push(s.clone());
-                cleanup_paths.push(self.staged_zip_path(&s.submission_id));
-                if let Some(ref ext) = s.icon_ext {
-                    cleanup_paths.push(self.staged_icon_path(&s.submission_id, ext));
-                }
+                self.collect_staged_cleanup_paths(s, &mut cleanup_paths);
             }
         }
         let mut updated_reqs = Vec::new();
@@ -1897,7 +2165,7 @@ impl PublishService {
         };
 
         let next_release = self
-            .publish_into_catalog(app_state, &mut rolled, archived_zip, None)
+            .publish_into_catalog(app_state, &mut rolled, archived_zip, None, Vec::new())
             .await?;
 
         let rolled_for_db = rolled.clone();

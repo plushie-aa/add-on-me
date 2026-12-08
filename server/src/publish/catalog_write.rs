@@ -247,12 +247,18 @@ pub(super) fn read_history_entries(history_dir: &Path, addon_id: &str) -> anyhow
     Ok(out)
 }
 
-pub(super) fn build_addon_kdl(
-    r: &PublishedAddonRecord,
-    existing: Option<&Config>,
-    new_icon_uploaded: bool,
-    min_data_release: Option<u64>,
-) -> String {
+pub(super) struct BuildKdlOptions<'a> {
+    pub(super) existing: Option<&'a Config>,
+    pub(super) new_icon_uploaded: bool,
+    pub(super) min_data_release: Option<u64>,
+    pub(super) sync_override: Option<&'a [SyncConfigEntry]>,
+    pub(super) data_key_override: Option<&'a str>,
+}
+
+pub(super) fn build_addon_kdl(r: &PublishedAddonRecord, opts: &BuildKdlOptions<'_>) -> String {
+    let existing = opts.existing;
+    let new_icon_uploaded = opts.new_icon_uploaded;
+    let min_data_release = opts.min_data_release;
     let mut out = String::new();
     out.push_str(&format!("name {}\n", kdl_quote(&r.name)));
     if let Some(alias) = existing.and_then(|c| c.alias.as_deref()) {
@@ -315,7 +321,7 @@ pub(super) fn build_addon_kdl(
         if let Some(ref added_at) = cfg.added_at {
             out.push_str(&format!("added-at {}\n", kdl_quote(added_at)));
         }
-        if let Some(ref data_key) = cfg.data_key {
+        if let Some(data_key) = opts.data_key_override.or(cfg.data_key.as_deref()) {
             out.push_str(&format!("data-key {}\n", kdl_quote(data_key)));
         }
         if let Some(min_dr) = min_data_release.or(cfg.min_data_release).filter(|&r| r > 0) {
@@ -333,20 +339,31 @@ pub(super) fn build_addon_kdl(
                 .join(" ");
             out.push_str(&format!("require-roles {list}\n"));
         }
-        if !cfg.sync.is_empty() {
-            out.push_str("sync {\n");
-            for entry in &cfg.sync {
-                out.push_str(&format!("    file {}", kdl_quote(&entry.path)));
-                if entry.target != entry.path {
-                    out.push_str(&format!(" to={}", kdl_quote(&entry.target)));
-                }
-                if entry.live {
-                    out.push_str(" live=#true");
-                }
-                out.push('\n');
-            }
-            out.push_str("}\n");
+    } else {
+        if let Some(data_key) = opts.data_key_override {
+            out.push_str(&format!("data-key {}\n", kdl_quote(data_key)));
         }
+        if let Some(min_dr) = min_data_release.filter(|&r| r > 0) {
+            out.push_str(&format!("min-data-release {min_dr}\n"));
+        }
+    }
+    let sync_slice: &[SyncConfigEntry] = opts
+        .sync_override
+        .or_else(|| existing.map(|c| c.sync.as_slice()))
+        .unwrap_or(&[]);
+    if !sync_slice.is_empty() {
+        out.push_str("sync {\n");
+        for entry in sync_slice {
+            out.push_str(&format!("    file {}", kdl_quote(&entry.path)));
+            if entry.target != entry.path {
+                out.push_str(&format!(" to={}", kdl_quote(&entry.target)));
+            }
+            if entry.live {
+                out.push_str(" live=#true");
+            }
+            out.push('\n');
+        }
+        out.push_str("}\n");
     }
     out
 }
@@ -413,6 +430,11 @@ pub(super) fn sweep_orphaned_staged_files(staged_dir: &Path, submissions: &[Stor
         .filter(|s| s.status == "pending")
         .map(|s| s.submission_id.as_str())
         .collect();
+    let active_sync: HashSet<&str> = submissions
+        .iter()
+        .filter(|s| s.status == "pending" && !s.sync_files.is_empty())
+        .map(|s| s.submission_id.as_str())
+        .collect();
     let Ok(rd) = std::fs::read_dir(staged_dir) else {
         return;
     };
@@ -421,9 +443,20 @@ pub(super) fn sweep_orphaned_staged_files(staged_dir: &Path, submissions: &[Stor
         let Some(s) = name.to_str() else { continue };
         let keep = active
             .iter()
-            .any(|id| s == format!("{id}.zip") || s.starts_with(&format!("{id}.icon.")));
+            .any(|id| s == format!("{id}.zip") || s.starts_with(&format!("{id}.icon.")))
+            || active_sync.iter().any(|id| s == format!("{id}_sync"));
         if !keep {
-            let _ = remove_no_symlink(&entry.path());
+            let p = entry.path();
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if m.file_type().is_symlink() => {}
+                Ok(m) if m.is_dir() => {
+                    let _ = remove_dir_no_symlink(&p);
+                }
+                Ok(_) => {
+                    let _ = remove_no_symlink(&p);
+                }
+                Err(_) => {}
+            }
         }
     }
 }
@@ -434,7 +467,16 @@ pub(super) async fn remove_files_best_effort(paths: Vec<PathBuf>) {
     }
     let _ = tokio::task::spawn_blocking(move || {
         for p in paths {
-            let _ = remove_no_symlink(&p);
+            match std::fs::symlink_metadata(&p) {
+                Ok(m) if m.file_type().is_symlink() => {}
+                Ok(m) if m.is_dir() => {
+                    let _ = remove_dir_no_symlink(&p);
+                }
+                Ok(_) => {
+                    let _ = remove_no_symlink(&p);
+                }
+                Err(_) => {}
+            }
         }
     })
     .await;

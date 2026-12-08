@@ -1628,6 +1628,15 @@ async fn local_dev_auth_publishing_without_discord() {
     assert_eq!(sub.status, "pending_review");
     let sub_id = sub.submission_id.unwrap();
 
+    // `verify_dir_with_publish` must pass WHILE the submission with staged synced files is still pending!
+    let verify_pending = addon_server::verify_dir_with_publish(&served_verify, Some(&served_verify.join(".publish")))
+        .await
+        .unwrap();
+    assert!(
+        verify_pending.all_ok(),
+        "verify must accept staged _sync dir for pending submission: {verify_pending:?}"
+    );
+
     let st = app::publish::fetch_publish_status(&shared, &api, &server_url)
         .await
         .unwrap();
@@ -2139,4 +2148,229 @@ async fn live_file_expiry_dedicated_publish_data_key_and_pending_release_isolati
         "{ ok = true }",
         "client must refuse to overwrite disk with executable Lua even when validly signed by data.key"
     );
+}
+
+#[tokio::test]
+async fn publish_auto_detects_and_syncs_kdl_live_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let served = tmp.path().join("served");
+    let addons_dir = tmp.path().join("AddOns");
+    std::fs::create_dir_all(&served).unwrap();
+    std::fs::create_dir_all(&addons_dir).unwrap();
+
+    let server_key = SigningKey::from_bytes(&[88u8; 32]);
+    std::fs::write(
+        served.join(addon_server::PUBLISHER_KEY_FILE),
+        format!("{}\n", addon_shared::format_public_key(&server_key.verifying_key())),
+    )
+    .unwrap();
+
+    let reviewer_role = "999000000000000088";
+    let auth = Arc::new(
+        addon_server::DiscordAuth::new_dev(
+            addon_shared::AuthUser {
+                id: "100000000000000088".into(),
+                username: "sync-author".into(),
+            },
+            vec![reviewer_role.into()],
+        )
+        .unwrap(),
+    );
+    let publish = Arc::new(
+        addon_server::PublishService::new(addon_server::PublishConfig {
+            signing_key: server_key,
+            data_signing_key: None,
+            reviewer_roles: vec![reviewer_role.into()],
+            allowed_roles: vec![],
+            review_updates: false,
+            state_dir: served.join(".publish"),
+        })
+        .unwrap(),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stop = axum_server::Handle::new();
+    let stop_srv = stop.clone();
+    let served_verify = served.clone();
+    tokio::spawn(async move {
+        addon_server::serve_with_options(
+            listener,
+            served,
+            addon_server::Transport::DevHttp,
+            addon_server::Limits::default(),
+            stop_srv,
+            Some(auth),
+            Some(publish),
+        )
+        .await
+        .unwrap();
+    });
+    let server_url = format!("http://{addr}");
+
+    let (mut app_state, _) = App::open(tmp.path().join("settings.kdl"));
+    app_state.settings.allow_http = true;
+    app_state.settings.default_install_dir = Some(addons_dir.clone());
+    app_state.cam_managed_path = None;
+    let shared = Arc::new(std::sync::RwLock::new(app_state));
+    let api = Api::new().unwrap();
+
+    app::add_source(&shared, &api, "Sync Dev", &server_url, "")
+        .await
+        .unwrap();
+    app::refresh(&shared, &api).await.unwrap();
+    app::publish::link_author_key(&shared, &api, &server_url, false)
+        .await
+        .unwrap();
+
+    // Build a mixed-case addon folder whose addon.kdl omits `path` (must default to folder name `AutoSync`)
+    // and declares:
+    //  1) a live data file stored locally in `.data/GuildList.txt` targeting `AutoSync/.data/synced/GuildList.txt`
+    //  2) a static synced file living directly in the folder (`AutoSync/motd.txt`), which must be
+    //     omitted from the auto-packed zip instead of colliding with `zip_bytes_conflicts_with_sync`
+    //  3) a declared file `Missing.txt` that does not exist locally (must default to unchecked)
+    let addon_dir = tmp.path().join("AutoSync");
+    std::fs::create_dir_all(addon_dir.join(".data")).unwrap();
+    std::fs::write(
+        addon_dir.join("main.lua"),
+        b"return { name = 'AutoSync', author = 'SyncAuthor', version = '1.0.0', OnLoad = function() end }",
+    )
+    .unwrap();
+    std::fs::write(
+        addon_dir.join("addon.kdl"),
+        b"name \"AutoSync\"\nversion \"1.0.0\"\nsync {\n  file \"GuildList.txt\" to=\"AutoSync/.data/synced/GuildList.txt\" live=#true\n  file \"AutoSync/motd.txt\"\n  file \"Missing.txt\" to=\"AutoSync/.data/synced/Missing.txt\" live=#true\n}\n",
+    )
+    .unwrap();
+    std::fs::write(addon_dir.join(".data/GuildList.txt"), b"{\n    \"Tilikum\",\n}\n").unwrap();
+    std::fs::write(addon_dir.join("motd.txt"), b"Welcome to AutoSync!").unwrap();
+
+    let inspected = app::publish::inspect_draft_source(&addon_dir).unwrap();
+    assert_eq!(inspected.suggested_id, "autosync");
+    assert_eq!(inspected.sync_files.len(), 3);
+    assert_eq!(inspected.sync_files[0].target, "AutoSync/.data/synced/GuildList.txt");
+    assert!(inspected.sync_files[0].live);
+    assert!(inspected.sync_files[0].included);
+    assert!(inspected.sync_files[0].file_path.ends_with("GuildList.txt"));
+    assert_eq!(inspected.sync_files[1].target, "AutoSync/motd.txt");
+    assert!(!inspected.sync_files[1].live);
+    assert!(inspected.sync_files[1].included);
+    assert_eq!(inspected.sync_files[2].target, "AutoSync/.data/synced/Missing.txt");
+    assert!(!inspected.sync_files[2].included);
+    assert!(inspected.sync_files[2].file_path.is_empty());
+
+    // Submit the addon with its auto-detected synced files.
+    let sub = app::publish::submit_addon(
+        &shared,
+        &api,
+        &server_url,
+        app::publish::PublishDraft {
+            zip_path: addon_dir.display().to_string(),
+            sync_files: inspected.sync_files.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sub.status, "pending_review");
+    let sub_id = sub.submission_id.unwrap();
+
+    // `verify_dir_with_publish` must pass WHILE the submission with staged synced files is still pending!
+    let verify_pending = addon_server::verify_dir_with_publish(&served_verify, Some(&served_verify.join(".publish")))
+        .await
+        .unwrap();
+    assert!(
+        verify_pending.all_ok(),
+        "verify must accept staged _sync dir for pending submission: {verify_pending:?}"
+    );
+
+    // Pending submission summary & reviewer inspector must surface the staged synced files.
+    let status = app::publish::fetch_publish_status(&shared, &api, &server_url)
+        .await
+        .unwrap();
+    let pending = status
+        .pending_reviews
+        .iter()
+        .find(|s| s.submission_id == sub_id)
+        .expect("pending review present");
+    assert_eq!(pending.sync_files.len(), 2);
+
+    let files_resp = app::publish::inspect_submission_files(&shared, &api, &server_url, &sub_id)
+        .await
+        .unwrap();
+    let guild_preview = files_resp
+        .files
+        .iter()
+        .find(|f| f.path == "[sync live] AutoSync/.data/synced/GuildList.txt")
+        .expect("staged live sync file listed in inspector");
+    assert!(guild_preview.preview.as_deref().unwrap_or_default().contains("Tilikum"));
+    assert!(files_resp.files.iter().any(|f| f.path == "[sync] AutoSync/motd.txt"));
+
+    // Approve -> server writes synced files, updates KDL, and signs both .sig and .data.sig.
+    app::publish::review_submission(&shared, &api, &server_url, &sub_id, true, "looks good")
+        .await
+        .unwrap();
+    assert!(served_verify
+        .join("autosync/AutoSync/.data/synced/GuildList.txt")
+        .is_file());
+    assert!(served_verify.join("autosync/AutoSync/motd.txt").is_file());
+    assert!(served_verify.join("autosync.sig").is_file());
+    assert!(served_verify.join("autosync.data.sig").is_file());
+    let verify = addon_server::verify_dir_with_publish(&served_verify, Some(&served_verify.join(".publish")))
+        .await
+        .unwrap();
+    assert!(verify.all_ok(), "catalog + publish verify must pass: {verify:?}");
+
+    // Client installs the addon and gets both synced files automatically.
+    app::refresh(&shared, &api).await.unwrap();
+    app::install(&shared, &api, &server_url, "autosync").await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(addons_dir.join("AutoSync/.data/synced/GuildList.txt")).unwrap(),
+        "{\n    \"Tilikum\",\n}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(addons_dir.join("AutoSync/motd.txt")).unwrap(),
+        "Welcome to AutoSync!"
+    );
+
+    // Push an immediate update (review_updates = false) leaving `sync_files` empty on PublishDraft
+    // to also verify the fast-path inspection fallback populates `addon.kdl` synced files automatically.
+    std::fs::write(
+        addon_dir.join("main.lua"),
+        b"return { name = 'AutoSync', author = 'SyncAuthor', version = '1.0.1', OnLoad = function() end }",
+    )
+    .unwrap();
+    std::fs::write(
+        addon_dir.join("addon.kdl"),
+        b"name \"AutoSync\"\nversion \"1.0.1\"\nsync {\n  file \"GuildList.txt\" to=\"AutoSync/.data/synced/GuildList.txt\" live=#true\n  file \"AutoSync/motd.txt\"\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        addon_dir.join(".data/GuildList.txt"),
+        b"{\n    \"Tilikum\",\n    \"Plushie\",\n}\n",
+    )
+    .unwrap();
+    let update_resp = app::publish::submit_addon(
+        &shared,
+        &api,
+        &server_url,
+        app::publish::PublishDraft {
+            zip_path: addon_dir.display().to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(update_resp.status, "published");
+    app::refresh(&shared, &api).await.unwrap();
+    app::update_all(&shared, &api).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(addons_dir.join("AutoSync/.data/synced/GuildList.txt")).unwrap(),
+        "{\n    \"Tilikum\",\n    \"Plushie\",\n}\n"
+    );
+    let verify_v2 = addon_server::verify_dir_with_publish(&served_verify, Some(&served_verify.join(".publish")))
+        .await
+        .unwrap();
+    assert!(verify_v2.all_ok(), "post-update verify must pass: {verify_v2:?}");
+
+    stop.shutdown();
 }

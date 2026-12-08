@@ -237,7 +237,10 @@ impl PublishService {
                         .map_or(s.submitter_id.as_str(), |a| a.owner_id.as_str());
                     sub_owner == quota_owner_id
                 })
-                .map(|s| s.zip_size)
+                .map(|s| {
+                    s.zip_size
+                        .saturating_add(s.sync_files.iter().map(|f| f.size).sum::<u64>())
+                })
                 .sum();
             let catalog_dir = (*app_state.dir).clone();
             let state_dir = self.config.state_dir.clone();
@@ -812,7 +815,7 @@ pub(super) fn read_current_data_sig_release(catalog_dir: &Path, addon_id: &str) 
     addon_shared::config::parse_data_signature_file(text).map_or(0, |d| d.release)
 }
 
-fn verify_live_data_key_compatible(
+pub(super) fn verify_live_data_key_compatible(
     catalog_dir: &Path,
     cfg: &Config,
     expected_vk: ed25519_dalek::VerifyingKey,
@@ -847,6 +850,93 @@ pub(super) fn paths_overlap_ci(a: &str, b: &str) -> bool {
     al == bl || al.starts_with(&format!("{bl}/")) || bl.starts_with(&format!("{al}/"))
 }
 
+pub(super) struct SyncMergePlan {
+    pub(super) merged_sync: Vec<SyncConfigEntry>,
+    pub(super) case_rename_removals: Vec<String>,
+    pub(super) old_paths_to_prune: Vec<String>,
+    pub(super) touched_live: bool,
+}
+
+/// Merges incoming `(target, live)` synced file entries into an addon's existing `sync` config,
+/// enforcing target/source overlap checks, the per-addon limit, case-only renames, and safe pruning.
+pub(super) fn plan_sync_merge(
+    existing_sync: &[SyncConfigEntry],
+    incoming: &[(String, bool)],
+) -> Result<SyncMergePlan, PublishError> {
+    let mut merged = existing_sync.to_vec();
+    let mut case_rename_removals: Vec<String> = Vec::new();
+    let mut prune_candidates: Vec<String> = Vec::new();
+    let mut touched_live = false;
+
+    for (target, live) in incoming {
+        let existing_pos = merged.iter().position(|e| e.target.eq_ignore_ascii_case(target));
+        for (idx, other) in merged.iter().enumerate() {
+            if Some(idx) == existing_pos {
+                continue;
+            }
+            if paths_overlap_ci(target, &other.target) {
+                return Err(PublishError::conflict(format!(
+                    "Synced file target {target:?} overlaps with existing synced file {:?}.",
+                    other.target
+                )));
+            }
+            if paths_overlap_ci(target, &other.path) {
+                return Err(PublishError::conflict(format!(
+                    "Synced file target {target:?} overlaps with existing synced source path {:?}.",
+                    other.path
+                )));
+            }
+        }
+        if let Some(pos) = existing_pos {
+            let old = &merged[pos];
+            if old.live || *live {
+                touched_live = true;
+            }
+            if !old.path.eq_ignore_ascii_case(target) {
+                prune_candidates.push(old.path.clone());
+            } else if old.path != *target && !case_rename_removals.iter().any(|p| p == &old.path) {
+                case_rename_removals.push(old.path.clone());
+            }
+            merged[pos] = SyncConfigEntry {
+                path: target.clone(),
+                target: target.clone(),
+                live: *live,
+            };
+        } else {
+            if *live {
+                touched_live = true;
+            }
+            if merged.len() >= MAX_SYNC_FILES_PER_ADDON {
+                return Err(PublishError::bad_request(format!(
+                    "Addon exceeds the maximum of {MAX_SYNC_FILES_PER_ADDON} synced files."
+                )));
+            }
+            merged.push(SyncConfigEntry {
+                path: target.clone(),
+                target: target.clone(),
+                live: *live,
+            });
+        }
+    }
+
+    let mut old_paths_to_prune: Vec<String> = Vec::new();
+    for old_rel in prune_candidates {
+        if merged.iter().any(|e| e.path.eq_ignore_ascii_case(&old_rel)) {
+            continue;
+        }
+        if !old_paths_to_prune.iter().any(|p| p.eq_ignore_ascii_case(&old_rel)) {
+            old_paths_to_prune.push(old_rel);
+        }
+    }
+
+    Ok(SyncMergePlan {
+        merged_sync: merged,
+        case_rename_removals,
+        old_paths_to_prune,
+        touched_live,
+    })
+}
+
 pub(super) fn sync_summaries_from_config(
     catalog_dir: &Path,
     addon_id: &str,
@@ -869,7 +959,7 @@ pub(super) fn sync_summaries_from_config(
         .collect()
 }
 
-fn write_sync_file_no_symlink(sync_root: &Path, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
+pub(super) fn write_sync_file_no_symlink(sync_root: &Path, rel: &str, bytes: &[u8]) -> anyhow::Result<()> {
     // Reject symlinks on sync_root and every path component down to the target file.
     if let Ok(m) = std::fs::symlink_metadata(sync_root) {
         if m.file_type().is_symlink() || !m.is_dir() {
@@ -905,7 +995,7 @@ fn write_sync_file_no_symlink(sync_root: &Path, rel: &str, bytes: &[u8]) -> anyh
     write_atomic_file(&file_path, bytes, false)
 }
 
-fn remove_sync_file_and_prune_dirs(sync_root: &Path, rel: &str) -> anyhow::Result<()> {
+pub(super) fn remove_sync_file_and_prune_dirs(sync_root: &Path, rel: &str) -> anyhow::Result<()> {
     match std::fs::symlink_metadata(sync_root) {
         Ok(m) if m.file_type().is_symlink() => {
             bail!("refusing to remove through symlink {}", sync_root.display());

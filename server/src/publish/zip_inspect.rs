@@ -454,10 +454,22 @@ fn change_sort_rank(change: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 pub(super) fn inspect_zip_files_with_diff(
     zip_path: &Path,
     expected_sha: &str,
     live_zip_path: Option<&Path>,
+) -> anyhow::Result<(Vec<SubmissionFileEntry>, Option<SubmissionDiffSummary>)> {
+    inspect_submission_files_with_diff(zip_path, expected_sha, live_zip_path, None, &[], None)
+}
+
+pub(super) fn inspect_submission_files_with_diff(
+    zip_path: &Path,
+    expected_sha: &str,
+    live_zip_path: Option<&Path>,
+    sync_dir: Option<&Path>,
+    sync_meta: &[StagedSyncFile],
+    live_catalog: Option<(&Path, &str)>,
 ) -> anyhow::Result<(Vec<SubmissionFileEntry>, Option<SubmissionDiffSummary>)> {
     let bytes =
         read_no_symlink(zip_path)?.ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
@@ -622,6 +634,113 @@ pub(super) fn inspect_zip_files_with_diff(
                 diff_truncated: false,
             });
         }
+    }
+
+    if let Some(sdir) = sync_dir {
+        let live_sync_map: HashMap<String, String> = if let Some((cat_dir, addon_id)) = live_catalog {
+            let kdl_path = cat_dir.join(format!("{addon_id}.kdl"));
+            read_no_symlink(&kdl_path)
+                .ok()
+                .flatten()
+                .filter(|b| b.len() <= crate::MAX_KDL_BYTES as usize)
+                .and_then(|b| String::from_utf8(b).ok())
+                .and_then(|text| addon_shared::config::parse_config(&text, addon_id).ok())
+                .map(|cfg| {
+                    cfg.sync
+                        .into_iter()
+                        .map(|e| (e.target.to_ascii_lowercase(), e.path))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
+        for sf in sync_meta {
+            let sf_path = sdir.join(&sf.staged_name);
+            let bytes = read_no_symlink(&sf_path)?
+                .ok_or_else(|| anyhow::anyhow!("staged sync file {} missing", sf_path.display()))?;
+            let actual = hex::encode(Sha256::digest(&bytes));
+            if !actual.eq_ignore_ascii_case(&sf.sha256) {
+                bail!("staged sync file hash mismatch for {:?}", sf.target);
+            }
+            let new_utf8 = (!bytes.contains(&0))
+                .then(|| std::str::from_utf8(&bytes).ok())
+                .flatten();
+            let (preview, truncated) = match new_utf8 {
+                Some(text) => {
+                    let budget = MAX_INSPECT_FILE_PREVIEW_BYTES
+                        .min(MAX_INSPECT_TOTAL_PREVIEW_BYTES.saturating_sub(total_preview_bytes));
+                    if text.len() <= budget {
+                        total_preview_bytes = total_preview_bytes.saturating_add(text.len());
+                        (Some(text.to_string()), false)
+                    } else if budget > 0 {
+                        let cut = text.floor_char_boundary(budget);
+                        total_preview_bytes = total_preview_bytes.saturating_add(cut);
+                        (Some(text[..cut].to_string()), true)
+                    } else {
+                        (None, true)
+                    }
+                }
+                None => (None, false),
+            };
+
+            let mut change = String::new();
+            let mut diff = Vec::new();
+            let mut diff_truncated = false;
+            if let Some(sum) = summary.as_mut() {
+                let live_bytes = live_catalog.and_then(|(cat_dir, addon_id)| {
+                    let live_rel = live_sync_map
+                        .get(&sf.target.to_ascii_lowercase())
+                        .map(String::as_str)
+                        .unwrap_or(sf.target.as_str());
+                    read_no_symlink(&cat_dir.join(addon_id).join(live_rel)).ok().flatten()
+                });
+                match live_bytes {
+                    None => {
+                        change = "added".into();
+                        sum.files_added += 1;
+                    }
+                    Some(old_bytes) => {
+                        let old_sha = hex::encode(Sha256::digest(&old_bytes));
+                        if old_sha.eq_ignore_ascii_case(&sf.sha256) {
+                            change = "unchanged".into();
+                            sum.files_unchanged += 1;
+                        } else {
+                            change = "modified".into();
+                            sum.files_modified += 1;
+                            if let Some(new_text) = new_utf8 {
+                                if bytes.len() > MAX_DIFF_FILE_BYTES || old_bytes.len() > MAX_DIFF_FILE_BYTES {
+                                    diff_truncated = true;
+                                } else if !old_bytes.contains(&0) {
+                                    if let Ok(old_text) = std::str::from_utf8(&old_bytes) {
+                                        let (lines, was_trunc) =
+                                            compute_unified_diff(old_text, new_text, &mut remaining_diff_lines, sum);
+                                        diff = lines;
+                                        diff_truncated = was_trunc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let tag = if sf.live { "[sync live]" } else { "[sync]" };
+            out.push(SubmissionFileEntry {
+                path: format!("{tag} {}", sf.target),
+                size: sf.size,
+                sha256: sf.sha256.clone(),
+                preview,
+                truncated,
+                change,
+                diff,
+                diff_truncated,
+            });
+        }
+    }
+
+    if summary.is_some() {
         out.sort_by(|a, b| {
             change_sort_rank(&a.change)
                 .cmp(&change_sort_rank(&b.change))

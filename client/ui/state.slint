@@ -3,7 +3,7 @@
 import {
     MarkdownBlock, ChangelogItem, PublishAddonItem, PublishSubmissionItem,
     PublishCollabRequestItem, PublishSubmissionFileItem, PublishHistoryItem,
-    PublishGuildRoleItem
+    PublishGuildRoleItem, PublishDraftSyncItem
 } from "theme.slint";
 
 export global SettingsState {
@@ -106,6 +106,9 @@ export global PublishState {
     in-out property <string> draft-icon;
     in property <image> draft-icon-preview;
     in property <bool> draft-has-icon-preview: false;
+    in property <[PublishDraftSyncItem]> draft-sync-files;
+    in-out property <string> draft-sync-target-input;
+    in-out property <bool> draft-sync-live-input: true;
     in-out property <string> draft-warnings;
 
     // Collaborator request inputs.
@@ -159,6 +162,11 @@ export global PublishState {
     callback icon-path-changed(string);
     callback toggle-tag(string);
     callback tags-text-changed(string);
+    callback toggle-draft-sync-included(int);
+    callback toggle-draft-sync-live(int);
+    callback browse-draft-sync-file(int);
+    callback remove-draft-sync-file(int);
+    callback add-draft-sync-file();
     callback reset-draft();
     callback submit-addon();
     callback request-collaborator(string, string, string);
