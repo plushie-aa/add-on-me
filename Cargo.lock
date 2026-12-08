@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "add-on-me"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "addon-core",
  "addon-shared",
@@ -128,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "addon-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "addon-server",
  "addon-shared",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "addon-server"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "addon-shared",
  "anyhow",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "addon-shared"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "addon-ui"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "slint",
  "slint-build",
