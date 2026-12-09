@@ -115,6 +115,13 @@ pub async fn pack_addon(
         .prefix(&format!(".{id}.zip-"))
         .tempfile_in(&opts.out_dir)
         .with_context(|| format!("creating temp zip in {}", opts.out_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("setting permissions for {}", zip_path.display()))?;
+    }
     {
         let mut writer = zip::ZipWriter::new(tmp.as_file());
         let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);

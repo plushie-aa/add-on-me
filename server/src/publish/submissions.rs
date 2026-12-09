@@ -1785,7 +1785,7 @@ impl PublishService {
                     }
                 }
             }
-            for suffix in ["zip", "kdl", "sig", "data.sig"] {
+            for suffix in ["zip", "kdl", "sig", "data.sig", "md"] {
                 let p = dir.join(format!("{id_io}.{suffix}"));
                 let _ = remove_no_symlink(&p);
             }
@@ -2051,11 +2051,16 @@ impl PublishService {
                 .await
                 .map_err(|e| PublishError::internal(e.into()))??;
 
+                let release = cfg.release.filter(|&r| r > 0).ok_or_else(|| {
+                    PublishError::bad_request(format!(
+                        "Cannot adopt disk-only addon {addon_id:?}: its {addon_id}.kdl has no release number. Sign it with a release first."
+                    ))
+                })?;
                 let record = PublishedAddonRecord {
                     id: addon_id.clone(),
                     name: cfg.name.unwrap_or_else(|| addon_id.clone()),
                     version: cfg.version.unwrap_or_else(|| "0.0.0".into()),
-                    release: cfg.release.unwrap_or(1).max(1),
+                    release,
                     path: detected_root,
                     description: cfg.description.unwrap_or_default(),
                     long_description: cfg.long_description.unwrap_or_default(),

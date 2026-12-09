@@ -4037,4 +4037,50 @@ fn security_and_bug_regressions() {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(Settings::load(&link).is_err());
     }
+
+    // 6. App::open_preview starts completely clean with no sources, no addons, and no real-disk detection.
+    let preview_dir = tempfile::tempdir().unwrap();
+    let preview = App::open_preview(preview_dir.path());
+    assert!(preview.settings.sources.is_empty());
+    assert!(preview.settings.addons.is_empty());
+    assert!(!preview.settings.auto_detect_install_dir);
+    assert!(preview.settings.autostart_prompted);
+    assert!(!preview.settings.auto_update);
+    assert!(!preview.settings.self_update.enabled);
+    assert!(preview.cam_managed_path.is_none());
+    assert!(preview.pending_bundled.is_none());
+    assert!(preview.detected.is_empty());
+    assert_eq!(
+        preview.settings.default_install_dir,
+        Some(preview_dir.path().join("AddOns"))
+    );
+
+    // 7. sign_out_source clears stale reviewer flags, pending review counts, and auth status.
+    app.source_auth.insert(
+        "https://guild.example/sub".into(),
+        addon_shared::AuthInfo {
+            enabled: true,
+            user: Some(addon_shared::AuthUser {
+                id: "123".into(),
+                username: "mod".into(),
+            }),
+            is_reviewer: true,
+            pending_reviews: 4,
+            status: Some("ok".into()),
+            message: Some("signed in".into()),
+            ..Default::default()
+        },
+    );
+    app.sign_out_source("https://guild.example/sub").unwrap();
+    let after = app.source_auth.get("https://guild.example/sub").unwrap();
+    assert!(after.user.is_none());
+    assert!(!after.is_reviewer);
+    assert_eq!(after.pending_reviews, 0);
+    assert!(after.status.is_none());
+    assert!(after.message.is_none());
+
+    // 8. local_icon_rel handles multi-byte UTF-8 paths crossing prefix.len() without panicking.
+    let files = vec!["日本/icon.png".to_string(), "ab/icon.png".to_string()];
+    assert_eq!(crate::detected::local_icon_rel(&files, "ab"), Some("icon.png"));
+    assert_eq!(crate::detected::local_icon_rel(&["🎨🎨🎨🎨".to_string()], "a"), None);
 }

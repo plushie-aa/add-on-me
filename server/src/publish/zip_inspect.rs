@@ -174,8 +174,10 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
                 }
                 seen_dirs_lower.insert(prefix.clone());
             }
-            if let Some((top, "main.lua")) = rel.split_once('/') {
-                roots.insert(top.to_string(), i);
+            if let Some((top, file)) = rel.split_once('/') {
+                if file.eq_ignore_ascii_case("main.lua") {
+                    roots.insert(top.to_string(), i);
+                }
             }
             all_files.push((i, rel));
         }

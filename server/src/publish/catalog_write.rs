@@ -546,9 +546,10 @@ pub(super) fn write_atomic_file(path: &Path, bytes: &[u8], private_mode: bool) -
         .tempfile_in(parent)
         .with_context(|| format!("creating temp file in {}", parent.display()))?;
     #[cfg(unix)]
-    if private_mode {
+    {
         use std::os::unix::fs::PermissionsExt;
-        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mode = if private_mode { 0o600 } else { 0o644 };
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     #[cfg(not(unix))]
     let _ = private_mode;
@@ -619,6 +620,14 @@ pub(super) fn catalog_has_id_or_path_collision(dir: &Path, id: &str, folder: &st
     for entry in entries {
         let Ok(entry) = entry else { continue };
         let path = entry.path();
+        if path.extension().is_none() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.eq_ignore_ascii_case(id) {
+                    return Ok(Some(format!("Addon ID {id:?} is already taken on this server.")));
+                }
+            }
+            continue;
+        }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
@@ -627,11 +636,20 @@ pub(super) fn catalog_has_id_or_path_collision(dir: &Path, id: &str, folder: &st
         };
         let is_addon_artifact_ext = ext.eq_ignore_ascii_case("zip")
             || ext.eq_ignore_ascii_case("sig")
+            || ext.eq_ignore_ascii_case("md")
             || ICON_EXTENSIONS
                 .iter()
                 .any(|icon_ext| ext.eq_ignore_ascii_case(icon_ext));
         if is_addon_artifact_ext && stem.eq_ignore_ascii_case(id) {
             return Ok(Some(format!("Addon ID {id:?} is already taken on this server.")));
+        }
+        if ext.eq_ignore_ascii_case("zip")
+            && !dir.join(format!("{stem}.kdl")).exists()
+            && stem.eq_ignore_ascii_case(folder)
+        {
+            return Ok(Some(format!(
+                "In-game folder {folder:?} is already used by addon {stem:?} on this server."
+            )));
         }
         if ext.eq_ignore_ascii_case("kdl") {
             if stem.eq_ignore_ascii_case(id) {

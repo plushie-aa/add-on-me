@@ -30,8 +30,7 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// No-op tray handle for headless unit/UI tests (avoids spawning an OS tray icon).
-    #[cfg(test)]
+    /// No-op tray handle for `--preview` mode and headless tests (avoids spawning an OS tray icon).
     pub fn noop() -> Tray {
         Tray {
             available: Arc::new(AtomicBool::new(false)),

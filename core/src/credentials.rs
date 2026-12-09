@@ -198,18 +198,16 @@ fn normalize_key(source_url: &str) -> String {
 }
 
 fn read_file_map(path: &Path) -> Result<BTreeMap<String, String>> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
-    };
-    if meta.file_type().is_symlink() {
-        bail!("refusing to follow symlink for credentials ({})", path.display());
     }
-    if !meta.is_file() || meta.len() > MAX_CREDS_BYTES {
-        bail!("credentials file {} is invalid or too large", path.display());
-    }
-    let bytes = Zeroizing::new(std::fs::read(path).with_context(|| format!("reading {}", path.display()))?);
+    let bytes = Zeroizing::new(addon_shared::read_bounded_no_symlink(
+        path,
+        MAX_CREDS_BYTES,
+        "credentials",
+    )?);
     if bytes.is_empty() {
         return Ok(BTreeMap::new());
     }

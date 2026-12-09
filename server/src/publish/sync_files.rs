@@ -444,6 +444,26 @@ impl PublishService {
                     if !old_rel.eq_ignore_ascii_case(&target_io) && !still_referenced {
                         let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
                         mutated_paths.push(sync_root.join(old_rel));
+                    } else if old_rel.eq_ignore_ascii_case(&target_io) {
+                        // On case-sensitive filesystems (Linux), a case-only directory rename leaves `old_rel`
+                        // at a distinct inode after `write_sync_file_no_symlink` creates the new path.
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            let old_full = sync_root.join(old_rel);
+                            let new_full = sync_root.join(&target_io);
+                            if old_full != new_full {
+                                if let (Ok(om), Ok(nm)) = (
+                                    std::fs::symlink_metadata(&old_full),
+                                    std::fs::symlink_metadata(&new_full),
+                                ) {
+                                    if (om.dev(), om.ino()) != (nm.dev(), nm.ino()) {
+                                        let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
+                                        mutated_paths.push(old_full);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -508,6 +528,30 @@ impl PublishService {
                     .map_err(|e| PublishError::internal(e.context("signing live synced files")))?;
             }
             if outcome.new_release.is_some() {
+                if outcome.any_live {
+                    let dir_kdl = dir.clone();
+                    let id_kdl = addon_id.clone();
+                    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                        let signed_data_rel = read_current_data_sig_release(&dir_kdl, &id_kdl);
+                        if signed_data_rel > 0 {
+                            let kdl_p = dir_kdl.join(format!("{id_kdl}.kdl"));
+                            if let Some(bytes) = read_no_symlink(&kdl_p)? {
+                                let text = String::from_utf8(bytes)?;
+                                let updated = set_top_level_kdl_node(
+                                    &text,
+                                    "min-data-release",
+                                    &format!("min-data-release {signed_data_rel}"),
+                                );
+                                addon_shared::config::parse_config(&updated, &id_kdl)?;
+                                write_atomic_file(&kdl_p, updated.as_bytes(), false)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| PublishError::internal(e.into()))?
+                    .map_err(PublishError::internal)?;
+                }
                 sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
                     .await
                     .map_err(|e| PublishError::internal(e.context("signing addon synced files")))?;

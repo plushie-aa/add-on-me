@@ -390,22 +390,7 @@ impl Api {
     pub fn with_certificate(ca: Option<&std::path::Path>) -> Result<Self> {
         let mut builder = reqwest::Client::builder();
         if let Some(ca) = ca {
-            let meta = std::fs::symlink_metadata(ca)
-                .with_context(|| format!("inspecting the trusted certificate {}", ca.display()))?;
-            if meta.file_type().is_symlink() {
-                bail!("refusing to follow symlink for trusted certificate {}", ca.display());
-            }
-            if !meta.is_file() {
-                bail!("trusted certificate {} is not a regular file", ca.display());
-            }
-            if meta.len() > MAX_CA_CERT_BYTES {
-                bail!(
-                    "trusted certificate {} is larger than the {} allowed",
-                    ca.display(),
-                    human_limit(MAX_CA_CERT_BYTES)
-                );
-            }
-            let pem = std::fs::read(ca).with_context(|| format!("reading the trusted certificate {}", ca.display()))?;
+            let pem = addon_shared::read_bounded_no_symlink(ca, MAX_CA_CERT_BYTES, "trusted certificate")?;
             let cert = reqwest::Certificate::from_pem(&pem)
                 .with_context(|| format!("{} is not a PEM certificate", ca.display()))?;
             builder = builder.add_root_certificate(cert);

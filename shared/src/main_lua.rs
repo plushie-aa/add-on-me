@@ -291,6 +291,13 @@ fn collect_dir_files(dir: &Path, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
+fn strip_utf8_boms(mut bytes: &[u8]) -> &[u8] {
+    while let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        bytes = rest;
+    }
+    bytes
+}
+
 fn decode_lua_source(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
     if bytes.len() > MAX_MAIN_LUA_BYTES {
         return Err(format!(
@@ -298,7 +305,7 @@ fn decode_lua_source(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> 
             MAX_MAIN_LUA_BYTES / (1024 * 1024)
         ));
     }
-    let after_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let after_bom = strip_utf8_boms(bytes);
     if after_bom.starts_with(b"\x1bLua") || after_bom.starts_with(b"\x1bLJ") {
         return Err("compiled Lua/LuaJIT bytecode is not supported; expected a Lua source file".into());
     }
@@ -310,16 +317,23 @@ fn decode_lua_source(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> 
 
 const MAX_PARSE_NESTING_DEPTH: usize = 128;
 
-/// Fast O(n) lexical check that rejects pathological delimiter, keyword-block, or unary-operator
-/// nesting before handing untrusted source to `full_moon::parse`'s recursive-descent parser.
+/// Fast O(n) lexical check that rejects pathological delimiter, keyword-block, unary-operator,
+/// or binary-operator-chain nesting before handing untrusted source to `full_moon::parse`.
 fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
     let b = src.as_bytes();
     let mut i = 0usize;
+    // Lua / full_moon ignores an optional line-1 shebang `#!...`.
+    if b.starts_with(b"#!") {
+        while i < b.len() && b[i] != b'\n' {
+            i += 1;
+        }
+    }
     let mut delim_depth = 0usize;
     let mut block_depth = 0usize;
     let mut unary_run = 0usize;
-    let check_limit = |delim: usize, block: usize, unary: usize| -> Result<(), String> {
-        if delim.saturating_add(block).saturating_add(unary) > MAX_PARSE_NESTING_DEPTH {
+    let mut binop_stack: Vec<usize> = vec![0];
+    let check_limit = |delim: usize, block: usize, extra: usize| -> Result<(), String> {
+        if delim.saturating_add(block).saturating_add(extra) > MAX_PARSE_NESTING_DEPTH {
             return Err(format!(
                 "Lua source exceeds maximum nesting depth ({MAX_PARSE_NESTING_DEPTH})"
             ));
@@ -327,7 +341,7 @@ fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
         Ok(())
     };
     while i < b.len() {
-        // Skip whitespace without breaking a unary run.
+        // Skip whitespace without breaking a unary run or binary-op chain.
         if b[i].is_ascii_whitespace() {
             i += 1;
             continue;
@@ -345,14 +359,23 @@ fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
             }
             continue;
         }
-        // Single- or double-quoted string literal
+        // Single- or double-quoted string literal (handling `\\\r\n` and LuaJIT `\z` whitespace escapes)
         if b[i] == b'\'' || b[i] == b'"' {
             unary_run = 0;
             let quote = b[i];
             i += 1;
             while i < b.len() {
                 if b[i] == b'\\' {
-                    i = (i + 2).min(b.len());
+                    if i + 1 < b.len() && b[i + 1] == b'z' {
+                        i += 2;
+                        while i < b.len() && b[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                    } else if i + 2 < b.len() && b[i + 1] == b'\r' && b[i + 2] == b'\n' {
+                        i += 3;
+                    } else {
+                        i = (i + 2).min(b.len());
+                    }
                     continue;
                 }
                 if b[i] == quote {
@@ -385,14 +408,34 @@ fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
                     unary_run += 1;
                     check_limit(delim_depth, block_depth, unary_run)?;
                 }
+                b"and" | b"or" => {
+                    unary_run = 0;
+                    if let Some(top) = binop_stack.last_mut() {
+                        *top += 1;
+                        check_limit(delim_depth, block_depth, *top)?;
+                    }
+                }
                 b"do" | b"if" | b"repeat" | b"function" => {
                     unary_run = 0;
+                    if let Some(top) = binop_stack.last_mut() {
+                        *top = 0;
+                    }
                     block_depth += 1;
-                    check_limit(delim_depth, block_depth, unary_run)?;
+                    check_limit(delim_depth, block_depth, 0)?;
                 }
                 b"end" | b"until" => {
                     unary_run = 0;
+                    if let Some(top) = binop_stack.last_mut() {
+                        *top = 0;
+                    }
                     block_depth = block_depth.saturating_sub(1);
+                }
+                b"local" | b"return" | b"then" | b"elseif" | b"else" | b"while" | b"for" | b"in" | b"break"
+                | b"goto" => {
+                    unary_run = 0;
+                    if let Some(top) = binop_stack.last_mut() {
+                        *top = 0;
+                    }
                 }
                 _ => {
                     unary_run = 0;
@@ -400,19 +443,71 @@ fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
             }
             continue;
         }
+        // Multi-byte operators (`...`, `..`, `==`, `~=`, `<=`, `>=`, `//`, `<<`, `>>`)
+        if b[i] == b'.' && i + 2 < b.len() && b[i + 1] == b'.' && b[i + 2] == b'.' {
+            unary_run = 0;
+            i += 3;
+            continue;
+        }
+        let next = b.get(i + 1).copied();
+        let is_two_char_binop = matches!(
+            (b[i], next),
+            (b'.', Some(b'.'))
+                | (b'=', Some(b'='))
+                | (b'~', Some(b'='))
+                | (b'<', Some(b'='))
+                | (b'>', Some(b'='))
+                | (b'/', Some(b'/'))
+                | (b'<', Some(b'<'))
+                | (b'>', Some(b'>'))
+        );
+        if is_two_char_binop {
+            unary_run = 0;
+            if let Some(top) = binop_stack.last_mut() {
+                *top += 1;
+                check_limit(delim_depth, block_depth, *top)?;
+            }
+            i += 2;
+            continue;
+        }
         match b[i] {
             b'(' | b'{' | b'[' => {
                 unary_run = 0;
                 delim_depth += 1;
-                check_limit(delim_depth, block_depth, unary_run)?;
+                check_limit(delim_depth, block_depth, 0)?;
+                binop_stack.push(0);
             }
             b')' | b'}' | b']' => {
                 unary_run = 0;
                 delim_depth = delim_depth.saturating_sub(1);
+                if binop_stack.len() > 1 {
+                    binop_stack.pop();
+                }
             }
-            b'-' | b'#' | b'~' => {
+            b',' | b';' | b'=' => {
+                unary_run = 0;
+                if let Some(top) = binop_stack.last_mut() {
+                    *top = 0;
+                }
+            }
+            b'#' => {
                 unary_run += 1;
                 check_limit(delim_depth, block_depth, unary_run)?;
+            }
+            b'-' | b'~' => {
+                unary_run += 1;
+                check_limit(delim_depth, block_depth, unary_run)?;
+                if let Some(top) = binop_stack.last_mut() {
+                    *top += 1;
+                    check_limit(delim_depth, block_depth, *top)?;
+                }
+            }
+            b'+' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|' | b'<' | b'>' => {
+                unary_run = 0;
+                if let Some(top) = binop_stack.last_mut() {
+                    *top += 1;
+                    check_limit(delim_depth, block_depth, *top)?;
+                }
             }
             _ => {
                 unary_run = 0;
@@ -458,7 +553,7 @@ fn skip_long_bracket_close(b: &[u8], mut i: usize, eq_len: usize) -> usize {
 
 fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
     let lossy = decode_lua_source(bytes)?;
-    let src = lossy.strip_prefix('\u{FEFF}').unwrap_or(&lossy);
+    let src = lossy.as_ref();
     check_lua_nesting_depth(src)?;
     full_moon::parse(src).map_err(format_parse_errors)
 }
@@ -467,7 +562,7 @@ fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
 /// config/data files loaded via ArcheAge Classic's `api.File:Read(...)`).
 fn parse_lua_script_or_expr_ast(bytes: &[u8]) -> Result<Ast, String> {
     let lossy = decode_lua_source(bytes)?;
-    let src = lossy.strip_prefix('\u{FEFF}').unwrap_or(&lossy);
+    let src = lossy.as_ref();
     check_lua_nesting_depth(src)?;
     match full_moon::parse(src) {
         Ok(ast) => Ok(ast),
@@ -502,7 +597,7 @@ pub fn validate_lua_data_literal(bytes: &[u8]) -> Result<(), String> {
             MAX_MAIN_LUA_BYTES / (1024 * 1024)
         ));
     }
-    let after_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let after_bom = strip_utf8_boms(bytes);
     if after_bom.starts_with(b"\x1bLua") || after_bom.starts_with(b"\x1bLJ") {
         return Err("compiled Lua/LuaJIT bytecode is not allowed in live .lua data files".into());
     }
@@ -516,7 +611,7 @@ pub fn validate_lua_data_literal(bytes: &[u8]) -> Result<(), String> {
     if std::str::from_utf8(after_bom).is_err() {
         return Err("live .lua data file must be valid UTF-8 text".into());
     }
-    let ast = parse_lua_script_or_expr_ast(bytes)?;
+    let ast = parse_lua_script_or_expr_ast(after_bom)?;
     let root = ast.nodes();
     if root.stmts().next().is_some() {
         return Err(
@@ -1692,5 +1787,43 @@ return { run = run }
         let deep_unary = format!("return {}true", "not ".repeat(200));
         let err = validate_lua_syntax(deep_unary.as_bytes()).unwrap_err();
         assert!(err.contains("nesting depth"), "{err}");
+
+        // Deep binary operator chains (right-associative `..`/`^` and long `+` chains) must be rejected.
+        let deep_concat = format!("return {}", vec!["\"a\""; 200].join(" .. "));
+        let err = validate_lua_syntax(deep_concat.as_bytes()).unwrap_err();
+        assert!(err.contains("nesting depth"), "{err}");
+
+        let deep_add = format!("return {}", vec!["1"; 200].join(" + "));
+        let err = validate_lua_syntax(deep_add.as_bytes()).unwrap_err();
+        assert!(err.contains("nesting depth"), "{err}");
+
+        // Quoted-string `\z\n` / `\\\r\n` continuations and line-1 `#!` shebangs cannot desync the scanner.
+        let z_bypass = format!(
+            "local s = \"a\\z\n[[ \"\nreturn {}1{}\n-- ]]\n",
+            "(".repeat(200),
+            ")".repeat(200)
+        );
+        assert!(validate_lua_syntax(z_bypass.as_bytes()).is_err());
+
+        let crlf_bypass = format!(
+            "local s = \"a\\\r\n[[ \"\nreturn {}1{}\n-- ]]\n",
+            "(".repeat(200),
+            ")".repeat(200)
+        );
+        assert!(validate_lua_syntax(crlf_bypass.as_bytes()).is_err());
+
+        let shebang_bypass = format!("#! [[\nreturn {}1{}\n-- ]]\n", "(".repeat(200), ")".repeat(200));
+        assert!(validate_lua_syntax(shebang_bypass.as_bytes()).is_err());
+
+        // Legitimate LuaJIT `\z` and CRLF continuations + normal multi-entry tables stay accepted by check_lua_nesting_depth.
+        let valid_luajit = "return { a = \"hello\\z\n   world\", b = \"line1\\\r\nline2\", OnLoad = function() end }\n";
+        check_lua_nesting_depth(valid_luajit).expect("valid_luajit must pass check_lua_nesting_depth");
+        parse_and_validate("return { b = \"line1\\\nline2\", OnLoad = function() end }\n".as_bytes())
+            .expect("LF continuation must parse cleanly");
+
+        // Double UTF-8 BOM cannot bypass `#!` shebang rejection in live Lua data files.
+        let double_bom_shebang = b"\xEF\xBB\xBF\xEF\xBB\xBF#!/bin/sh\nreturn { a = 1 }\n";
+        let err = validate_lua_data_literal(double_bom_shebang).unwrap_err();
+        assert!(err.contains("shebang"), "{err}");
     }
 }

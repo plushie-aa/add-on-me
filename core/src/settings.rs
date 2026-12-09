@@ -1261,9 +1261,6 @@ impl BundledConfig {
                 path.display()
             );
         }
-        if !meta.is_file() {
-            bail!("{} is not a regular file", path.display());
-        }
         if meta.len() > MAX_BUNDLED_CONFIG_BYTES {
             bail!(
                 "{} is larger than {} KiB",
@@ -1271,14 +1268,8 @@ impl BundledConfig {
                 MAX_BUNDLED_CONFIG_BYTES / 1024
             );
         }
-        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        if bytes.len() as u64 > MAX_BUNDLED_CONFIG_BYTES {
-            bail!(
-                "{} is larger than {} KiB",
-                path.display(),
-                MAX_BUNDLED_CONFIG_BYTES / 1024
-            );
-        }
+        let bytes = addon_shared::read_bounded_no_symlink(path, MAX_BUNDLED_CONFIG_BYTES, "bundled config")
+            .with_context(|| format!("reading {}", path.display()))?;
         let sha256 = hex::encode(Sha256::digest(&bytes));
         let text = String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", path.display()))?;
         let parsed = Self::parse(&text).with_context(|| format!("reading {}", path.display()))?;
@@ -1497,17 +1488,10 @@ impl AddonProfile {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let meta = std::fs::symlink_metadata(path).with_context(|| format!("inspecting profile {}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            bail!("refusing to follow symlink for profile {}", path.display());
-        }
-        if !meta.is_file() {
-            bail!("profile {} is not a regular file", path.display());
-        }
-        if meta.len() > MAX_PROFILE_BYTES {
-            bail!("profile {} is larger than 1 MB", path.display());
-        }
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading profile {}", path.display()))?;
+        let bytes = addon_shared::read_bounded_no_symlink(path, MAX_PROFILE_BYTES, "profile")
+            .with_context(|| format!("reading profile {}", path.display()))?;
+        let text =
+            String::from_utf8(bytes).with_context(|| format!("profile {} is not valid UTF-8", path.display()))?;
         Self::parse(&text).with_context(|| format!("parsing profile {}", path.display()))
     }
 

@@ -1488,6 +1488,7 @@ impl PublishService {
 
         let dir_for_io = (*dir).clone();
         let id_for_io = id.clone();
+        let has_new_icon = icon_data.is_some();
         let snapshot_res = tokio::task::spawn_blocking({
             let dir_snap = dir_for_io.clone();
             let id_snap = id_for_io.clone();
@@ -1505,11 +1506,16 @@ impl PublishService {
                     top_paths.push(dir_snap.join(format!("{id_snap}.{ext}")));
                 }
                 let sync_root = dir_snap.join(&id_snap);
-                let sync_rels: Vec<String> = sync_targets_snap
+                let mut sync_rels: Vec<String> = sync_targets_snap
                     .into_iter()
                     .chain(case_renames_snap)
                     .chain(prune_snap)
                     .collect();
+                if has_new_icon {
+                    for ext in ICON_EXTENSIONS {
+                        sync_rels.push(format!("icon.{ext}"));
+                    }
+                }
                 CatalogRollbackSnapshot::capture(&top_paths, sync_root, &sync_rels)
             }
         })
@@ -1525,10 +1531,13 @@ impl PublishService {
             write_atomic_file(&zip_path, &zip_bytes, false)?;
             write_atomic_file(&kdl_path, kdl_text.as_bytes(), false)?;
             if let Some((ext, bytes)) = icon_data {
+                let sync_root = dir_for_io.join(&id_for_io);
                 for old_ext in ICON_EXTENSIONS {
                     if *old_ext != ext.as_str() {
                         let _ = remove_no_symlink(&dir_for_io.join(format!("{id_for_io}.{old_ext}")));
                     }
+                    // Remove any legacy `<id>/icon.<ext>` from adopted disk-only addons so it cannot shadow `<id>.<ext>`.
+                    let _ = remove_no_symlink(&sync_root.join(format!("icon.{old_ext}")));
                 }
                 write_atomic_file(&dir_for_io.join(format!("{id_for_io}.{ext}")), &bytes, false)?;
             }
@@ -1557,23 +1566,43 @@ impl PublishService {
         let publish_result: Result<(), PublishError> = match write_result {
             Err(e) => Err(e),
             Ok(()) => {
-                let data_sign_res: Result<(), PublishError> = if should_sign_data {
-                    sign_data_addons(&dir, self.config.effective_data_signing_key(), &ids, false, true)
+                async {
+                    if should_sign_data {
+                        sign_data_addons(&dir, self.config.effective_data_signing_key(), &ids, false, true)
+                            .await
+                            .with_context(|| format!("signing live synced files for {}", record.id))
+                            .map_err(PublishError::internal)?;
+                        // Pin `min-data-release` to the newly signed `data_release` before counter-signing `<id>.kdl`.
+                        let dir_kdl = (*dir).clone();
+                        let id_kdl = record.id.clone();
+                        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                            let signed_data_rel = read_current_data_sig_release(&dir_kdl, &id_kdl);
+                            if signed_data_rel > 0 {
+                                let kdl_p = dir_kdl.join(format!("{id_kdl}.kdl"));
+                                if let Some(bytes) = read_no_symlink(&kdl_p)? {
+                                    let text = String::from_utf8(bytes)?;
+                                    let updated = set_top_level_kdl_node(
+                                        &text,
+                                        "min-data-release",
+                                        &format!("min-data-release {signed_data_rel}"),
+                                    );
+                                    addon_shared::config::parse_config(&updated, &id_kdl)?;
+                                    write_atomic_file(&kdl_p, updated.as_bytes(), false)?;
+                                }
+                            }
+                            Ok(())
+                        })
                         .await
-                        .with_context(|| format!("signing live synced files for {}", record.id))
-                        .map(|_| ())
-                        .map_err(PublishError::internal)
-                } else {
-                    Ok(())
-                };
-                match data_sign_res {
-                    Err(e) => Err(e),
-                    Ok(()) => sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
+                        .map_err(|e| PublishError::internal(e.into()))?
+                        .map_err(PublishError::internal)?;
+                    }
+                    sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
                         .await
                         .with_context(|| format!("counter-signing published addon {}", record.id))
                         .map(|_| ())
-                        .map_err(PublishError::internal),
+                        .map_err(PublishError::internal)
                 }
+                .await
             }
         };
 

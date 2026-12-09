@@ -140,35 +140,52 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     harden_windows_dll_search_order();
 
-    self_update::cleanup_old_binaries();
+    let preview = std::env::args().any(|a| a == "--preview");
+    let start_in_tray = !preview && std::env::args().any(|a| a == "--tray");
+    if !preview {
+        self_update::cleanup_old_binaries();
+    }
 
-    let start_in_tray = std::env::args().any(|a| a == "--tray");
-    let settings_path = settings::default_path();
+    let _preview_dir = if preview {
+        Some(tempfile::Builder::new().prefix("add-on-me-preview-").tempdir()?)
+    } else {
+        None
+    };
 
     let ctx_slot: Arc<Mutex<Option<Ctx>>> = Arc::default();
-    let instance_guard = match instance::claim(&settings_path, !start_in_tray, {
-        let ctx_slot = ctx_slot.clone();
-        move || {
-            if let Some(ctx) = ctx_slot.lock_or_recover().clone() {
-                let _ = slint::invoke_from_event_loop(move || open_window(&ctx));
+    let (settings_path, instance_guard) = if let Some(ref dir) = _preview_dir {
+        (dir.path().join("settings.kdl"), None)
+    } else {
+        let settings_path = settings::default_path();
+        let guard = match instance::claim(&settings_path, !start_in_tray, {
+            let ctx_slot = ctx_slot.clone();
+            move || {
+                if let Some(ctx) = ctx_slot.lock_or_recover().clone() {
+                    let _ = slint::invoke_from_event_loop(move || open_window(&ctx));
+                }
             }
-        }
-    }) {
-        Ok(instance::Claim::First(guard)) => Some(guard),
-        Ok(instance::Claim::AlreadyRunning) => {
-            eprintln!("add on me is already running.");
-            return Ok(());
-        }
-        Err(e) => {
-            // Better to run than to refuse over a lock file.
-            eprintln!("could not check for another running add on me: {e:#}");
-            None
-        }
+        }) {
+            Ok(instance::Claim::First(guard)) => Some(guard),
+            Ok(instance::Claim::AlreadyRunning) => {
+                eprintln!("add on me is already running.");
+                return Ok(());
+            }
+            Err(e) => {
+                // Better to run than to refuse over a lock file.
+                eprintln!("could not check for another running add on me: {e:#}");
+                None
+            }
+        };
+        (settings_path, guard)
     };
 
     let runtime = tokio::runtime::Runtime::new()?;
-    let bundled_path = settings::bundled_config_path();
-    let (app, startup_message) = App::open_with_bundled_deferred(settings_path, bundled_path.as_deref());
+    let (app, startup_message) = if let Some(ref dir) = _preview_dir {
+        (App::open_preview(dir.path()), None)
+    } else {
+        let bundled_path = settings::bundled_config_path();
+        App::open_with_bundled_deferred(settings_path, bundled_path.as_deref())
+    };
 
     // Default to Slint's OpenGL renderer (which falls back to CPU automatically if unavailable)
     // unless Software is explicitly chosen in settings or `SLINT_BACKEND` overrides it.
@@ -199,26 +216,30 @@ fn main() -> Result<()> {
     };
     let accent = u32::from_str_radix(app.settings.accent.trim_start_matches('#'), 16).unwrap_or(0x60cdff);
     let ui: Arc<Mutex<Option<slint::Weak<AppWindow>>>> = Arc::default();
-    let tray = tray::start(accent, {
-        let ctx_slot = ctx_slot.clone();
-        move |event| {
-            let Some(ctx) = ctx_slot.lock_or_recover().clone() else {
-                return;
-            };
-            let _ = slint::invoke_from_event_loop(move || match event {
-                tray::TrayEvent::Open => open_window(&ctx),
-                tray::TrayEvent::CheckNow => {
-                    run(&ctx, "Checking for updates…".into(), |c| async move {
-                        app::background_update_check(&c.shared, &c.api).await
-                    });
-                }
-                tray::TrayEvent::Quit => {
-                    let _ = slint::quit_event_loop();
-                }
-                tray::TrayEvent::Available(_) => {}
-            });
-        }
-    });
+    let tray = if preview {
+        tray::Tray::noop()
+    } else {
+        tray::start(accent, {
+            let ctx_slot = ctx_slot.clone();
+            move |event| {
+                let Some(ctx) = ctx_slot.lock_or_recover().clone() else {
+                    return;
+                };
+                let _ = slint::invoke_from_event_loop(move || match event {
+                    tray::TrayEvent::Open => open_window(&ctx),
+                    tray::TrayEvent::CheckNow => {
+                        run(&ctx, "Checking for updates…".into(), |c| async move {
+                            app::background_update_check(&c.shared, &c.api).await
+                        });
+                    }
+                    tray::TrayEvent::Quit => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    tray::TrayEvent::Available(_) => {}
+                });
+            }
+        })
+    };
     let ctx = Ctx {
         shared: Arc::new(RwLock::new(app)),
         api,
@@ -251,52 +272,59 @@ fn main() -> Result<()> {
     ctx.shared.write_or_recover().apply_default_landing_source();
     if !start_in_tray {
         open_window(&ctx);
+        if preview {
+            if let Some(ui) = ctx.ui.lock_or_recover().as_ref().and_then(|w| w.upgrade()) {
+                ui.window().with_winit_window(|w| w.set_title("add on me (Preview)"));
+            }
+        }
         if let Some(msg) = startup_message {
             ctx.with_ui(move |ui| set_status(&ui, &msg, true));
         }
     }
 
-    {
+    if !preview {
         let scan_ctx = ctx.clone();
         ctx.runtime.clone().spawn(async move {
             app::rescan_detected_async(&scan_ctx.shared).await;
             scan_ctx.shared.write_or_recover().apply_default_landing_source();
             refresh_view_and_icons(&scan_ctx);
         });
-    }
 
-    let has_bundled = ctx.shared.read_or_recover().pending_bundled.is_some();
-    if !has_bundled {
-        kick_off_startup_checks(&ctx);
+        let has_bundled = ctx.shared.read_or_recover().pending_bundled.is_some();
+        if !has_bundled {
+            kick_off_startup_checks(&ctx);
+        }
     }
 
     let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(20), {
-        let ctx = ctx.clone();
-        move || {
-            let (due, app_due, refreshed_label) = {
-                let app = ctx.shared.read_or_recover();
-                let ready = !app.busy && app.pending_bundled.is_none();
-                (
-                    ready && app.background_update_due(&ctx.api),
-                    app.pending_bundled.is_none() && app.app_update_check_due_with(&ctx.api),
-                    app.last_refreshed_label(),
-                )
-            };
-            ctx.with_ui(move |ui| ui.set_last_refreshed_label(refreshed_label.into()));
-            if std::env::var_os("ADDON_MANAGER_DEBUG").is_some() {
-                eprintln!("update timer: due = {due}, app_due = {app_due}");
+    if !preview {
+        timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(20), {
+            let ctx = ctx.clone();
+            move || {
+                let (due, app_due, refreshed_label) = {
+                    let app = ctx.shared.read_or_recover();
+                    let ready = !app.busy && app.pending_bundled.is_none();
+                    (
+                        ready && app.background_update_due(&ctx.api),
+                        app.pending_bundled.is_none() && app.app_update_check_due_with(&ctx.api),
+                        app.last_refreshed_label(),
+                    )
+                };
+                ctx.with_ui(move |ui| ui.set_last_refreshed_label(refreshed_label.into()));
+                if std::env::var_os("ADDON_MANAGER_DEBUG").is_some() {
+                    eprintln!("update timer: due = {due}, app_due = {app_due}");
+                }
+                if due {
+                    run(&ctx, "Checking for updates…".into(), |c| async move {
+                        app::background_update_check(&c.shared, &c.api).await
+                    });
+                }
+                if app_due {
+                    spawn_background_app_update_check(&ctx);
+                }
             }
-            if due {
-                run(&ctx, "Checking for updates…".into(), |c| async move {
-                    app::background_update_check(&c.shared, &c.api).await
-                });
-            }
-            if app_due {
-                spawn_background_app_update_check(&ctx);
-            }
-        }
-    });
+        });
+    }
 
     slint::run_event_loop_until_quit()?;
 
@@ -457,30 +485,33 @@ fn open_window(ctx: &Ctx) {
             let Some(ui) = weak.upgrade() else {
                 return EventResult::Propagate;
             };
+            let sync_responsive_layout = |logical_w: f32| {
+                if logical_w > 0.0 {
+                    if logical_w < 760.0 && ui.get_sidebar_open() {
+                        ctx.auto_collapsed_sidebar.store(true, Ordering::Relaxed);
+                        ui.set_sidebar_open(false);
+                    } else if logical_w >= 780.0 && ctx.auto_collapsed_sidebar.swap(false, Ordering::Relaxed) {
+                        let saved_open = ctx.shared.read_or_recover().settings.sidebar_open;
+                        ui.set_sidebar_open(saved_open);
+                    }
+                    let sidebar_now = ui.get_sidebar_open();
+                    let content_w = logical_w - if sidebar_now { 224.0 } else { 0.0 };
+                    ui.set_compact_window(content_w < 560.0);
+                    let cols = grid_columns_for_width(logical_w, sidebar_now);
+                    let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
+                    if prev != cols && ctx.shared.read_or_recover().settings.view_mode == settings::ViewMode::Grid {
+                        ui.set_expanded_row_y(-1.0);
+                        ui.set_expanded_base_viewport_h(0.0);
+                        refresh_view(&ctx);
+                    }
+                }
+            };
             match event {
                 WindowEvent::Resized(size) => {
                     let scale = ui.window().scale_factor().max(0.5);
                     let logical_w = size.width as f32 / scale;
                     let logical_h = size.height as f32 / scale;
-                    if logical_w > 0.0 {
-                        if logical_w < 760.0 && ui.get_sidebar_open() {
-                            ctx.auto_collapsed_sidebar.store(true, Ordering::Relaxed);
-                            ui.set_sidebar_open(false);
-                        } else if logical_w >= 780.0 && ctx.auto_collapsed_sidebar.swap(false, Ordering::Relaxed) {
-                            let saved_open = ctx.shared.read_or_recover().settings.sidebar_open;
-                            ui.set_sidebar_open(saved_open);
-                        }
-                        let sidebar_now = ui.get_sidebar_open();
-                        let content_w = logical_w - if sidebar_now { 224.0 } else { 0.0 };
-                        ui.set_compact_window(content_w < 560.0);
-                        let cols = grid_columns_for_width(logical_w, sidebar_now);
-                        let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
-                        if prev != cols && ctx.shared.read_or_recover().settings.view_mode == settings::ViewMode::Grid {
-                            ui.set_expanded_row_y(-1.0);
-                            ui.set_expanded_base_viewport_h(0.0);
-                            refresh_view(&ctx);
-                        }
-                    }
+                    sync_responsive_layout(logical_w);
                     let is_max = ui.window().is_maximized();
                     if ui.get_window_maximized() != is_max {
                         ui.set_window_maximized(is_max);
@@ -497,6 +528,11 @@ fn open_window(ctx: &Ctx) {
                             move || flush_window_size(&save_ctx),
                         );
                     }
+                }
+                WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                    let scale = (*scale_factor as f32).max(0.5);
+                    let logical_w = ui.window().size().width as f32 / scale;
+                    sync_responsive_layout(logical_w);
                 }
                 WindowEvent::HoveredFile(_) => {
                     let in_publish_submit = ui.get_show_publish()

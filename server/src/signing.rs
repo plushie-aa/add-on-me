@@ -821,6 +821,13 @@ pub(crate) fn write_replacing(path: &Path, contents: &[u8]) -> anyhow::Result<()
         .prefix(".addon-server-")
         .tempfile_in(parent)
         .with_context(|| format!("creating temp file in {}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("setting permissions for {}", path.display()))?;
+    }
     tmp.write_all(contents)
         .with_context(|| format!("writing temp file for {}", path.display()))?;
     tmp.as_file()

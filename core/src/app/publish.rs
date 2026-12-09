@@ -1094,15 +1094,14 @@ fn clean_non_empty(raw: Option<&str>) -> Option<String> {
 fn normalize_repo_field(raw: &str) -> Option<String> {
     let mut s = raw.trim();
     for prefix in ["https://", "http://"] {
-        if let Some(rest) = s.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(prefix)) {
-            let _ = rest;
+        if s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
             s = &s[prefix.len()..];
         }
     }
-    if s.len() >= 4 && s[..4].eq_ignore_ascii_case("www.") {
+    if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
         s = &s[4..];
     }
-    if s.len() >= 11 && s[..11].eq_ignore_ascii_case("github.com/") {
+    if s.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("github.com/")) {
         s = &s[11..];
     }
     let s = s.trim_matches('/');
@@ -1195,12 +1194,21 @@ pub async fn fetch_publish_status(shared: &Shared, api: &Api, source_url: &str) 
     let status = api.publish_status(source_url, &token, allow_http).await?;
     let pending_count = status.pending_reviews.len() + status.pending_collaborator_reviews.len();
     let mut app = shared.write_or_recover();
-    if let Some(auth) = app.source_auth.get_mut(source_url) {
-        auth.publish_enabled = status.enabled;
-        auth.is_reviewer = status.is_reviewer;
-        auth.pending_reviews = if status.is_reviewer { pending_count } else { 0 };
+    // Guard against sign-out or source removal while the request was in flight.
+    let session_still_matches = app.source_by_url(source_url).is_some()
+        && if token.is_empty() {
+            is_dev_auth_session(&app, source_url)
+        } else {
+            app.credentials.get(source_url).as_deref() == Some(token.as_str())
+        };
+    if session_still_matches {
+        if let Some(auth) = app.source_auth.get_mut(source_url) {
+            auth.publish_enabled = status.enabled;
+            auth.is_reviewer = status.is_reviewer;
+            auth.pending_reviews = if status.is_reviewer { pending_count } else { 0 };
+        }
+        app.publish_status.insert(source_url.to_string(), status.clone());
     }
-    app.publish_status.insert(source_url.to_string(), status.clone());
     Ok(status)
 }
 
@@ -2378,6 +2386,16 @@ mod tests {
         assert!(
             resolve_local_sync_file(&addon_dir, "MyAddon", &entry).is_none(),
             "symlinked .data/ directory must be rejected"
+        );
+    }
+
+    #[test]
+    fn normalize_repo_field_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(normalize_repo_field("日本語"), None);
+        assert_eq!(normalize_repo_field("https://a日本語日本語"), None);
+        assert_eq!(
+            normalize_repo_field("HTTPS://WWW.GitHub.com/Alice/MyAddon.git/"),
+            Some("Alice/MyAddon".into())
         );
     }
 }

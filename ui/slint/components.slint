@@ -34,8 +34,10 @@ export component LineEdit inherits Rectangle {
     accessible-placeholder-text: root.placeholder-text;
 
     changed text => {
-        if ti.preferred-width <= sc.width {
+        if !ti.has-focus || ti.preferred-width <= sc.width {
             sc.viewport-x = 0px;
+        } else {
+            sc.viewport-x = clamp(sc.viewport-x, min(0px, sc.width - sc.viewport-width), 0px);
         }
     }
 
@@ -90,6 +92,8 @@ export component LineEdit inherits Rectangle {
                 edited => {
                     if self.preferred-width <= sc.width {
                         sc.viewport-x = 0px;
+                    } else {
+                        sc.viewport-x = clamp(sc.viewport-x, min(0px, sc.width - sc.viewport-width), 0px);
                     }
                     root.edited(self.text);
                 }
@@ -139,6 +143,9 @@ export component NumberStepper inherits Rectangle {
                 enabled: root.enabled && root.value > root.minimum;
                 mouse-cursor: pointer;
                 clicked => {
+                    if num-input.text.is-float() {
+                        root.value = clamp(round(num-input.text.to-float()), root.minimum, root.maximum);
+                    }
                     root.value = max(root.minimum, root.value - (root.value > 60 ? 15 : root.value > 15 ? 5 : 1));
                     num-input.text = "" + root.value;
                     root.edited(root.value);
@@ -176,8 +183,11 @@ export component NumberStepper inherits Rectangle {
                 }
                 accepted => {
                     if self.text.is-float() {
-                        root.value = clamp(round(self.text.to-float()), root.minimum, root.maximum);
-                        root.edited(root.value);
+                        let next = clamp(round(self.text.to-float()), root.minimum, root.maximum);
+                        if next != root.value {
+                            root.value = next;
+                            root.edited(root.value);
+                        }
                     }
                     self.text = "" + root.value;
                 }
@@ -202,6 +212,9 @@ export component NumberStepper inherits Rectangle {
                 enabled: root.enabled && root.value < root.maximum;
                 mouse-cursor: pointer;
                 clicked => {
+                    if num-input.text.is-float() {
+                        root.value = clamp(round(num-input.text.to-float()), root.minimum, root.maximum);
+                    }
                     root.value = min(root.maximum, root.value + (root.value >= 60 ? 15 : root.value >= 15 ? 5 : 1));
                     num-input.text = "" + root.value;
                     root.edited(root.value);
@@ -431,6 +444,7 @@ export component SelectBox inherits Rectangle {
     in-out property <int> current-index: 0;
     in property <bool> enabled: true;
     in property <string> placeholder: "Select…";
+    in property <bool> popup-align-right: false;
     callback selected(string);
 
     property <string> current-value: (root.current-index >= 0 && root.current-index < root.model.length)
@@ -467,13 +481,13 @@ export component SelectBox inherits Rectangle {
                 }
                 return accept;
             }
-            if ev.text == Key.DownArrow && root.current-index + 1 < root.model.length {
-                root.current-index += 1;
+            if ev.text == Key.DownArrow && root.model.length > 0 && root.current-index + 1 < root.model.length {
+                root.current-index = max(0, root.current-index + 1);
                 root.selected(root.model[root.current-index]);
                 return accept;
             }
-            if ev.text == Key.UpArrow && root.current-index > 0 {
-                root.current-index -= 1;
+            if ev.text == Key.UpArrow && root.model.length > 0 && root.current-index > 0 {
+                root.current-index = min(root.current-index - 1, root.model.length - 1);
                 root.selected(root.model[root.current-index]);
                 return accept;
             }
@@ -516,7 +530,7 @@ export component SelectBox inherits Rectangle {
     }
 
     popup := PopupWindow {
-        x: 0px;
+        x: root.popup-align-right ? (root.width - self.width) : 0px;
         y: root.height + 4px;
         width: max(root.width, 148px);
         height: min(root.popup-max-height, root.model.length * 30px + 10px);

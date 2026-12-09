@@ -623,6 +623,63 @@ impl App {
         Self::open_with_bundled_inner(settings_path, bundled_path, false)
     }
 
+    /// Creates a clean, isolated preview [`App`] inside `preview_dir` with no saved config,
+    /// no bundled config, no sources, no addons, and no real-disk detection.
+    pub fn open_preview(preview_dir: &Path) -> App {
+        let addons_dir = preview_dir.join("AddOns");
+        let _ = std::fs::create_dir_all(&addons_dir);
+        let settings_path = preview_dir.join("settings.kdl");
+        let credentials = crate::credentials::CredentialStore::for_settings(&settings_path);
+        let settings = Settings {
+            default_install_dir: Some(addons_dir),
+            auto_detect_install_dir: false,
+            autostart_prompted: true,
+            auto_update: false,
+            tray_notifications: false,
+            self_update: crate::settings::SelfUpdateSettings {
+                enabled: false,
+                ..crate::settings::SelfUpdateSettings::default()
+            },
+            ..Settings::default()
+        };
+        App {
+            settings,
+            settings_path,
+            credentials,
+            source_auth: HashMap::new(),
+            publish_status: HashMap::new(),
+            remote: HashMap::new(),
+            expanded_sections: HashSet::new(),
+            busy: false,
+            save_blocked: None,
+            last_check: None,
+            source_last_fetched: HashMap::new(),
+            poll_jitter: random_poll_jitter(),
+            query: String::new(),
+            filter: FilterBy::All,
+            local: HashMap::new(),
+            detected: Vec::new(),
+            cam_managed_path: None,
+            available_app_update: None,
+            app_update_dismissed: false,
+            app_update_status: String::new(),
+            last_app_update_check: None,
+            media: Arc::default(),
+            github_raw_url: GITHUB_RAW_URL.into(),
+            github_web_url: GITHUB_WEB_URL.into(),
+            pre_sync_disabled: HashMap::new(),
+            pending_bundled: None,
+            baked_update_keys: self_update::baked_update_keys(),
+            last_refreshed: None,
+            autostart_enabled_cached: false,
+            expanded_key: None,
+            parsed_readmes: Mutex::default(),
+            canonical_dirs: Mutex::default(),
+            trust_cache: Mutex::default(),
+            detected_cache: Arc::default(),
+        }
+    }
+
     fn open_with_bundled_inner(
         settings_path: PathBuf,
         bundled_path: Option<&Path>,
@@ -1239,6 +1296,10 @@ impl App {
         self.publish_status.remove(source_url);
         if let Some(info) = self.source_auth.get_mut(source_url) {
             info.user = None;
+            info.is_reviewer = false;
+            info.pending_reviews = 0;
+            info.status = None;
+            info.message = None;
         }
         let label = self
             .source_by_url(source_url)

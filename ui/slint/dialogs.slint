@@ -1083,6 +1083,7 @@ export component InspectDiffDialog inherits ModalDialog {
 
 // Interactive HSV color wheel + brightness picker for Appearance palette slots.
 export component ColorPickerDialog inherits ModalDialog {
+    callback closed();
     title: SettingsState.color-picker-title != ""
         ? "Pick colour — " + SettingsState.color-picker-title
         : "Pick colour";
@@ -1091,6 +1092,8 @@ export component ColorPickerDialog inherits ModalDialog {
     changed open => {
         if root.open {
             picker-focus.focus();
+        } else {
+            root.closed();
         }
     }
 
@@ -1254,6 +1257,13 @@ export component ColorPickerDialog inherits ModalDialog {
                 edited(t) => { SettingsState.picker-set-hex(t); }
                 accepted => { SettingsState.picker-apply(); }
             }
+        }
+
+        if SettingsState.color-picker-error != "": Text {
+            text: SettingsState.color-picker-error;
+            color: Colors.error;
+            font-size: 12px;
+            wrap: word-wrap;
         }
 
         HorizontalLayout {

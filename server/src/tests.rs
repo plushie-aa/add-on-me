@@ -2823,4 +2823,51 @@ async fn security_and_icon_hardening_regressions() {
     );
     let peer: std::net::IpAddr = "10.0.0.1".parse().unwrap();
     assert_eq!(auth.resolve_client_ip(Some(peer), &headers), Some(peer));
+
+    // 6. Public catalog files written by pack_addon have Unix mode 0o644 (not 0o600).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let out_dir = tempfile::tempdir().unwrap();
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            src_dir.path().join("Main.lua"),
+            b"return { name = 'PermTest', version = '1.0', OnLoad = function() end }\n",
+        )
+        .unwrap();
+        pack_addon(
+            &PackOptions {
+                addon_dir: src_dir.path().to_path_buf(),
+                out_dir: out_dir.path().to_path_buf(),
+                id: Some("permtest".into()),
+                path: None,
+                version: None,
+                bump: false,
+                replace_key: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let zip_mode = std::fs::metadata(out_dir.path().join("permtest.zip"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let kdl_mode = std::fs::metadata(out_dir.path().join("permtest.kdl"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            zip_mode & 0o044,
+            0o044,
+            "zip must be group/world readable: {zip_mode:#o}"
+        );
+        assert_eq!(
+            kdl_mode & 0o044,
+            0o044,
+            "kdl must be group/world readable: {kdl_mode:#o}"
+        );
+    }
 }

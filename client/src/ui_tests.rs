@@ -1572,5 +1572,68 @@ fn color_picker_preview_survives_apply_and_github_heading_uses_github_section() 
         let snap = h.ctx.shared.read_or_recover().snapshot();
         apply(&h.ui, snap, 2, &Default::default());
         assert_eq!(h.ui.global::<crate::Theme>().get_accent(), preview_color);
+
+        // Invalid hex in Color Picker sets inline color_picker_error and keeps dialog open; cancel clears it.
+        let ss = h.ui.global::<SettingsState>();
+        ss.set_color_picker_slot("accent".into());
+        ss.set_color_picker_hex("#xyz".into());
+        ss.invoke_picker_apply();
+        assert!(ss.get_color_picker_open());
+        assert!(!ss.get_color_picker_error().is_empty());
+        ss.invoke_picker_cancel();
+        assert!(!ss.get_color_picker_open());
+        assert!(ss.get_color_picker_error().is_empty());
+
+        // Review Queue diff inspector selects the first changed file when Changed filter auto-enables.
+        apply_submission_files_to_ui(
+            &h.ui,
+            SubmissionFilesResponse {
+                submission_id: "sub-1".into(),
+                addon_id: "hud".into(),
+                zip_sha256: "sha".into(),
+                is_update: true,
+                previous_version: Some("1.0".into()),
+                previous_release: Some(1),
+                diff_summary: Some(SubmissionDiffSummary {
+                    files_added: 0,
+                    files_modified: 1,
+                    files_removed: 0,
+                    files_unchanged: 1,
+                    lines_added: 2,
+                    lines_removed: 1,
+                }),
+                files: vec![
+                    SubmissionFileEntry {
+                        path: "HUD/readme.txt".into(),
+                        size: 10,
+                        sha256: "s0".into(),
+                        preview: Some("same".into()),
+                        truncated: false,
+                        change: "unchanged".into(),
+                        diff: vec![],
+                        diff_truncated: false,
+                    },
+                    SubmissionFileEntry {
+                        path: "HUD/main.lua".into(),
+                        size: 20,
+                        sha256: "s1".into(),
+                        preview: Some("return {}".into()),
+                        truncated: false,
+                        change: "modified".into(),
+                        diff: vec![SubmissionDiffLine {
+                            kind: "add".into(),
+                            old_line: None,
+                            new_line: Some(1),
+                            text: "return {}".into(),
+                        }],
+                        diff_truncated: false,
+                    },
+                ],
+            },
+        );
+        let ps = h.ui.global::<PublishState>();
+        assert!(ps.get_inspect_changed_only());
+        assert_eq!(ps.get_inspect_selected(), 1);
+        assert!(ps.get_inspect_show_diff());
     });
 }

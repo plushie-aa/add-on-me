@@ -242,10 +242,12 @@ pub fn local_icon_rel<'a>(files: &'a [String], folder: &str) -> Option<&'a str> 
     for wanted in CANDIDATES {
         for f in files {
             if f.len() == prefix.len() + wanted.len()
-                && f[..prefix.len()].eq_ignore_ascii_case(&prefix)
-                && f[prefix.len()..].eq_ignore_ascii_case(wanted)
+                && f.get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
+                && f.get(prefix.len()..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(wanted))
             {
-                return Some(&f[prefix.len()..]);
+                return f.get(prefix.len()..);
             }
         }
     }

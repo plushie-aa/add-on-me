@@ -1181,6 +1181,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             ss.set_color_picker_slot(slot);
             ss.set_color_picker_title(title.into());
             ss.set_color_picker_original(current);
+            ss.set_color_picker_error("".into());
             view_model::apply_color_picker_hsv(&ui, h, s, v, true);
             ss.set_color_picker_open(true);
         }
@@ -1240,6 +1241,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 state.2
             };
             view_model::apply_color_picker_hsv(&ui, h, s, v, true);
+            ui.global::<SettingsState>().set_color_picker_error("".into());
             preview_picker_theme(&ui, &ctx);
         }
     });
@@ -1257,6 +1259,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 (state.0, state.1)
             };
             view_model::apply_color_picker_hsv(&ui, h, s, v, true);
+            ui.global::<SettingsState>().set_color_picker_error("".into());
             preview_picker_theme(&ui, &ctx);
         }
     });
@@ -1272,6 +1275,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                     let (h, s, v) = view_model::rgb_to_hsv(c.red(), c.green(), c.blue());
                     *picker_hsv.borrow_mut() = (h, s, v);
                     view_model::apply_color_picker_hsv(&ui, h, s, v, false);
+                    ui.global::<SettingsState>().set_color_picker_error("".into());
                     preview_picker_theme(&ui, &ctx);
                 }
             }
@@ -1283,7 +1287,9 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let weak = ui.as_weak();
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            ui.global::<SettingsState>().set_color_picker_open(false);
+            let ss = ui.global::<SettingsState>();
+            ss.set_color_picker_error("".into());
+            ss.set_color_picker_open(false);
             let (preset, custom, accent) = {
                 let app = ctx.shared.read_or_recover();
                 (
@@ -1322,11 +1328,17 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 }
                 res
             };
-            if result.is_ok() {
-                ss.set_color_picker_open(false);
-                refresh_view(&ctx);
+            match result {
+                Ok(msg) => {
+                    ss.set_color_picker_error("".into());
+                    ss.set_color_picker_open(false);
+                    refresh_view(&ctx);
+                    show_result(&ctx, Ok(msg));
+                }
+                Err(e) => {
+                    ss.set_color_picker_error(format!("{e:#}").into());
+                }
             }
-            show_result(&ctx, result);
         }
     });
 

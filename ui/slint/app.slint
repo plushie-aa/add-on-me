@@ -836,6 +836,7 @@ export component AppWindow inherits Window {
                                     SelectBox {
                                         width: 124px;
                                         height: 30px;
+                                        popup-align-right: true;
                                         model: root.sort-names;
                                         current-index <=> root.sort-index;
                                         selected => { root.set-sort(self.current-index, root.sort-descending); }
@@ -1550,6 +1551,8 @@ export component AppWindow inherits Window {
         open: SettingsState.color-picker-open;
         close-requested => {
             SettingsState.picker-cancel();
+        }
+        closed => {
             main-focus.focus();
         }
     }

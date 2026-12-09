@@ -790,13 +790,17 @@ pub fn validate_live_data_bytes(path: &str, bytes: &[u8]) -> Result<(), String> 
 }
 
 fn has_disallowed_executable_header(bytes: &[u8]) -> bool {
-    let after_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let mut after_bom = bytes;
+    while let Some(rest) = after_bom.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        after_bom = rest;
+    }
     if bytes.starts_with(b"\x1bLua")
         || bytes.starts_with(b"\x1bLJ")
         || bytes.starts_with(b"\x7fELF")
         || bytes.starts_with(b"#!")
         || after_bom.starts_with(b"\x1bLua")
         || after_bom.starts_with(b"\x1bLJ")
+        || after_bom.starts_with(b"\x7fELF")
         || after_bom.starts_with(b"#!")
     {
         return true;

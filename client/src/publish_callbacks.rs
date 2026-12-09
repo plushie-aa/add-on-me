@@ -1195,14 +1195,11 @@ pub(crate) fn update_publish_draft_validation(ui: &AppWindow) {
     let path_err = if !path.is_empty() {
         let normalized = path.replace('\\', "/");
         let clean_ok = addon_shared::clean_rel_path(normalized.trim_matches('/'))
-            .filter(|p| !p.is_empty())
+            .filter(|p| !p.is_empty() && !p.contains('/'))
             .is_some();
-        let seg_bad = normalized
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .any(|s| addon_shared::path_segment_problem(s).is_some());
+        let seg_bad = addon_shared::path_segment_problem(normalized.trim_matches('/')).is_some();
         if !clean_ok || seg_bad {
-            "Folder must be a safe relative path without reserved segments."
+            "Enter a single valid in-game folder name (no slashes or reserved names)."
         } else {
             ""
         }
@@ -1546,15 +1543,21 @@ pub(crate) fn apply_submission_files_to_ui(ui: &AppWindow, resp: addon_shared::p
         None => (String::new(), 0),
     };
 
-    let first_has_diff = items.first().is_some_and(|f| f.has_diff);
+    let changed_only = resp.is_update && changed_count > 0;
+    let initial_idx = if changed_only {
+        items.iter().position(|f| f.change.as_str() != "unchanged").unwrap_or(0)
+    } else {
+        0
+    };
+    let initial_has_diff = items.get(initial_idx).is_some_and(|f| f.has_diff);
     let ps = ui.global::<PublishState>();
     ps.set_inspect_files(ModelRc::new(VecModel::from(items)));
-    ps.set_inspect_selected(0);
+    ps.set_inspect_selected(initial_idx.min(i32::MAX as usize) as i32);
     ps.set_inspect_is_update(resp.is_update);
     ps.set_inspect_diff_summary(summary_text.into());
     ps.set_inspect_changed_count(changed_count.min(i32::MAX as usize) as i32);
-    ps.set_inspect_changed_only(resp.is_update && changed_count > 0);
-    ps.set_inspect_show_diff(first_has_diff);
+    ps.set_inspect_changed_only(changed_only);
+    ps.set_inspect_show_diff(initial_has_diff);
     ps.set_inspect_loading(false);
 }
 
