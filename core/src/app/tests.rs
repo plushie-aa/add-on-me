@@ -3670,6 +3670,10 @@ fn curated_theme_presets_and_shareable_theme_code_round_trip() {
 fn live_sync_badge_flag_reflects_active_live_sync_only() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, _) = App::open(tmp.path().join("settings.kdl"));
+    app.detected.clear();
+    app.cam_managed_path = None;
+    app.settings.auto_detect_install_dir = false;
+    app.settings.default_install_dir = Some(tmp.path().join("AddOns"));
     app.settings.sources.clear();
     app.settings.allow_unsigned = true;
     let source_url = "https://guild.example".to_string();
@@ -3838,6 +3842,10 @@ async fn server_source_icons_fetch_and_classic_uses_bundled_emblem() {
 fn installed_filter_count_matches_dashboard_and_default_landing_prefers_dashboard() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut app, _) = App::open(tmp.path().join("settings.kdl"));
+    app.detected.clear();
+    app.cam_managed_path = None;
+    app.settings.auto_detect_install_dir = false;
+    app.settings.default_install_dir = Some(tmp.path().join("AddOns"));
     app.settings.sources.clear();
     app.settings.allow_unsigned = true;
     let src_a = Source {

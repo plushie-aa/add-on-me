@@ -184,7 +184,11 @@ mod windows_pipe {
         let thread = std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread().enable_io().build() {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .enable_time()
+                    .build()
+                {
                     Ok(rt) => rt,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.to_string()));
