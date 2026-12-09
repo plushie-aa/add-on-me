@@ -1186,10 +1186,11 @@ fn publish_draft_live_validation_quick_pick_and_diff_stepping() {
 fn tag_toggle_themes_updates_button_and_drop_overlay() {
     run_on_ui_thread(|| {
         let source_url = "https://guild.example".to_string();
+        let fake_addons_dir = std::env::temp_dir().join("fake-addons");
         let h = HeadlessHarness::new(|app| {
             app.settings.sources.clear();
             app.settings.allow_unsigned = true;
-            app.settings.default_install_dir = Some(std::path::PathBuf::from("/tmp/fake-addons"));
+            app.settings.default_install_dir = Some(fake_addons_dir.clone());
             app.settings.sources.push(Source {
                 name: "Guild".into(),
                 url: source_url.clone(),
@@ -1230,7 +1231,7 @@ fn tag_toggle_themes_updates_button_and_drop_overlay() {
                 disabled: false,
                 sha256: "sha1_old".into(),
                 source: app.settings.sources[0].clone(),
-                install_dir: std::path::PathBuf::from("/tmp/fake-addons"),
+                install_dir: fake_addons_dir.clone(),
                 files: vec!["RaidHud/main.lua".into()],
                 synced: Vec::new(),
                 sync_disabled: Vec::new(),

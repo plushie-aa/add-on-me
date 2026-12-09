@@ -4,13 +4,15 @@ Addon manager for **ArcheAge Classic** with private addon servers, auto-updates,
 
 ## Client (`add-on-me`)
 
-- supports the official ArcheAge Classic catalog
-- supports private `addon-server` repositories
+- supports the official ArcheAge Classic catalog (with bundled emblem)
+- supports private `addon-server` repositories (with optional custom server icons)
+- dedicated **Dashboard** view for installed addons across all sources
 - validates addons with `full_moon` lua parser
 - feature parity with AAC addon manager (mostly)
 - optional per-file sync
 - client and addon autoupdates
-- addon publishing via Discord linking
+- addon publishing & moderator review queue via Discord linking
+- built-in theme presets, full custom palette + HSV color wheel, and shareable theme codes
 
 > **Windows SmartScreen:** prebuilt `.exe` downloads are unsigned. click **More info -> Run anyway**.
 
@@ -21,7 +23,7 @@ Requires Rust 1.91+. requires `fontconfig-dev` and `cmake` on Linux.
 always run the gui in `--release` or else you will have terrible performance.
 
 ```sh
-cargo run --release -p add-on-me                 # -- --tray to start minimized
+cargo run --release -p add-on-me                 # -- --tray (minimized) or -- --preview (clean isolated sandbox)
 cargo build --release -p add-on-me               
 cargo build --release --bin add-on-me --target x86_64-pc-windows-gnu # windows
 ```
@@ -31,7 +33,7 @@ cargo build --release --bin add-on-me --target x86_64-pc-windows-gnu # windows
 - auto-detects addon folder
 - settings stored in `~/.config/add-on-me/settings.kdl` or `%APPDATA%\add-on-me\settings.kdl`. override with `ADD_ON_ME_SETTINGS`. add `trusted-certificate "/path/to/ca.pem"` for a private CA.
 - `add-on-me.kdl` beside the binary or set `ADD_ON_ME_BUNDLED_CONFIG` to pre-configure servers (`source "Name" url="https://..." key="ed25519:..."`) or first-run accent
-- defaults to Slint CPU renderer; toggle OpenGL under **Settings -> Advanced**, or set `SLINT_BACKEND`.
+- defaults to Slint's OpenGL renderer (falling back to CPU automatically if unavailable); switch to CPU software rendering under **Settings -> Advanced**, or override with `SLINT_BACKEND`.
 
 ---
 
@@ -60,6 +62,7 @@ Precedence for server settings: CLI flags > environment variables (`ADDON_SERVER
 ```text
 addons/
 ├── publisher.pub          # Ed25519 public key
+├── icon.png               # optional server emblem (`icon.{png,webp,jpg,jpeg}` or `--icon` / `ADDON_SERVER_ICON`)
 ├── my-addon.zip           # single top-level folder with valid main.lua
 ├── my-addon.kdl           # metadata, role gating, sync rules
 ├── my-addon.sig           # written by `addon-server sign`
@@ -67,7 +70,7 @@ addons/
 └── my-addon/              # synced files & optional README.md
 ```
 
-`<id>.kdl` supports `id`, `name`, `alias`, `version`, `release` (required for signing), `description`, `long-description`, `path`, `tags`, `author`, `repo`, `branch`, `icon`, `dependencies`, `keywords`, `warning`, `library`, `kofi`, `require-auth`, `require-roles`, and `sync { file "path" [to="dest"] [live=#true] }`.
+`<id>.kdl` supports `id`, `name`, `alias`, `version`, `release` (required for signing), `description`, `long-description`, `release-notes`, `path`, `tags`, `author`, `repo`, `branch`, `icon`, `dependencies`, `keywords`, `warning`, `library`, `kofi`, `data-key`, `min-data-release`, `require-auth`, `require-roles`, and `sync { file "path" [to="dest"] [live=#true] }`.
 
 ### Packing & signing
 
@@ -108,15 +111,17 @@ for GitHub Releases self-updates, store the private key in secret `CLIENT_SIGNIN
 
 ### API routes
 
-- core: `GET /healthz`, `GET /api/addons`, `GET /api/addons/{id}`, `/download`, `/icon`, `/files/{path}`
+- core: `GET /healthz`, `GET /metrics`, `GET /api/icon`, `GET /api/addons`, `GET /api/addons/{id}`, `/download`, `/icon`, `/files/{path}`
 - keys & client updates: `GET /api/publisher-key`, `/api/data-key`, `/api/client/publisher-key`, `/api/client/release`, `/api/client/download/{target}`
 - auth: `GET /api/auth/info`, `POST /api/auth/discord/start`, `GET /api/auth/discord/callback`, `POST /api/auth/discord/poll`
-- publishing: `GET /api/publish/status`, `POST /api/publish/key/{challenge,register}`, `POST /api/publish/submit`, `POST /api/publish/collaborators/{request,remove}`, `POST /api/publish/review/{submission,collaborator}`, `GET /api/publish/review/submission/{id}/{files,download}`, `GET /api/publish/addon/{id}/history`, `POST /api/publish/addon/{rollback,transfer,unpublish}`, `POST /api/publish/sync/{upsert,remove}`
+- publishing: `GET /api/publish/status`, `POST /api/publish/key/{challenge,register}`, `POST /api/publish/submit`, `POST /api/publish/collaborators/{request,remove}`, `POST /api/publish/review/{submission,collaborator}`, `GET /api/publish/review/submission/{id}/{files,download}`, `GET /api/publish/addon/{id}/history`, `POST /api/publish/addon/{rollback,transfer,unpublish,policy}`, `POST /api/publish/sync/{upsert,remove}`
 
 ## Development
 
 ```sh
 cargo test --workspace
+# optional faster local dev builds on nightly (rust-lld + Cranelift for workspace crates):
+cargo +nightly check --config .cargo/config.fast.toml --workspace
 ```
 
 `.cargo/config.toml` enforces a 7-day dependency cooldown. Override for urgent security fixes:

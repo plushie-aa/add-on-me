@@ -15,10 +15,13 @@ tls-cert "./certs/fullchain.pem"
 tls-key "./certs/privkey.pem"
 // dev-http #false
 
-// Connection limits and reverse-proxy IP allowlist.
+// Connection limits and reverse-proxy IP/CIDR allowlist.
 max-connections 512
 max-connections-per-ip 32
-// trusted-proxies "127.0.0.1" "::1"
+// trusted-proxies "127.0.0.1" "::1" "172.28.0.0/24"
+
+// Optional custom server emblem served publicly at /api/icon (PNG/WebP/JPEG; else auto-detects <dir>/icon.<ext>).
+// icon "./icon.png"
 
 // --- Optional: Discord Bot-synced OAuth2 & role gating ---
 // discord-guild "123456789012345678"
