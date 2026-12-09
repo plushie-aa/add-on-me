@@ -178,6 +178,9 @@ struct ServeCliArgs {
     /// Folder holding the addon .zip files (default: ./addons)
     #[arg(long, env = "ADDON_SERVER_DIR", value_name = "FOLDER")]
     pub(crate) dir: Option<PathBuf>,
+    /// Optional server emblem image (PNG/WebP/JPEG) served at /api/icon (else auto-detects FOLDER/icon.<ext>)
+    #[arg(long, env = "ADDON_SERVER_ICON", value_name = "FILE")]
+    pub(crate) icon: Option<PathBuf>,
     /// Address and port to listen on (default: 127.0.0.1:3000)
     #[arg(long, env = "ADDON_SERVER_BIND", value_name = "ADDRESS")]
     pub(crate) bind: Option<SocketAddr>,
@@ -533,6 +536,7 @@ pub(crate) struct PublishQuotaFlags {
 pub(crate) struct ServeArgs {
     pub(crate) config_loaded_from: Option<PathBuf>,
     pub(crate) dir: PathBuf,
+    pub(crate) icon: Option<PathBuf>,
     pub(crate) bind: SocketAddr,
     pub(crate) tls: Option<(PathBuf, PathBuf)>,
     pub(crate) max_connections: usize,
@@ -569,6 +573,7 @@ impl std::fmt::Debug for ServeArgs {
         f.debug_struct("ServeArgs")
             .field("config_loaded_from", &self.config_loaded_from)
             .field("dir", &self.dir)
+            .field("icon", &self.icon)
             .field("bind", &self.bind)
             .field("tls", &self.tls)
             .field("max_connections", &self.max_connections)
@@ -698,6 +703,7 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
             Ok(Command::Serve(Box::new(ServeArgs {
                 config_loaded_from: cfg.source_path.take(),
                 dir,
+                icon: non_empty_path(s.icon).or_else(|| cfg.icon.take()),
                 bind,
                 tls,
                 max_connections,

@@ -222,6 +222,8 @@ pub struct Settings {
     pub tray_notifications: bool,
     pub self_update: SelfUpdateSettings,
     pub accent: String,
+    pub theme: ThemePreset,
+    pub custom_theme: CustomThemeColors,
     pub renderer: Renderer,
     pub window_width: Option<u32>,
     pub window_height: Option<u32>,
@@ -247,17 +249,101 @@ pub const DEFAULT_INTERVAL_MINUTES: u32 = 30;
 pub const MIN_INTERVAL_MINUTES: u32 = 1;
 pub const MAX_INTERVAL_MINUTES: u32 = 7 * 24 * 60;
 pub const DEFAULT_ACCENT: &str = "#60cdff";
-pub const DEFAULT_WINDOW_WIDTH: u32 = 860;
-pub const DEFAULT_WINDOW_HEIGHT: u32 = 600;
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1120;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 660;
 pub const MIN_WINDOW_WIDTH: u32 = 640;
 pub const MIN_WINDOW_HEIGHT: u32 = 420;
 pub const MAX_WINDOW_WIDTH: u32 = 7680;
 pub const MAX_WINDOW_HEIGHT: u32 = 4320;
 
+/// Built-in colour theme presets (or `Custom` when individual palette slots are overridden).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemePreset {
+    #[default]
+    Dark,
+    Midnight,
+    Light,
+    HighContrast,
+    Nord,
+    Catppuccin,
+    Rose,
+    Custom,
+}
+
+impl ThemePreset {
+    pub fn key(self) -> &'static str {
+        match self {
+            ThemePreset::Dark => "dark",
+            ThemePreset::Midnight => "midnight",
+            ThemePreset::Light => "light",
+            ThemePreset::HighContrast => "high-contrast",
+            ThemePreset::Nord => "nord",
+            ThemePreset::Catppuccin => "catppuccin",
+            ThemePreset::Rose => "rose",
+            ThemePreset::Custom => "custom",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<ThemePreset> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "dark" => Some(ThemePreset::Dark),
+            "midnight" => Some(ThemePreset::Midnight),
+            "light" => Some(ThemePreset::Light),
+            "high-contrast" | "high_contrast" => Some(ThemePreset::HighContrast),
+            "nord" => Some(ThemePreset::Nord),
+            "catppuccin" => Some(ThemePreset::Catppuccin),
+            "rose" | "rose-pine" | "rose_pine" => Some(ThemePreset::Rose),
+            "custom" => Some(ThemePreset::Custom),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePreset::Dark => "Dark",
+            ThemePreset::Midnight => "Midnight",
+            ThemePreset::Light => "Light",
+            ThemePreset::HighContrast => "High contrast",
+            ThemePreset::Nord => "Nord",
+            ThemePreset::Catppuccin => "Catppuccin",
+            ThemePreset::Rose => "Rosé Pine",
+            ThemePreset::Custom => "Custom",
+        }
+    }
+
+    /// Base `(window, bar, card, text)` `#rrggbb` hexes for this theme preset.
+    pub fn base_hexes(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            ThemePreset::Dark | ThemePreset::Custom => ("#17171a", "#1f1f23", "#232328", "#f2f2f3"),
+            ThemePreset::Midnight => ("#0f131a", "#151b26", "#1c2433", "#eef2ff"),
+            ThemePreset::Light => ("#f4f5f7", "#ffffff", "#ffffff", "#18181b"),
+            ThemePreset::HighContrast => ("#000000", "#0a0a0c", "#121216", "#ffffff"),
+            ThemePreset::Nord => ("#242933", "#2e3440", "#3b4252", "#eceff4"),
+            ThemePreset::Catppuccin => ("#181825", "#1e1e2e", "#313244", "#cdd6f4"),
+            ThemePreset::Rose => ("#191724", "#1f1d2e", "#26233a", "#e0def4"),
+        }
+    }
+}
+
+/// Optional per-slot `#rrggbb` overrides layered on top of the base theme palette.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CustomThemeColors {
+    pub window: Option<String>,
+    pub bar: Option<String>,
+    pub card: Option<String>,
+    pub text: Option<String>,
+}
+
+impl CustomThemeColors {
+    pub fn is_empty(&self) -> bool {
+        self.window.is_none() && self.bar.is_none() && self.card.is_none() && self.text.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Renderer {
-    #[default]
     Software,
+    #[default]
     OpenGl,
 }
 
@@ -384,7 +470,9 @@ impl Default for Settings {
             tray_notifications: true,
             self_update: SelfUpdateSettings::default(),
             accent: DEFAULT_ACCENT.into(),
-            renderer: Renderer::Software,
+            theme: ThemePreset::Dark,
+            custom_theme: CustomThemeColors::default(),
+            renderer: Renderer::OpenGl,
             window_width: None,
             window_height: None,
             sort: SortBy::Name,
@@ -628,11 +716,37 @@ impl Settings {
                         settings.accent = normalize_color(text)
                             .with_context(|| format!("accent {text:?} is not a colour like #60cdff"))?;
                     }
+                    if let Some(v) = node.get("theme") {
+                        let text = v.as_string().context("theme needs a word like \"dark\"")?;
+                        settings.theme = ThemePreset::from_key(text).with_context(|| {
+                            format!("theme {text:?} must be dark, midnight, light, high-contrast or custom")
+                        })?;
+                    }
                     if let Some(v) = node.get("renderer") {
                         let text = v.as_string().context("renderer needs a word like \"software\"")?;
                         settings.renderer = Renderer::from_key(text)
                             .with_context(|| format!("renderer {text:?} must be software or opengl"))?;
                     }
+                }
+                "theme-colors" => {
+                    let parse_slot = |slot: &str| -> Result<Option<String>> {
+                        match node.get(slot) {
+                            None => Ok(None),
+                            Some(v) => {
+                                let text = v
+                                    .as_string()
+                                    .with_context(|| format!("theme-colors {slot} needs a colour like \"#17171a\""))?;
+                                let c = normalize_color(text).with_context(|| {
+                                    format!("theme-colors {slot} {text:?} is not a colour like #17171a")
+                                })?;
+                                Ok(Some(c))
+                            }
+                        }
+                    };
+                    settings.custom_theme.window = parse_slot("window")?;
+                    settings.custom_theme.bar = parse_slot("bar")?;
+                    settings.custom_theme.card = parse_slot("card")?;
+                    settings.custom_theme.text = parse_slot("text")?;
                 }
                 "list" => {
                     if let Some(v) = node.get("sort") {
@@ -777,10 +891,27 @@ impl Settings {
             }
         }
         out += &format!(
-            "appearance accent={} renderer={}\n",
+            "appearance accent={} theme={} renderer={}\n",
             kdl_string(&self.accent),
+            kdl_string(self.theme.key()),
             kdl_string(self.renderer.key())
         );
+        if !self.custom_theme.is_empty() {
+            out += "theme-colors";
+            if let Some(c) = &self.custom_theme.window {
+                out += &format!(" window={}", kdl_string(c));
+            }
+            if let Some(c) = &self.custom_theme.bar {
+                out += &format!(" bar={}", kdl_string(c));
+            }
+            if let Some(c) = &self.custom_theme.card {
+                out += &format!(" card={}", kdl_string(c));
+            }
+            if let Some(c) = &self.custom_theme.text {
+                out += &format!(" text={}", kdl_string(c));
+            }
+            out += "\n";
+        }
         if let (Some(w), Some(h)) = (self.window_width, self.window_height) {
             out += &format!(
                 "window width={} height={}\n",
@@ -924,13 +1055,18 @@ impl Settings {
         out
     }
 
-    /// Reads settings from `path`. A missing file gives first-run settings.
+    /// Reads settings from `path` (bounded, refusing symlinks). A missing file gives first-run settings.
     pub fn load(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text).with_context(|| format!("reading {}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::first_run()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        const MAX_SETTINGS_BYTES: u64 = 16 * 1024 * 1024;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::first_run()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         }
+        let bytes = addon_shared::read_bounded_no_symlink(path, MAX_SETTINGS_BYTES, "settings")
+            .with_context(|| format!("reading {}", path.display()))?;
+        let text = String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+        Self::parse(&text).with_context(|| format!("reading {}", path.display()))
     }
 
     /// Atomically saves settings to `path` after verifying round-trip parseability.
@@ -1468,14 +1604,11 @@ impl Settings {
             }
         }
         if !inserted_new.is_empty() {
-            if is_first_run {
-                // Put bundled sources before the default ArcheAge Classic catalog on first run.
-                let mut combined = inserted_new;
-                combined.append(&mut self.sources);
-                self.sources = combined;
-            } else {
-                self.sources.extend(inserted_new);
+            if is_first_run && self.selected_source.is_none() {
+                self.selected_source = Some(inserted_new[0].url.clone());
             }
+            // Keep ArcheAge Classic first; append newly seeded bundled sources after it.
+            self.sources.extend(inserted_new);
         }
         self.seeded_sources.sort();
         self.seeded_sources.dedup();
@@ -1860,6 +1993,13 @@ mod tests {
                 min_release: 4,
             },
             accent: "#ff8800".into(),
+            theme: ThemePreset::Custom,
+            custom_theme: CustomThemeColors {
+                window: Some("#10141c".into()),
+                bar: Some("#161b26".into()),
+                card: Some("#1d2433".into()),
+                text: Some("#eef2ff".into()),
+            },
             renderer: Renderer::OpenGl,
             window_width: Some(1024),
             window_height: Some(720),
@@ -2013,7 +2153,9 @@ mod tests {
         assert_eq!(s.accent, "#aabbcc");
         assert!(s.allow_http && !s.allow_unsigned);
         assert!(Settings::parse("appearance accent=\"blue\"").is_err());
-        assert_eq!(s.renderer, Renderer::Software);
+        assert_eq!(s.renderer, Renderer::OpenGl);
+        let s = Settings::parse("appearance renderer=\"software\"").unwrap();
+        assert_eq!((s.renderer, s.accent.as_str()), (Renderer::Software, DEFAULT_ACCENT));
         let s = Settings::parse("appearance renderer=\"opengl\"").unwrap();
         assert_eq!((s.renderer, s.accent.as_str()), (Renderer::OpenGl, DEFAULT_ACCENT));
         assert!(Settings::parse("appearance renderer=\"vulkan\"").is_err());
@@ -2150,8 +2292,9 @@ mod tests {
         assert_eq!(s.sort, SortBy::Downloads);
         assert_eq!(s.update_interval_minutes, 15);
         assert_eq!(s.sources.len(), 2);
-        assert_eq!(s.sources[0].name, "Guild Addons");
-        assert_eq!(s.sources[1].url, crate::api::CLASSIC_CATALOG_URL);
+        assert_eq!(s.sources[0].url, crate::api::CLASSIC_CATALOG_URL);
+        assert_eq!(s.sources[1].name, "Guild Addons");
+        assert_eq!(s.selected_source.as_deref(), Some("https://addons.guild.example"));
         assert_eq!(s.seeded_sources, vec!["https://addons.guild.example"]);
 
         assert!(!s.apply_bundled(&bundled, false));

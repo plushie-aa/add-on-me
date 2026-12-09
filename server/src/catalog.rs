@@ -47,6 +47,7 @@ pub(crate) struct AppState {
     pub(crate) publish: Option<Arc<PublishService>>,
     pub(crate) metrics: Arc<crate::metrics::ServerMetrics>,
     pub(crate) metrics_token: Option<Arc<String>>,
+    pub(crate) server_icon: Option<Arc<PathBuf>>,
     hashes: Arc<Mutex<HashMap<PathBuf, CachedHash>>>,
     hash_locks: Arc<tokio::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
     warned: Arc<Mutex<HashSet<String>>>,
@@ -74,12 +75,24 @@ impl AppState {
         metrics: Arc<crate::metrics::ServerMetrics>,
         metrics_token: Option<Arc<String>>,
     ) -> Self {
+        Self::with_server_icon(dir, auth, publish, metrics, metrics_token, None)
+    }
+
+    pub(crate) fn with_server_icon(
+        dir: PathBuf,
+        auth: Option<Arc<DiscordAuth>>,
+        publish: Option<Arc<PublishService>>,
+        metrics: Arc<crate::metrics::ServerMetrics>,
+        metrics_token: Option<Arc<String>>,
+        server_icon: Option<PathBuf>,
+    ) -> Self {
         AppState {
             dir: Arc::new(dir),
             auth,
             publish,
             metrics,
             metrics_token,
+            server_icon: server_icon.map(Arc::new),
             hashes: Arc::default(),
             hash_locks: Arc::default(),
             warned: Arc::default(),
@@ -295,8 +308,14 @@ pub(crate) async fn scan_with_policies(
         }
         found.push((path, info_and_policy));
     }
-    // Prune stale addon hashes while keeping client/ hashes intact.
+    // Prune stale addon hashes while keeping client/ and server icon hashes intact.
     let client_dir = state.dir.join(CLIENT_DIR);
+    if let Some(ref icon_path) = state.server_icon {
+        live_paths.insert((**icon_path).clone());
+    }
+    for ext in ICON_EXTENSIONS {
+        live_paths.insert(state.dir.join(format!("icon.{ext}")));
+    }
     state
         .hashes
         .lock()
@@ -353,7 +372,21 @@ pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -
     let file = tokio::fs::File::open(path)
         .await
         .with_context(|| format!("opening {}", path.display()))?;
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes as usize));
+    let opened_meta = file
+        .metadata()
+        .await
+        .with_context(|| format!("inspecting opened {}", path.display()))?;
+    if !opened_meta.is_file() {
+        anyhow::bail!("{what} ({}) is not a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
+            anyhow::bail!("{what} ({}) changed while opening", path.display());
+        }
+    }
+    let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(max_bytes as usize));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .await
@@ -669,7 +702,11 @@ pub(crate) async fn load_info_with_policy(
     let icon = if resolve_addon_icon(state, id, config.icon.as_deref()).await.is_some() {
         Some(icon_path(id))
     } else {
-        config.icon
+        config.icon.filter(|raw| {
+            let trimmed = raw.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            lower.starts_with("https://") || lower.starts_with("http://")
+        })
     };
     Ok((
         AddonInfo {
@@ -731,23 +768,104 @@ async fn read_addon_readme(state: &AppState, id: &str) -> anyhow::Result<Option<
     Ok(None)
 }
 
-fn icon_content_type(path: &Path) -> Option<&'static str> {
+fn icon_ext_and_mime(path: &Path) -> Option<(&'static str, &'static str)> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
-        "png" => Some("image/png"),
-        "webp" => Some("image/webp"),
-        "jpg" | "jpeg" => Some("image/jpeg"),
-        "gif" => Some("image/gif"),
+        "png" => Some(("png", "image/png")),
+        "webp" => Some(("webp", "image/webp")),
+        "jpg" => Some(("jpg", "image/jpeg")),
+        "jpeg" => Some(("jpeg", "image/jpeg")),
         _ => None,
     }
 }
 
-async fn validate_icon_file(path: &Path) -> Option<&'static str> {
-    let mime = icon_content_type(path)?;
+/// Opens `path` and verifies it is still the same regular file described by `expected_meta`.
+pub(crate) async fn open_verified_regular_file(
+    path: &Path,
+    expected_meta: &Metadata,
+) -> std::io::Result<Option<(tokio::fs::File, Metadata)>> {
+    let file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let opened_meta = file.metadata().await?;
+    if !opened_meta.is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened_meta.dev(), opened_meta.ino()) != (expected_meta.dev(), expected_meta.ino()) {
+            return Ok(None);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_meta;
+    Ok(Some((file, opened_meta)))
+}
+
+/// Opens a regular non-symlink icon file, checks size + image magic bytes, and rewinds to byte 0.
+pub(crate) async fn open_verified_icon_file(
+    path: &Path,
+    expected_meta: &Metadata,
+) -> std::io::Result<Option<(tokio::fs::File, Metadata)>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let Some((ext, _)) = icon_ext_and_mime(path) else {
+        return Ok(None);
+    };
+    let Some((mut file, opened_meta)) = open_verified_regular_file(path, expected_meta).await? else {
+        return Ok(None);
+    };
+    let len = opened_meta.len();
+    if len == 0 || len > MAX_ICON_BYTES {
+        return Ok(None);
+    }
+    let mut header = [0u8; 12];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        let n = file.read(&mut header[read_total..]).await?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    if !addon_shared::has_valid_image_magic(ext, &header[..read_total]) {
+        return Ok(None);
+    }
+    file.seek(std::io::SeekFrom::Start(0)).await?;
+    Ok(Some((file, opened_meta)))
+}
+
+/// Synchronously validates a configured `--icon` path at server startup.
+pub fn validate_server_icon_path(path: &Path) -> Result<(), String> {
+    let Some((ext, _)) = icon_ext_and_mime(path) else {
+        return Err(format!(
+            "unsupported icon extension for {} (expected .png, .webp, .jpg, or .jpeg)",
+            path.display()
+        ));
+    };
+    let bytes =
+        addon_shared::read_bounded_no_symlink(path, MAX_ICON_BYTES, "server icon").map_err(|e| format!("{e:#}"))?;
+    if bytes.is_empty() {
+        return Err(format!("server icon {} is empty", path.display()));
+    }
+    if !addon_shared::has_valid_image_magic(ext, &bytes) {
+        return Err(format!(
+            "server icon {} does not match {ext} image header bytes",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+async fn validate_icon_file(path: &Path) -> Option<(Metadata, &'static str)> {
+    let (_, mime) = icon_ext_and_mime(path)?;
     let meta = tokio::fs::symlink_metadata(path).await.ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ICON_BYTES {
         return None;
     }
-    Some(mime)
+    let (_, opened_meta) = open_verified_icon_file(path, &meta).await.ok()??;
+    Some((opened_meta, mime))
 }
 
 /// Resolves local icon: KDL relative path, `<id>/icon.<ext>`, then `<id>.<ext>` (external URLs return `None`).
@@ -755,7 +873,7 @@ pub(crate) async fn resolve_addon_icon(
     state: &AppState,
     id: &str,
     configured: Option<&str>,
-) -> Option<(PathBuf, &'static str)> {
+) -> Option<(PathBuf, Metadata, &'static str)> {
     if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = raw.to_ascii_lowercase();
         if lower.starts_with("https://") || lower.starts_with("http://") {
@@ -763,25 +881,53 @@ pub(crate) async fn resolve_addon_icon(
         }
         let rel = clean_rel_path(raw)?;
         let path = check_no_symlinks_under(&files_dir(state, id), &rel).await.ok()?;
-        let mime = validate_icon_file(&path).await?;
-        return Some((path, mime));
+        let (meta, mime) = validate_icon_file(&path).await?;
+        return Some((path, meta, mime));
     }
     let sub = files_dir(state, id);
     for ext in ICON_EXTENSIONS {
         let rel = format!("icon.{ext}");
         if let Ok(path) = check_no_symlinks_under(&sub, &rel).await {
-            if let Some(mime) = validate_icon_file(&path).await {
-                return Some((path, mime));
+            if let Some((meta, mime)) = validate_icon_file(&path).await {
+                return Some((path, meta, mime));
             }
         }
     }
-    for ext in ICON_EXTENSIONS {
-        let flat = state.dir.join(format!("{id}.{ext}"));
-        if let Some(mime) = validate_icon_file(&flat).await {
-            return Some((flat, mime));
+    if !id.eq_ignore_ascii_case("icon") {
+        for ext in ICON_EXTENSIONS {
+            let flat = state.dir.join(format!("{id}.{ext}"));
+            if let Some((meta, mime)) = validate_icon_file(&flat).await {
+                return Some((flat, meta, mime));
+            }
         }
     }
     None
+}
+
+/// Resolves the optional server emblem: configured `--icon` / `icon` file, or `<dir>/icon.<ext>`.
+pub(crate) async fn resolve_server_icon(state: &AppState) -> Option<(PathBuf, Metadata, &'static str)> {
+    if let Some(ref configured) = state.server_icon {
+        let path = (**configured).clone();
+        if let Some((meta, mime)) = validate_icon_file(&path).await {
+            return Some((path, meta, mime));
+        }
+        return None;
+    }
+    for ext in ICON_EXTENSIONS {
+        let candidate = state.dir.join(format!("icon.{ext}"));
+        if let Some((meta, mime)) = validate_icon_file(&candidate).await {
+            return Some((candidate, meta, mime));
+        }
+    }
+    None
+}
+
+/// Returns `Some("/api/icon?v=<12-hex>")` when a valid server icon is available for serving.
+pub(crate) async fn server_icon_url_path(state: &AppState) -> Option<String> {
+    let (path, meta, _) = resolve_server_icon(state).await?;
+    let hash = sha256_cached(state, &path, &meta).await.ok()?;
+    let short = hash.get(..12).unwrap_or(&hash);
+    Some(format!("{}?v={short}", addon_shared::SERVER_ICON_PATH))
 }
 
 async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow::Result<String> {
@@ -831,8 +977,22 @@ async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow
 }
 
 fn sha256_file_with_stamp(path: &Path) -> anyhow::Result<(FileStamp, String)> {
+    let link_meta = std::fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        anyhow::bail!("refusing to hash symlink or non-file {}", path.display());
+    }
     let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let meta = file.metadata().with_context(|| format!("stating {}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("{} is not a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (link_meta.dev(), link_meta.ino()) {
+            anyhow::bail!("{} changed while opening", path.display());
+        }
+    }
     let stamp = FileStamp::of(&meta);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];

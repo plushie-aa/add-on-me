@@ -61,6 +61,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 ui.global::<PublishState>().set_sync_target_path("".into());
                 ui.global::<PublishState>().set_sync_live(false);
                 ui.global::<PublishState>().set_review_note("".into());
+                ui.global::<PublishState>().set_reject_confirm_id("".into());
                 clear_inspect_state(&ui);
                 ui.global::<PublishState>().set_history_addon_id("".into());
                 ui.global::<PublishState>()
@@ -411,6 +412,58 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    ui.global::<PublishState>().on_draft_field_edited({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                update_publish_draft_validation(&ui);
+            }
+        }
+    });
+
+    ui.global::<PublishState>().on_pick_updatable_addon({
+        let weak = ui.as_weak();
+        move |idx| {
+            let Some(ui) = weak.upgrade() else { return };
+            if idx < 0 {
+                return;
+            }
+            let ps = ui.global::<PublishState>();
+            let model = ps.get_my_addons();
+            let picked = (0..model.row_count())
+                .filter_map(|i| model.row_data(i))
+                .filter(|a| a.is_owner || a.is_collaborator)
+                .nth(idx as usize);
+            let Some(a) = picked else { return };
+            ps.set_draft_selected_addon_index(idx);
+            ps.set_draft_is_update(true);
+            ps.set_draft_id(a.id);
+            ps.set_draft_name(a.name);
+            ps.set_draft_version(a.version);
+            ps.set_draft_path(a.path);
+            ps.set_draft_author(a.author);
+            ps.set_draft_description(a.description);
+            ps.set_draft_repo(a.repo);
+            ps.set_draft_branch(a.branch);
+            let tags_csv = a.tags_csv.to_string();
+            ps.set_draft_tags(a.tags_csv);
+            sync_publish_tag_flags(&ui, &tags_csv);
+            ps.set_draft_keywords(a.keywords_csv);
+            ps.set_draft_library(a.library);
+            ps.set_draft_dependencies(a.dependencies_csv);
+            ps.set_draft_kofi(a.kofi);
+            update_publish_draft_validation(&ui);
+        }
+    });
+
+    ui.global::<PublishState>().on_step_inspect_file({
+        let weak = ui.as_weak();
+        move |delta| {
+            let Some(ui) = weak.upgrade() else { return };
+            step_inspect_file(&ui, delta);
+        }
+    });
+
     ui.global::<PublishState>().on_submit_addon({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
@@ -621,6 +674,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 let msg = app::publish::review_submission(&c.shared, &c.api, &url, &sub_id, approve, &note).await?;
                 c.with_ui(|ui| {
                     ui.global::<PublishState>().set_review_note("".into());
+                    ui.global::<PublishState>().set_reject_confirm_id("".into());
                     clear_inspect_state(&ui);
                 });
                 sync_publish_view(&c);
@@ -1116,6 +1170,110 @@ fn clear_publish_draft(ui: &AppWindow) {
     ui.global::<PublishState>().set_draft_sync_target_input("".into());
     ui.global::<PublishState>().set_draft_sync_live_input(true);
     ui.global::<PublishState>().set_draft_warnings("".into());
+    ui.global::<PublishState>()
+        .set_draft_warning_lines(ModelRc::new(VecModel::<SharedString>::default()));
+    ui.global::<PublishState>().set_draft_id_error("".into());
+    ui.global::<PublishState>().set_draft_path_error("".into());
+    ui.global::<PublishState>().set_draft_version_error("".into());
+    ui.global::<PublishState>().set_draft_package_error("".into());
+    ui.global::<PublishState>().set_draft_ready(false);
+    ui.global::<PublishState>().set_draft_selected_addon_index(-1);
+}
+
+pub(crate) fn update_publish_draft_validation(ui: &AppWindow) {
+    let ps = ui.global::<PublishState>();
+    let id_raw = ps.get_draft_id().to_string();
+    let id = id_raw.trim();
+    let id_err = if !id.is_empty() && !addon_shared::is_valid_id(id) {
+        "ID may only use letters, digits, hyphens, and underscores."
+    } else {
+        ""
+    };
+
+    let path_raw = ps.get_draft_path().to_string();
+    let path = path_raw.trim();
+    let path_err = if !path.is_empty() {
+        let normalized = path.replace('\\', "/");
+        let clean_ok = addon_shared::clean_rel_path(normalized.trim_matches('/'))
+            .filter(|p| !p.is_empty())
+            .is_some();
+        let seg_bad = normalized
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .any(|s| addon_shared::path_segment_problem(s).is_some());
+        if !clean_ok || seg_bad {
+            "Folder must be a safe relative path without reserved segments."
+        } else {
+            ""
+        }
+    } else {
+        ""
+    };
+
+    let ver_raw = ps.get_draft_version().to_string();
+    let ver = ver_raw.trim();
+    let ver_err = if ver.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        "Version cannot contain spaces or control characters."
+    } else {
+        ""
+    };
+
+    let name_raw = ps.get_draft_name().to_string();
+    let zip_raw = ps.get_draft_zip().to_string();
+    let pkg_err = ps.get_draft_package_error().to_string();
+
+    let ready = !id.is_empty()
+        && id_err.is_empty()
+        && !name_raw.trim().is_empty()
+        && !ver.is_empty()
+        && ver_err.is_empty()
+        && !path.is_empty()
+        && path_err.is_empty()
+        && !zip_raw.trim().is_empty()
+        && pkg_err.is_empty();
+
+    ps.set_draft_id_error(id_err.into());
+    ps.set_draft_path_error(path_err.into());
+    ps.set_draft_version_error(ver_err.into());
+    ps.set_draft_ready(ready);
+}
+
+pub(crate) fn step_inspect_file(ui: &AppWindow, delta: i32) {
+    let ps = ui.global::<PublishState>();
+    let model = ps.get_inspect_files();
+    let count = model.row_count();
+    if count == 0 {
+        return;
+    }
+    let only_changed = ps.get_inspect_is_update() && ps.get_inspect_changed_only();
+    let visible: Vec<usize> = (0..count)
+        .filter(|&i| !only_changed || model.row_data(i).is_some_and(|f| f.change.as_str() != "unchanged"))
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+    let cur = ps.get_inspect_selected().max(0) as usize;
+    let next = if delta == 0 {
+        if visible.contains(&cur) {
+            cur
+        } else {
+            visible[0]
+        }
+    } else if delta > 0 {
+        match visible.iter().position(|&i| i == cur) {
+            Some(pos) => visible[(pos + 1) % visible.len()],
+            None => visible[0],
+        }
+    } else {
+        match visible.iter().position(|&i| i == cur) {
+            Some(pos) => visible[(pos + visible.len() - 1) % visible.len()],
+            None => visible[visible.len() - 1],
+        }
+    };
+    ps.set_inspect_selected(next as i32);
+    if let Some(file) = model.row_data(next) {
+        ps.set_inspect_show_diff(file.has_diff);
+    }
 }
 
 fn set_publish_icon_preview(ui: &AppWindow, bytes: Option<&[u8]>) {
@@ -1218,6 +1376,12 @@ fn apply_publish_draft_meta(ui: &AppWindow, m: app::publish::DraftZipMeta) {
         .set_draft_sync_files(draft_sync_files_to_ui(&m.sync_files));
     ui.global::<PublishState>()
         .set_draft_warnings(m.warnings.join(" • ").into());
+    ui.global::<PublishState>()
+        .set_draft_warning_lines(ModelRc::new(VecModel::from(
+            m.warnings.iter().cloned().map(SharedString::from).collect::<Vec<_>>(),
+        )));
+    ui.global::<PublishState>().set_draft_package_error("".into());
+    update_publish_draft_validation(ui);
 
     let kind = if m.is_folder {
         "Addon folder validated (will be zipped automatically)"
@@ -1241,10 +1405,14 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
                 ui.global::<PublishState>().set_draft_zip("".into());
             }
             ui.global::<PublishState>().set_draft_warnings("".into());
+            ui.global::<PublishState>()
+                .set_draft_warning_lines(ModelRc::new(VecModel::<SharedString>::default()));
+            ui.global::<PublishState>().set_draft_package_error("".into());
             if ui.global::<PublishState>().get_draft_icon().trim().starts_with("zip:") {
                 ui.global::<PublishState>().set_draft_icon("".into());
                 set_publish_icon_preview(&ui, None);
             }
+            update_publish_draft_validation(&ui);
         });
         return;
     }
@@ -1265,6 +1433,12 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
                 ctx.with_ui(move |ui| {
                     if seq_ref.load(Ordering::SeqCst) == seq {
                         ui.global::<PublishState>().set_draft_warnings("".into());
+                        ui.global::<PublishState>()
+                            .set_draft_warning_lines(ModelRc::new(VecModel::<SharedString>::default()));
+                        ui.global::<PublishState>().set_draft_package_error(
+                            "Path must point to an existing addon folder or .zip file.".into(),
+                        );
+                        update_publish_draft_validation(&ui);
                     }
                 });
                 return;
@@ -1282,8 +1456,13 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
             match inspected {
                 Ok(m) => apply_publish_draft_meta(&ui, m),
                 Err(e) => {
+                    let msg = format!("{e:#}");
                     ui.global::<PublishState>().set_draft_warnings("".into());
-                    set_status(&ui, &format!("{e:#}"), true);
+                    ui.global::<PublishState>()
+                        .set_draft_warning_lines(ModelRc::new(VecModel::<SharedString>::default()));
+                    ui.global::<PublishState>().set_draft_package_error(msg.clone().into());
+                    update_publish_draft_validation(&ui);
+                    set_status(&ui, &msg, true);
                 }
             }
         });
@@ -1301,6 +1480,7 @@ fn clear_inspect_state(ui: &AppWindow) {
     ps.set_inspect_changed_count(0);
     ps.set_inspect_changed_only(true);
     ps.set_inspect_show_diff(true);
+    ps.set_inspect_modal_open(false);
 }
 
 pub(crate) fn apply_submission_files_to_ui(ui: &AppWindow, resp: addon_shared::publish::SubmissionFilesResponse) {

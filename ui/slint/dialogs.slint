@@ -1,8 +1,9 @@
 // Modal overlay dialogs built on the shared ModalDialog shell.
 
-import { LineEdit, ScrollView, Spinner } from "std-widgets.slint";
+import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, MarkdownBlock, UpdatePreviewItem } from "theme.slint";
-import { AccentButton, SoftButton, CheckBox, Badge, ModalDialog, MarkdownView } from "components.slint";
+import { SettingsState, PublishState } from "state.slint";
+import { AccentButton, SoftButton, LineEdit, CheckBox, Badge, ModalDialog, MarkdownView } from "components.slint";
 
 // Local .zip install pane with auto-focusing path input.
 component LocalZipForm inherits VerticalLayout {
@@ -15,7 +16,6 @@ component LocalZipForm inherits VerticalLayout {
     callback install-local(string);
 
     spacing: 12px;
-    init => { zip-path.focus(); }
     changed focus-seq => { zip-path.focus(); }
 
     Text {
@@ -91,7 +91,6 @@ component GithubUrlForm inherits VerticalLayout {
     callback install-github(string, string, string);
 
     spacing: 10px;
-    init => { github-url-input.focus(); }
     changed focus-seq => { github-url-input.focus(); }
 
     Text {
@@ -186,7 +185,7 @@ export component InstallLocalDialog inherits ModalDialog {
                     border-radius: 6px;
                     border-width: 1px;
                     border-color: root.install-mode == 0 ? Theme.accent.with-alpha(0.75) : Colors.border;
-                    background: root.install-mode == 0 ? Theme.accent.with-alpha(0.2) : #ffffff0c;
+                    background: root.install-mode == 0 ? Theme.accent.with-alpha(0.2) : Colors.subtle-fill;
                     HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
@@ -201,7 +200,10 @@ export component InstallLocalDialog inherits ModalDialog {
                     TouchArea {
                         enabled: !root.busy;
                         mouse-cursor: pointer;
-                        clicked => { root.install-mode = 0; }
+                        clicked => {
+                            root.install-mode = 0;
+                            root.focus-seq += 1;
+                        }
                     }
                 }
                 Rectangle {
@@ -209,7 +211,7 @@ export component InstallLocalDialog inherits ModalDialog {
                     border-radius: 6px;
                     border-width: 1px;
                     border-color: root.install-mode == 1 ? Theme.accent.with-alpha(0.75) : Colors.border;
-                    background: root.install-mode == 1 ? Theme.accent.with-alpha(0.2) : #ffffff0c;
+                    background: root.install-mode == 1 ? Theme.accent.with-alpha(0.2) : Colors.subtle-fill;
                     HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
@@ -224,12 +226,15 @@ export component InstallLocalDialog inherits ModalDialog {
                     TouchArea {
                         enabled: !root.busy;
                         mouse-cursor: pointer;
-                        clicked => { root.install-mode = 1; }
+                        clicked => {
+                            root.install-mode = 1;
+                            root.focus-seq += 1;
+                        }
                     }
                 }
             }
 
-            if root.install-mode == 0: LocalZipForm {
+            if root.open && root.install-mode == 0: LocalZipForm {
                 busy: root.busy;
                 can-browse: root.can-browse;
                 dragging-file: root.dragging-file;
@@ -239,7 +244,7 @@ export component InstallLocalDialog inherits ModalDialog {
                 install-local(p) => { root.install-local(p); }
             }
 
-            if root.install-mode == 1: GithubUrlForm {
+            if root.open && root.install-mode == 1: GithubUrlForm {
                 busy: root.busy;
                 focus-seq: root.focus-seq;
                 github-url <=> root.github-url;
@@ -481,7 +486,7 @@ export component UpdatePreviewDialog inherits ModalDialog {
                                         Text {
                                             text: "Release notes";
                                             color: Theme.accent;
-                                            font-size: 10.5px;
+                                            font-size: 11px;
                                             font-weight: 700;
                                         }
                                         MarkdownView {
@@ -750,6 +755,519 @@ export component AutostartDialog inherits ModalDialog {
                 text: "Start at login";
                 clicked => { root.respond(true); }
             }
+        }
+    }
+}
+
+// Keyboard shortcuts cheat sheet modal (? or F1).
+export component ShortcutsDialog inherits ModalDialog {
+    title: "Keyboard shortcuts";
+    subtitle: "Quick navigation and actions across add on me.";
+    max-dialog-width: 480px;
+
+    property <[{keys: string, desc: string}]> shortcuts: [
+        { keys: "Ctrl + F", desc: "Focus search bar (switches back to Addons)" },
+        { keys: "Ctrl + B", desc: "Show or hide the Sources sidebar" },
+        { keys: "Ctrl + 1 … 9", desc: "Jump directly to a source in the sidebar" },
+        { keys: "F5  /  Ctrl + R", desc: "Refresh all addon sources and synced files" },
+        { keys: "?  /  F1", desc: "Open or close this keyboard shortcuts sheet" },
+        { keys: "Esc", desc: "Close active dialog/page, or clear search & filter" },
+        { keys: "↑ / ↓  or  J / K", desc: "Step through files in Review Queue diff viewer" },
+        { keys: "Tab  /  Enter / Space", desc: "Move focus and activate buttons or switches" },
+    ];
+
+    public function focus-dialog() {
+        sc-focus.focus();
+    }
+
+    sc-focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape || event.text == "?" || event.text == Key.F1 {
+                root.close-requested();
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            spacing: 8px;
+            Rectangle { height: 1px; background: Colors.border; }
+            for row in root.shortcuts: HorizontalLayout {
+                spacing: 12px;
+                padding-top: 2px;
+                padding-bottom: 2px;
+                Rectangle {
+                    width: 138px;
+                    height: 24px;
+                    border-radius: 5px;
+                    background: Colors.inset;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    Text {
+                        text: row.keys;
+                        color: Theme.accent;
+                        font-family: "monospace";
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: row.desc;
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                padding-top: 6px;
+                SoftButton { text: "Close"; clicked => { root.close-requested(); } }
+            }
+        }
+    }
+}
+
+// Expanded full-height modal diff & file viewer for moderator Review Queue inspection.
+export component InspectDiffDialog inherits ModalDialog {
+    callback copy-text(string, string); // value, tag
+    title: "Inspect submission files";
+    subtitle: PublishState.inspect-diff-summary != "" ? PublishState.inspect-diff-summary : "Use ↑ / ↓ or J / K to step through files";
+    max-dialog-width: 960px;
+    max-dialog-height: 680px;
+
+    public function focus-dialog() {
+        diff-focus.focus();
+    }
+
+    changed open => {
+        if root.open {
+            diff-focus.focus();
+        }
+    }
+
+    diff-focus := FocusScope {
+        vertical-stretch: 1;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close-requested();
+                return accept;
+            }
+            if event.text == Key.DownArrow || event.text == "j" || event.text == "J" {
+                PublishState.step-inspect-file(1);
+                return accept;
+            }
+            if event.text == Key.UpArrow || event.text == "k" || event.text == "K" {
+                PublishState.step-inspect-file(-1);
+                return accept;
+            }
+            reject
+        }
+        VerticalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                SoftButton {
+                    text: "← Prev file";
+                    height: 26px;
+                    text-size: 12px;
+                    pad-x: 9px;
+                    enabled: PublishState.inspect-files.length > 1;
+                    clicked => { PublishState.step-inspect-file(-1); }
+                }
+                SoftButton {
+                    text: "Next file →";
+                    height: 26px;
+                    text-size: 12px;
+                    pad-x: 9px;
+                    enabled: PublishState.inspect-files.length > 1;
+                    clicked => { PublishState.step-inspect-file(1); }
+                }
+                if PublishState.inspect-is-update && PublishState.inspect-changed-count > 0: HorizontalLayout {
+                    spacing: 4px;
+                    SoftButton {
+                        text: "Changed (" + PublishState.inspect-changed-count + ")";
+                        height: 26px;
+                        text-size: 11px;
+                        pad-x: 8px;
+                        enabled: !PublishState.inspect-changed-only;
+                        clicked => { PublishState.inspect-changed-only = true; PublishState.step-inspect-file(0); }
+                    }
+                    SoftButton {
+                        text: "All (" + PublishState.inspect-files.length + ")";
+                        height: 26px;
+                        text-size: 11px;
+                        pad-x: 8px;
+                        enabled: PublishState.inspect-changed-only;
+                        clicked => { PublishState.inspect-changed-only = false; }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length && PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-files[PublishState.inspect-selected].has-preview: HorizontalLayout {
+                    spacing: 4px;
+                    SoftButton {
+                        text: "Diff";
+                        height: 26px;
+                        text-size: 11px;
+                        pad-x: 8px;
+                        enabled: !PublishState.inspect-show-diff;
+                        clicked => { PublishState.inspect-show-diff = true; }
+                    }
+                    SoftButton {
+                        text: "Full file";
+                        height: 26px;
+                        text-size: 11px;
+                        pad-x: 8px;
+                        enabled: PublishState.inspect-show-diff;
+                        clicked => { PublishState.inspect-show-diff = false; }
+                    }
+                }
+                if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length && PublishState.inspect-files[PublishState.inspect-selected].has-preview: SoftButton {
+                    text: SettingsState.copied-tag == "inspect-modal" ? "Copied" : "Copy";
+                    height: 26px;
+                    text-size: 11px;
+                    pad-x: 8px;
+                    clicked => { root.copy-text(PublishState.inspect-files[PublishState.inspect-selected].preview, "inspect-modal"); }
+                }
+            }
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 10px;
+                // Left file sidebar
+                Rectangle {
+                    width: 230px;
+                    background: Colors.inset;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    ScrollView {
+                        width: 100%;
+                        height: 100%;
+                        horizontal-scrollbar-policy: always-off;
+                        viewport-width: self.visible-width;
+                        VerticalLayout {
+                            padding: 4px;
+                            spacing: 0px;
+                            for f[idx] in PublishState.inspect-files: VerticalLayout {
+                                if !(PublishState.inspect-is-update && PublishState.inspect-changed-only && f.change == "unchanged"): VerticalLayout {
+                                    padding-bottom: 2px;
+                                    Rectangle {
+                                        height: 26px;
+                                        border-radius: 5px;
+                                        background: PublishState.inspect-selected == idx
+                                            ? Theme.accent.with-alpha(0.20)
+                                            : (mf-ta.has-hover ? Colors.subtle-fill : transparent);
+                                        HorizontalLayout {
+                                            padding-left: 6px;
+                                            padding-right: 6px;
+                                            spacing: 6px;
+                                            if f.change != "": Text {
+                                                width: 12px;
+                                                text: f.change == "modified" ? "M" : (f.change == "added" ? "A" : (f.change == "removed" ? "D" : "·"));
+                                                color: f.change == "modified" ? Colors.attention : (f.change == "added" ? Colors.ok : (f.change == "removed" ? Colors.error : Colors.muted));
+                                                font-family: "monospace";
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                vertical-alignment: center;
+                                            }
+                                            Text {
+                                                horizontal-stretch: 1;
+                                                text: f.path;
+                                                color: f.change == "removed" ? Colors.error : (PublishState.inspect-selected == idx ? Colors.text : Colors.text-soft);
+                                                font-family: "monospace";
+                                                font-size: 11px;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+                                        }
+                                        mf-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                PublishState.inspect-selected = idx;
+                                                if f.has-diff { PublishState.inspect-show-diff = true; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Right diff / full-file viewer
+                Rectangle {
+                    horizontal-stretch: 1;
+                    background: Colors.window;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length: VerticalLayout {
+                        HorizontalLayout {
+                            padding: 8px;
+                            padding-bottom: 4px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: PublishState.inspect-files[PublishState.inspect-selected].path
+                                    + "  ·  " + PublishState.inspect-files[PublishState.inspect-selected].size
+                                    + "  ·  sha256: " + PublishState.inspect-files[PublishState.inspect-selected].sha256;
+                                color: Colors.muted;
+                                font-family: "monospace";
+                                font-size: 11px;
+                                overflow: elide;
+                            }
+                        }
+                        Rectangle { height: 1px; background: Colors.border; }
+                        if PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff: ScrollView {
+                            vertical-stretch: 1;
+                            viewport-width: self.visible-width;
+                            VerticalLayout {
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+                                spacing: 0px;
+                                for dl in PublishState.inspect-files[PublishState.inspect-selected].diff: Rectangle {
+                                    background: dl.kind == "add"
+                                        ? #2ea04328
+                                        : (dl.kind == "del"
+                                            ? #f8514928
+                                            : (dl.kind == "hunk" ? Theme.accent.with-alpha(0.14) : transparent));
+                                    HorizontalLayout {
+                                        padding-left: 6px;
+                                        padding-right: 8px;
+                                        padding-top: 1px;
+                                        padding-bottom: 1px;
+                                        spacing: 6px;
+                                        Text { width: 34px; text: dl.old-line; color: Colors.muted; font-family: "monospace"; font-size: 11px; horizontal-alignment: right; }
+                                        Text { width: 34px; text: dl.new-line; color: Colors.muted; font-family: "monospace"; font-size: 11px; horizontal-alignment: right; }
+                                        Text { width: 12px; text: dl.kind == "add" ? "+" : (dl.kind == "del" ? "-" : " "); color: dl.kind == "add" ? Colors.ok : (dl.kind == "del" ? Colors.error : Colors.muted); font-family: "monospace"; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
+                                        Text { horizontal-stretch: 1; text: dl.text; color: dl.kind == "hunk" ? Theme.accent : Colors.text; font-family: "monospace"; font-size: 12px; wrap: word-wrap; }
+                                    }
+                                }
+                            }
+                        }
+                        if !(PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff) && PublishState.inspect-files[PublishState.inspect-selected].has-preview: ScrollView {
+                            vertical-stretch: 1;
+                            viewport-width: self.visible-width;
+                            VerticalLayout {
+                                padding: 10px;
+                                Text {
+                                    text: PublishState.inspect-files[PublishState.inspect-selected].preview;
+                                    color: Colors.text;
+                                    font-family: "monospace";
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        if !PublishState.inspect-files[PublishState.inspect-selected].has-preview && !PublishState.inspect-files[PublishState.inspect-selected].has-diff: VerticalLayout {
+                            vertical-stretch: 1;
+                            alignment: center;
+                            Text {
+                                text: "Binary or non-text file (preview unavailable; verified by SHA-256 above).";
+                                color: Colors.muted;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                SoftButton { text: "Close"; clicked => { root.close-requested(); } }
+            }
+        }
+    }
+}
+
+// Interactive HSV color wheel + brightness picker for Appearance palette slots.
+export component ColorPickerDialog inherits ModalDialog {
+    title: SettingsState.color-picker-title != ""
+        ? "Pick colour — " + SettingsState.color-picker-title
+        : "Pick colour";
+    max-dialog-width: 390px;
+
+    changed open => {
+        if root.open {
+            picker-focus.focus();
+        }
+    }
+
+    picker-focus := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close-requested();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            spacing: 14px;
+
+        // Circular HSV color wheel with live brightness scrim and draggable crosshair thumb.
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 204px;
+                height: 204px;
+                Image {
+                    x: 2px;
+                    y: 2px;
+                    width: 200px;
+                    height: 200px;
+                    source: SettingsState.color-picker-wheel;
+                    image-fit: contain;
+                }
+                Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 196px;
+                    height: 196px;
+                    border-radius: 98px;
+                    background: #000000.with-alpha(clamp(1.0 - SettingsState.color-picker-val, 0.0, 1.0));
+                }
+                Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 196px;
+                    height: 196px;
+                    border-radius: 98px;
+                    background: transparent;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                }
+                Rectangle {
+                    x: 4px + clamp(SettingsState.color-picker-dot-x, 0.0, 1.0) * 196px - 8px;
+                    y: 4px + clamp(SettingsState.color-picker-dot-y, 0.0, 1.0) * 196px - 8px;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    background: SettingsState.color-picker-color;
+                    border-width: 2px;
+                    border-color: #ffffff;
+                    drop-shadow-blur: 4px;
+                    drop-shadow-color: #000000aa;
+                }
+                wheel-ta := TouchArea {
+                    x: 4px;
+                    y: 4px;
+                    width: 196px;
+                    height: 196px;
+                    mouse-cursor: crosshair;
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && self.width > 0px && self.height > 0px {
+                            SettingsState.picker-set-wheel(
+                                (self.mouse-x / self.width) * 2.0 - 1.0,
+                                (self.mouse-y / self.height) * 2.0 - 1.0
+                            );
+                        }
+                    }
+                    moved => {
+                        if self.pressed && self.width > 0px && self.height > 0px {
+                            SettingsState.picker-set-wheel(
+                                (self.mouse-x / self.width) * 2.0 - 1.0,
+                                (self.mouse-y / self.height) * 2.0 - 1.0
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Brightness (HSV Value) slider bar.
+        VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Brightness";
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: round(SettingsState.color-picker-val * 100) + "%";
+                    color: Colors.muted;
+                    font-size: 12px;
+                }
+            }
+            Rectangle {
+                height: 20px;
+                Rectangle {
+                    y: 3px;
+                    width: 100%;
+                    height: 14px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    background: @linear-gradient(90deg, #000000 0%, SettingsState.color-picker-full-color 100%);
+                }
+                Rectangle {
+                    x: clamp(SettingsState.color-picker-val, 0.0, 1.0) * max(0px, parent.width - 18px);
+                    y: 1px;
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: SettingsState.color-picker-color;
+                    border-width: 2px;
+                    border-color: #ffffff;
+                    drop-shadow-blur: 4px;
+                    drop-shadow-color: #000000aa;
+                }
+                val-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && self.width > 0px {
+                            SettingsState.picker-set-value(clamp(self.mouse-x / self.width, 0.0, 1.0));
+                        }
+                    }
+                    moved => {
+                        if self.pressed && self.width > 0px {
+                            SettingsState.picker-set-value(clamp(self.mouse-x / self.width, 0.0, 1.0));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Before / After swatch comparison + editable #rrggbb input.
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 72px;
+                height: 32px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                clip: true;
+                HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; background: SettingsState.color-picker-original; }
+                    Rectangle { horizontal-stretch: 1; background: SettingsState.color-picker-color; }
+                }
+            }
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> SettingsState.color-picker-hex;
+                placeholder-text: "#60cdff";
+                edited(t) => { SettingsState.picker-set-hex(t); }
+                accepted => { SettingsState.picker-apply(); }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            SoftButton {
+                text: "Cancel";
+                clicked => { root.close-requested(); }
+            }
+            AccentButton {
+                text: "Apply colour";
+                clicked => { SettingsState.picker-apply(); }
+            }
+        }
         }
     }
 }

@@ -83,6 +83,9 @@ pub async fn pack_addon(
     if !is_valid_id(&id) {
         anyhow::bail!("invalid addon id {id:?} (only letters, digits, '-', '_' and '.' are allowed; pass --id)");
     }
+    if crate::publish::is_reserved_addon_id(&id) {
+        anyhow::bail!("addon id {id:?} is reserved; choose a different --id");
+    }
 
     std::fs::create_dir_all(&opts.out_dir).with_context(|| format!("creating {}", opts.out_dir.display()))?;
     let canonical_out = opts.out_dir.canonicalize().unwrap_or_else(|_| opts.out_dir.clone());
@@ -177,10 +180,8 @@ pub async fn pack_addon(
 
     if existing_cfg.icon.is_none() {
         if let Some((ext, src_icon)) = find_root_icon(&files) {
-            if let Ok(meta) = std::fs::symlink_metadata(&src_icon) {
-                if !meta.file_type().is_symlink() && meta.is_file() && meta.len() > 0 && meta.len() <= MAX_ICON_BYTES {
-                    let bytes = std::fs::read(&src_icon)
-                        .with_context(|| format!("reading addon icon {}", src_icon.display()))?;
+            if let Ok(bytes) = addon_shared::read_bounded_no_symlink(&src_icon, MAX_ICON_BYTES, "addon icon") {
+                if !bytes.is_empty() && addon_shared::has_valid_image_magic(ext, &bytes) {
                     let dest = opts.out_dir.join(format!("{id}.{ext}"));
                     write_replacing(&dest, &bytes)?;
                     for other_ext in ICON_EXTENSIONS {

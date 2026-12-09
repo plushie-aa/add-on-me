@@ -95,7 +95,6 @@ impl PublishService {
 
         let b64_raw = req.content_base64;
         let is_live = req.live;
-        let target_for_decode = target.clone();
         let (content_bytes, content_sha256) = tokio::task::spawn_blocking(move || -> Result<_, PublishError> {
             let bytes = B64
                 .decode(b64_raw.trim())
@@ -105,17 +104,6 @@ impl PublishService {
                     "Synced file exceeds the {} MiB limit.",
                     MAX_PUBLISH_SYNC_FILE_BYTES / (1024 * 1024)
                 )));
-            }
-            if is_live {
-                addon_shared::validate_live_data_bytes(&target_for_decode, &bytes).map_err(|why| {
-                    PublishError::bad_request(format!(
-                        "Live synced file {target_for_decode:?} failed data validation: {why}"
-                    ))
-                })?;
-            } else if main_lua::is_lua_rel_path(&target_for_decode) {
-                main_lua::lint_lua_script(&bytes).map_err(|why| {
-                    PublishError::bad_request(format!("Invalid Lua in synced file {target_for_decode:?}: {why}"))
-                })?;
             }
             let sha = hex::encode(Sha256::digest(&bytes));
             Ok((bytes, sha))
@@ -205,6 +193,25 @@ impl PublishService {
                 &req.signature,
             )?)
         };
+
+        // Run heavier Lua / live-data parsing only after ownership and Ed25519 signature verification succeed.
+        let target_for_validate = target.clone();
+        let content_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, PublishError> {
+            if is_live {
+                addon_shared::validate_live_data_bytes(&target_for_validate, &content_bytes).map_err(|why| {
+                    PublishError::bad_request(format!(
+                        "Live synced file {target_for_validate:?} failed data validation: {why}"
+                    ))
+                })?;
+            } else if main_lua::is_lua_rel_path(&target_for_validate) {
+                main_lua::lint_lua_script(&content_bytes).map_err(|why| {
+                    PublishError::bad_request(format!("Invalid Lua in synced file {target_for_validate:?}: {why}"))
+                })?;
+            }
+            Ok(content_bytes)
+        })
+        .await
+        .map_err(|e| PublishError::internal(e.into()))??;
 
         // Enforce per-user and server-wide storage quotas.
         if !is_reviewer && (self.quotas.max_user_storage_bytes > 0 || self.quotas.max_total_storage_bytes > 0) {

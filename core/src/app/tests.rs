@@ -542,6 +542,8 @@ fn search_and_installed_first() {
             })
             .collect::<Vec<_>>()
     };
+    assert_eq!(outline(&app), vec!["[Test]"], "sections start collapsed by default");
+    app.toggle_section("http://127.0.0.1:9");
     assert_eq!(
         outline(&app),
         vec![
@@ -614,6 +616,8 @@ fn search_and_installed_first() {
         vec![("Test".to_string(), false), ("Second".to_string(), true)]
     );
     app.settings.sources.remove(0);
+    assert_eq!(outline(&app), vec!["[Second]", "[Other installed addons]"]);
+    app.toggle_section(OTHER_SECTION);
     assert_eq!(
         outline(&app),
         vec!["[Second]", "[Other installed addons]", "Zülü"],
@@ -889,6 +893,8 @@ async fn install_update_and_remove_from_a_local_zip() {
             })
             .collect::<Vec<_>>()
     };
+    assert_eq!(outline(&shared), vec!["[This computer]"]);
+    shared.write_or_recover().toggle_section(LOCAL_SECTION);
     assert_eq!(
         outline(&shared),
         vec!["[This computer]", "My Addon: Up to date / Reinstall"]
@@ -1884,7 +1890,11 @@ async fn signed_kdl_full_aac_metadata_dependencies_search_and_icon() {
     let url = start_server(served).await;
     let settings_path = tmp.path().join("settings.kdl");
     let shared = signed_app(settings_path.clone(), &url, &addons, &key);
-    shared.write_or_recover().cam_managed_path = None;
+    {
+        let mut app = shared.write_or_recover();
+        app.cam_managed_path = None;
+        app.github_raw_url = format!("http://{icon_addr}");
+    }
     let api = Api::new().unwrap();
 
     refresh(&shared, &api).await.unwrap();
@@ -1948,6 +1958,7 @@ async fn signed_kdl_full_aac_metadata_dependencies_search_and_icon() {
         app.query.clear();
     }
 
+    shared.write_or_recover().toggle_section(&url);
     let targets = icon_targets(&shared);
     assert_eq!(targets.len(), 1);
     let jobs = begin_image_fetches(&shared, targets);
@@ -3184,8 +3195,28 @@ async fn sidebar_selection_source_reorder_rename_and_single_source_refresh() {
         assert!(snap.sidebar_open);
         assert_eq!(snap.selected_source, ALL_SOURCES_KEY);
         let names: Vec<&str> = snap.sidebar_sources.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["All sources", "Server A", "Server B"]);
+        assert_eq!(names, vec!["Dashboard", "All sources", "Server A", "Server B"]);
+        assert_eq!(snap.sidebar_sources[0].count, 1);
         assert_eq!(snap.filter_counts.all, 2);
+    }
+
+    // Selecting Dashboard shows only installed addons across all sources.
+    {
+        shared.write_or_recover().set_selected_source(DASHBOARD_KEY).unwrap();
+        let snap = shared.write_or_recover().snapshot();
+        assert_eq!(snap.selected_source, DASHBOARD_KEY);
+        assert_eq!(snap.shown_addon_count, 1);
+        assert_eq!(snap.total_addon_count, 1);
+        let row_ids: Vec<&str> = snap
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Addon(r) => Some(r.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(row_ids, vec!["b1"]);
+        shared.write_or_recover().set_selected_source(ALL_SOURCES_KEY).unwrap();
     }
 
     {
@@ -3520,4 +3551,490 @@ async fn per_server_auto_update_and_always_sync_files() {
         std::fs::read_to_string(addons.join("AddonA/news.txt")).unwrap(),
         "news v2"
     );
+}
+
+#[test]
+fn updates_sort_first_ahead_of_installed_and_name() {
+    let stub = |id: &str, name: &str, installed: bool, status: &str| Row {
+        source_url: "https://example.test".into(),
+        id: id.into(),
+        name: name.into(),
+        alias: String::new(),
+        author: String::new(),
+        description: String::new(),
+        tags: Vec::new(),
+        keywords: Vec::new(),
+        warning: String::new(),
+        library: false,
+        icon: None,
+        icon_source: None,
+        version: "1.0".into(),
+        status: status.into(),
+        tone: Tone::Muted,
+        unsigned: false,
+        restricted: false,
+        disabled: false,
+        has_live_sync: false,
+        dependents: Vec::new(),
+        note: String::new(),
+        action: String::new(),
+        installed,
+        folder_path: String::new(),
+        size: 0,
+        downloads: 0,
+        like_percentage: None,
+        votes: 0,
+        added_at: None,
+        details: Details::default(),
+    };
+    let mut rows = vec![
+        stub("alpha", "Alpha", true, "Up to date"),
+        stub("beta", "Beta", false, ""),
+        stub("zeta", "Zeta", true, "Update available"),
+        stub("gamma", "Gamma", true, "Update available"),
+    ];
+
+    rows::sort_rows(&mut rows, SortBy::Name, false, true);
+    let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["gamma", "zeta", "alpha", "beta"]);
+
+    // Even with installed_first = false and descending name sort, updates remain at the top.
+    rows::sort_rows(&mut rows, SortBy::Name, true, false);
+    let ids_desc: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids_desc, vec!["zeta", "gamma", "beta", "alpha"]);
+}
+
+#[test]
+fn curated_theme_presets_and_shareable_theme_code_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings_path = tmp.path().join("settings.kdl");
+    let (mut app, _) = App::open(settings_path.clone());
+
+    for (key, expected_preset, expected_win) in [
+        ("nord", ThemePreset::Nord, "#242933"),
+        ("catppuccin", ThemePreset::Catppuccin, "#181825"),
+        ("rose", ThemePreset::Rose, "#191724"),
+    ] {
+        app.set_theme(key).unwrap();
+        assert_eq!(app.settings.theme, expected_preset);
+        let code = app.export_theme_code();
+        assert!(code.starts_with(&format!("add-on-me-theme:{expected_win},")), "{code}");
+        let (reopened, _) = App::open(settings_path.clone());
+        assert_eq!(reopened.settings.theme, expected_preset);
+    }
+
+    // Export from Rose + custom accent, then import into a fresh App.
+    app.set_accent("#ff7eb6").unwrap();
+    let exported = app.export_theme_code();
+    assert_eq!(exported, "add-on-me-theme:#191724,#1f1d2e,#26233a,#e0def4,#ff7eb6");
+
+    let (mut app2, _) = App::open(tmp.path().join("settings2.kdl"));
+    app2.import_theme_code(&exported).unwrap();
+    assert_eq!(app2.settings.theme, ThemePreset::Custom);
+    assert_eq!(app2.settings.custom_theme.window.as_deref(), Some("#191724"));
+    assert_eq!(app2.settings.custom_theme.bar.as_deref(), Some("#1f1d2e"));
+    assert_eq!(app2.settings.custom_theme.card.as_deref(), Some("#26233a"));
+    assert_eq!(app2.settings.custom_theme.text.as_deref(), Some("#e0def4"));
+    assert_eq!(app2.settings.accent, "#ff7eb6");
+
+    // 4-colour import without prefix keeps current accent.
+    app2.import_theme_code("#101112, #141516, #18191a, #eeeeee").unwrap();
+    assert_eq!(app2.settings.custom_theme.window.as_deref(), Some("#101112"));
+    assert_eq!(app2.settings.accent, "#ff7eb6");
+
+    // Invalid codes are rejected without corrupting settings.
+    assert!(app2.import_theme_code("not-a-theme").is_err());
+    assert!(app2
+        .import_theme_code("add-on-me-theme:#111111,#222222,#zzzzzz,#ffffff")
+        .is_err());
+
+    // Customizing a single slot from a non-Dark preset preserves the preset's other 3 colours.
+    app.set_theme("catppuccin").unwrap();
+    let (_, cat_bar, cat_card, cat_text) = ThemePreset::Catppuccin.base_hexes();
+    app.set_custom_theme_color("window", "#12121f").unwrap();
+    assert_eq!(app.settings.theme, ThemePreset::Custom);
+    assert_eq!(app.settings.custom_theme.window.as_deref(), Some("#12121f"));
+    assert_eq!(app.settings.custom_theme.bar.as_deref(), Some(cat_bar));
+    assert_eq!(app.settings.custom_theme.card.as_deref(), Some(cat_card));
+    assert_eq!(app.settings.custom_theme.text.as_deref(), Some(cat_text));
+
+    // Editing a second slot preserves both the first edit and the remaining preset colours.
+    app.set_custom_theme_color("card", "#2a2a40").unwrap();
+    assert_eq!(app.settings.custom_theme.window.as_deref(), Some("#12121f"));
+    assert_eq!(app.settings.custom_theme.bar.as_deref(), Some(cat_bar));
+    assert_eq!(app.settings.custom_theme.card.as_deref(), Some("#2a2a40"));
+    assert_eq!(app.settings.custom_theme.text.as_deref(), Some(cat_text));
+}
+
+#[test]
+fn live_sync_badge_flag_reflects_active_live_sync_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = App::open(tmp.path().join("settings.kdl"));
+    app.settings.sources.clear();
+    app.settings.allow_unsigned = true;
+    let source_url = "https://guild.example".to_string();
+    let src = Source {
+        name: "Guild".into(),
+        url: source_url.clone(),
+        key: None,
+        kind: SourceKind::Signed,
+        auto_update: false,
+    };
+    app.settings.sources.push(src.clone());
+    app.remote.insert(
+        source_url.clone(),
+        Ok(vec![RemoteAddon {
+            info: AddonInfo {
+                id: "prices".into(),
+                name: "Prices".into(),
+                version: "1.0".into(),
+                path: "Prices".into(),
+                sha256: "abc".into(),
+                sync: vec![addon_shared::SyncFile {
+                    path: "live.json".into(),
+                    target: "Prices/live.json".into(),
+                    sha256: "def".into(),
+                    size: 12,
+                    live: true,
+                }],
+                ..Default::default()
+            },
+            has_release: true,
+        }]),
+    );
+
+    // Not installed -> has_live_sync is false.
+    assert!(!app.rows()[0].has_live_sync);
+
+    // Installed with live sync enabled -> has_live_sync is true.
+    app.settings.addons.push(ManagedAddon {
+        id: "prices".into(),
+        name: "Prices".into(),
+        alias: String::new(),
+        description: String::new(),
+        long_description: String::new(),
+        version: "1.0".into(),
+        release: Some(1),
+        data_release: Some(1),
+        published_at: None,
+        added_at: None,
+        commit: None,
+        path: "Prices".into(),
+        tags: Vec::new(),
+        keywords: Vec::new(),
+        dependencies: Vec::new(),
+        author: String::new(),
+        repo: String::new(),
+        branch: String::new(),
+        icon: None,
+        warning: None,
+        library: false,
+        kofi: None,
+        downloads: None,
+        like_percentage: None,
+        votes: None,
+        disabled: false,
+        sha256: "abc".into(),
+        source: src,
+        install_dir: tmp.path().join("AddOns"),
+        files: vec!["Prices/main.lua".into()],
+        synced: vec![crate::settings::SyncedFile {
+            target: "Prices/live.json".into(),
+            sha256: "def".into(),
+        }],
+        sync_disabled: Vec::new(),
+    });
+    assert!(app.rows()[0].has_live_sync);
+
+    // Opt out of the live-synced file -> has_live_sync becomes false.
+    app.settings.addons[0].set_sync_disabled("Prices/live.json", true);
+    assert!(!app.rows()[0].has_live_sync);
+}
+
+#[tokio::test]
+async fn server_source_icons_fetch_and_classic_uses_bundled_emblem() {
+    let tmp = tempfile::tempdir().unwrap();
+    let served = tmp.path().join("served");
+    std::fs::create_dir_all(&served).unwrap();
+
+    // Write a valid 4x4 PNG as the server's optional icon.
+    let mut png_bytes = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([0x40, 0x80, 0xc0, 0xff]))
+        .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(served.join("icon.png"), &png_bytes).unwrap();
+
+    let url = start_server(served).await;
+    let (mut app, _) = App::open(tmp.path().join("settings.kdl"));
+    app.settings.allow_http = true;
+    app.settings.allow_unsigned = true;
+    app.settings.sources.clear();
+    app.settings.sources.push(Source {
+        name: "ArcheAge Classic".into(),
+        url: crate::api::CLASSIC_CATALOG_URL.into(),
+        key: None,
+        kind: SourceKind::Classic,
+        auto_update: false,
+    });
+    app.settings.sources.push(Source {
+        name: "Guild".into(),
+        url: url.clone(),
+        key: None,
+        kind: SourceKind::Signed,
+        auto_update: false,
+    });
+    let shared = Arc::new(RwLock::new(app));
+    let api = Api::new().unwrap();
+
+    // Refresh only the local test signed server (Classic stays offline and still gets its built-in emblem).
+    refresh_source(&shared, &api, &url).await.unwrap();
+
+    let snap = shared.read_or_recover().snapshot();
+    let classic_sidebar = snap
+        .sidebar_sources
+        .iter()
+        .find(|s| s.key == crate::api::CLASSIC_CATALOG_URL)
+        .expect("classic sidebar entry");
+    assert!(classic_sidebar.is_classic);
+    assert!(classic_sidebar.icon_source.is_none());
+
+    let guild_sidebar = snap
+        .sidebar_sources
+        .iter()
+        .find(|s| s.key == url)
+        .expect("guild sidebar entry");
+    assert!(!guild_sidebar.is_classic);
+    let expected_src = guild_sidebar
+        .icon_source
+        .clone()
+        .expect("guild server icon should resolve to an ImageSource");
+    assert!(
+        snap.icon_targets.contains(&expected_src),
+        "unfetched server icon must be queued in snapshot.icon_targets"
+    );
+
+    // Fetch the queued server icon through the real production pipeline and verify it lands everywhere.
+    let to_fetch = begin_image_fetches(&shared, snap.icon_targets);
+    assert!(to_fetch.contains(&expected_src));
+    finish_icon_fetch(&shared, &api, expected_src).await;
+
+    let snap2 = shared.read_or_recover().snapshot();
+    assert!(snap2.source_icons.contains_key(&url));
+    let guild_sidebar2 = snap2.sidebar_sources.iter().find(|s| s.key == url).unwrap();
+    assert!(guild_sidebar2.icon.is_some());
+    let guild_heading = snap2.items.iter().find_map(|it| match it {
+        Item::Source(h) if h.key == url => Some(h),
+        _ => None,
+    });
+    assert!(guild_heading.expect("guild heading").icon.is_some());
+    let classic_heading = snap2.items.iter().find_map(|it| match it {
+        Item::Source(h) if h.key == crate::api::CLASSIC_CATALOG_URL => Some(h),
+        _ => None,
+    });
+    assert!(classic_heading.expect("classic heading").is_classic);
+}
+
+#[test]
+fn installed_filter_count_matches_dashboard_and_default_landing_prefers_dashboard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = App::open(tmp.path().join("settings.kdl"));
+    app.settings.sources.clear();
+    app.settings.allow_unsigned = true;
+    let src_a = Source {
+        name: "Server A".into(),
+        url: "https://a.example".into(),
+        key: None,
+        kind: SourceKind::Signed,
+        auto_update: false,
+    };
+    let src_b = Source {
+        name: "Server B".into(),
+        url: "https://b.example".into(),
+        key: None,
+        kind: SourceKind::Signed,
+        auto_update: false,
+    };
+    app.settings.sources.push(src_a.clone());
+    app.settings.sources.push(src_b.clone());
+
+    let shared_addon = RemoteAddon {
+        info: AddonInfo {
+            id: "shared_hud".into(),
+            name: "Shared HUD".into(),
+            version: "1.0".into(),
+            path: "SharedHUD".into(),
+            sha256: "abc".into(),
+            ..Default::default()
+        },
+        has_release: true,
+    };
+    app.remote.insert(src_a.url.clone(), Ok(vec![shared_addon.clone()]));
+    app.remote.insert(src_b.url.clone(), Ok(vec![shared_addon]));
+
+    // With 0 installed addons, default landing stays on All sources.
+    app.apply_default_landing_source();
+    assert_eq!(app.snapshot().selected_source, ALL_SOURCES_KEY);
+
+    // Install shared_hud from Server A — it appears in both Server A and Server B,
+    // yet Dashboard and the Installed filter pill must both count it once (1 == 1).
+    app.settings.addons.push(ManagedAddon {
+        id: "shared_hud".into(),
+        name: "Shared HUD".into(),
+        alias: String::new(),
+        description: String::new(),
+        long_description: String::new(),
+        version: "1.0".into(),
+        release: Some(1),
+        data_release: None,
+        published_at: None,
+        added_at: None,
+        commit: None,
+        path: "SharedHUD".into(),
+        tags: Vec::new(),
+        keywords: Vec::new(),
+        dependencies: Vec::new(),
+        author: String::new(),
+        repo: String::new(),
+        branch: String::new(),
+        icon: None,
+        warning: None,
+        library: false,
+        kofi: None,
+        downloads: None,
+        like_percentage: None,
+        votes: None,
+        disabled: false,
+        sha256: "abc".into(),
+        source: src_a,
+        install_dir: tmp.path().join("AddOns"),
+        files: vec!["SharedHUD/main.lua".into()],
+        synced: Vec::new(),
+        sync_disabled: Vec::new(),
+    });
+
+    let snap_all = app.snapshot();
+    let dashboard_count = snap_all
+        .sidebar_sources
+        .iter()
+        .find(|s| s.key == DASHBOARD_KEY)
+        .unwrap()
+        .count;
+    assert_eq!(dashboard_count, 1);
+    assert_eq!(snap_all.filter_counts.installed, dashboard_count);
+
+    // With an installed addon and no explicit selection, default landing selects Dashboard.
+    app.apply_default_landing_source();
+    assert_eq!(app.snapshot().selected_source, DASHBOARD_KEY);
+
+    // Explicitly switching to All sources persists and is not overridden on next launch.
+    app.set_selected_source(ALL_SOURCES_KEY).unwrap();
+    app.apply_default_landing_source();
+    assert_eq!(app.snapshot().selected_source, ALL_SOURCES_KEY);
+}
+
+#[test]
+fn security_and_bug_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = App::open(tmp.path().join("settings.kdl"));
+
+    // 1. Multi-byte UTF-8 input in import_theme_code must return Err rather than panicking.
+    assert!(app.import_theme_code("🎨🎨🎨🎨🎨🎨").is_err());
+
+    // 2. AllowedOrigin enforces exact (scheme, host, port) and pins SAFE_IMAGE_HOSTS to HTTPS:443.
+    let origin = crate::markdown::AllowedOrigin::from_url("http://127.0.0.1:8080").unwrap();
+    let ok_u = reqwest::Url::parse("http://127.0.0.1:8080/api/icon").unwrap();
+    let bad_port = reqwest::Url::parse("http://127.0.0.1:6379/api/icon").unwrap();
+    let bad_http_safe = reqwest::Url::parse("http://github.com/icon.png").unwrap();
+    assert!(crate::markdown::is_safe_image_url(
+        &ok_u,
+        std::slice::from_ref(&origin),
+        true
+    ));
+    assert!(!crate::markdown::is_safe_image_url(
+        &bad_port,
+        std::slice::from_ref(&origin),
+        true
+    ));
+    assert!(!crate::markdown::is_safe_image_url(
+        &bad_http_safe,
+        std::slice::from_ref(&origin),
+        true
+    ));
+
+    // 3. AuthInfo.server_icon rejects cross-origin, path traversal, and non-/api/icon paths.
+    app.settings.sources.clear();
+    app.settings.sources.push(Source {
+        name: "Guild".into(),
+        url: "https://guild.example/sub".into(),
+        key: None,
+        kind: SourceKind::Signed,
+        auto_update: false,
+    });
+    for bad in [
+        "//evil.example/icon.png",
+        "https://evil.example/icon.png",
+        "/../api/icon",
+        "/api/addons/foo/icon",
+        "/api/icon/../secret",
+    ] {
+        app.source_auth.insert(
+            "https://guild.example/sub".into(),
+            addon_shared::AuthInfo {
+                server_icon: Some(bad.into()),
+                ..Default::default()
+            },
+        );
+        let snap = app.snapshot();
+        let sb = snap
+            .sidebar_sources
+            .iter()
+            .find(|s| s.key == "https://guild.example/sub")
+            .unwrap();
+        assert!(sb.icon_source.is_none(), "bad server_icon {bad:?} must be rejected");
+    }
+
+    // 4. Server-relative /api/addons/<id>/icon binds to SourceIcon while absolute URL stays Remote.
+    app.remote.insert(
+        "https://guild.example/sub".into(),
+        Ok(vec![
+            RemoteAddon {
+                info: AddonInfo {
+                    id: "rel_addon".into(),
+                    name: "Rel".into(),
+                    version: "1.0".into(),
+                    path: "Rel".into(),
+                    sha256: "aaa".into(),
+                    icon: Some("/api/addons/rel_addon/icon".into()),
+                    ..Default::default()
+                },
+                has_release: true,
+            },
+            RemoteAddon {
+                info: AddonInfo {
+                    id: "abs_addon".into(),
+                    name: "Abs".into(),
+                    version: "1.0".into(),
+                    path: "Abs".into(),
+                    sha256: "bbb".into(),
+                    icon: Some("https://guild.example/sub/api/addons/abs_addon/icon".into()),
+                    ..Default::default()
+                },
+                has_release: true,
+            },
+        ]),
+    );
+    let (_, _, rel_icon, _) = app.single_card_readme_targets("https://guild.example/sub", "rel_addon");
+    assert!(matches!(rel_icon, Some(ImageSource::SourceIcon { .. })), "{rel_icon:?}");
+    let (_, _, abs_icon, _) = app.single_card_readme_targets("https://guild.example/sub", "abs_addon");
+    assert!(matches!(abs_icon, Some(ImageSource::Remote(_))), "{abs_icon:?}");
+
+    // 5. Settings::load refuses symlinked settings files.
+    #[cfg(unix)]
+    {
+        let target = tmp.path().join("real.kdl");
+        std::fs::write(&target, "").unwrap();
+        let link = tmp.path().join("link.kdl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(Settings::load(&link).is_err());
+    }
 }

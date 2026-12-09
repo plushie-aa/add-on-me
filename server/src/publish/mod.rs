@@ -55,8 +55,8 @@ use crate::{
     },
 };
 
-pub(crate) use catalog_write::read_no_symlink;
 use catalog_write::*;
+pub(crate) use catalog_write::{is_reserved_addon_id, read_no_symlink, read_no_symlink_bounded};
 use sync_files::*;
 pub(crate) use zip_inspect::is_disallowed_native_executable;
 use zip_inspect::*;

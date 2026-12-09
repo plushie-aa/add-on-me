@@ -246,26 +246,15 @@ pub fn parse_and_validate(bytes: &[u8]) -> Result<MainLuaInfo, String> {
 }
 
 fn read_lua_file_no_symlink(path: &Path, label: &str) -> Result<Option<Vec<u8>>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("could not read file: {e}")),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!("{label} is a symbolic link"));
+    if let Err(e) = fs::symlink_metadata(path) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(format!("could not read file: {e}"));
     }
-    if !meta.is_file() {
-        return Err(format!("{label} is not a regular file"));
-    }
-    if meta.len() as usize > MAX_MAIN_LUA_BYTES {
-        return Err(format!(
-            "{label} is larger than {} MiB",
-            MAX_MAIN_LUA_BYTES / (1024 * 1024)
-        ));
-    }
-    fs::read(path)
+    crate::read_bounded_no_symlink(path, MAX_MAIN_LUA_BYTES as u64, label)
         .map(Some)
-        .map_err(|e| format!("could not read file: {e}"))
+        .map_err(|e| format!("{e:#}"))
 }
 
 fn collect_dir_files(dir: &Path, prefix: &str, out: &mut Vec<String>) {
@@ -321,13 +310,28 @@ fn decode_lua_source(bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> 
 
 const MAX_PARSE_NESTING_DEPTH: usize = 128;
 
-/// Fast O(n) lexical check that rejects pathological delimiter nesting (`((((...))))` / `{{{{...}}}}`)
-/// before handing untrusted source to `full_moon::parse`'s recursive-descent parser.
+/// Fast O(n) lexical check that rejects pathological delimiter, keyword-block, or unary-operator
+/// nesting before handing untrusted source to `full_moon::parse`'s recursive-descent parser.
 fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
     let b = src.as_bytes();
     let mut i = 0usize;
-    let mut depth = 0usize;
+    let mut delim_depth = 0usize;
+    let mut block_depth = 0usize;
+    let mut unary_run = 0usize;
+    let check_limit = |delim: usize, block: usize, unary: usize| -> Result<(), String> {
+        if delim.saturating_add(block).saturating_add(unary) > MAX_PARSE_NESTING_DEPTH {
+            return Err(format!(
+                "Lua source exceeds maximum nesting depth ({MAX_PARSE_NESTING_DEPTH})"
+            ));
+        }
+        Ok(())
+    };
     while i < b.len() {
+        // Skip whitespace without breaking a unary run.
+        if b[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
         // Line or long comment `--` / `--[=[...]=]`
         if b[i] == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
             i += 2;
@@ -343,6 +347,7 @@ fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
         }
         // Single- or double-quoted string literal
         if b[i] == b'\'' || b[i] == b'"' {
+            unary_run = 0;
             let quote = b[i];
             i += 1;
             while i < b.len() {
@@ -363,23 +368,55 @@ fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
         }
         // Long bracket string literal `[=[...]=]`
         if let Some(eq_len) = match_long_bracket_open(b, i) {
+            unary_run = 0;
             i += 2 + eq_len;
             i = skip_long_bracket_close(b, i, eq_len);
             continue;
         }
-        match b[i] {
-            b'(' | b'{' | b'[' => {
-                depth += 1;
-                if depth > MAX_PARSE_NESTING_DEPTH {
-                    return Err(format!(
-                        "Lua source exceeds maximum delimiter nesting depth ({MAX_PARSE_NESTING_DEPTH})"
-                    ));
+        // Identifiers / Lua keywords
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            match &b[start..i] {
+                b"not" => {
+                    unary_run += 1;
+                    check_limit(delim_depth, block_depth, unary_run)?;
+                }
+                b"do" | b"if" | b"repeat" | b"function" => {
+                    unary_run = 0;
+                    block_depth += 1;
+                    check_limit(delim_depth, block_depth, unary_run)?;
+                }
+                b"end" | b"until" => {
+                    unary_run = 0;
+                    block_depth = block_depth.saturating_sub(1);
+                }
+                _ => {
+                    unary_run = 0;
                 }
             }
-            b')' | b'}' | b']' => {
-                depth = depth.saturating_sub(1);
+            continue;
+        }
+        match b[i] {
+            b'(' | b'{' | b'[' => {
+                unary_run = 0;
+                delim_depth += 1;
+                check_limit(delim_depth, block_depth, unary_run)?;
             }
-            _ => {}
+            b')' | b'}' | b']' => {
+                unary_run = 0;
+                delim_depth = delim_depth.saturating_sub(1);
+            }
+            b'-' | b'#' | b'~' => {
+                unary_run += 1;
+                check_limit(delim_depth, block_depth, unary_run)?;
+            }
+            _ => {
+                unary_run = 0;
+            }
         }
         i += 1;
     }
@@ -1646,5 +1683,14 @@ return { run = run }
         // Strings and comments containing many delimiters must NOT trigger false positives.
         let safe_str = format!("return {{ s = '{}', OnLoad = function() end }}\n", "(".repeat(300));
         assert!(parse_and_validate(safe_str.as_bytes()).is_ok());
+
+        // Deep keyword-block nesting (`do ... end`) and unary chains (`not not ...`) must also be rejected.
+        let deep_blocks = format!("{}local x = 1{}", "do ".repeat(200), " end".repeat(200));
+        let err = validate_lua_syntax(deep_blocks.as_bytes()).unwrap_err();
+        assert!(err.contains("nesting depth"), "{err}");
+
+        let deep_unary = format!("return {}true", "not ".repeat(200));
+        let err = validate_lua_syntax(deep_unary.as_bytes()).unwrap_err();
+        assert!(err.contains("nesting depth"), "{err}");
     }
 }

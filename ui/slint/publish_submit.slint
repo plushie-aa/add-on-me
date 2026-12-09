@@ -1,10 +1,9 @@
 // Publish Studio Tab 0: Submit New Addon / Push Update.
 
-import { LineEdit } from "std-widgets.slint";
 import { Theme, Colors } from "theme.slint";
 import { PublishState } from "state.slint";
 import {
-    AccentButton, SoftButton, Badge, Switch,
+    AccentButton, SoftButton, LineEdit, SelectBox, Badge, Switch, Chevron, Checkmark,
     FieldLabel, FieldHint, FormSection, LabeledInput
 } from "components.slint";
 
@@ -25,7 +24,7 @@ component ModeSegment inherits Rectangle {
         Rectangle {
             border-radius: 5px;
             background: !root.is-update ? Theme.accent.with-alpha(0.22)
-                : new-ta.has-hover ? #ffffff10 : transparent;
+                : new-ta.has-hover ? Colors.subtle-fill : transparent;
             border-width: !root.is-update ? 1px : 0px;
             border-color: Theme.accent.with-alpha(0.5);
             animate background { duration: 90ms; }
@@ -49,7 +48,7 @@ component ModeSegment inherits Rectangle {
         Rectangle {
             border-radius: 5px;
             background: root.is-update ? Theme.accent.with-alpha(0.22)
-                : upd-ta.has-hover ? #ffffff10 : transparent;
+                : upd-ta.has-hover ? Colors.subtle-fill : transparent;
             border-width: root.is-update ? 1px : 0px;
             border-color: Theme.accent.with-alpha(0.5);
             animate background { duration: 90ms; }
@@ -83,7 +82,7 @@ component TagPill inherits Rectangle {
     border-color: root.active ? Theme.accent.with-alpha(0.65) : Colors.border;
     background: root.active
         ? Theme.accent.with-alpha(0.20)
-        : ta.has-hover ? #ffffff12 : Colors.inset;
+        : ta.has-hover ? Colors.subtle-hover : Colors.inset;
     animate background { duration: 90ms; }
     animate border-color { duration: 90ms; }
 
@@ -107,8 +106,10 @@ component TagPill inherits Rectangle {
 export component PublishSubmitTab inherits VerticalLayout {
     in property <bool> busy;
     in property <bool> can-browse;
+    in property <bool> dragging-file: false;
+    in-out property <bool> show-optional: false;
 
-    spacing: 20px;
+    spacing: 22px;
 
     // Mode toggle + signing key status
     VerticalLayout {
@@ -122,6 +123,7 @@ export component PublishSubmitTab inherits VerticalLayout {
                         PublishState.reset-draft();
                     }
                     PublishState.draft-is-update = upd;
+                    PublishState.draft-field-edited();
                 }
             }
             Rectangle { horizontal-stretch: 1; }
@@ -147,6 +149,23 @@ export component PublishSubmitTab inherits VerticalLayout {
             font-size: 12px;
             wrap: word-wrap;
         }
+        if PublishState.draft-is-update && PublishState.my-updatable-addon-labels.length > 0: HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Text {
+                text: "Quick-fill existing addon:";
+                color: Colors.text-soft;
+                font-size: 12px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            SelectBox {
+                width: 260px;
+                model: PublishState.my-updatable-addon-labels;
+                current-index <=> PublishState.draft-selected-addon-index;
+                selected => { PublishState.pick-updatable-addon(self.current-index); }
+            }
+        }
     }
 
     // ---- Section 1: Package
@@ -154,14 +173,62 @@ export component PublishSubmitTab inherits VerticalLayout {
         title: "Package";
         hint: "Select an addon .zip archive or an unzipped addon folder (zipped automatically on submit).";
 
+        Rectangle {
+            height: 62px;
+            border-radius: 9px;
+            border-width: root.dragging-file ? 2px : 1px;
+            border-color: root.dragging-file ? Theme.accent : Colors.border;
+            background: root.dragging-file
+                ? Theme.accent.with-alpha(0.16)
+                : pkg-drop-ta.has-hover && root.can-browse && !root.busy
+                    ? Colors.card-hover
+                    : Colors.inset;
+            animate background { duration: 100ms; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 3px;
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: root.dragging-file
+                        ? "Release to load addon .zip or folder"
+                        : "Drag & drop an addon .zip or folder anywhere in Publish Studio";
+                    color: root.dragging-file ? Theme.accent : Colors.text;
+                    font-size: 13px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.can-browse ? "or click here to pick an addon folder" : "or enter the full path below";
+                    color: Colors.muted;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                }
+            }
+            pkg-drop-ta := TouchArea {
+                enabled: root.can-browse && !root.busy;
+                mouse-cursor: root.can-browse ? pointer : default;
+                clicked => { PublishState.browse-folder(); }
+            }
+        }
+
         VerticalLayout {
             spacing: 6px;
             FieldLabel { text: "Addon .zip or folder *"; }
             LineEdit {
                 placeholder-text: "Path to addon .zip or folder (contains main.lua)";
                 text <=> PublishState.draft-zip;
-                edited(val) => { PublishState.source-path-changed(val, false); }
+                edited(val) => {
+                    PublishState.source-path-changed(val, false);
+                    PublishState.draft-field-edited();
+                }
                 accepted(val) => { PublishState.source-path-changed(val, true); }
+            }
+            if PublishState.draft-package-error != "": Text {
+                text: PublishState.draft-package-error;
+                color: Colors.error;
+                font-size: 11px;
+                wrap: word-wrap;
             }
             if root.can-browse: HorizontalLayout {
                 alignment: start;
@@ -180,20 +247,38 @@ export component PublishSubmitTab inherits VerticalLayout {
                 }
             }
             FieldHint {
-                text: "Fields below auto-populate from main.lua, addon.kdl, manifest.json, and icon.png. You can also drag & drop a .zip or folder here.";
+                text: "Fields below auto-populate from main.lua, addon.kdl, manifest.json, and icon.png.";
             }
         }
 
-        if PublishState.draft-warnings != "": Rectangle {
+        if PublishState.draft-warning-lines.length > 0 || PublishState.draft-warnings != "": Rectangle {
             background: Colors.attention.with-alpha(0.11);
             border-radius: 8px;
             border-width: 1px;
             border-color: Colors.attention.with-alpha(0.45);
-            HorizontalLayout {
+            VerticalLayout {
                 padding: 12px;
+                spacing: 4px;
                 Text {
-                    text: "Lua check warnings: " + PublishState.draft-warnings;
+                    text: "Package warnings";
                     color: Colors.attention;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+                for w in PublishState.draft-warning-lines: HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: "•"; color: Colors.attention; font-size: 12px; }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: w;
+                        color: Colors.text-soft;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+                if PublishState.draft-warning-lines.length == 0 && PublishState.draft-warnings != "": Text {
+                    text: PublishState.draft-warnings;
+                    color: Colors.text-soft;
                     font-size: 12px;
                     wrap: word-wrap;
                 }
@@ -214,14 +299,18 @@ export component PublishSubmitTab inherits VerticalLayout {
                 label: "Addon ID *";
                 placeholder: "e.g. my-addon";
                 hint: "Unique catalog slug — no spaces.";
+                error: PublishState.draft-id-error;
                 text <=> PublishState.draft-id;
+                edited(_) => { PublishState.draft-field-edited(); }
             }
             LabeledInput {
                 horizontal-stretch: 1;
                 label: "In-game folder name *";
                 placeholder: "e.g. MyAddon";
                 hint: "Folder extracted inside AAClassic/Addon/.";
+                error: PublishState.draft-path-error;
                 text <=> PublishState.draft-path;
+                edited(_) => { PublishState.draft-field-edited(); }
             }
         }
 
@@ -233,12 +322,15 @@ export component PublishSubmitTab inherits VerticalLayout {
                 label: "Display name *";
                 placeholder: "My Awesome Addon";
                 text <=> PublishState.draft-name;
+                edited(_) => { PublishState.draft-field-edited(); }
             }
             LabeledInput {
                 horizontal-stretch: 1;
                 label: "Version *";
                 placeholder: "1.0.0";
+                error: PublishState.draft-version-error;
                 text <=> PublishState.draft-version;
+                edited(_) => { PublishState.draft-field-edited(); }
             }
         }
 
@@ -329,13 +421,84 @@ export component PublishSubmitTab inherits VerticalLayout {
             text <=> PublishState.draft-description;
         }
 
-        // Author
-        LabeledInput {
-            label: "Author";
-            placeholder: "Defaults to main.lua or your Discord name";
-            text <=> PublishState.draft-author;
+        // Author & Notes
+        HorizontalLayout {
+            spacing: 14px;
+            LabeledInput {
+                horizontal-stretch: 1;
+                label: "Author";
+                placeholder: "Defaults to main.lua or your Discord name";
+                text <=> PublishState.draft-author;
+            }
+            LabeledInput {
+                horizontal-stretch: 1;
+                label: PublishState.draft-is-update ? "Release notes" : "Notes for reviewers";
+                placeholder: "What changed or what reviewers should know";
+                text <=> PublishState.draft-notes;
+            }
         }
     }
+
+    // ---- Expandable toggle for optional metadata & synced files
+    Rectangle {
+        background: opt-ta.has-hover ? Colors.card-hover : Colors.section;
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: root.show-optional ? Theme.accent.with-alpha(0.45) : Colors.border;
+        animate background { duration: 90ms; }
+        opt-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.show-optional = !root.show-optional; }
+        }
+        HorizontalLayout {
+            padding-top: 11px;
+            padding-bottom: 11px;
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Chevron {
+                    width: 11px;
+                    height: 11px;
+                    direction: root.show-optional ? "down" : "right";
+                    stroke-color: Theme.accent;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text {
+                    text: "Optional metadata & synced files";
+                    color: Colors.text;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: "Repository, tags, keywords, dependencies, Ko-fi, and server-synced files";
+                    color: Colors.muted;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+            }
+            if PublishState.draft-sync-files.length > 0: VerticalLayout {
+                alignment: center;
+                Badge {
+                    text: PublishState.draft-sync-files.length == 1
+                        ? "1 synced file"
+                        : PublishState.draft-sync-files.length + " synced files";
+                    tint: Theme.accent;
+                }
+            }
+            if PublishState.draft-tags != "" || PublishState.draft-repo != "" || PublishState.draft-dependencies != "": VerticalLayout {
+                alignment: center;
+                Badge { text: "Metadata filled"; tint: Colors.ok; }
+            }
+        }
+    }
+
+    if root.show-optional: VerticalLayout {
+        spacing: 20px;
 
     // ---- Section 3: Repository
     FormSection {
@@ -451,10 +614,10 @@ export component PublishSubmitTab inherits VerticalLayout {
         }
     }
 
-    // ---- Section 5: Optional
+    // ---- Section 5: Dependencies & Support
     FormSection {
-        title: "Optional";
-        hint: "Dependencies, support link, and notes for this submission.";
+        title: "Dependencies & Support";
+        hint: "Addon dependencies and optional support link.";
 
         HorizontalLayout {
             spacing: 14px;
@@ -472,12 +635,6 @@ export component PublishSubmitTab inherits VerticalLayout {
                 hint: "Players can support you at ko-fi.com.";
                 text <=> PublishState.draft-kofi;
             }
-        }
-
-        LabeledInput {
-            label: PublishState.draft-is-update ? "Release notes" : "Notes for reviewers";
-            placeholder: "What changed or what reviewers should know";
-            text <=> PublishState.draft-notes;
         }
     }
 
@@ -507,13 +664,12 @@ export component PublishSubmitTab inherits VerticalLayout {
                         border-width: 1px;
                         border-color: sf.included ? Theme.accent : Colors.border;
                         background: sf.included ? Theme.accent.with-alpha(0.22) : transparent;
-                        Text {
-                            text: sf.included ? "✓" : "";
-                            color: Theme.accent;
-                            font-size: 12px;
-                            font-weight: 700;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                        if sf.included: Checkmark {
+                            x: 4px;
+                            y: 4px;
+                            width: 12px;
+                            height: 12px;
+                            stroke-color: Theme.accent;
                         }
                         TouchArea {
                             mouse-cursor: pointer;
@@ -525,7 +681,7 @@ export component PublishSubmitTab inherits VerticalLayout {
                         text: sf.target;
                         color: sf.included ? Colors.text : Colors.muted;
                         font-family: "monospace";
-                        font-size: 11.5px;
+                        font-size: 12px;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -589,16 +745,24 @@ export component PublishSubmitTab inherits VerticalLayout {
             }
         }
     }
+    }
 
-    // Submit footer
+    // Submit footer with live readiness status
     HorizontalLayout {
-        alignment: end;
-        spacing: 8px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Badge {
+                text: PublishState.draft-ready ? "Ready to sign & submit" : "Fill required fields (*)";
+                tint: PublishState.draft-ready ? Colors.ok : Colors.muted;
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
         AccentButton {
             text: PublishState.draft-is-update
                 ? (PublishState.server-review-updates ? "Submit update for review" : "Sign & push update")
                 : "Sign & submit for review";
-            enabled: !root.busy && !PublishState.author-key-mismatch;
+            enabled: !root.busy && !PublishState.author-key-mismatch && PublishState.draft-ready;
             clicked => { PublishState.submit-addon(); }
         }
     }

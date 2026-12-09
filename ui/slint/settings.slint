@@ -1,9 +1,9 @@
 // Settings page with Sources, Installing, Appearance, Advanced, Changelog, and Credits tabs.
 
-import { LineEdit, ScrollView, SpinBox, Spinner } from "std-widgets.slint";
+import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, SourceItem } from "theme.slint";
 import { SettingsState } from "state.slint";
-import { AccentButton, SoftButton, Switch, Badge, Tag, SettingsTab, Card, MarkdownView } from "components.slint";
+import { AccentButton, SoftButton, LineEdit, NumberStepper, Switch, Badge, Tag, Chevron, Checkmark, SettingsTab, Card, MarkdownView } from "components.slint";
 
 component SettingsSourcesTab inherits ScrollView {
     in property <bool> busy;
@@ -11,7 +11,7 @@ component SettingsSourcesTab inherits ScrollView {
     callback discord-sign-in(string);
     callback cancel-discord-sign-in(string);
     callback discord-sign-out(string);
-    callback copy-text(string);
+    callback copy-text(string, string);
 
     property <int> renaming-index: -1;
     property <string> rename-draft;
@@ -19,28 +19,82 @@ component SettingsSourcesTab inherits ScrollView {
     horizontal-scrollbar-policy: always-off;
     viewport-width: self.visible-width;
     VerticalLayout {
-        padding: 18px;
-        spacing: 14px;
+        padding: 24px;
+        spacing: 18px;
         alignment: start;
         Card {
             title: "Your servers";
             hint: "Servers to get addons from. Each one's publisher key is pinned when you add it: only addons signed with that key are installed.";
             for s[i] in root.sources: Rectangle {
                 background: Colors.inset;
-                border-radius: 8px;
-                HorizontalLayout {
-                    padding: 10px;
-                    padding-left: 12px;
+                border-radius: 9px;
+                border-width: SettingsState.highlighted-source-url == s.url ? 1.5px : 1px;
+                border-color: SettingsState.highlighted-source-url == s.url ? Theme.accent : Colors.border;
+                VerticalLayout {
+                    padding-top: 14px;
+                    padding-bottom: 14px;
+                    padding-left: 16px;
+                    padding-right: 16px;
                     spacing: 10px;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 4px;
+
+                    // Row 1: Server icon + name + status badges + management actions
+                    HorizontalLayout {
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                width: 22px;
+                                height: 22px;
+                                border-radius: 5px;
+                                clip: true;
+                                background: (s.kind == "classic" || s.has-icon) ? transparent : Theme.accent.with-alpha(0.14);
+                                border-width: s.kind == "classic" ? 0px : 1px;
+                                border-color: s.has-icon ? Colors.border : Theme.accent.with-alpha(0.32);
+                                if s.kind == "classic": Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: @image-url("../../client/assets/aac-icon.png");
+                                    image-fit: contain;
+                                }
+                                if s.kind != "classic" && s.has-icon: Image {
+                                    width: 100%;
+                                    height: 100%;
+                                    source: s.icon;
+                                    image-fit: cover;
+                                }
+                                if s.kind != "classic" && !s.has-icon: Text {
+                                    text: s.initial;
+                                    color: Theme.accent;
+                                    font-size: 11px;
+                                    font-weight: 800;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
                         if root.renaming-index != i: HorizontalLayout {
-                            spacing: 10px;
-                            Text { text: s.name; font-weight: 600; color: Colors.text; }
-                            Text { text: s.url; color: Colors.muted; horizontal-stretch: 1; overflow: elide; }
+                            horizontal-stretch: 1;
+                            spacing: 8px;
+                            alignment: start;
+                            Text {
+                                text: s.name;
+                                font-size: 14px;
+                                font-weight: 700;
+                                color: Colors.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if s.kind == "classic": VerticalLayout {
+                                alignment: center;
+                                Badge { text: "Catalog"; tint: Theme.accent; }
+                            }
+                            if s.insecure: VerticalLayout {
+                                alignment: center;
+                                Badge { text: "Plain http"; tint: Colors.attention; }
+                            }
                         }
                         if root.renaming-index == i: HorizontalLayout {
+                            horizontal-stretch: 1;
                             spacing: 6px;
                             LineEdit {
                                 horizontal-stretch: 1;
@@ -68,36 +122,143 @@ component SettingsSourcesTab inherits ScrollView {
                                 clicked => { root.renaming-index = -1; }
                             }
                         }
+                        if root.sources.length > 1: VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 4px;
+                                SoftButton {
+                                    text: "↑";
+                                    height: 26px;
+                                    text-size: 12px;
+                                    pad-x: 8px;
+                                    enabled: !root.busy && i > 0;
+                                    clicked => {
+                                        root.renaming-index = -1;
+                                        SettingsState.move-source(i, -1);
+                                    }
+                                }
+                                SoftButton {
+                                    text: "↓";
+                                    height: 26px;
+                                    text-size: 12px;
+                                    pad-x: 8px;
+                                    enabled: !root.busy && i + 1 < root.sources.length;
+                                    clicked => {
+                                        root.renaming-index = -1;
+                                        SettingsState.move-source(i, 1);
+                                    }
+                                }
+                            }
+                        }
+                        if root.renaming-index != i: VerticalLayout {
+                            alignment: center;
+                            SoftButton {
+                                text: "Rename";
+                                height: 26px;
+                                text-size: 12px;
+                                pad-x: 10px;
+                                enabled: !root.busy;
+                                clicked => {
+                                    root.rename-draft = s.name;
+                                    root.renaming-index = i;
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            SoftButton {
+                                text: "Remove";
+                                height: 26px;
+                                text-size: 12px;
+                                pad-x: 10px;
+                                enabled: !root.busy;
+                                clicked => {
+                                    root.renaming-index = -1;
+                                    SettingsState.remove-source(i);
+                                }
+                            }
+                        }
+                    }
+
+                    // Row 2: Full server address on its own quiet line
+                    Text {
+                        text: s.url;
+                        color: Colors.muted;
+                        font-size: 12px;
+                        overflow: elide;
+                    }
+
+                    // Row 3: Publisher key / verification strip (single-line elided, never vertical-wrapped)
+                    Rectangle {
+                        background: Colors.card;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Colors.border;
                         HorizontalLayout {
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            padding-left: 10px;
+                            padding-right: 8px;
                             spacing: 8px;
-                            alignment: start;
+                            Text {
+                                text: s.kind == "classic" ? "Verification" : "Publisher key";
+                                color: Colors.muted;
+                                font-size: 11px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
                             Text {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 text: s.kind == "classic"
                                     ? "Classic Addon Manager catalog (HTTPS + SHA-256)"
                                     : s.key != ""
-                                        ? "Publisher key  " + s.key
+                                        ? s.key
                                         : "No publisher key (development only)";
-                                color: (s.kind == "classic" || s.key != "") ? Colors.muted : Colors.attention;
+                                color: (s.kind == "classic" || s.key != "") ? Colors.text-soft : Colors.attention;
+                                font-family: (s.kind != "classic" && s.key != "") ? "monospace" : "";
                                 font-size: 11px;
-                                wrap: char-wrap;
+                                overflow: elide;
                                 vertical-alignment: center;
                             }
                             if s.kind != "classic" && s.key != "": VerticalLayout {
                                 alignment: center;
                                 SoftButton {
-                                    text: "Copy";
-                                    height: 22px;
+                                    text: SettingsState.copied-tag == "source-key:" + s.url ? "Copied" : "Copy";
+                                    height: 24px;
                                     text-size: 11px;
-                                    pad-x: 8px;
-                                    clicked => { root.copy-text(s.key); }
+                                    pad-x: 9px;
+                                    clicked => { root.copy-text(s.key, "source-key:" + s.url); }
+                                }
+                            }
+                            if s.kind == "signed": VerticalLayout {
+                                alignment: center;
+                                SoftButton {
+                                    text: SettingsState.key-update-url == s.url ? "Close" : "Update key";
+                                    height: 24px;
+                                    text-size: 11px;
+                                    pad-x: 9px;
+                                    enabled: !root.busy;
+                                    clicked => {
+                                        if SettingsState.key-update-url == s.url {
+                                            SettingsState.key-update-url = "";
+                                            SettingsState.highlighted-source-url = "";
+                                        } else {
+                                            SettingsState.key-update-url = s.url;
+                                            SettingsState.key-update-draft = s.key;
+                                            SettingsState.highlighted-source-url = s.url;
+                                        }
+                                    }
                                 }
                             }
                         }
-                        HorizontalLayout {
-                            padding-top: 2px;
-                            spacing: 8px;
-                            alignment: start;
+                    }
+
+                    // Row 4: Auto-update toggle on the left, Discord account controls on the right
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
                             Switch {
                                 text: "Auto-update addons";
                                 checked: s.auto-update;
@@ -106,104 +267,98 @@ component SettingsSourcesTab inherits ScrollView {
                                 toggled => { SettingsState.set-source-auto-update(i, !s.auto-update); }
                             }
                         }
-                    }
-                    if s.kind == "classic": VerticalLayout {
-                        alignment: center;
-                        Badge { text: "Catalog"; tint: Theme.accent; }
-                    }
-                    if s.insecure: VerticalLayout {
-                        alignment: center;
-                        Badge { text: "Plain http"; tint: Colors.attention; }
-                    }
-                    if s.auth-enabled && s.auth-user == "" && !s.signing-in: VerticalLayout {
-                        alignment: center;
-                        AccentButton {
-                            text: "Sign in with Discord";
-                            enabled: !root.busy;
-                            clicked => { root.discord-sign-in(s.url); }
-                        }
-                    }
-                    if s.auth-enabled && s.auth-user == "" && s.signing-in: VerticalLayout {
-                        alignment: center;
-                        HorizontalLayout {
-                            spacing: 6px;
-                            VerticalLayout {
-                                alignment: center;
-                                Spinner { indeterminate: true; width: 14px; height: 14px; }
-                            }
-                            SoftButton {
-                                text: "Cancel sign-in";
-                                clicked => { root.cancel-discord-sign-in(s.url); }
-                            }
-                        }
-                    }
-                    if s.auth-enabled && s.auth-user != "": VerticalLayout {
-                        alignment: center;
-                        Badge {
-                            max-width: 190px;
-                            text: s.auth-status == "unavailable"
-                                ? "Discord · @" + s.auth-user + " (retrying)"
-                                : s.auth-status == "forbidden"
-                                    ? "Discord · @" + s.auth-user + " (no role)"
-                                    : "Discord · @" + s.auth-user;
-                            tint: s.auth-status == "unavailable" ? Colors.attention
-                                : s.auth-status == "forbidden" ? Colors.error
-                                : Colors.ok;
-                        }
-                    }
-                    if s.auth-enabled && s.auth-user != "": VerticalLayout {
-                        alignment: center;
-                        SoftButton {
-                            text: "Sign out";
-                            enabled: !root.busy;
-                            clicked => { root.discord-sign-out(s.url); }
-                        }
-                    }
-                    if root.sources.length > 1: VerticalLayout {
-                        alignment: center;
-                        HorizontalLayout {
-                            spacing: 4px;
-                            SoftButton {
-                                text: "↑";
+                        Rectangle { horizontal-stretch: 1; }
+                        if s.auth-enabled && s.auth-user == "" && !s.signing-in: VerticalLayout {
+                            alignment: center;
+                            AccentButton {
+                                text: "Sign in with Discord";
                                 height: 28px;
-                                enabled: !root.busy && i > 0;
-                                clicked => {
-                                    root.renaming-index = -1;
-                                    SettingsState.move-source(i, -1);
+                                text-size: 12px;
+                                pad-x: 12px;
+                                enabled: !root.busy;
+                                clicked => { root.discord-sign-in(s.url); }
+                            }
+                        }
+                        if s.auth-enabled && s.auth-user == "" && s.signing-in: VerticalLayout {
+                            alignment: center;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Spinner { indeterminate: true; width: 14px; height: 14px; }
                                 }
-                            }
-                            SoftButton {
-                                text: "↓";
-                                height: 28px;
-                                enabled: !root.busy && i + 1 < root.sources.length;
-                                clicked => {
-                                    root.renaming-index = -1;
-                                    SettingsState.move-source(i, 1);
+                                SoftButton {
+                                    text: "Cancel sign-in";
+                                    height: 26px;
+                                    text-size: 12px;
+                                    clicked => { root.cancel-discord-sign-in(s.url); }
                                 }
                             }
                         }
-                    }
-                    if root.renaming-index != i: VerticalLayout {
-                        alignment: center;
-                        SoftButton {
-                            text: "Rename";
-                            height: 28px;
-                            enabled: !root.busy;
-                            clicked => {
-                                root.rename-draft = s.name;
-                                root.renaming-index = i;
+                        if s.auth-enabled && s.auth-user != "": VerticalLayout {
+                            alignment: center;
+                            Badge {
+                                text: s.auth-status == "unavailable"
+                                    ? "Discord · @" + s.auth-user + " (retrying)"
+                                    : s.auth-status == "forbidden"
+                                        ? "Discord · @" + s.auth-user + " (no role)"
+                                        : "Discord · @" + s.auth-user;
+                                tint: s.auth-status == "unavailable" ? Colors.attention
+                                    : s.auth-status == "forbidden" ? Colors.error
+                                    : Colors.ok;
+                            }
+                        }
+                        if s.auth-enabled && s.auth-user != "": VerticalLayout {
+                            alignment: center;
+                            SoftButton {
+                                text: "Sign out";
+                                height: 26px;
+                                text-size: 12px;
+                                pad-x: 10px;
+                                enabled: !root.busy;
+                                clicked => { root.discord-sign-out(s.url); }
                             }
                         }
                     }
-                    VerticalLayout {
-                        alignment: center;
-                        SoftButton {
-                            text: "Remove";
-                            height: 28px;
-                            enabled: !root.busy;
-                            clicked => {
-                                root.renaming-index = -1;
-                                SettingsState.remove-source(i);
+
+                    if SettingsState.key-update-url == s.url: Rectangle {
+                        background: Colors.card;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Theme.accent.with-alpha(0.45);
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: "Review or update pinned publisher key — confirm this key out-of-band with the server operator before saving.";
+                                color: Colors.attention;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    placeholder-text: "ed25519:…";
+                                    text <=> SettingsState.key-update-draft;
+                                    accepted => {
+                                        if !root.busy && SettingsState.key-update-draft != "" {
+                                            SettingsState.update-source-key(s.url, SettingsState.key-update-draft);
+                                        }
+                                    }
+                                }
+                                SoftButton {
+                                    text: SettingsState.probing-source ? "Checking…" : "Fetch from server";
+                                    height: 30px;
+                                    enabled: !root.busy && !SettingsState.probing-source;
+                                    clicked => { SettingsState.probe-existing-source-key(s.url); }
+                                }
+                                AccentButton {
+                                    text: "Save key";
+                                    height: 30px;
+                                    enabled: !root.busy && SettingsState.key-update-draft != "" && SettingsState.key-update-draft != s.key;
+                                    clicked => { SettingsState.update-source-key(s.url, SettingsState.key-update-draft); }
+                                }
                             }
                         }
                     }
@@ -217,21 +372,63 @@ component SettingsSourcesTab inherits ScrollView {
 
         Card {
             title: "Add a server";
-            hint: "Paste the key the publisher gave you, or leave it empty to take the one the server offers (then compare it with theirs).";
+            hint: "Enter the server address and optionally test the connection first to inspect its publisher key and Discord auth requirements.";
             HorizontalLayout {
                 spacing: 8px;
-                LineEdit { placeholder-text: "Name (optional)"; width: 160px; text <=> SettingsState.new-source-name; }
                 LineEdit {
                     horizontal-stretch: 1;
-                    placeholder-text: "Address, e.g. https://addons.example.org";
+                    placeholder-text: "Server address, e.g. https://addons.example.org";
                     text <=> SettingsState.new-source-url;
+                    accepted => { if !root.busy && SettingsState.new-source-url != "" { SettingsState.test-new-source(); } }
+                }
+                SoftButton {
+                    text: SettingsState.probing-source ? "Testing…" : "Test connection";
+                    enabled: !root.busy && !SettingsState.probing-source && SettingsState.new-source-url != "";
+                    clicked => { SettingsState.test-new-source(); }
+                }
+            }
+            if SettingsState.probe-result-summary != "": Rectangle {
+                background: SettingsState.probe-result-error ? Colors.error.with-alpha(0.11) : Colors.ok.with-alpha(0.10);
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: SettingsState.probe-result-error ? Colors.error.with-alpha(0.45) : Colors.ok.with-alpha(0.40);
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: SettingsState.probe-result-summary;
+                        color: SettingsState.probe-result-error ? Colors.error : Colors.text;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                    if SettingsState.probe-result-key != "": HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            text: SettingsState.probe-result-key;
+                            color: Colors.text-soft;
+                            font-family: "monospace";
+                            font-size: 11px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        SoftButton {
+                            text: "Use this key";
+                            height: 24px;
+                            text-size: 11px;
+                            pad-x: 9px;
+                            clicked => { SettingsState.new-source-key = SettingsState.probe-result-key; }
+                        }
+                    }
                 }
             }
             HorizontalLayout {
                 spacing: 8px;
+                LineEdit { placeholder-text: "Display name (optional)"; width: 180px; text <=> SettingsState.new-source-name; }
                 LineEdit {
                     horizontal-stretch: 1;
-                    placeholder-text: "Publisher key (ed25519:…). Leave empty to take the server's.";
+                    placeholder-text: "Publisher key (ed25519:…, optional)";
                     text <=> SettingsState.new-source-key;
                     accepted => { if !root.busy && SettingsState.new-source-url != "" { SettingsState.add-source(); } }
                 }
@@ -263,22 +460,33 @@ component SettingsInstallingTab inherits ScrollView {
     in property <bool> busy;
     in property <bool> can-browse;
     callback open-folder(string);
-    callback copy-text(string);
+    callback copy-text(string, string);
+
+    property <bool> dir-dirty: SettingsState.install-dir != SettingsState.saved-install-dir;
+    property <bool> self-update-dirty: SettingsState.self-update-url != SettingsState.saved-self-update-url
+        || (!SettingsState.app-update-key-locked && SettingsState.self-update-key != SettingsState.saved-self-update-key);
 
     horizontal-scrollbar-policy: always-off;
     viewport-width: self.visible-width;
     VerticalLayout {
-        padding: 18px;
-        spacing: 14px;
+        padding: 24px;
+        spacing: 18px;
         alignment: start;
         Card {
             title: "Addon folder";
             hint: "Auto-detects the ArcheAge Classic Addon folder on startup (OneDrive\\Documents\\AAClassic\\Addon, Documents\\AAClassic\\Addon, or C:\\AAClassic*\\Documents\\Addon on Windows; Steam/Proton on Linux), or save a custom path below.";
-            Switch {
-                text: "Auto-detect ArcheAge Classic addon folder";
-                checked <=> SettingsState.auto-detect-install-dir;
-                enabled: !root.busy;
-                toggled => { SettingsState.set-auto-detect-install-dir(self.checked); }
+            HorizontalLayout {
+                spacing: 8px;
+                Switch {
+                    text: "Auto-detect ArcheAge Classic addon folder";
+                    checked <=> SettingsState.auto-detect-install-dir;
+                    enabled: !root.busy;
+                    toggled => { SettingsState.set-auto-detect-install-dir(self.checked); }
+                }
+                if root.dir-dirty: VerticalLayout {
+                    alignment: center;
+                    Badge { text: "Unsaved changes"; tint: Colors.attention; }
+                }
             }
             HorizontalLayout {
                 spacing: 8px;
@@ -288,7 +496,21 @@ component SettingsInstallingTab inherits ScrollView {
                     placeholder-text: "Full path, e.g. /home/you/Games/MyGame/AddOns";
                     accepted => { if !root.busy { SettingsState.set-install-dir(self.text); } }
                 }
-                SoftButton { text: "Save"; enabled: !root.busy; clicked => { SettingsState.set-install-dir(dir.text); } }
+                if root.can-browse: SoftButton {
+                    text: "Browse…";
+                    enabled: !root.busy;
+                    clicked => { SettingsState.browse-install-dir(); }
+                }
+                if root.dir-dirty: AccentButton {
+                    text: "Save";
+                    enabled: !root.busy;
+                    clicked => { SettingsState.set-install-dir(dir.text); }
+                }
+                if !root.dir-dirty: SoftButton {
+                    text: "Save";
+                    enabled: !root.busy;
+                    clicked => { SettingsState.set-install-dir(dir.text); }
+                }
                 SoftButton {
                     text: "Open folder";
                     enabled: SettingsState.install-dir != "";
@@ -341,7 +563,7 @@ component SettingsInstallingTab inherits ScrollView {
                         toggled => { SettingsState.set-auto-update(self.checked, SettingsState.update-interval); }
                     }
                 }
-                SpinBox {
+                NumberStepper {
                     width: 120px;
                     minimum: 1;
                     maximum: 10080;
@@ -416,11 +638,11 @@ component SettingsInstallingTab inherits ScrollView {
                 VerticalLayout {
                     alignment: center;
                     SoftButton {
-                        text: "Copy";
+                        text: SettingsState.copied-tag == "pinned-key" ? "Copied" : "Copy";
                         height: 22px;
                         text-size: 11px;
                         pad-x: 8px;
-                        clicked => { root.copy-text(SettingsState.app-update-pinned-key); }
+                        clicked => { root.copy-text(SettingsState.app-update-pinned-key, "pinned-key"); }
                     }
                 }
             }
@@ -448,10 +670,19 @@ component SettingsInstallingTab inherits ScrollView {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                SoftButton {
+                if root.self-update-dirty: AccentButton {
                     text: "Save";
                     enabled: !root.busy;
                     clicked => { SettingsState.save-self-update(); }
+                }
+                if !root.self-update-dirty: SoftButton {
+                    text: "Save";
+                    enabled: !root.busy;
+                    clicked => { SettingsState.save-self-update(); }
+                }
+                if root.self-update-dirty: VerticalLayout {
+                    alignment: center;
+                    Badge { text: "Unsaved changes"; tint: Colors.attention; }
                 }
                 SoftButton {
                     text: "Check now";
@@ -468,7 +699,51 @@ component SettingsInstallingTab inherits ScrollView {
     }
 }
 
+component ColorSampleButton inherits Rectangle {
+    in property <color> swatch;
+    callback clicked();
+    width: 26px;
+    height: 28px;
+    border-radius: 6px;
+    background: root.swatch;
+    border-width: ta.has-hover ? 2px : 1px;
+    border-color: ta.has-hover ? Theme.accent : Colors.border;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component PaletteColorField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> slot;
+    in property <string> placeholder;
+    in property <color> swatch;
+    in-out property <string> text;
+    horizontal-stretch: 1;
+    spacing: 4px;
+    Text { text: root.label; color: Colors.text-soft; font-size: 12px; font-weight: 600; }
+    HorizontalLayout {
+        spacing: 6px;
+        ColorSampleButton { swatch: root.swatch; clicked => { SettingsState.open-color-picker(root.slot); } }
+        LineEdit {
+            horizontal-stretch: 1;
+            text <=> root.text;
+            placeholder-text: root.placeholder;
+            accepted => { SettingsState.set-custom-theme-color(root.slot, self.text); }
+        }
+        SoftButton {
+            text: "Apply";
+            height: 28px;
+            text-size: 12px;
+            pad-x: 8px;
+            clicked => { SettingsState.set-custom-theme-color(root.slot, root.text); }
+        }
+    }
+}
+
 component SettingsAppearanceTab inherits ScrollView {
+    callback copy-text(string, string);
     property <[{hex: string, color: color}]> swatches: [
         { hex: "#60cdff", color: #60cdff },
         { hex: "#7c9cff", color: #7c9cff },
@@ -479,13 +754,200 @@ component SettingsAppearanceTab inherits ScrollView {
         { hex: "#5cc878", color: #5cc878 },
         { hex: "#3ec9b6", color: #3ec9b6 },
     ];
+    property <[[{key: string, label: string, bg: color, bar: color, card: color, fg: color}]]> preset-rows: [
+        [
+            { key: "dark", label: "Dark", bg: #17171a, bar: #1f1f23, card: #232328, fg: #f2f2f3 },
+            { key: "midnight", label: "Midnight", bg: #0f131a, bar: #151b26, card: #1c2433, fg: #eef2ff },
+            { key: "light", label: "Light", bg: #f4f5f7, bar: #ffffff, card: #ffffff, fg: #18181b },
+            { key: "high-contrast", label: "High contrast", bg: #000000, bar: #0a0a0c, card: #121216, fg: #ffffff },
+        ],
+        [
+            { key: "nord", label: "Nord", bg: #242933, bar: #2e3440, card: #3b4252, fg: #eceff4 },
+            { key: "catppuccin", label: "Catppuccin", bg: #181825, bar: #1e1e2e, card: #313244, fg: #cdd6f4 },
+            { key: "rose", label: "Rosé Pine", bg: #191724, bar: #1f1d2e, card: #26233a, fg: #e0def4 },
+        ],
+    ];
+    property <bool> accent-dirty: SettingsState.accent-text != SettingsState.saved-accent;
+    in-out property <bool> show-custom-palette: SettingsState.theme-preset == "custom";
 
     horizontal-scrollbar-policy: always-off;
     viewport-width: self.visible-width;
     VerticalLayout {
-        padding: 18px;
-        spacing: 14px;
+        padding: 24px;
+        spacing: 18px;
         alignment: start;
+
+        Card {
+            title: "Theme";
+            hint: "Choose a built-in theme preset, open the custom palette editor, or copy and paste a theme code to share.";
+            for row in root.preset-rows: HorizontalLayout {
+                spacing: 12px;
+                for p in row: Rectangle {
+                    horizontal-stretch: 1;
+                    height: 70px;
+                    border-radius: 9px;
+                    border-width: SettingsState.theme-preset == p.key ? 2px : 1px;
+                    border-color: SettingsState.theme-preset == p.key ? Theme.accent : Colors.border;
+                    background: p.bg;
+                    VerticalLayout {
+                        padding: 9px;
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 5px;
+                            Rectangle { width: 14px; height: 22px; border-radius: 3px; background: p.bar; border-width: 1px; border-color: p.fg.with-alpha(0.18); }
+                            Rectangle { horizontal-stretch: 1; height: 22px; border-radius: 3px; background: p.card; border-width: 1px; border-color: p.fg.with-alpha(0.18); }
+                        }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: p.label;
+                                color: p.fg;
+                                font-size: 12px;
+                                font-weight: SettingsState.theme-preset == p.key ? 700 : 500;
+                                vertical-alignment: center;
+                            }
+                            if SettingsState.theme-preset == p.key: VerticalLayout {
+                                alignment: center;
+                                Checkmark { width: 12px; height: 12px; stroke-color: Theme.accent; }
+                            }
+                        }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { SettingsState.set-theme(p.key); }
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: start;
+                spacing: 8px;
+                Rectangle {
+                    height: 26px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    background: cust-pal-ta.pressed ? Colors.subtle-pressed
+                        : cust-pal-ta.has-hover ? Colors.subtle-hover
+                        : Colors.subtle-fill;
+                    animate background { duration: 90ms; }
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 9px;
+                        spacing: 5px;
+                        alignment: center;
+                        Text {
+                            text: root.show-custom-palette
+                                ? "Hide custom palette"
+                                : "Customize palette";
+                            color: Colors.text;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Chevron {
+                                width: 10px;
+                                height: 10px;
+                                direction: root.show-custom-palette ? "down" : "right";
+                                stroke-color: Colors.text-soft;
+                            }
+                        }
+                    }
+                    cust-pal-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.show-custom-palette = !root.show-custom-palette; }
+                    }
+                }
+                SoftButton {
+                    text: SettingsState.copied-tag == "theme-code" ? "Copied" : "Copy theme";
+                    height: 26px;
+                    text-size: 12px;
+                    pad-x: 10px;
+                    clicked => { root.copy-text(SettingsState.theme-export-code, "theme-code"); }
+                }
+                if SettingsState.theme-preset == "custom": VerticalLayout {
+                    alignment: center;
+                    Badge { text: "Custom palette active"; tint: Theme.accent; }
+                }
+                if SettingsState.theme-preset == "custom": SoftButton {
+                    text: "Reset to Dark";
+                    height: 26px;
+                    text-size: 12px;
+                    pad-x: 10px;
+                    clicked => {
+                        root.show-custom-palette = false;
+                        SettingsState.set-theme("dark");
+                    }
+                }
+            }
+        }
+
+        if root.show-custom-palette: Card {
+            title: "Custom theme colours";
+            hint: "Click any colour sample to open the colour wheel, type a hex code (e.g. #1a1b26), or paste a shared theme code below.";
+            HorizontalLayout {
+                spacing: 12px;
+                PaletteColorField {
+                    label: "Window background";
+                    slot: "window";
+                    placeholder: "#17171a";
+                    swatch: Colors.window;
+                    text <=> SettingsState.custom-window-hex;
+                }
+                PaletteColorField {
+                    label: "Header & sidebar";
+                    slot: "bar";
+                    placeholder: "#1f1f23";
+                    swatch: Colors.bar;
+                    text <=> SettingsState.custom-bar-hex;
+                }
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                PaletteColorField {
+                    label: "Cards & panels";
+                    slot: "card";
+                    placeholder: "#232328";
+                    swatch: Colors.card;
+                    text <=> SettingsState.custom-card-hex;
+                }
+                PaletteColorField {
+                    label: "Primary text";
+                    slot: "text";
+                    placeholder: "#f2f2f3";
+                    swatch: Colors.text;
+                    text <=> SettingsState.custom-text-hex;
+                }
+            }
+            Rectangle { height: 1px; background: Colors.border; }
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: "Share or import a theme"; color: Colors.text-soft; font-size: 12px; font-weight: 600; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> SettingsState.theme-import-draft;
+                        placeholder-text: "Paste theme code (add-on-me-theme:#window,#bar,#card,#text,#accent)";
+                        accepted => {
+                            if SettingsState.theme-import-draft != "" {
+                                SettingsState.import-theme-code(SettingsState.theme-import-draft);
+                            }
+                        }
+                    }
+                    AccentButton {
+                        text: "Apply code";
+                        height: 30px;
+                        text-size: 12px;
+                        pad-x: 12px;
+                        enabled: SettingsState.theme-import-draft != "";
+                        clicked => { SettingsState.import-theme-code(SettingsState.theme-import-draft); }
+                    }
+                }
+            }
+        }
+
         Card {
             title: "Accent colour";
             hint: "Used for buttons, switches, tags and highlights.";
@@ -515,13 +977,18 @@ component SettingsAppearanceTab inherits ScrollView {
                     }
                 }
                 Rectangle { width: 6px; }
+                VerticalLayout {
+                    alignment: center;
+                    ColorSampleButton { swatch: Theme.accent; clicked => { SettingsState.open-color-picker("accent"); } }
+                }
                 LineEdit {
                     width: 110px;
                     text <=> SettingsState.accent-text;
                     placeholder-text: "#60cdff";
                     accepted => { SettingsState.set-accent(self.text); }
                 }
-                SoftButton { text: "Apply"; clicked => { SettingsState.set-accent(SettingsState.accent-text); } }
+                if root.accent-dirty: AccentButton { text: "Apply"; clicked => { SettingsState.set-accent(SettingsState.accent-text); } }
+                if !root.accent-dirty: SoftButton { text: "Apply"; clicked => { SettingsState.set-accent(SettingsState.accent-text); } }
             }
             Rectangle { height: 1px; background: Colors.border; }
             HorizontalLayout {
@@ -534,17 +1001,27 @@ component SettingsAppearanceTab inherits ScrollView {
                 VerticalLayout { alignment: center; Badge { text: "2 installed"; tint: Theme.accent; } }
             }
         }
+
+        Card {
+            title: "Addon list";
+            hint: "Default ordering preferences for the Addons page.";
+            Switch {
+                text: "Show installed addons first";
+                checked <=> SettingsState.installed-first;
+                toggled => { SettingsState.set-installed-first(self.checked); }
+            }
+        }
     }
 }
 
 component SettingsAdvancedTab inherits ScrollView {
-    callback copy-text(string);
+    callback copy-text(string, string);
 
     horizontal-scrollbar-policy: always-off;
     viewport-width: self.visible-width;
     VerticalLayout {
-        padding: 18px;
-        spacing: 14px;
+        padding: 24px;
+        spacing: 18px;
         alignment: start;
         Card {
             title: "Drawing";
@@ -597,11 +1074,11 @@ component SettingsAdvancedTab inherits ScrollView {
                 if SettingsState.settings-path != "": VerticalLayout {
                     alignment: center;
                     SoftButton {
-                        text: "Copy";
+                        text: SettingsState.copied-tag == "settings-path" ? "Copied" : "Copy";
                         height: 22px;
                         text-size: 11px;
                         pad-x: 8px;
-                        clicked => { root.copy-text(SettingsState.settings-path); }
+                        clicked => { root.copy-text(SettingsState.settings-path, "settings-path"); }
                     }
                 }
             }
@@ -615,8 +1092,8 @@ component SettingsChangelogTab inherits ScrollView {
     horizontal-scrollbar-policy: always-off;
     viewport-width: self.visible-width;
     VerticalLayout {
-        padding: 18px;
-        spacing: 14px;
+        padding: 24px;
+        spacing: 18px;
         alignment: start;
 
         HorizontalLayout {
@@ -673,7 +1150,7 @@ component SettingsChangelogTab inherits ScrollView {
                 Text {
                     text: "Fetching release notes from GitHub…";
                     color: Colors.text-soft;
-                    font-size: 12.5px;
+                    font-size: 13px;
                     vertical-alignment: center;
                 }
             }
@@ -715,7 +1192,7 @@ component SettingsChangelogTab inherits ScrollView {
                         Text {
                             text: "View release ↗";
                             color: rel-link.has-hover ? Theme.accent.brighter(0.2) : Theme.accent;
-                            font-size: 11.5px;
+                            font-size: 12px;
                             vertical-alignment: center;
                         }
                     }
@@ -821,12 +1298,12 @@ export component SettingsPage inherits Rectangle {
     callback discord-sign-out(string);
     callback open-folder(string);
     callback open-url(string);
-    callback copy-text(string);
+    callback copy-text(string, string);
 
     property <[{label: string, hint: string}]> settings-tabs: [
         { label: "Sources", hint: "Servers and their keys" },
         { label: "Installing", hint: "Folder and updates" },
-        { label: "Appearance", hint: "Accent colour" },
+        { label: "Appearance", hint: "Theme and colours" },
         { label: "Advanced", hint: "Drawing, development" },
         { label: "Changelog", hint: "Release history" },
         { label: "Credits", hint: "Version and authors" },
@@ -835,12 +1312,12 @@ export component SettingsPage inherits Rectangle {
     HorizontalLayout {
         Rectangle {
             horizontal-stretch: 0;
-            width: 188px;
+            width: 204px;
             background: Colors.bar;
             VerticalLayout {
-                padding: 10px;
-                padding-top: 14px;
-                spacing: 4px;
+                padding: 12px;
+                padding-top: 16px;
+                spacing: 5px;
                 alignment: start;
                 for tab[i] in root.settings-tabs: SettingsTab {
                     text: tab.label;
@@ -866,7 +1343,7 @@ export component SettingsPage inherits Rectangle {
                 discord-sign-in(u) => { root.discord-sign-in(u); }
                 cancel-discord-sign-in(u) => { root.cancel-discord-sign-in(u); }
                 discord-sign-out(u) => { root.discord-sign-out(u); }
-                copy-text(t) => { root.copy-text(t); }
+                copy-text(t, tag) => { root.copy-text(t, tag); }
             }
             if SettingsState.settings-tab == 1: SettingsInstallingTab {
                 width: 100%;
@@ -874,16 +1351,17 @@ export component SettingsPage inherits Rectangle {
                 busy: root.busy;
                 can-browse: root.can-browse;
                 open-folder(p) => { root.open-folder(p); }
-                copy-text(t) => { root.copy-text(t); }
+                copy-text(t, tag) => { root.copy-text(t, tag); }
             }
             if SettingsState.settings-tab == 2: SettingsAppearanceTab {
                 width: 100%;
                 height: 100%;
+                copy-text(t, tag) => { root.copy-text(t, tag); }
             }
             if SettingsState.settings-tab == 3: SettingsAdvancedTab {
                 width: 100%;
                 height: 100%;
-                copy-text(t) => { root.copy-text(t); }
+                copy-text(t, tag) => { root.copy-text(t, tag); }
             }
             if SettingsState.settings-tab == 4: SettingsChangelogTab {
                 width: 100%;

@@ -23,14 +23,14 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
-use crate::{auth::DiscordAuth, metrics::ServerMetrics, publish::PublishService, routes::router_with_metrics};
+use crate::{auth::DiscordAuth, metrics::ServerMetrics, publish::PublishService, routes::router_with_server_icon};
 pub enum Transport {
     Https(RustlsConfig),
     /// Plain HTTP for development or local reverse-proxy use only.
     DevHttp,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Limits {
     pub max_connections: usize,
     /// Per-IP cap (`0` disables per-IP limiting, e.g. behind a reverse proxy).
@@ -42,6 +42,25 @@ pub struct Limits {
     pub http2_keep_alive: (Duration, Duration),
     /// Optional Bearer token required for `/metrics` (when `None`, `/metrics` allows loopback only).
     pub metrics_token: Option<String>,
+    /// Optional server emblem image path served publicly at `/api/icon` as pre-login branding
+    /// (PNG/WebP/JPEG; falls back to `<dir>/icon.<ext>`). Served without auth even when
+    /// `--require-auth` is enabled, alongside `/api/auth/info`.
+    pub server_icon: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for Limits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Limits")
+            .field("max_connections", &self.max_connections)
+            .field("max_connections_per_ip", &self.max_connections_per_ip)
+            .field("tls_handshake_timeout", &self.tls_handshake_timeout)
+            .field("header_read_timeout", &self.header_read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("http2_keep_alive", &self.http2_keep_alive)
+            .field("metrics_token", &self.metrics_token.as_ref().map(|_| "<redacted>"))
+            .field("server_icon", &self.server_icon)
+            .finish()
+    }
 }
 
 impl Default for Limits {
@@ -54,6 +73,7 @@ impl Default for Limits {
             write_timeout: Duration::from_secs(30),
             http2_keep_alive: (Duration::from_secs(30), Duration::from_secs(10)),
             metrics_token: None,
+            server_icon: None,
         }
     }
 }
@@ -132,7 +152,14 @@ pub async fn serve_with_options(
             }
         }))
     });
-    let mut app_router = router_with_metrics(dir, auth, publish, Arc::clone(&metrics), metrics_token);
+    let mut app_router = router_with_server_icon(
+        dir,
+        auth,
+        publish,
+        Arc::clone(&metrics),
+        metrics_token,
+        limits.server_icon.clone(),
+    );
     if is_https {
         app_router = app_router.layer(axum::middleware::from_fn(hsts_header));
     }

@@ -11,7 +11,7 @@ use addon_shared::{is_valid_github_repo, parse_public_key, AddonInfo};
 use crate::{
     api::RemoteAddon,
     detected::{CamAddon, DetectedAddon, DetectedOrigin},
-    markdown::{self, ImageSource},
+    markdown::{self, AllowedOrigin, ImageSource},
     self_update::CURRENT_VERSION,
     settings::{ManagedAddon, SortBy, Source, SourceKind},
 };
@@ -28,7 +28,7 @@ struct RowIndex<'a> {
     /// dependency key (lowercased) -> list of `(owner_id_lower, owner_path_lower, display_name)`.
     dependents_by_key_lower: HashMap<String, Vec<(String, String, String)>>,
     offered_folders_lower: HashSet<String>,
-    allowed_hosts: Vec<String>,
+    allowed_hosts: Vec<AllowedOrigin>,
     allow_http_images: bool,
 }
 
@@ -39,6 +39,8 @@ struct SectionBuildState<'a> {
     force_expanded: bool,
     counts: &'a mut FilterCounts,
     seen_for_counts: &'a mut HashSet<(String, String)>,
+    seen_installed_ids: &'a mut HashSet<String>,
+    seen_disabled_ids: &'a mut HashSet<String>,
     seen_shown: &'a mut HashSet<(String, String)>,
 }
 
@@ -48,7 +50,7 @@ struct IconLookup<'a> {
     repo: &'a str,
     branch: &'a str,
     local_dir: Option<&'a Path>,
-    allowed_hosts: &'a [String],
+    allowed_hosts: &'a [AllowedOrigin],
     allow_http: bool,
 }
 
@@ -58,7 +60,7 @@ struct ReadmeLookup<'a> {
     local_readme: Option<&'a str>,
     local_dir: Option<&'a Path>,
     card_key: Option<&'a str>,
-    allowed_hosts: &'a [String],
+    allowed_hosts: &'a [AllowedOrigin],
     allow_http: bool,
 }
 
@@ -153,7 +155,7 @@ impl<'a> RowIndex<'a> {
             }
         }
 
-        let allowed_hosts = app.allowed_image_hosts();
+        let allowed_hosts = app.allowed_image_origins();
         let allow_http_images = app.allow_http_images();
 
         RowIndex {
@@ -232,6 +234,16 @@ impl<'a> RowIndex<'a> {
     }
 }
 
+struct ItemsSummary {
+    items: Vec<Item>,
+    filter_counts: FilterCounts,
+    shown_addon_count: usize,
+    total_addon_count: usize,
+    pending_update_count: usize,
+    selected_source: String,
+    sidebar_sources: Vec<SidebarSource>,
+}
+
 impl App {
     /// `None` in headless tests populates all cards; `Some` populates only the expanded GUI card.
     fn is_card_expanded(&self, source_url: &str, id: &str) -> bool {
@@ -248,14 +260,20 @@ impl App {
 
     #[cfg(test)]
     pub fn items(&self) -> Vec<Item> {
-        self.items_with_counts().0
+        self.items_with_counts().items
     }
 
-    fn items_with_counts(&self) -> (Vec<Item>, FilterCounts, usize, usize, String, Vec<SidebarSource>) {
+    fn items_with_counts(&self) -> ItemsSummary {
+        self.items_with_counts_inner(false)
+    }
+
+    fn items_with_counts_inner(&self, expand_all: bool) -> ItemsSummary {
         let idx = RowIndex::build(self);
         let mut items = Vec::new();
         let mut counts = FilterCounts::default();
         let mut seen_for_counts: HashSet<(String, String)> = HashSet::new();
+        let mut seen_installed_ids: HashSet<String> = HashSet::new();
+        let mut seen_disabled_ids: HashSet<String> = HashSet::new();
         let mut seen_shown: HashSet<(String, String)> = HashSet::new();
         let mut seen_total_addons: HashSet<(String, String)> = HashSet::new();
         let mut seen_total_updates: HashSet<(String, String)> = HashSet::new();
@@ -276,33 +294,14 @@ impl App {
         }
         let mut sections: Vec<SectionEntry> = Vec::new();
 
-        // Addons installed from zip files come first in the unified view.
-        let locals = self.local_rows(&idx);
-        if !locals.is_empty() {
-            sections.push(SectionEntry {
-                heading: SourceHeading {
-                    note: "Installed from zip files. When a zip changes, it shows up as an update.".into(),
-                    ..SourceHeading::new(LOCAL_SECTION, "This computer")
-                },
-                rows: locals,
-                sidebar_kind: "local",
-                status_tone: "",
-            });
-        }
-        // Detected manual / Classic Addon Manager installs that aren't matched by any loaded source.
-        let detected_rows = self.unmatched_detected_rows(&idx);
-        if !detected_rows.is_empty() {
-            sections.push(SectionEntry {
-                heading: SourceHeading {
-                    note: "Detected in your addon folder (manual installs or Classic Addon Manager).".into(),
-                    ..SourceHeading::new(DETECTED_SECTION, "Installed in addon folder")
-                },
-                rows: detected_rows,
-                sidebar_kind: "local",
-                status_tone: "",
-            });
-        }
-        for source in &self.settings.sources {
+        // Addon sources come first (with ArcheAge Classic catalogs ahead of custom servers).
+        let ordered_sources = self
+            .settings
+            .sources
+            .iter()
+            .filter(|s| s.kind == SourceKind::Classic)
+            .chain(self.settings.sources.iter().filter(|s| s.kind != SourceKind::Classic));
+        for source in ordered_sources {
             let auth = self.source_auth.get(&source.url);
             let auth_status = auth
                 .and_then(|a| a.status.as_deref())
@@ -321,6 +320,13 @@ impl App {
                 .and_then(|a| a.user.as_ref())
                 .map(|u| u.username.clone())
                 .unwrap_or_default();
+            let is_classic = source.kind == SourceKind::Classic;
+            let (icon, icon_source) = if is_classic {
+                (None, None)
+            } else {
+                let icon_ref = auth.and_then(|a| a.server_icon.as_deref());
+                self.resolve_server_icon(source.url.as_str(), icon_ref, &idx.allowed_hosts, idx.allow_http_images)
+            };
             let mut heading = SourceHeading {
                 address: source.url.clone(),
                 insecure: !source.url.to_ascii_lowercase().starts_with("https://"),
@@ -329,10 +335,24 @@ impl App {
                 auth_user: auth_user.clone(),
                 auth_status: auth_status.clone(),
                 auth_message: auth_message.clone(),
+                is_classic,
+                icon,
+                icon_source,
                 ..SourceHeading::new(&source.url, &source.name)
             };
             let rows = match self.remote.get(&source.url) {
                 Some(Ok(list)) => {
+                    if source.kind == SourceKind::Signed && source.key.is_some() {
+                        heading.key_mismatch_count = list
+                            .iter()
+                            .filter(|a| {
+                                matches!(
+                                    self.trust(source, &a.info),
+                                    Trust::Rejected(ref why) if why.contains("does not match the publisher's key")
+                                )
+                            })
+                            .count();
+                    }
                     if heading.note.is_empty() && matches!(auth_status.as_str(), "forbidden" | "unavailable") {
                         heading.note = if !auth_message.is_empty() {
                             format!("Discord: {auth_message}")
@@ -359,7 +379,7 @@ impl App {
                     self.record_rows(|m| m.source.url == source.url, "Installed", &idx)
                 }
             };
-            let status_tone = if heading.error || heading.auth_status == "forbidden" {
+            let status_tone = if heading.error || heading.auth_status == "forbidden" || heading.key_mismatch_count > 0 {
                 "error"
             } else if heading.auth_enabled && heading.auth_required && heading.auth_user.is_empty() {
                 "auth"
@@ -421,17 +441,88 @@ impl App {
                 status_tone: "",
             });
         }
+        // Local zip installs and unmanaged addon-folder detections come last, after addon sources.
+        let locals = self.local_rows(&idx);
+        if !locals.is_empty() {
+            sections.push(SectionEntry {
+                heading: SourceHeading {
+                    note: "Installed from zip files. When a zip changes, it shows up as an update.".into(),
+                    ..SourceHeading::new(LOCAL_SECTION, "This computer")
+                },
+                rows: locals,
+                sidebar_kind: "local",
+                status_tone: "",
+            });
+        }
+        let detected_rows = self.unmatched_detected_rows(&idx);
+        if !detected_rows.is_empty() {
+            sections.push(SectionEntry {
+                heading: SourceHeading {
+                    note: "Detected in your addon folder (manual installs or Classic Addon Manager).".into(),
+                    ..SourceHeading::new(DETECTED_SECTION, "Installed in addon folder")
+                },
+                rows: detected_rows,
+                sidebar_kind: "local",
+                status_tone: "",
+            });
+        }
 
-        // Compute global totals and sidebar entries (ordered: All -> Servers -> GitHub -> Local -> Other).
+        // Compute global totals, deduplicated installed rows for Dashboard, and sidebar entries
+        // (ordered: Dashboard -> All -> Servers -> GitHub -> Other -> Local).
+        let mut dashboard_by_id: HashMap<String, (u8, usize)> = HashMap::new();
+        let mut dashboard_candidates: Vec<Row> = Vec::new();
+        let dashboard_rank = |r: &Row| -> u8 {
+            if FilterBy::Updates.matches(r) {
+                3
+            } else if !r.status.starts_with("From ") {
+                2
+            } else {
+                1
+            }
+        };
         for s in &sections {
             for r in &s.rows {
                 seen_total_addons.insert((r.source_url.clone(), r.id.clone()));
                 if FilterBy::Updates.matches(r) && seen_total_updates.insert((r.source_url.clone(), r.id.clone())) {
                     total_updates += 1;
                 }
+                if r.installed {
+                    let key = r.id.to_ascii_lowercase();
+                    let rank = dashboard_rank(r);
+                    match dashboard_by_id.get(&key).copied() {
+                        Some((prev_rank, slot)) if rank > prev_rank => {
+                            dashboard_candidates[slot] = r.clone();
+                            dashboard_by_id.insert(key, (rank, slot));
+                        }
+                        Some(_) => {}
+                        None => {
+                            let slot = dashboard_candidates.len();
+                            dashboard_candidates.push(r.clone());
+                            dashboard_by_id.insert(key, (rank, slot));
+                        }
+                    }
+                }
             }
         }
-        let mut sidebar_sources: Vec<SidebarSource> = Vec::with_capacity(sections.len() + 1);
+        let dashboard_updates = dashboard_candidates
+            .iter()
+            .filter(|r| FilterBy::Updates.matches(r))
+            .count();
+
+        let mut sidebar_sources: Vec<SidebarSource> = Vec::with_capacity(sections.len() + 2);
+        sidebar_sources.push(SidebarSource {
+            key: DASHBOARD_KEY.into(),
+            name: "Dashboard".into(),
+            kind: "dashboard",
+            initial: "D".into(),
+            count: dashboard_candidates.len(),
+            updates: dashboard_updates,
+            status_tone: "",
+            selected: false,
+            is_classic: false,
+            icon: None,
+            icon_source: None,
+        });
         sidebar_sources.push(SidebarSource {
             key: ALL_SOURCES_KEY.into(),
             name: "All sources".into(),
@@ -441,6 +532,9 @@ impl App {
             updates: total_updates,
             status_tone: "",
             selected: false,
+            is_classic: false,
+            icon: None,
+            icon_source: None,
         });
         let make_sidebar_entry = |s: &SectionEntry| {
             let updates = s.rows.iter().filter(|r| FilterBy::Updates.matches(r)).count();
@@ -468,9 +562,12 @@ impl App {
                 updates,
                 status_tone: s.status_tone,
                 selected: false,
+                is_classic: s.heading.is_classic,
+                icon: s.heading.icon.clone(),
+                icon_source: s.heading.icon_source.clone(),
             }
         };
-        for group_kind in ["server", "github", "local", "other"] {
+        for group_kind in ["server", "github", "other", "local"] {
             for s in sections.iter().filter(|s| s.sidebar_kind == group_kind) {
                 sidebar_sources.push(make_sidebar_entry(s));
             }
@@ -483,32 +580,49 @@ impl App {
         for s in &mut sidebar_sources {
             s.selected = s.key == effective_selected;
         }
+        let total_addon_count = sidebar_sources
+            .iter()
+            .find(|s| s.selected)
+            .map_or(seen_total_addons.len(), |s| s.count);
         let single_source = effective_selected != ALL_SOURCES_KEY;
 
         let mut state = SectionBuildState {
             items: &mut items,
             query_tokens: &query_tokens,
             filtering,
-            force_expanded: single_source,
+            force_expanded: single_source || expand_all,
             counts: &mut counts,
             seen_for_counts: &mut seen_for_counts,
+            seen_installed_ids: &mut seen_installed_ids,
+            seen_disabled_ids: &mut seen_disabled_ids,
             seen_shown: &mut seen_shown,
         };
-        for s in sections {
-            if single_source && s.heading.key != effective_selected {
-                continue;
+        if effective_selected == DASHBOARD_KEY {
+            if !dashboard_candidates.is_empty() {
+                let heading = SourceHeading {
+                    note: "Installed addons across all configured servers and your addon folder.".into(),
+                    ..SourceHeading::new(DASHBOARD_KEY, "Dashboard")
+                };
+                self.push_section(heading, dashboard_candidates, &mut state);
             }
-            self.push_section(s.heading, s.rows, &mut state);
+        } else {
+            for s in sections {
+                if single_source && s.heading.key != effective_selected {
+                    continue;
+                }
+                self.push_section(s.heading, s.rows, &mut state);
+            }
         }
 
-        (
+        ItemsSummary {
             items,
-            counts,
-            seen_shown.len(),
-            total_updates,
-            effective_selected,
+            filter_counts: counts,
+            shown_addon_count: seen_shown.len(),
+            total_addon_count,
+            pending_update_count: total_updates,
+            selected_source: effective_selected,
             sidebar_sources,
-        )
+        }
     }
 
     /// Lightweight `"id@version"` update keys for tray notifications without building UI rows.
@@ -575,24 +689,27 @@ impl App {
         long_description: &str,
         icon_lookup: &IconLookup<'_>,
         readme_lookup: &ReadmeLookup<'_>,
-    ) -> (String, String, Vec<ImageSource>) {
+    ) -> (String, String, Option<ImageSource>, Vec<ImageSource>) {
         let icon_source = self.resolve_icon_with(icon_lookup).1;
         let mut details = Details {
             long_description: long_description.to_string(),
             ..Details::default()
         };
         self.populate_readme_with(&mut details, readme_lookup);
-        let mut images = details.readme_images;
-        if let Some(icon) = icon_source {
-            if !images.contains(&icon) {
-                images.push(icon);
-            }
-        }
-        (details.readme_repo, details.readme_branch, images)
+        (
+            details.readme_repo,
+            details.readme_branch,
+            icon_source,
+            details.readme_images,
+        )
     }
 
-    pub(crate) fn single_card_readme_targets(&self, source_url: &str, id: &str) -> (String, String, Vec<ImageSource>) {
-        let allowed_hosts = self.allowed_image_hosts();
+    pub(crate) fn single_card_readme_targets(
+        &self,
+        source_url: &str,
+        id: &str,
+    ) -> (String, String, Option<ImageSource>, Vec<ImageSource>) {
+        let allowed_hosts = self.allowed_image_origins();
         let allow_http = self.allow_http_images();
 
         // 1. Remote source card (the common case).
@@ -742,13 +859,14 @@ impl App {
             }
         }
 
-        (String::new(), String::new(), Vec::new())
+        (String::new(), String::new(), None, Vec::new())
     }
 
-    /// Just the addon rows of [`App::items`], in order.
+    /// Just the addon rows of [`App::items`], in order (expanding all sections for test inspection).
     #[cfg(test)]
     pub fn rows(&self) -> Vec<Row> {
-        self.items()
+        self.items_with_counts_inner(true)
+            .items
             .into_iter()
             .filter_map(|i| match i {
                 Item::Addon(r) => Some(*r),
@@ -765,13 +883,13 @@ impl App {
         for r in &query_matched {
             if state.seen_for_counts.insert((r.source_url.clone(), r.id.clone())) {
                 state.counts.all += 1;
-                if FilterBy::Installed.matches(r) {
+                if FilterBy::Installed.matches(r) && state.seen_installed_ids.insert(r.id.to_ascii_lowercase()) {
                     state.counts.installed += 1;
                 }
                 if FilterBy::Updates.matches(r) {
                     state.counts.updates += 1;
                 }
-                if FilterBy::Disabled.matches(r) {
+                if FilterBy::Disabled.matches(r) && state.seen_disabled_ids.insert(r.id.to_ascii_lowercase()) {
                     state.counts.disabled += 1;
                 }
                 if FilterBy::Warnings.matches(r) {
@@ -783,16 +901,17 @@ impl App {
         if state.filtering && rows.is_empty() {
             return; // hide sections with no matches while searching or filtering
         }
-        heading.collapsed = !state.force_expanded && self.collapsed.contains(&heading.key);
-        heading.count = rows.len();
-        heading.installed = rows.iter().filter(|r| r.installed).count();
-        let collapsed = heading.collapsed;
-        state.items.push(Item::Source(heading));
-        if collapsed {
-            return;
-        }
         for r in &rows {
             state.seen_shown.insert((r.source_url.clone(), r.id.clone()));
+        }
+        heading.collapsed = !state.force_expanded && !state.filtering && !self.expanded_sections.contains(&heading.key);
+        heading.count = rows.len();
+        heading.installed = rows.iter().filter(|r| r.installed).count();
+        heading.updates = rows.iter().filter(|r| FilterBy::Updates.matches(r)).count();
+        let collapsed = heading.collapsed;
+        state.items.push(Item::Source(Box::new(heading)));
+        if collapsed {
+            return;
         }
         let (sort, descending, installed_first) = (
             self.settings.sort,
@@ -930,29 +1049,116 @@ impl App {
             .find(|d| d.folder.eq_ignore_ascii_case(id_or_path))
     }
 
+    /// Strictly resolves `AuthInfo.server_icon` (must be `/api/icon` or `/api/icon?…` on `source_url`).
+    fn resolve_server_icon(
+        &self,
+        source_url: &str,
+        raw_icon: Option<&str>,
+        allowed_origins: &[AllowedOrigin],
+        allow_http: bool,
+    ) -> (Option<Arc<DecodedImage>>, Option<ImageSource>) {
+        let Some(raw) = raw_icon.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (None, None);
+        };
+        let Some(rest) = raw.strip_prefix(addon_shared::SERVER_ICON_PATH) else {
+            return (None, None);
+        };
+        if !rest.is_empty() && !rest.starts_with('?') {
+            return (None, None);
+        }
+        if raw.contains("..")
+            || raw.contains('\\')
+            || raw.contains(':')
+            || raw.contains('#')
+            || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return (None, None);
+        }
+        let base = source_url.trim();
+        let Ok(base_u) = reqwest::Url::parse(base) else {
+            return (None, None);
+        };
+        let Some(base_origin) = AllowedOrigin::from_url(base) else {
+            return (None, None);
+        };
+        let base_path = base_u.path().trim_end_matches('/');
+        let with_slash = format!("{}/", base.trim_end_matches('/'));
+        let Ok(joined) = reqwest::Url::parse(&with_slash).and_then(|u| u.join(raw.trim_start_matches('/'))) else {
+            return (None, None);
+        };
+        if !base_origin.matches(&joined)
+            || joined.path() != format!("{base_path}{}", addon_shared::SERVER_ICON_PATH)
+            || !markdown::is_safe_image_url(&joined, allowed_origins, allow_http)
+        {
+            return (None, None);
+        }
+        let src = ImageSource::Remote(joined.into());
+        let img = match self.media.read_or_recover().images.get(&src) {
+            Some(ImageState::Loaded(img)) => img.clone(),
+            _ => None,
+        };
+        (img, Some(src))
+    }
+
     fn resolve_icon_with(&self, q: &IconLookup<'_>) -> (Option<Arc<DecodedImage>>, Option<ImageSource>) {
         let Some(raw) = q.icon.map(str::trim).filter(|s| !s.is_empty()) else {
             return (None, None);
         };
         // Server-relative icon path (e.g. `/api/addons/{id}/icon` from addon-server).
-        let effective: std::borrow::Cow<'_, str> = if raw.starts_with('/') {
-            if let Some(base) = q.source_base.map(str::trim).filter(|b| {
-                (b.len() >= 8 && b[..8].eq_ignore_ascii_case("https://"))
-                    || (b.len() >= 7 && b[..7].eq_ignore_ascii_case("http://"))
-            }) {
-                let with_slash = format!("{}/", base.trim_end_matches('/'));
-                match reqwest::Url::parse(&with_slash).and_then(|u| u.join(raw.trim_start_matches('/'))) {
-                    Ok(joined) => std::borrow::Cow::Owned(joined.into()),
-                    Err(_) => return (None, None),
-                }
-            } else {
-                std::borrow::Cow::Borrowed(raw)
+        if raw.starts_with('/') {
+            if raw.starts_with("//")
+                || raw.contains('\\')
+                || raw.contains("..")
+                || raw.split(['?', '#']).next().is_some_and(|p| p.contains(':'))
+            {
+                return (None, None);
             }
-        } else {
-            std::borrow::Cow::Borrowed(raw)
-        };
-        let src = markdown::resolve_image_source_with_hosts(
-            &effective,
+            if let Some(base) = q.source_base.map(str::trim).filter(|b| {
+                b.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                    || b.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            }) {
+                let Ok(base_u) = reqwest::Url::parse(base) else {
+                    return (None, None);
+                };
+                let Some(base_origin) = AllowedOrigin::from_url(base) else {
+                    return (None, None);
+                };
+                let base_path = base_u.path().trim_end_matches('/');
+                let with_slash = format!("{}/", base.trim_end_matches('/'));
+                let Ok(joined) = reqwest::Url::parse(&with_slash).and_then(|u| u.join(raw.trim_start_matches('/')))
+                else {
+                    return (None, None);
+                };
+                let expected_prefix = format!("{base_path}/");
+                if !base_origin.matches(&joined)
+                    || !joined.path().starts_with(&expected_prefix)
+                    || !markdown::is_safe_image_url(&joined, q.allowed_hosts, q.allow_http)
+                {
+                    return (None, None);
+                }
+                let addon_icon_prefix = format!("{base_path}/api/addons/");
+                let is_source_addon_icon = joined
+                    .path()
+                    .strip_prefix(&addon_icon_prefix)
+                    .and_then(|rest| rest.strip_suffix("/icon"))
+                    .is_some_and(|id| !id.contains('/') && addon_shared::is_valid_id(id));
+                let src = if is_source_addon_icon {
+                    ImageSource::SourceIcon {
+                        source_url: base.to_string(),
+                        url: joined.into(),
+                    }
+                } else {
+                    ImageSource::Remote(joined.into())
+                };
+                let img = match self.media.read_or_recover().images.get(&src) {
+                    Some(ImageState::Loaded(img)) => img.clone(),
+                    _ => None,
+                };
+                return (img, Some(src));
+            }
+        }
+        let src = markdown::resolve_image_source_with_origins(
+            raw,
             &self.github_raw_url,
             q.repo,
             q.branch,
@@ -1170,7 +1376,7 @@ impl App {
         details.readme_images.clear();
         for b in parsed.iter() {
             if b.kind == "image" {
-                let resolved = markdown::resolve_image_source_with_hosts(
+                let resolved = markdown::resolve_image_source_with_origins(
                     &b.image_url,
                     &self.github_raw_url,
                     img_repo,
@@ -1332,6 +1538,7 @@ impl App {
                     unsigned: false,
                     restricted: false,
                     disabled: !d.in_addons_txt,
+                    has_live_sync: false,
                     dependents,
                     note,
                     action: String::new(),
@@ -1525,6 +1732,7 @@ impl App {
         };
         let lua_note = detected.and_then(|d| d.main_lua_problem().or_else(|| d.lua_warnings(m.library)));
         let warning = combine_warnings(m.warning.as_deref(), lua_note.as_deref());
+        let has_live_sync = m.data_release.is_some() && m.synced.iter().any(|s| !m.is_sync_disabled(&s.target));
         Row {
             source_url: m.source.url.clone(),
             id: m.id.clone(),
@@ -1545,6 +1753,7 @@ impl App {
             unsigned: false,
             restricted: false,
             disabled,
+            has_live_sync,
             dependents,
             note: join_note([self.place(m)]),
             action: String::new(),
@@ -1625,6 +1834,9 @@ impl App {
                 Vec::new()
             };
             let on_disk_lua = on_disk.and_then(|d| d.lua_meta());
+            let has_live_sync = installed.is_some_and(|m| {
+                m.source.url == source.url && info.sync.iter().any(|f| f.live && !m.is_sync_disabled(&f.target))
+            });
             let mut row = Row {
                 installed: installed.is_some() || detected.is_some(),
                 folder_path: local_dir
@@ -1634,6 +1846,7 @@ impl App {
                     .unwrap_or_default(),
                 unsigned,
                 disabled,
+                has_live_sync,
                 dependents,
                 size: info.size,
                 source_url: source.url.clone(),
@@ -2000,11 +2213,29 @@ impl App {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        let (items, filter_counts, shown_addon_count, pending_update_count, selected_source, sidebar_sources) =
-            self.items_with_counts();
+        let ItemsSummary {
+            items,
+            filter_counts,
+            shown_addon_count,
+            total_addon_count,
+            pending_update_count,
+            selected_source,
+            sidebar_sources,
+        } = self.items_with_counts();
         let mut icon_targets = Vec::new();
         let mut seen_icons: HashSet<&ImageSource> = HashSet::new();
+        let mut source_icons: HashMap<String, Arc<DecodedImage>> = HashMap::new();
         let media = self.media.read_or_recover();
+        for s in &sidebar_sources {
+            if let Some(img) = s.icon.as_ref() {
+                source_icons.insert(s.key.clone(), img.clone());
+            }
+            if let Some(src) = s.icon_source.as_ref() {
+                if !media.images.contains_key(src) && seen_icons.insert(src) {
+                    icon_targets.push(src.clone());
+                }
+            }
+        }
         for item in &items {
             if let Item::Addon(r) = item {
                 if let Some(src) = r.icon_source.as_ref() {
@@ -2024,6 +2255,7 @@ impl App {
         Snapshot {
             sources: self.settings.sources.clone(),
             source_auth: self.source_auth.clone(),
+            source_icons,
             settings_path: self.settings_path.display().to_string(),
             install_dir: self.install_dir_display(),
             auto_detect_install_dir: self.settings.auto_detect_install_dir,
@@ -2033,6 +2265,9 @@ impl App {
             update_interval_minutes: self.settings.update_interval_minutes,
             tray_notifications: self.settings.tray_notifications,
             accent: self.settings.accent.clone(),
+            theme: self.settings.theme,
+            custom_theme: self.settings.custom_theme.clone(),
+            theme_export_code: self.export_theme_code(),
             renderer: self.settings.renderer,
             allow_http: self.settings.allow_http,
             allow_unsigned: self.settings.allow_unsigned,
@@ -2045,7 +2280,9 @@ impl App {
             sidebar_sources,
             filter: self.filter,
             filter_counts,
+            query: self.query.clone(),
             shown_addon_count,
+            total_addon_count,
             icon_targets,
             pending_update_count,
             autostart_supported,
@@ -2126,11 +2363,14 @@ pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_fir
         };
         let primary = if descending { primary.reverse() } else { primary };
         let ord = primary.then_with(|| na.cmp(nb)).then_with(|| a.id.cmp(&b.id));
-        if installed_first {
+        let ord = if installed_first {
             (!a.installed).cmp(&(!b.installed)).then(ord)
         } else {
             ord
-        }
+        };
+        let a_upd = a.status == "Update available";
+        let b_upd = b.status == "Update available";
+        (!a_upd).cmp(&(!b_upd)).then(ord)
     });
     // Apply the computed permutation in place.
     let mut pos: Vec<usize> = vec![0; rows.len()];
@@ -2445,6 +2685,7 @@ fn base_row(info: &AddonInfo) -> Row {
         unsigned: false,
         restricted: info.restricted,
         disabled: false,
+        has_live_sync: false,
         dependents: Vec::new(),
         note: String::new(),
         action: String::new(),

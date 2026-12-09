@@ -566,17 +566,17 @@ impl Api {
         bail!("too many redirects while fetching README.md for {repo}")
     }
 
-    /// Fetches an image from an allowed host (validating every redirect hop); attaches `auth_token` only on the initial origin.
+    /// Fetches an image from an allowed origin (validating every redirect hop); refuses redirects when `auth_token` is set.
     pub async fn fetch_image(
         &self,
         url: &str,
-        allowed_hosts: &[String],
+        allowed_origins: &[crate::markdown::AllowedOrigin],
         allow_http: bool,
         auth_token: Option<&str>,
     ) -> Result<Vec<u8>> {
         let initial = reqwest::Url::parse(url).context("invalid image URL")?;
-        if !crate::markdown::is_safe_image_url(&initial, allowed_hosts, allow_http) {
-            bail!("refusing to fetch image from untrusted host or scheme: {initial}");
+        if !crate::markdown::is_safe_image_url(&initial, allowed_origins, allow_http) {
+            bail!("refusing to fetch image from untrusted origin or scheme: {initial}");
         }
         let mut current = initial.clone();
         let base_scheme = current.scheme().to_string();
@@ -592,6 +592,9 @@ impl Api {
                 .await
                 .with_context(|| format!("could not fetch image {current}"))?;
             if response.status().is_redirection() {
+                if auth_token.is_some() {
+                    bail!("refusing redirect on authenticated image fetch");
+                }
                 let Some(loc) = response
                     .headers()
                     .get(reqwest::header::LOCATION)
@@ -603,8 +606,8 @@ impl Api {
                 if base_scheme == "https" && next.scheme() != "https" {
                     bail!("refusing insecure redirect while fetching image");
                 }
-                if !crate::markdown::is_safe_image_url(&next, allowed_hosts, allow_http) {
-                    bail!("refusing image redirect to untrusted host: {next}");
+                if !crate::markdown::is_safe_image_url(&next, allowed_origins, allow_http) {
+                    bail!("refusing image redirect to untrusted origin: {next}");
                 }
                 current = next;
                 continue;

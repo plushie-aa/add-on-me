@@ -68,6 +68,7 @@ impl fmt::Debug for ConfigSecrets {
 pub struct ServerFileConfig {
     pub source_path: Option<PathBuf>,
     pub dir: Option<PathBuf>,
+    pub icon: Option<PathBuf>,
     pub bind: Option<SocketAddr>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
@@ -248,6 +249,7 @@ pub fn parse_server_config(text: &str, base_dir: &Path) -> Result<ServerFileConf
         let name = node.name().value();
         match name {
             "dir" => cfg.dir = Some(resolve_rel(base_dir, &req_str(node, name)?)),
+            "icon" => cfg.icon = Some(resolve_rel(base_dir, &req_str(node, name)?)),
             "bind" => {
                 let raw = req_str(node, name)?;
                 cfg.bind = Some(

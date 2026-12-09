@@ -10,7 +10,7 @@ use std::{
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
-    api, app, markdown, settings, AddonRow, AppWindow, ChangelogItem, Fact, FileEntry, ListItem, MarkdownBlock,
+    api, app, markdown, settings, AddonRow, AppWindow, ChangelogItem, Colors, Fact, FileEntry, ListItem, MarkdownBlock,
     PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishGuildRoleItem, PublishState,
     PublishSubmissionItem, PublishSyncFileItem, SettingsState, SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
 };
@@ -64,12 +64,12 @@ fn cached_app_update_notes_blocks(raw: &str) -> ModelRc<MarkdownBlock> {
 
 /// Responsive grid column count for the given logical window width and sidebar state.
 pub fn grid_columns_for_width(logical_window_width: f32, sidebar_open: bool) -> usize {
-    let content = logical_window_width - if sidebar_open { 204.0 } else { 0.0 };
-    if content >= 1200.0 {
+    let content = logical_window_width - if sidebar_open { 224.0 } else { 0.0 };
+    if content >= 1340.0 {
         4
-    } else if content >= 880.0 {
+    } else if content >= 980.0 {
         3
-    } else if content >= 560.0 {
+    } else if content >= 640.0 {
         2
     } else {
         1
@@ -80,7 +80,7 @@ pub fn grid_columns_for_width(logical_window_width: f32, sidebar_open: bool) -> 
 pub fn window_grid_columns(ui: &AppWindow, sidebar_override: Option<bool>) -> usize {
     let scale = ui.window().scale_factor().max(0.5);
     let phys_w = ui.window().size().width;
-    let logical_w = if phys_w > 0 { phys_w as f32 / scale } else { 860.0 };
+    let logical_w = if phys_w > 0 { phys_w as f32 / scale } else { 1120.0 };
     let sidebar = sidebar_override.unwrap_or_else(|| ui.get_sidebar_open());
     grid_columns_for_width(logical_w, sidebar)
 }
@@ -273,7 +273,13 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
         })
         .collect();
 
+    let my_updatable_labels: Vec<SharedString> = my_addons
+        .iter()
+        .filter(|a| a.is_owner || a.is_collaborator)
+        .map(|a| format!("{} ({}) — v{}", a.name, a.id, a.version).into())
+        .collect();
     ps.set_my_addons(ModelRc::from(Rc::new(VecModel::from(my_addons))));
+    ps.set_my_updatable_addon_labels(ModelRc::from(Rc::new(VecModel::from(my_updatable_labels))));
     ps.set_my_submissions(ModelRc::from(Rc::new(VecModel::from(my_submissions))));
     ps.set_pending_reviews(ModelRc::from(Rc::new(VecModel::from(pending_reviews))));
     ps.set_pending_collab_reviews(ModelRc::from(Rc::new(VecModel::from(pending_collabs))));
@@ -328,6 +334,8 @@ fn map_collab_req(r: addon_shared::publish::CollaboratorRequestInfo) -> PublishC
 }
 
 fn map_submission(s: addon_shared::publish::SubmissionSummary) -> PublishSubmissionItem {
+    let warnings = s.lua_warnings.join(" • ");
+    let warning_lines: Vec<SharedString> = s.lua_warnings.into_iter().map(SharedString::from).collect();
     PublishSubmissionItem {
         submission_id: s.submission_id.into(),
         addon_id: s.addon_id.into(),
@@ -342,7 +350,8 @@ fn map_submission(s: addon_shared::publish::SubmissionSummary) -> PublishSubmiss
         status: s.status.into(),
         size: app::human_size(s.zip_size).into(),
         sync_count: s.sync_files.len() as i32,
-        warnings: s.lua_warnings.join(" • ").into(),
+        warnings: warnings.into(),
+        warning_lines: ModelRc::from(Rc::new(VecModel::from(warning_lines))),
         notes: s.notes.into(),
         created_at: s.created_at.into(),
         review_note: s.review_note.into(),
@@ -355,55 +364,387 @@ pub fn parse_color(hex: &str) -> Option<slint::Color> {
     Some(slint::Color::from_rgb_u8((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
-/// Populates static models that never change during the window's lifetime.
-pub fn init_static_models(ui: &AppWindow) {
-    let sort_names: Vec<SharedString> = settings::SortBy::ALL.iter().map(|s| s.label().into()).collect();
-    ui.set_sort_names(ModelRc::from(Rc::new(VecModel::from(sort_names))));
+/// Converts HSV (`h` in `0..360`, `s` and `v` in `0..=1`) to 8-bit RGB.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match (h / 60.0).floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to_u8 = |ch: f32| ((ch + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    (to_u8(r1), to_u8(g1), to_u8(b1))
 }
 
-pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: &HashSet<String>) {
-    if let Some(accent) = parse_color(&s.accent) {
+/// Converts 8-bit RGB to HSV (`h` in `0..360`, `s` and `v` in `0..=1`).
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    let h = if d <= f32::EPSILON {
+        0.0
+    } else if (max - rf).abs() <= f32::EPSILON {
+        60.0 * (((gf - bf) / d).rem_euclid(6.0))
+    } else if (max - gf).abs() <= f32::EPSILON {
+        60.0 * (((bf - rf) / d) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / d) + 4.0)
+    };
+    let s = if max <= f32::EPSILON { 0.0 } else { d / max };
+    (h.rem_euclid(360.0), s, max)
+}
+
+/// Generates and caches a smooth anti-aliased 220×220 circular HSV color wheel image.
+pub fn color_wheel_image() -> slint::Image {
+    thread_local! {
+        static WHEEL: RefCell<Option<slint::Image>> = const { RefCell::new(None) };
+    }
+    WHEEL.with(|cell| {
+        if let Some(img) = cell.borrow().as_ref() {
+            return img.clone();
+        }
+        const SIZE: u32 = 220;
+        let center = (SIZE as f32 - 1.0) * 0.5;
+        let radius = center - 2.0;
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(SIZE, SIZE);
+        let pixels = buf.make_mut_slice();
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let dx = x as f32 - center;
+                let dy = y as f32 - center;
+                let dist_px = (dx * dx + dy * dy).sqrt();
+                let alpha = ((radius + 0.5 - dist_px) / 1.5).clamp(0.0, 1.0);
+                let idx = (y * SIZE + x) as usize;
+                if alpha <= 0.0 {
+                    pixels[idx] = slint::Rgba8Pixel { r: 0, g: 0, b: 0, a: 0 };
+                } else {
+                    let sat = (dist_px / radius).clamp(0.0, 1.0);
+                    let hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+                    let (r, g, b) = hsv_to_rgb(hue, sat, 1.0);
+                    pixels[idx] = slint::Rgba8Pixel {
+                        r,
+                        g,
+                        b,
+                        a: (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+                    };
+                }
+            }
+        }
+        let img = slint::Image::from_rgba8(buf);
+        *cell.borrow_mut() = Some(img.clone());
+        img
+    })
+}
+
+/// Pushes an `(h, s, v)` color picker state into `SettingsState` (syncing thumb, preview, and `#rrggbb`).
+pub fn apply_color_picker_hsv(ui: &AppWindow, h: f32, s: f32, v: f32, sync_hex: bool) {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let (fr, fg, fb) = hsv_to_rgb(h, s, 1.0);
+    let (r, g, b) = hsv_to_rgb(h, s, v);
+    let rad = h.to_radians();
+    let dot_x = 0.5 + 0.5 * s * rad.cos();
+    let dot_y = 0.5 + 0.5 * s * rad.sin();
+    let ss = ui.global::<SettingsState>();
+    ss.set_color_picker_dot_x(dot_x);
+    ss.set_color_picker_dot_y(dot_y);
+    ss.set_color_picker_val(v);
+    ss.set_color_picker_full_color(slint::Color::from_rgb_u8(fr, fg, fb));
+    ss.set_color_picker_color(slint::Color::from_rgb_u8(r, g, b));
+    if sync_hex {
+        ss.set_color_picker_hex(format!("#{r:02x}{g:02x}{b:02x}").into());
+    }
+}
+
+fn color_rgb(c: slint::Color) -> (u8, u8, u8) {
+    (c.red(), c.green(), c.blue())
+}
+
+fn color_luma(c: slint::Color) -> f32 {
+    0.2126 * c.red() as f32 + 0.7152 * c.green() as f32 + 0.0722 * c.blue() as f32
+}
+
+fn shift_color(c: slint::Color, delta: i16) -> slint::Color {
+    let (r, g, b) = color_rgb(c);
+    let clamp = |v: u8| (v as i16 + delta).clamp(0, 255) as u8;
+    slint::Color::from_rgb_u8(clamp(r), clamp(g), clamp(b))
+}
+
+fn blend_color(fg: slint::Color, bg: slint::Color, fg_weight: f32) -> slint::Color {
+    let w = fg_weight.clamp(0.0, 1.0);
+    let inv = 1.0 - w;
+    let mix = |a: u8, b: u8| ((a as f32) * w + (b as f32) * inv).round().clamp(0.0, 255.0) as u8;
+    slint::Color::from_rgb_u8(
+        mix(fg.red(), bg.red()),
+        mix(fg.green(), bg.green()),
+        mix(fg.blue(), bg.blue()),
+    )
+}
+
+fn with_alpha(c: slint::Color, alpha: u8) -> slint::Color {
+    slint::Color::from_argb_u8(alpha, c.red(), c.green(), c.blue())
+}
+
+/// Base `(window, bar, card, text)` `#rrggbb` hexes for each built-in theme preset.
+pub fn theme_base_hexes(preset: settings::ThemePreset) -> (&'static str, &'static str, &'static str, &'static str) {
+    preset.base_hexes()
+}
+
+/// Populates the Settings → Appearance custom colour text boxes with the active hex values.
+pub fn sync_custom_theme_inputs(ui: &AppWindow, preset: settings::ThemePreset, custom: &settings::CustomThemeColors) {
+    let (base_w, base_b, base_c, base_t) = theme_base_hexes(preset);
+    let ss = ui.global::<SettingsState>();
+    let use_custom = preset == settings::ThemePreset::Custom;
+    ss.set_custom_window_hex(
+        if use_custom {
+            custom.window.as_deref().unwrap_or(base_w)
+        } else {
+            base_w
+        }
+        .into(),
+    );
+    ss.set_custom_bar_hex(
+        if use_custom {
+            custom.bar.as_deref().unwrap_or(base_b)
+        } else {
+            base_b
+        }
+        .into(),
+    );
+    ss.set_custom_card_hex(
+        if use_custom {
+            custom.card.as_deref().unwrap_or(base_c)
+        } else {
+            base_c
+        }
+        .into(),
+    );
+    ss.set_custom_text_hex(
+        if use_custom {
+            custom.text.as_deref().unwrap_or(base_t)
+        } else {
+            base_t
+        }
+        .into(),
+    );
+}
+
+/// Updates only one Settings → Appearance custom colour text box so unsaved edits in other slots stay intact.
+pub fn sync_custom_theme_input_slot(
+    ui: &AppWindow,
+    preset: settings::ThemePreset,
+    custom: &settings::CustomThemeColors,
+    slot: &str,
+) {
+    let (base_w, base_b, base_c, base_t) = theme_base_hexes(preset);
+    let ss = ui.global::<SettingsState>();
+    let use_custom = preset == settings::ThemePreset::Custom;
+    let pick = |val: Option<&str>, base: &str| SharedString::from(if use_custom { val.unwrap_or(base) } else { base });
+    match slot {
+        "window" => ss.set_custom_window_hex(pick(custom.window.as_deref(), base_w)),
+        "bar" => ss.set_custom_bar_hex(pick(custom.bar.as_deref(), base_b)),
+        "card" => ss.set_custom_card_hex(pick(custom.card.as_deref(), base_c)),
+        "text" => ss.set_custom_text_hex(pick(custom.text.as_deref(), base_t)),
+        _ => {}
+    }
+}
+
+/// Applies the active accent colour, theme preset, and any custom palette overrides to `Theme` and `Colors`.
+pub fn apply_theme(
+    ui: &AppWindow,
+    preset: settings::ThemePreset,
+    custom: &settings::CustomThemeColors,
+    accent_hex: &str,
+) {
+    if let Some(accent) = parse_color(accent_hex) {
         let theme = ui.global::<Theme>();
         theme.set_accent(accent);
-        // Dark text on light accents, white on dark ones.
-        let luminance = 0.2126 * accent.red() as f32 + 0.7152 * accent.green() as f32 + 0.0722 * accent.blue() as f32;
-        theme.set_on_accent(if luminance > 140.0 {
+        theme.set_on_accent(if color_luma(accent) > 140.0 {
             slint::Color::from_rgb_u8(0, 0, 0)
         } else {
             slint::Color::from_rgb_u8(255, 255, 255)
         });
     }
+
+    let (base_w, base_b, base_c, base_t) = theme_base_hexes(preset);
+    let pick = |override_hex: Option<&str>, fallback: &str| {
+        if preset == settings::ThemePreset::Custom {
+            override_hex.and_then(parse_color)
+        } else {
+            None
+        }
+        .or_else(|| parse_color(fallback))
+        .unwrap_or_else(|| slint::Color::from_rgb_u8(0x17, 0x17, 0x1a))
+    };
+
+    let window = pick(custom.window.as_deref(), base_w);
+    let bar = pick(custom.bar.as_deref(), base_b);
+    let card = pick(custom.card.as_deref(), base_c);
+    let text = pick(custom.text.as_deref(), base_t);
+
+    let is_light = color_luma(window) > 128.0;
+    let is_hc = preset == settings::ThemePreset::HighContrast;
+    let dir: i16 = if is_light { -1 } else { 1 };
+
+    let card_hover = shift_color(card, dir * if is_hc { 14 } else { 6 });
+    let card_expanded = shift_color(card, dir * if is_hc { 10 } else { 4 });
+    let section = if is_light {
+        blend_color(window, bar, 0.55)
+    } else {
+        blend_color(card, window, 0.60)
+    };
+    let section_hover = shift_color(section, dir * if is_hc { 14 } else { 7 });
+    let surface_alt = if is_light {
+        shift_color(window, -5)
+    } else {
+        blend_color(card, window, 0.35)
+    };
+    let inset = if is_light {
+        shift_color(window, -8)
+    } else {
+        shift_color(window, 3)
+    };
+
+    let ink = if is_light {
+        slint::Color::from_rgb_u8(0, 0, 0)
+    } else {
+        slint::Color::from_rgb_u8(255, 255, 255)
+    };
+    let (border_a, divider_a, fill_a, hover_a, pressed_a, disabled_a, switch_a) = if is_hc {
+        (0x68, 0x40, 0x20, 0x34, 0x46, 0x10, 0x48)
+    } else if is_light {
+        (0x22, 0x14, 0x0d, 0x18, 0x24, 0x08, 0x30)
+    } else {
+        (0x17, 0x0e, 0x10, 0x1c, 0x26, 0x08, 0x24)
+    };
+
+    let (soft_w, muted_w) = if is_hc {
+        (0.92, 0.78)
+    } else if is_light {
+        (0.78, 0.55)
+    } else {
+        (0.82, 0.58)
+    };
+
+    let colors = ui.global::<Colors>();
+    colors.set_window(window);
+    colors.set_bar(bar);
+    colors.set_card(card);
+    colors.set_card_hover(card_hover);
+    colors.set_card_expanded(card_expanded);
+    colors.set_section(section);
+    colors.set_section_hover(section_hover);
+    colors.set_surface_alt(surface_alt);
+    colors.set_inset(inset);
+    colors.set_border(with_alpha(ink, border_a));
+    colors.set_divider(with_alpha(ink, divider_a));
+    colors.set_subtle_fill(with_alpha(ink, fill_a));
+    colors.set_subtle_hover(with_alpha(ink, hover_a));
+    colors.set_subtle_pressed(with_alpha(ink, pressed_a));
+    colors.set_subtle_disabled(with_alpha(ink, disabled_a));
+    colors.set_switch_off(with_alpha(ink, switch_a));
+    colors.set_text(text);
+    colors.set_text_soft(blend_color(text, card, soft_w));
+    colors.set_muted(blend_color(text, card, muted_w));
+    if is_light {
+        colors.set_ok(slint::Color::from_rgb_u8(0x1c, 0x82, 0x46));
+        colors.set_attention(slint::Color::from_rgb_u8(0xb5, 0x67, 0x00));
+        colors.set_on_attention(slint::Color::from_rgb_u8(0xff, 0xff, 0xff));
+        colors.set_error(slint::Color::from_rgb_u8(0xc9, 0x2a, 0x2a));
+        colors.set_members(slint::Color::from_rgb_u8(0x6b, 0x4f, 0xd6));
+        colors.set_live(slint::Color::from_rgb_u8(0x0d, 0x85, 0x76));
+    } else {
+        colors.set_ok(slint::Color::from_rgb_u8(0x5c, 0xc8, 0x78));
+        colors.set_attention(slint::Color::from_rgb_u8(0xf0, 0xa0, 0x30));
+        colors.set_on_attention(slint::Color::from_rgb_u8(0x14, 0x10, 0x08));
+        colors.set_error(slint::Color::from_rgb_u8(0xff, 0x70, 0x70));
+        colors.set_members(slint::Color::from_rgb_u8(0x9b, 0x87, 0xf5));
+        colors.set_live(slint::Color::from_rgb_u8(0x3e, 0xc9, 0xb6));
+    }
+}
+
+/// Populates static models that never change during the window's lifetime.
+pub fn init_static_models(ui: &AppWindow) {
+    let sort_names: Vec<SharedString> = settings::SortBy::ALL.iter().map(|s| s.label().into()).collect();
+    ui.set_sort_names(ModelRc::from(Rc::new(VecModel::from(sort_names))));
+    ui.global::<SettingsState>().set_color_picker_wheel(color_wheel_image());
+}
+
+pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: &HashSet<String>) {
     let ss = ui.global::<SettingsState>();
+    if !ss.get_color_picker_open() {
+        apply_theme(ui, s.theme, &s.custom_theme, &s.accent);
+    }
+    ss.set_theme_preset(s.theme.key().into());
+    ss.set_theme_export_code(s.theme_export_code.into());
+    ss.set_saved_install_dir(s.install_dir.clone().into());
+    ss.set_saved_accent(s.accent.clone().into());
+    ss.set_saved_self_update_url(s.self_update_url.clone().into());
+    ss.set_saved_self_update_key(s.self_update_key.clone().into());
     ss.set_allow_http(s.allow_http);
     ss.set_allow_unsigned(s.allow_unsigned);
     ss.set_use_gpu(s.renderer == settings::Renderer::OpenGl);
+    ss.set_installed_first(s.installed_first);
     ui.set_sort_index(settings::SortBy::ALL.iter().position(|x| *x == s.sort).unwrap_or(0) as i32);
     ui.set_sort_descending(s.descending);
     ui.set_installed_first(s.installed_first);
     ui.set_grid_view(s.view_mode == settings::ViewMode::Grid);
     ui.set_sidebar_open(s.sidebar_open);
     ui.set_selected_source(s.selected_source.into());
-    let has_servers = s.sidebar_sources.iter().any(|it| it.kind == "server");
-    let has_local = s
+    let selected_source_name = s
         .sidebar_sources
         .iter()
-        .any(|it| matches!(it.kind, "github" | "local" | "other"));
+        .find(|it| it.selected)
+        .map(|it| it.name.clone())
+        .unwrap_or_default();
+    ui.set_selected_source_name(selected_source_name.into());
+    let mut seen_server_header = false;
+    let mut seen_local_header = false;
     let sidebar_items: Vec<SidebarSourceItem> = s
         .sidebar_sources
         .into_iter()
-        .map(|it| SidebarSourceItem {
-            key: it.key.into(),
-            name: it.name.into(),
-            kind: it.kind.into(),
-            initial: it.initial.into(),
-            count: it.count as i32,
-            updates: it.updates as i32,
-            status_tone: it.status_tone.into(),
-            selected: it.selected,
+        .map(|it| {
+            let group_header = if it.kind == "server" && !seen_server_header {
+                seen_server_header = true;
+                "SERVERS"
+            } else if matches!(it.kind, "github" | "local" | "other") && !seen_local_header {
+                seen_local_header = true;
+                "LOCAL & DIRECT"
+            } else {
+                ""
+            };
+            let (icon, has_icon) = match &it.icon {
+                Some(img) => (cached_slint_image(img), true),
+                None => (slint::Image::default(), false),
+            };
+            SidebarSourceItem {
+                key: it.key.into(),
+                name: it.name.into(),
+                kind: it.kind.into(),
+                initial: it.initial.into(),
+                icon,
+                has_icon,
+                is_classic: it.is_classic,
+                count: it.count as i32,
+                updates: it.updates as i32,
+                status_tone: it.status_tone.into(),
+                selected: it.selected,
+                group_header: group_header.into(),
+            }
         })
         .collect();
-    ui.set_sidebar_has_servers(has_servers);
-    ui.set_sidebar_has_local(has_local);
     sync_vec_model(
         ui.get_sidebar_sources(),
         sidebar_items,
@@ -424,8 +765,23 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     ui.set_has_sources(!s.sources.is_empty());
     ss.set_has_classic_catalog(s.sources.iter().any(|src| src.url == api::CLASSIC_CATALOG_URL));
     ui.set_addon_count(s.shown_addon_count as i32);
+    ui.set_total_addon_count(s.total_addon_count as i32);
+    let active_tags: HashSet<String> = s
+        .query
+        .split_whitespace()
+        .filter_map(|tok| tok.strip_prefix('#'))
+        .map(str::to_lowercase)
+        .filter(|t| !t.is_empty())
+        .collect();
     let expanded_before = ui.get_expanded_key().to_string();
-    let items: Vec<ListItem> = build_list_items(s.items, s.view_mode, grid_columns, signing_in, &expanded_before);
+    let items: Vec<ListItem> = build_list_items(
+        s.items,
+        s.view_mode,
+        grid_columns,
+        signing_in,
+        &expanded_before,
+        &active_tags,
+    );
     if ui.get_show_readme() {
         let open_key = ui.get_readme_dialog_key().to_string();
         let blocks = items.iter().find_map(|it| {
@@ -471,11 +827,25 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
                 0
             };
             total_pending_reviews = total_pending_reviews.saturating_add(pending_reviews);
+            let initial: String = src
+                .name
+                .chars()
+                .find(|c| c.is_alphanumeric())
+                .unwrap_or('?')
+                .to_uppercase()
+                .collect();
+            let (icon, has_icon) = match s.source_icons.get(&src.url) {
+                Some(img) => (cached_slint_image(img), true),
+                None => (slint::Image::default(), false),
+            };
             SourceItem {
                 name: src.name.clone().into(),
                 url: src.url.clone().into(),
                 key: src.key.clone().unwrap_or_default().into(),
                 kind: src.kind.key().into(),
+                initial: initial.into(),
+                icon,
+                has_icon,
                 insecure: !src.url.to_ascii_lowercase().starts_with("https://"),
                 auth_enabled: auth.is_some_and(|a| a.enabled),
                 auth_user: auth
@@ -576,13 +946,16 @@ fn addon_row_eq(a: &AddonRow, b: &AddonRow) -> bool {
         && a.unsigned == b.unsigned
         && a.restricted == b.restricted
         && a.disabled == b.disabled
+        && a.has_live_sync == b.has_live_sync
         && a.dependents_warning == b.dependents_warning
         && a.metrics == b.metrics
+        && a.has_rating == b.has_rating
         && a.note == b.note
         && a.action == b.action
         && a.installed == b.installed
         && a.folder_path == b.folder_path
         && model_eq(&a.tags, &b.tags, |x, y| x == y)
+        && model_eq(&a.tag_active, &b.tag_active, |x, y| x == y)
         && model_eq(&a.facts, &b.facts, |x, y| x == y)
         && model_eq(&a.files, &b.files, |x, y| x == y)
         && model_eq(&a.release_notes_blocks, &b.release_notes_blocks, |x, y| x == y)
@@ -606,7 +979,12 @@ fn list_item_eq(a: &ListItem, b: &ListItem) -> bool {
         && a.signing_in == b.signing_in
         && a.count == b.count
         && a.installed == b.installed
+        && a.updates == b.updates
+        && a.key_mismatch_count == b.key_mismatch_count
         && a.initial == b.initial
+        && a.has_source_icon == b.has_source_icon
+        && a.source_icon == b.source_icon
+        && a.is_classic == b.is_classic
         && a.section_has_body == b.section_has_body
         && a.section_first == b.section_first
         && a.section_last == b.section_last
@@ -671,7 +1049,12 @@ fn empty_list_item() -> ListItem {
         signing_in: false,
         count: 0,
         installed: 0,
+        updates: 0,
+        key_mismatch_count: 0,
         initial: "".into(),
+        source_icon: slint::Image::default(),
+        has_source_icon: false,
+        is_classic: false,
         section_has_body: false,
         section_first: false,
         section_last: false,
@@ -687,6 +1070,7 @@ fn build_list_items(
     grid_columns: usize,
     signing_in: &HashSet<String>,
     expanded_key: &str,
+    active_tags: &HashSet<String>,
 ) -> Vec<ListItem> {
     let cols = grid_columns.clamp(1, 4);
     let mut out = Vec::with_capacity(items.len());
@@ -695,10 +1079,10 @@ fn build_list_items(
         match item {
             app::Item::Addon(first) if view_mode == settings::ViewMode::Grid => {
                 let mut cards = Vec::with_capacity(cols);
-                cards.push(addon_row(*first, expanded_key));
+                cards.push(addon_row(*first, expanded_key, active_tags));
                 while cards.len() < cols && matches!(iter.peek(), Some(app::Item::Addon(_))) {
                     if let Some(app::Item::Addon(next)) = iter.next() {
-                        cards.push(addon_row(*next, expanded_key));
+                        cards.push(addon_row(*next, expanded_key, active_tags));
                     }
                 }
                 out.push(ListItem {
@@ -711,7 +1095,7 @@ fn build_list_items(
             app::Item::Source(h) => {
                 let needs_signin_card =
                     !h.collapsed && h.auth_enabled && h.auth_required && h.auth_user.is_empty() && h.count == 0;
-                let heading_item = source_heading_item(h, signing_in);
+                let heading_item = source_heading_item(*h, signing_in);
                 if needs_signin_card {
                     let card = ListItem {
                         kind: "discord-signin".into(),
@@ -726,7 +1110,7 @@ fn build_list_items(
                     out.push(heading_item);
                 }
             }
-            other => out.push(list_item(other, signing_in, expanded_key)),
+            other => out.push(list_item(other, signing_in, expanded_key, active_tags)),
         }
     }
     // Mark section panel boundaries so each source heading and its rows render
@@ -773,15 +1157,15 @@ fn addon_monogram(name: &str) -> String {
 
 fn format_compact_metrics(like_percentage: Option<u8>, downloads: u64) -> String {
     match (like_percentage, downloads > 0) {
-        (Some(pct), true) => format!("★ {pct}% · {}", compact_count(downloads)),
-        (Some(pct), false) => format!("★ {pct}%"),
+        (Some(pct), true) => format!("{pct}% · {}", compact_count(downloads)),
+        (Some(pct), false) => format!("{pct}%"),
         (None, true) => compact_count(downloads),
         (None, false) => String::new(),
     }
 }
 
 /// Converts one [`app::Row`] into a Slint [`AddonRow`].
-fn addon_row(r: app::Row, expanded_key: &str) -> AddonRow {
+fn addon_row(r: app::Row, expanded_key: &str, active_tags: &HashSet<String>) -> AddonRow {
     let (icon, has_icon) = match &r.icon {
         Some(img) => (cached_slint_image(img), true),
         None => (slint::Image::default(), false),
@@ -875,6 +1259,16 @@ fn addon_row(r: app::Row, expanded_key: &str) -> AddonRow {
                     .collect::<Vec<_>>(),
             )))
         },
+        tag_active: if r.tags.is_empty() {
+            ModelRc::default()
+        } else {
+            ModelRc::from(Rc::new(VecModel::from(
+                r.tags
+                    .iter()
+                    .map(|t| !active_tags.is_empty() && active_tags.contains(&t.to_lowercase()))
+                    .collect::<Vec<_>>(),
+            )))
+        },
         tags: if r.tags.is_empty() {
             ModelRc::default()
         } else {
@@ -899,8 +1293,10 @@ fn addon_row(r: app::Row, expanded_key: &str) -> AddonRow {
         unsigned: r.unsigned,
         restricted: r.restricted,
         disabled: r.disabled,
+        has_live_sync: r.has_live_sync,
         dependents_warning: dependents_warning.into(),
         metrics: metrics.into(),
+        has_rating: r.like_percentage.is_some(),
         note: r.note.into(),
         action: r.action.into(),
         installed: r.installed,
@@ -910,10 +1306,16 @@ fn addon_row(r: app::Row, expanded_key: &str) -> AddonRow {
 
 fn source_heading_item(h: app::SourceHeading, signing_in: &HashSet<String>) -> ListItem {
     let is_signing_in = signing_in.contains(&h.key);
+    let (source_icon, has_source_icon) = match &h.icon {
+        Some(img) => (cached_slint_image(img), true),
+        None => (slint::Image::default(), false),
+    };
     ListItem {
         kind: "source".into(),
         section: match h.key.as_str() {
+            app::DASHBOARD_KEY => "dashboard",
             app::LOCAL_SECTION | app::DETECTED_SECTION => "local",
+            app::GITHUB_SECTION => "github",
             app::OTHER_SECTION => "other",
             _ => "server",
         }
@@ -926,6 +1328,9 @@ fn source_heading_item(h: app::SourceHeading, signing_in: &HashSet<String>) -> L
             .to_uppercase()
             .collect::<String>()
             .into(),
+        source_icon,
+        has_source_icon,
+        is_classic: h.is_classic,
         title: h.name.into(),
         detail: h.note.into(),
         address: h.address.into(),
@@ -939,16 +1344,23 @@ fn source_heading_item(h: app::SourceHeading, signing_in: &HashSet<String>) -> L
         collapsed: h.collapsed,
         count: h.count as i32,
         installed: h.installed as i32,
+        updates: h.updates as i32,
+        key_mismatch_count: h.key_mismatch_count.min(i32::MAX as usize) as i32,
         key: h.key.into(),
         ..empty_list_item()
     }
 }
 
 /// One entry of the window's list model.
-fn list_item(item: app::Item, signing_in: &HashSet<String>, expanded_key: &str) -> ListItem {
+fn list_item(
+    item: app::Item,
+    signing_in: &HashSet<String>,
+    expanded_key: &str,
+    active_tags: &HashSet<String>,
+) -> ListItem {
     let empty = empty_list_item();
     match item {
-        app::Item::Source(h) => source_heading_item(h, signing_in),
+        app::Item::Source(h) => source_heading_item(*h, signing_in),
         app::Item::Tag { name, count } => ListItem {
             kind: "tag".into(),
             title: if name.is_empty() {
@@ -961,7 +1373,7 @@ fn list_item(item: app::Item, signing_in: &HashSet<String>, expanded_key: &str) 
         },
         app::Item::Addon(r) => ListItem {
             kind: "addon".into(),
-            addon: addon_row(*r, expanded_key),
+            addon: addon_row(*r, expanded_key, active_tags),
             ..empty
         },
     }
@@ -972,24 +1384,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hsv_rgb_round_trip_and_wheel_image() {
+        for (r, g, b) in [
+            (0xff, 0x00, 0x00),
+            (0x00, 0xff, 0x00),
+            (0x00, 0x00, 0xff),
+            (0x60, 0xcd, 0xff),
+            (0x17, 0x17, 0x1a),
+            (0xff, 0xff, 0xff),
+            (0x00, 0x00, 0x00),
+        ] {
+            let (h, s, v) = rgb_to_hsv(r, g, b);
+            let (r2, g2, b2) = hsv_to_rgb(h, s, v);
+            assert!(
+                r.abs_diff(r2) <= 1 && g.abs_diff(g2) <= 1 && b.abs_diff(b2) <= 1,
+                "round-trip mismatch for ({r},{g},{b}) -> ({h},{s},{v}) -> ({r2},{g2},{b2})"
+            );
+        }
+        let img = color_wheel_image();
+        assert_eq!((img.size().width, img.size().height), (220, 220));
+    }
+
+    #[test]
     fn formats_compact_metrics() {
-        assert_eq!(format_compact_metrics(Some(96), 1_200), "★ 96% · 1.2k");
-        assert_eq!(format_compact_metrics(Some(100), 3_400_000), "★ 100% · 3.4M");
-        assert_eq!(format_compact_metrics(Some(88), 0), "★ 88%");
+        assert_eq!(format_compact_metrics(Some(96), 1_200), "96% · 1.2k");
+        assert_eq!(format_compact_metrics(Some(100), 3_400_000), "100% · 3.4M");
+        assert_eq!(format_compact_metrics(Some(88), 0), "88%");
         assert_eq!(format_compact_metrics(None, 420), "420");
         assert_eq!(format_compact_metrics(None, 0), "");
     }
 
     #[test]
     fn computes_responsive_grid_columns() {
-        assert_eq!(grid_columns_for_width(860.0, true), 2);
-        assert_eq!(grid_columns_for_width(860.0, false), 2);
+        assert_eq!(grid_columns_for_width(880.0, true), 2);
+        assert_eq!(grid_columns_for_width(880.0, false), 2);
         assert_eq!(grid_columns_for_width(640.0, true), 1);
         assert_eq!(grid_columns_for_width(640.0, false), 2);
-        assert_eq!(grid_columns_for_width(1100.0, true), 3);
-        assert_eq!(grid_columns_for_width(900.0, false), 3);
-        assert_eq!(grid_columns_for_width(1420.0, true), 4);
-        assert_eq!(grid_columns_for_width(1220.0, false), 4);
+        assert_eq!(grid_columns_for_width(1220.0, true), 3);
+        assert_eq!(grid_columns_for_width(1000.0, false), 3);
+        assert_eq!(grid_columns_for_width(1580.0, true), 4);
+        assert_eq!(grid_columns_for_width(1360.0, false), 4);
     }
 
     #[test]

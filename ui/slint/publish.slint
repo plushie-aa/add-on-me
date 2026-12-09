@@ -11,11 +11,12 @@ import { PublishKeyTab, PublishReviewTab } from "publish_review.slint";
 export component PublishPage inherits Rectangle {
     in property <bool> busy;
     in property <bool> can-browse;
+    in property <bool> dragging-file: false;
     in property <[SourceItem]> sources;
 
     callback discord-sign-in(string);
     callback cancel-discord-sign-in(string);
-    callback copy-text(string);
+    callback copy-text(string, string);
 
     property <bool> publish-ready: PublishState.selected-server-url != ""
         && PublishState.server-signed-in
@@ -54,7 +55,7 @@ export component PublishPage inherits Rectangle {
                                 border-radius: 8px;
                                 background: src.url == PublishState.selected-server-url
                                     ? Theme.accent.with-alpha(0.16)
-                                    : (srv-ta.has-hover ? #ffffff0c : transparent);
+                                    : (srv-ta.has-hover ? Colors.subtle-fill : transparent);
                                 border-width: src.url == PublishState.selected-server-url ? 1px : 0px;
                                 border-color: Theme.accent.with-alpha(0.45);
                                 animate background { duration: 90ms; }
@@ -78,7 +79,7 @@ export component PublishPage inherits Rectangle {
                                         Text {
                                             text: src.name;
                                             color: src.url == PublishState.selected-server-url ? Colors.text : Colors.text-soft;
-                                            font-size: 12.5px;
+                                            font-size: 13px;
                                             font-weight: src.url == PublishState.selected-server-url ? 600 : 500;
                                             overflow: elide;
                                         }
@@ -107,7 +108,7 @@ export component PublishPage inherits Rectangle {
                                                     : "@" + src.auth-user;
                                                 color: src.pending-reviews > 0 ? Colors.attention
                                                     : (src.auth-user != "" && src.publish-enabled ? Colors.ok : Colors.muted);
-                                                font-size: 10.5px;
+                                                font-size: 11px;
                                                 overflow: elide;
                                             }
                                         }
@@ -263,7 +264,7 @@ export component PublishPage inherits Rectangle {
                                 ? "1 item is waiting in the moderator Review Queue."
                                 : PublishState.pending-review-total + " items are waiting in the moderator Review Queue.";
                             color: Colors.text;
-                            font-size: 12.5px;
+                            font-size: 13px;
                             font-weight: 600;
                             vertical-alignment: center;
                             wrap: word-wrap;
@@ -284,7 +285,7 @@ export component PublishPage inherits Rectangle {
                     Text {
                         text: "Open Settings → Sources to add a signed server first, then return here to upload addons or review moderator queue submissions.";
                         color: Colors.text-soft;
-                        font-size: 12.5px;
+                        font-size: 13px;
                         wrap: word-wrap;
                     }
                 }
@@ -297,7 +298,7 @@ export component PublishPage inherits Rectangle {
                     Text {
                         text: "Reviewers can inspect diffs and approve or reject submissions immediately after signing in. If you upload addons, add on me also generates a local Ed25519 signing key in your OS credential store and links its public half to your Discord account.";
                         color: Colors.text-soft;
-                        font-size: 12.5px;
+                        font-size: 13px;
                         wrap: word-wrap;
                     }
                     VerticalLayout {
@@ -371,7 +372,7 @@ export component PublishPage inherits Rectangle {
                                         text: "--publish-key <signing.key> --publish-reviewer-role <role-id>";
                                         color: Theme.accent;
                                         font-family: "monospace";
-                                        font-size: 11.5px;
+                                        font-size: 12px;
                                         wrap: word-wrap;
                                     }
                                 }
@@ -435,6 +436,7 @@ export component PublishPage inherits Rectangle {
                     if PublishState.publish-tab == 0: PublishSubmitTab {
                         busy: root.busy;
                         can-browse: root.can-browse;
+                        dragging-file: root.dragging-file;
                     }
 
                     // ==== TAB 1: MY ADDONS, COLLABORATORS & SUBMISSIONS ====
@@ -447,7 +449,7 @@ export component PublishPage inherits Rectangle {
                     // ==== TAB 2: AUTHOR SIGNING KEY ====
                     if PublishState.publish-tab == 2: PublishKeyTab {
                         busy: root.busy;
-                        copy-text(t) => { root.copy-text(t); }
+                        copy-text(t, tag) => { root.copy-text(t, tag); }
                     }
 
                     // ==== TAB 3: MODERATOR REVIEW QUEUE ====
@@ -455,7 +457,7 @@ export component PublishPage inherits Rectangle {
                         busy: root.busy;
                         can-browse: root.can-browse;
                         wide: root.width >= 820px;
-                        copy-text(t) => { root.copy-text(t); }
+                        copy-text(t, tag) => { root.copy-text(t, tag); }
                     }
                 }
             }

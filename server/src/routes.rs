@@ -19,7 +19,7 @@ use addon_shared::publish::{
 use addon_shared::{
     clean_rel_path, is_valid_target, AddonInfo, AuthInfo, DiscordPollRequest, DiscordStartRequest,
     AUTH_DISCORD_CALLBACK_PATH, AUTH_DISCORD_POLL_PATH, AUTH_DISCORD_START_PATH, AUTH_INFO_PATH,
-    CLIENT_PUBLISHER_KEY_PATH, CLIENT_RELEASE_PATH, DATA_KEY_PATH, PUBLISHER_KEY_PATH,
+    CLIENT_PUBLISHER_KEY_PATH, CLIENT_RELEASE_PATH, DATA_KEY_PATH, PUBLISHER_KEY_PATH, SERVER_ICON_PATH,
 };
 use anyhow::Context;
 use axum::{
@@ -32,6 +32,7 @@ use axum::{
     Json, Router,
 };
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 use tower_http::compression::{
     predicate::{DefaultPredicate, NotForContentType, Predicate},
@@ -41,10 +42,10 @@ use tower_http::compression::{
 use crate::{
     auth::{AccessPolicy, AuthFailure, DiscordAuth, VerifiedMember},
     catalog::{
-        addon_requires_auth, check_client_signature, check_no_symlinks_under, check_no_symlinks_under_meta,
-        check_signatures, collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy,
-        policy_of, read_bounded_text, read_config, resolve_addon_icon, scan_with_policies, try_cached_listing,
-        AppState, CachedListing, FileStamp, MAX_ICON_BYTES,
+        addon_requires_auth, check_client_signature, check_no_symlinks_under_meta, check_signatures,
+        collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy, open_verified_icon_file,
+        open_verified_regular_file, policy_of, read_bounded_text, read_config, resolve_addon_icon, resolve_server_icon,
+        scan_with_policies, server_icon_url_path, try_cached_listing, AppState, CachedListing, FileStamp,
     },
     publish::{PublishError, PublishService},
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
@@ -77,6 +78,18 @@ pub fn router_with_metrics(
     metrics: Arc<crate::metrics::ServerMetrics>,
     metrics_token: Option<Arc<String>>,
 ) -> Router {
+    router_with_server_icon(dir, auth, publish, metrics, metrics_token, None)
+}
+
+/// Builds the router with optional Discord auth, publishing, metrics, and a custom server icon path.
+pub fn router_with_server_icon(
+    dir: PathBuf,
+    auth: Option<Arc<DiscordAuth>>,
+    publish: Option<Arc<PublishService>>,
+    metrics: Arc<crate::metrics::ServerMetrics>,
+    metrics_token: Option<Arc<String>>,
+    server_icon: Option<PathBuf>,
+) -> Router {
     const MAX_AUTH_POST_BYTES: usize = 4 * 1024;
     const MAX_PUBLISH_JSON_BYTES: usize = 32 * 1024;
     // 16 MiB zip + 2 MiB icon + optional synced files base64-encoded + metadata JSON overhead.
@@ -85,6 +98,7 @@ pub fn router_with_metrics(
     let mut app = Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(prometheus_metrics))
+        .route(SERVER_ICON_PATH, get(download_server_icon))
         .route(AUTH_INFO_PATH, get(auth_info))
         .route(
             AUTH_DISCORD_START_PATH,
@@ -177,7 +191,7 @@ pub fn router_with_metrics(
     let compress_predicate = DefaultPredicate::new()
         .and(NotForContentType::new("application/zip"))
         .and(NotForContentType::new("application/octet-stream"));
-    let state = AppState::with_metrics(dir, auth, publish, metrics, metrics_token);
+    let state = AppState::with_server_icon(dir, auth, publish, metrics, metrics_token, server_icon);
     app.layer(CompressionLayer::new().compress_when(compress_predicate))
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))
         .with_state(state)
@@ -209,7 +223,7 @@ async fn security_headers(State(state): State<AppState>, req: Request, next: Nex
             || path.ends_with("/icon")
             || path.contains("/files/")
             || path.starts_with("/api/client/download/"));
-    if !is_download {
+    if !is_download || status >= 400 {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     res
@@ -384,7 +398,7 @@ fn check_addon_policy(
 }
 
 async fn auth_info(State(state): State<AppState>, headers: HeaderMap) -> Json<AuthInfo> {
-    match &state.auth {
+    let mut info = match &state.auth {
         Some(auth) => {
             let (mut info, member) = auth.auth_info_with_member(&headers).await;
             info.publish_enabled = state.publish.is_some();
@@ -394,10 +408,12 @@ async fn auth_info(State(state): State<AppState>, headers: HeaderMap) -> Json<Au
                     info.pending_reviews = publish.pending_review_count().await;
                 }
             }
-            Json(info)
+            info
         }
-        None => Json(AuthInfo::default()),
-    }
+        None => AuthInfo::default(),
+    };
+    info.server_icon = server_icon_url_path(&state).await;
+    Json(info)
 }
 
 async fn publish_status(
@@ -879,22 +895,17 @@ async fn download_client_binary(
     let Some((_, rel_file)) = config.targets.into_iter().find(|(t, _)| t == &target) else {
         return Err(ApiError::NotFound("client target not found"));
     };
-    let file_path = match check_no_symlinks_under(&client_dir, &rel_file).await {
-        Ok(p) => p,
+    let (file_path, expected_meta) = match check_no_symlinks_under_meta(&client_dir, &rel_file).await {
+        Ok(pair) => pair,
         Err(_) => return Err(ApiError::NotFound("client target not found")),
     };
-    let file = match tokio::fs::File::open(&file_path).await {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ApiError::NotFound("client target not found"));
-        }
-        Err(e) => {
-            return Err(anyhow::Error::from(e)
-                .context(format!("opening {}", file_path.display()))
-                .into())
-        }
+    let Some((file, opened_meta)) = open_verified_regular_file(&file_path, &expected_meta)
+        .await
+        .with_context(|| format!("opening {}", file_path.display()))?
+    else {
+        return Err(ApiError::NotFound("client target not found"));
     };
-    let len = file.metadata().await.context("reading file size")?.len();
+    let len = opened_meta.len();
     let raw_name = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("add-on-me");
     let safe_name: String = raw_name
         .chars()
@@ -915,7 +926,7 @@ async fn download_client_binary(
                 format!("attachment; filename=\"{filename}\""),
             ),
         ],
-        Body::from_stream(ReaderStream::new(file)),
+        Body::from_stream(ReaderStream::new(file.take(len))),
     )
         .into_response();
     if restricted {
@@ -991,7 +1002,7 @@ async fn download_addon(
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let pre_member = precheck_require_auth_all(&state, &headers).await?;
-    let (path, _) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
+    let (path, expected_meta) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
     let mut restricted = false;
     if state.auth.is_some() {
         let config = read_config(&path, &id).await?;
@@ -1005,11 +1016,14 @@ async fn download_addon(
             check_addon_policy(&state, member.as_ref(), &policy)?;
         }
     }
-    let file = tokio::fs::File::open(&path)
+    let Some((file, opened_meta)) = open_verified_regular_file(&path, &expected_meta)
         .await
-        .with_context(|| format!("opening {}", path.display()))?;
-    // Take the length from the open file so it matches what is streamed.
-    let len = file.metadata().await.context("reading file size")?.len();
+        .with_context(|| format!("opening {}", path.display()))?
+    else {
+        return Err(ADDON_NOT_FOUND);
+    };
+    // Take the length from the open file and cap the stream to that exact length.
+    let len = opened_meta.len();
     println!("download {id} ({len} bytes)");
     let mut res = (
         [
@@ -1020,7 +1034,7 @@ async fn download_addon(
                 format!("attachment; filename=\"{id}.zip\""),
             ),
         ],
-        Body::from_stream(ReaderStream::new(file)),
+        Body::from_stream(ReaderStream::new(file.take(len))),
     )
         .into_response();
     if restricted {
@@ -1028,6 +1042,28 @@ async fn download_addon(
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     }
     Ok(res)
+}
+
+async fn download_server_icon(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let Some((icon_file, expected_meta, content_type)) = resolve_server_icon(&state).await else {
+        return Err(ApiError::NotFound("server icon not found"));
+    };
+    let Some((file, opened_meta)) = open_verified_icon_file(&icon_file, &expected_meta)
+        .await
+        .with_context(|| format!("opening {}", icon_file.display()))?
+    else {
+        return Err(ApiError::NotFound("server icon not found"));
+    };
+    let len = opened_meta.len();
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CACHE_CONTROL, "public, max-age=300".to_string()),
+        ],
+        Body::from_stream(ReaderStream::new(file.take(len))),
+    )
+        .into_response())
 }
 
 async fn download_addon_icon(
@@ -1047,22 +1083,17 @@ async fn download_addon_icon(
         };
         check_addon_policy(&state, member.as_ref(), &policy)?;
     }
-    let Some((icon_file, content_type)) = resolve_addon_icon(&state, &id, config.icon.as_deref()).await else {
+    let Some((icon_file, expected_meta, content_type)) = resolve_addon_icon(&state, &id, config.icon.as_deref()).await
+    else {
         return Err(ApiError::NotFound("icon not found"));
     };
-    let file = match tokio::fs::File::open(&icon_file).await {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ApiError::NotFound("icon not found")),
-        Err(e) => {
-            return Err(anyhow::Error::from(e)
-                .context(format!("opening {}", icon_file.display()))
-                .into())
-        }
-    };
-    let len = file.metadata().await.context("reading icon size")?.len();
-    if len == 0 || len > MAX_ICON_BYTES {
+    let Some((file, opened_meta)) = open_verified_icon_file(&icon_file, &expected_meta)
+        .await
+        .with_context(|| format!("opening {}", icon_file.display()))?
+    else {
         return Err(ApiError::NotFound("icon not found"));
-    }
+    };
+    let len = opened_meta.len();
     let cache_control = if restricted {
         "private, no-store"
     } else {
@@ -1074,7 +1105,7 @@ async fn download_addon_icon(
             (header::CONTENT_LENGTH, len.to_string()),
             (header::CACHE_CONTROL, cache_control.to_string()),
         ],
-        Body::from_stream(ReaderStream::new(file)),
+        Body::from_stream(ReaderStream::new(file.take(len))),
     )
         .into_response();
     if restricted {
@@ -1110,28 +1141,12 @@ async fn download_synced_file(
         Ok(pair) => pair,
         Err(_) => return Err(ApiError::NotFound("file not found")),
     };
-    let file = match tokio::fs::File::open(&file_path).await {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ApiError::NotFound("file not found")),
-        Err(e) => {
-            return Err(anyhow::Error::from(e)
-                .context(format!("opening {}", file_path.display()))
-                .into())
-        }
-    };
-    let opened_meta = file.metadata().await.context("reading file metadata")?;
-    if !opened_meta.is_file() {
+    let Some((file, opened_meta)) = open_verified_regular_file(&file_path, &expected_meta)
+        .await
+        .with_context(|| format!("opening {}", file_path.display()))?
+    else {
         return Err(ApiError::NotFound("file not found"));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if (opened_meta.dev(), opened_meta.ino()) != (expected_meta.dev(), expected_meta.ino()) {
-            return Err(ApiError::NotFound("file not found"));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = expected_meta;
+    };
     let len = opened_meta.len();
     println!("sync {id}/{wanted} ({len} bytes)");
     let cache_control = if restricted { "private, no-store" } else { "no-store" };
@@ -1141,7 +1156,7 @@ async fn download_synced_file(
             (header::CONTENT_LENGTH, len.to_string()),
             (header::CACHE_CONTROL, cache_control.to_string()),
         ],
-        Body::from_stream(ReaderStream::new(file)),
+        Body::from_stream(ReaderStream::new(file.take(len))),
     )
         .into_response();
     Ok(res)

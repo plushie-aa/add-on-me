@@ -10,6 +10,7 @@ export global SettingsState {
     in-out property <int> settings-tab: 0;
     in property <string> settings-path;
     in-out property <string> install-dir;
+    in property <string> saved-install-dir;
     in-out property <bool> auto-detect-install-dir;
     in-out property <bool> auto-update;
     in-out property <int> update-interval;
@@ -17,19 +18,49 @@ export global SettingsState {
     in-out property <bool> allow-http;
     in-out property <bool> allow-unsigned;
     in-out property <string> accent-text;
+    in property <string> saved-accent;
+    in-out property <string> theme-preset: "dark";
+    in-out property <string> custom-window-hex;
+    in-out property <string> custom-bar-hex;
+    in-out property <string> custom-card-hex;
+    in-out property <string> custom-text-hex;
+    in property <string> theme-export-code;
+    in-out property <string> theme-import-draft;
+    in-out property <bool> color-picker-open: false;
+    in property <string> color-picker-slot;
+    in property <string> color-picker-title;
+    in property <image> color-picker-wheel;
+    in property <float> color-picker-dot-x: 0.5;
+    in property <float> color-picker-dot-y: 0.5;
+    in property <float> color-picker-val: 1.0;
+    in property <color> color-picker-full-color: #60cdff;
+    in property <color> color-picker-original: #60cdff;
+    in property <color> color-picker-color: #60cdff;
+    in-out property <string> color-picker-hex: "#60cdff";
+    in property <string> copied-tag;
     in property <bool> autostart-supported;
     in-out property <bool> autostart-enabled;
     in-out property <string> new-source-name;
     in-out property <string> new-source-url;
     in-out property <string> new-source-key;
+    in property <bool> probing-source: false;
+    in property <string> probe-result-summary;
+    in property <string> probe-result-key;
+    in property <bool> probe-result-error: false;
+    in-out property <string> highlighted-source-url;
+    in-out property <string> key-update-url;
+    in-out property <string> key-update-draft;
     in-out property <bool> use-gpu;
     in property <bool> running-gpu;
     in property <bool> renderer-forced;
+    in-out property <bool> installed-first: true;
     in property <bool> has-classic-catalog;
     in property <string> app-version;
     in-out property <bool> self-update-enabled;
     in-out property <string> self-update-url;
+    in property <string> saved-self-update-url;
     in-out property <string> self-update-key;
+    in property <string> saved-self-update-key;
     in property <string> app-update-pinned-key;
     in property <bool> app-update-key-locked;
     in property <string> app-update-status;
@@ -43,12 +74,16 @@ export global SettingsState {
     in property <string> changelog-repo-url;
 
     callback add-source();
+    callback test-new-source();
+    callback probe-existing-source-key(string);
+    callback update-source-key(string, string);
     callback add-classic-catalog();
     callback remove-source(int);
     callback move-source(int, int);
     callback rename-source(int, string);
     callback set-source-auto-update(int, bool);
     callback set-install-dir(string);
+    callback browse-install-dir();
     callback set-auto-detect-install-dir(bool);
     callback set-auto-update(bool, int);
     callback set-tray-notifications(bool);
@@ -61,6 +96,16 @@ export global SettingsState {
     callback apply-app-update();
     callback dismiss-app-update();
     callback set-accent(string);
+    callback set-theme(string);
+    callback set-custom-theme-color(string, string);
+    callback import-theme-code(string);
+    callback open-color-picker(string);
+    callback picker-set-wheel(float, float);
+    callback picker-set-value(float);
+    callback picker-set-hex(string);
+    callback picker-apply();
+    callback picker-cancel();
+    callback set-installed-first(bool);
     callback set-development(bool, bool);
     callback set-renderer(bool);
     callback load-changelog(bool);
@@ -110,6 +155,14 @@ export global PublishState {
     in-out property <string> draft-sync-target-input;
     in-out property <bool> draft-sync-live-input: true;
     in-out property <string> draft-warnings;
+    in property <[string]> draft-warning-lines;
+    in property <string> draft-id-error;
+    in property <string> draft-path-error;
+    in property <string> draft-version-error;
+    in property <string> draft-package-error;
+    in property <bool> draft-ready: false;
+    in property <[string]> my-updatable-addon-labels;
+    in-out property <int> draft-selected-addon-index: -1;
 
     // Collaborator request inputs.
     in-out property <string> collab-addon-id;
@@ -124,6 +177,7 @@ export global PublishState {
 
     // Reviewer note input (shared across queue actions).
     in-out property <string> review-note;
+    in-out property <string> reject-confirm-id;
 
     // Review Queue submission file & code inspector state.
     in-out property <string> inspect-submission-id;
@@ -135,6 +189,7 @@ export global PublishState {
     in property <int> inspect-changed-count: 0;
     in-out property <bool> inspect-changed-only: true;
     in-out property <bool> inspect-show-diff: true;
+    in-out property <bool> inspect-modal-open: false;
 
     // My Addons release history / rollback & management state.
     in-out property <string> history-addon-id;
@@ -168,6 +223,8 @@ export global PublishState {
     callback remove-draft-sync-file(int);
     callback add-draft-sync-file();
     callback reset-draft();
+    callback draft-field-edited();
+    callback pick-updatable-addon(int);
     callback submit-addon();
     callback request-collaborator(string, string, string);
     callback remove-collaborator(string, string);
@@ -177,6 +234,7 @@ export global PublishState {
     callback review-submission(string, bool, string);
     callback review-collaborator(string, bool, string);
     callback inspect-submission(string);
+    callback step-inspect-file(int);
     callback download-submission(string, string, string);
     callback load-addon-history(string);
     callback rollback-addon(string, int, string);

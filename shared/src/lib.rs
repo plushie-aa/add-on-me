@@ -106,6 +106,7 @@ pub struct SyncFile {
 
 pub const PUBLISHER_KEY_PATH: &str = "/api/publisher-key";
 pub const DATA_KEY_PATH: &str = "/api/data-key";
+pub const SERVER_ICON_PATH: &str = "/api/icon";
 pub const AUTH_INFO_PATH: &str = "/api/auth/info";
 pub const AUTH_DISCORD_START_PATH: &str = "/api/auth/discord/start";
 pub const AUTH_DISCORD_CALLBACK_PATH: &str = "/api/auth/discord/callback";
@@ -138,6 +139,9 @@ pub struct AuthInfo {
     pub is_reviewer: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub pending_reviews: usize,
+    /// Optional server icon URL path (e.g. `"/api/icon?v=..."`) when the server serves a custom emblem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_icon: Option<String>,
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -684,7 +688,7 @@ pub fn has_valid_image_magic(ext: &str, bytes: &[u8]) -> bool {
     }
 }
 
-/// Reads a regular, non-symlink file up to `max_bytes`.
+/// Reads a regular, non-symlink file up to `max_bytes` with post-open inode verification on Unix.
 pub fn read_bounded_no_symlink(path: &std::path::Path, max_bytes: u64, label: &str) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
     let meta = std::fs::symlink_metadata(path)
@@ -696,23 +700,29 @@ pub fn read_bounded_no_symlink(path: &std::path::Path, max_bytes: u64, label: &s
         anyhow::bail!("{label} {} is not a regular file", path.display());
     }
     if meta.len() > max_bytes {
-        anyhow::bail!(
-            "{label} {} exceeds the {} MiB limit",
-            path.display(),
-            max_bytes / (1024 * 1024)
-        );
+        anyhow::bail!("{label} {} exceeds the {} byte limit", path.display(), max_bytes);
     }
     let file = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("opening {label} {}: {e}", path.display()))?;
-    let mut out = Vec::with_capacity(meta.len() as usize);
+    let opened_meta = file
+        .metadata()
+        .map_err(|e| anyhow::anyhow!("inspecting opened {label} {}: {e}", path.display()))?;
+    if !opened_meta.is_file() {
+        anyhow::bail!("{label} {} is not a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened_meta.dev() != meta.dev() || opened_meta.ino() != meta.ino() {
+            anyhow::bail!("{label} {} changed while opening", path.display());
+        }
+    }
+    let cap = (opened_meta.len().min(max_bytes) as usize).min(4 * 1024 * 1024);
+    let mut out = Vec::with_capacity(cap);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut out)
         .map_err(|e| anyhow::anyhow!("reading {label} {}: {e}", path.display()))?;
     if out.len() as u64 > max_bytes {
-        anyhow::bail!(
-            "{label} {} exceeds the {} MiB limit",
-            path.display(),
-            max_bytes / (1024 * 1024)
-        );
+        anyhow::bail!("{label} {} exceeds the {} byte limit", path.display(), max_bytes);
     }
     Ok(out)
 }

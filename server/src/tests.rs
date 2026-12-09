@@ -2627,3 +2627,200 @@ async fn reviewer_access_policy_and_disk_only_addon_management() {
 
     mock_task.abort();
 }
+
+#[tokio::test]
+async fn serves_optional_server_icon_from_dir_or_explicit_path_and_rejects_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let png_bytes = b"\x89PNG\r\n\x1a\nserver-icon-png";
+    let webp_bytes = b"RIFF\x00\x00\x00\x00WEBPserver-icon-webp";
+
+    // 1. No icon configured and no <dir>/icon.* present -> 404 and server_icon=None.
+    let app = router(dir.path().to_path_buf());
+    let (st, body) = get(&app, addon_shared::AUTH_INFO_PATH).await;
+    assert_eq!(st, StatusCode::OK);
+    let info: AuthInfo = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info.server_icon, None);
+    let (st, _) = get(&app, addon_shared::SERVER_ICON_PATH).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 2. Dropping <dir>/icon.png auto-detects and advertises /api/icon?v=<hash>.
+    std::fs::write(dir.path().join("icon.png"), png_bytes).unwrap();
+    let (st, body) = get(&app, addon_shared::AUTH_INFO_PATH).await;
+    assert_eq!(st, StatusCode::OK);
+    let info: AuthInfo = serde_json::from_slice(&body).unwrap();
+    let auto_url = info.server_icon.expect("auto-detected icon.png must be advertised");
+    assert!(auto_url.starts_with("/api/icon?v="), "unexpected url: {auto_url}");
+
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(&auto_url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
+    assert_eq!(res.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    assert!(res
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("max-age=300"));
+    let served = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(served.as_ref(), png_bytes);
+
+    // 3. Explicit --icon / icon path overrides <dir>/icon.png and updates the cache-busting query.
+    let custom_dir = tempfile::tempdir().unwrap();
+    let custom_icon = custom_dir.path().join("guild-logo.webp");
+    std::fs::write(&custom_icon, webp_bytes).unwrap();
+    let app_custom = router_with_server_icon(
+        dir.path().to_path_buf(),
+        None,
+        None,
+        Arc::new(ServerMetrics::default()),
+        None,
+        Some(custom_icon),
+    );
+    let (st, body) = get(&app_custom, addon_shared::AUTH_INFO_PATH).await;
+    assert_eq!(st, StatusCode::OK);
+    let info_custom: AuthInfo = serde_json::from_slice(&body).unwrap();
+    let custom_url = info_custom
+        .server_icon
+        .expect("explicit server icon must be advertised");
+    assert!(custom_url.starts_with("/api/icon?v="));
+    assert_ne!(
+        custom_url, auto_url,
+        "different icon content must produce a new ?v= hash"
+    );
+
+    let res = app_custom
+        .oneshot(
+            Request::builder()
+                .uri(addon_shared::SERVER_ICON_PATH)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "image/webp");
+    let served = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(served.as_ref(), webp_bytes);
+
+    // 4. Symlinked server icons are rejected (never followed).
+    #[cfg(unix)]
+    {
+        let link_path = custom_dir.path().join("symlink.png");
+        std::os::unix::fs::symlink(dir.path().join("icon.png"), &link_path).unwrap();
+        let app_link = router_with_server_icon(
+            dir.path().to_path_buf(),
+            None,
+            None,
+            Arc::new(ServerMetrics::default()),
+            None,
+            Some(link_path),
+        );
+        let (st, body) = get(&app_link, addon_shared::AUTH_INFO_PATH).await;
+        assert_eq!(st, StatusCode::OK);
+        let info_link: AuthInfo = serde_json::from_slice(&body).unwrap();
+        assert_eq!(info_link.server_icon, None);
+        let (st, _) = get(&app_link, addon_shared::SERVER_ICON_PATH).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn security_and_icon_hardening_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Spoofed icon.png (HTML bytes instead of PNG magic) is rejected and 404 gets Cache-Control: no-store.
+    std::fs::write(dir.path().join("icon.png"), b"<html>not a png</html>").unwrap();
+    let app = router(dir.path().to_path_buf());
+    let (st, body) = get(&app, addon_shared::AUTH_INFO_PATH).await;
+    assert_eq!(st, StatusCode::OK);
+    let info: AuthInfo = serde_json::from_slice(&body).unwrap();
+    assert_eq!(info.server_icon, None);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(addon_shared::SERVER_ICON_PATH)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        res.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert!(validate_server_icon_path(&dir.path().join("icon.png")).is_err());
+
+    // 2. pack_addon refuses reserved addon ID "icon".
+    let addon_src = tempfile::tempdir().unwrap();
+    std::fs::write(
+        addon_src.path().join("main.lua"),
+        b"return { name = 'Icon', version = '1.0', OnLoad = function() end }\n",
+    )
+    .unwrap();
+    let pack_err = pack_addon(
+        &PackOptions {
+            addon_dir: addon_src.path().to_path_buf(),
+            out_dir: dir.path().to_path_buf(),
+            id: Some("icon".into()),
+            path: None,
+            version: None,
+            bump: false,
+            replace_key: false,
+        },
+        None,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(pack_err.contains("reserved"), "{pack_err}");
+
+    // 3. Invalid local KDL icon falls back to None rather than emitting a broken relative path.
+    std::fs::write(dir.path().join("myaddon.zip"), b"myaddon zip bytes").unwrap();
+    std::fs::write(dir.path().join("myaddon.kdl"), "name \"My\"\nicon \"missing.png\"\n").unwrap();
+    let loaded = read_addon(dir.path(), "myaddon").await.unwrap().unwrap();
+    assert_eq!(loaded.icon, None);
+
+    // 4. Limits Debug output redacts metrics_token.
+    let limits = Limits {
+        metrics_token: Some("super-secret-metrics-token".into()),
+        ..Limits::default()
+    };
+    let dbg = format!("{limits:?}");
+    assert!(!dbg.contains("super-secret-metrics-token"), "{dbg}");
+    assert!(dbg.contains("<redacted>"), "{dbg}");
+
+    // 5. resolve_client_ip fails closed when X-Forwarded-For contains an unparseable token.
+    let auth = DiscordAuth::new(DiscordAuthConfig {
+        guild_id: "123456789012345678".into(),
+        required_roles: vec![],
+        require_auth_all: false,
+        auth_client_updates: false,
+        client_id: "123".into(),
+        client_secret: "sec".into(),
+        bot_token: "bot".into(),
+        session_secret: [7u8; 32].to_vec(),
+        public_url: "http://127.0.0.1:3000".into(),
+        role_cache_ttl: Duration::from_secs(60),
+        outage_grace_ttl: Duration::from_secs(60),
+        session_ttl: Duration::from_secs(3600),
+        discord_api_base: "http://127.0.0.1:1".into(),
+        discord_authorize_base: "https://discord.com/oauth2/authorize".into(),
+    })
+    .unwrap()
+    .with_trusted_proxies(["10.0.0.1".parse::<TrustedProxyNet>().unwrap()]);
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        axum::http::HeaderValue::from_static("1.2.3.4, not-an-ip, 10.0.0.1"),
+    );
+    let peer: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+    assert_eq!(auth.resolve_client_ip(Some(peer), &headers), Some(peer));
+}

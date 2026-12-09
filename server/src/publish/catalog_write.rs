@@ -514,19 +514,19 @@ pub(super) fn append_private_line(path: &Path, line: &[u8]) -> anyhow::Result<()
     Ok(())
 }
 
+const MAX_PUBLISH_READ_BYTES: u64 = 32 * 1024 * 1024;
+
 pub(crate) fn read_no_symlink(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
+    read_no_symlink_bounded(path, MAX_PUBLISH_READ_BYTES)
+}
+
+pub(crate) fn read_no_symlink_bounded(path: &Path, max_bytes: u64) -> anyhow::Result<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
-    };
-    if meta.file_type().is_symlink() {
-        bail!("refusing to follow symlink {}", path.display());
     }
-    if !meta.is_file() {
-        bail!("{} is not a regular file", path.display());
-    }
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = addon_shared::read_bounded_no_symlink(path, max_bytes, "file")?;
     Ok(Some(bytes))
 }
 
@@ -576,6 +576,17 @@ pub(super) fn stream_sha256_no_symlink(path: &Path) -> anyhow::Result<(u64, Stri
         bail!("{} is a symlink or not a regular file", path.display());
     }
     let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let opened_meta = file.metadata().with_context(|| format!("stating {}", path.display()))?;
+    if !opened_meta.is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
+            bail!("{} changed while opening", path.display());
+        }
+    }
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;
@@ -592,9 +603,9 @@ pub(super) fn stream_sha256_no_symlink(path: &Path) -> anyhow::Result<(u64, Stri
     Ok((total, hex::encode(hasher.finalize())))
 }
 
-pub(super) fn is_reserved_addon_id(id: &str) -> bool {
+pub(crate) fn is_reserved_addon_id(id: &str) -> bool {
     let low = id.to_ascii_lowercase();
-    matches!(low.as_str(), "client" | "publisher" | "data" | "_unpublished")
+    matches!(low.as_str(), "client" | "publisher" | "data" | "_unpublished" | "icon")
         || low.ends_with(".data")
         || path_segment_problem(id).is_some()
 }
@@ -614,22 +625,25 @@ pub(super) fn catalog_has_id_or_path_collision(dir: &Path, id: &str, folder: &st
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if (ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("sig")) && stem.eq_ignore_ascii_case(id) {
+        let is_addon_artifact_ext = ext.eq_ignore_ascii_case("zip")
+            || ext.eq_ignore_ascii_case("sig")
+            || ICON_EXTENSIONS
+                .iter()
+                .any(|icon_ext| ext.eq_ignore_ascii_case(icon_ext));
+        if is_addon_artifact_ext && stem.eq_ignore_ascii_case(id) {
             return Ok(Some(format!("Addon ID {id:?} is already taken on this server.")));
         }
         if ext.eq_ignore_ascii_case("kdl") {
             if stem.eq_ignore_ascii_case(id) {
                 return Ok(Some(format!("Addon ID {id:?} is already taken on this server.")));
             }
-            if let Ok(Some(bytes)) = read_no_symlink(&path) {
-                if bytes.len() <= crate::MAX_KDL_BYTES as usize {
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
-                        if let Ok(cfg) = addon_shared::config::parse_config(text, stem) {
-                            if !cfg.path.is_empty() && cfg.path.eq_ignore_ascii_case(folder) {
-                                return Ok(Some(format!(
-                                    "In-game folder {folder:?} is already used by addon {stem:?} on this server."
-                                )));
-                            }
+            if let Ok(Some(bytes)) = read_no_symlink_bounded(&path, crate::MAX_KDL_BYTES) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    if let Ok(cfg) = addon_shared::config::parse_config(text, stem) {
+                        if !cfg.path.is_empty() && cfg.path.eq_ignore_ascii_case(folder) {
+                            return Ok(Some(format!(
+                                "In-game folder {folder:?} is already used by addon {stem:?} on this server."
+                            )));
                         }
                     }
                 }

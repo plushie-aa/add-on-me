@@ -24,8 +24,9 @@ use ops::Outcome;
 pub use ops::{
     add_classic_source, add_source, background_update_check, begin_discord_login, begin_image_fetches,
     begin_readme_fetch, commit_discord_login, finish_icon_fetch, finish_image_fetch, finish_readme_fetch, install,
-    poll_discord_login_once, poll_discord_login_raw, preview_updates, readme_targets_for, refresh, refresh_source,
-    remove, rescan_detected_async, set_enabled, set_file_sync, sync_all_changed_files, update_selected,
+    poll_discord_login_once, poll_discord_login_raw, preview_updates, probe_source, readme_targets_for, refresh,
+    refresh_source, remove, rescan_detected_async, set_all_enabled, set_enabled, set_file_sync, sync_all_changed_files,
+    update_selected, SourceProbeResult,
 };
 #[cfg(test)]
 pub use profile::import_profile;
@@ -50,8 +51,8 @@ use crate::{
     markdown::{self, DecodedImage, ImageSource},
     self_update::{self, AvailableUpdate},
     settings::{
-        detect_aac_addon_dir, normalize_color, suggested_install_dir, ManagedAddon, Renderer, Settings, SortBy, Source,
-        SourceKind, ViewMode, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES,
+        detect_aac_addon_dir, normalize_color, suggested_install_dir, CustomThemeColors, ManagedAddon, Renderer,
+        Settings, SortBy, Source, SourceKind, ThemePreset, ViewMode, MAX_INTERVAL_MINUTES, MIN_INTERVAL_MINUTES,
     },
 };
 
@@ -127,7 +128,7 @@ struct CachedTrust {
     trust: Trust,
 }
 
-const MAX_CACHED_IMAGES: usize = 256;
+const MAX_CACHED_IMAGES: usize = 512;
 
 /// Quick filter pill selection on the Addons page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,8 +191,8 @@ pub struct App {
     pub source_auth: HashMap<String, addon_shared::AuthInfo>,
     pub publish_status: HashMap<String, addon_shared::publish::PublishStatus>,
     pub remote: HashMap<String, Result<Vec<RemoteAddon>, String>>,
-    /// Collapsed section keys (source URLs; `""` for removed sources).
-    pub collapsed: HashSet<String>,
+    /// Expanded section keys in the unified "All sources" view (all sections start collapsed by default).
+    pub expanded_sections: HashSet<String>,
     pub busy: bool,
     /// Non-empty when settings failed to load/back up; refuses saves to prevent data loss.
     pub save_blocked: Option<String>,
@@ -306,6 +307,7 @@ pub struct Row {
     pub unsigned: bool,
     pub restricted: bool,
     pub disabled: bool,
+    pub has_live_sync: bool,
     pub dependents: Vec<String>,
     pub note: String,
     pub action: String,
@@ -364,7 +366,7 @@ pub struct Details {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    Source(SourceHeading),
+    Source(Box<SourceHeading>),
     Tag { name: String, count: usize },
     Addon(Box<Row>),
 }
@@ -381,12 +383,18 @@ pub struct SourceHeading {
     pub collapsed: bool,
     pub count: usize,
     pub installed: usize,
+    pub updates: usize,
     pub auth_enabled: bool,
     pub auth_required: bool,
     pub auth_user: String,
     /// `""`, `"ok"`, `"forbidden"`, or `"unavailable"`.
     pub auth_status: String,
     pub auth_message: String,
+    /// Number of addons on this source rejected due to a publisher key / signature mismatch.
+    pub key_mismatch_count: usize,
+    pub is_classic: bool,
+    pub icon: Option<Arc<DecodedImage>>,
+    pub icon_source: Option<ImageSource>,
 }
 
 impl SourceHeading {
@@ -401,15 +409,21 @@ impl SourceHeading {
             collapsed: false,
             count: 0,
             installed: 0,
+            updates: 0,
             auth_enabled: false,
             auth_required: false,
             auth_user: String::new(),
             auth_status: String::new(),
             auth_message: String::new(),
+            key_mismatch_count: 0,
+            is_classic: false,
+            icon: None,
+            icon_source: None,
         }
     }
 }
 
+pub const DASHBOARD_KEY: &str = "__dashboard__";
 pub const ALL_SOURCES_KEY: &str = "__all__";
 pub const OTHER_SECTION: &str = "";
 pub const LOCAL_SECTION: &str = "local";
@@ -421,7 +435,7 @@ pub const DETECTED_SECTION: &str = "detected";
 pub struct SidebarSource {
     pub key: String,
     pub name: String,
-    /// `"all"`, `"server"`, `"github"`, `"local"`, or `"other"`.
+    /// `"dashboard"`, `"all"`, `"server"`, `"github"`, `"local"`, or `"other"`.
     pub kind: &'static str,
     pub initial: String,
     pub count: usize,
@@ -429,6 +443,9 @@ pub struct SidebarSource {
     /// Status dot tone: `""`, `"ok"`, `"auth"`, `"attention"`, or `"error"`.
     pub status_tone: &'static str,
     pub selected: bool,
+    pub is_classic: bool,
+    pub icon: Option<Arc<DecodedImage>>,
+    pub icon_source: Option<ImageSource>,
 }
 
 /// How a row's status should be coloured.
@@ -444,6 +461,7 @@ pub enum Tone {
 pub struct Snapshot {
     pub sources: Vec<Source>,
     pub source_auth: HashMap<String, addon_shared::AuthInfo>,
+    pub source_icons: HashMap<String, Arc<DecodedImage>>,
     pub settings_path: String,
     pub install_dir: String,
     pub auto_detect_install_dir: bool,
@@ -453,6 +471,9 @@ pub struct Snapshot {
     pub update_interval_minutes: u32,
     pub tray_notifications: bool,
     pub accent: String,
+    pub theme: ThemePreset,
+    pub custom_theme: CustomThemeColors,
+    pub theme_export_code: String,
     pub renderer: Renderer,
     pub allow_http: bool,
     pub allow_unsigned: bool,
@@ -465,7 +486,9 @@ pub struct Snapshot {
     pub sidebar_sources: Vec<SidebarSource>,
     pub filter: FilterBy,
     pub filter_counts: FilterCounts,
+    pub query: String,
     pub shown_addon_count: usize,
+    pub total_addon_count: usize,
     pub icon_targets: Vec<ImageSource>,
     pub pending_update_count: usize,
     pub autostart_supported: bool,
@@ -611,7 +634,20 @@ impl App {
             Ok(s) => (s, None, !existed),
             Err(e) => {
                 let backup = settings_path.with_extension("kdl.broken");
-                let msg = match std::fs::copy(&settings_path, &backup) {
+                let backup_result = (|| -> std::io::Result<u64> {
+                    if let Ok(m) = std::fs::symlink_metadata(&settings_path) {
+                        if m.file_type().is_symlink() {
+                            return Err(std::io::Error::other("refusing to copy symlinked settings file"));
+                        }
+                    }
+                    if let Ok(m) = std::fs::symlink_metadata(&backup) {
+                        if m.file_type().is_symlink() {
+                            return Err(std::io::Error::other("refusing to overwrite symlinked backup file"));
+                        }
+                    }
+                    std::fs::copy(&settings_path, &backup)
+                })();
+                let msg = match backup_result {
                     Ok(_) => format!(
                         "Could not read the settings ({e:#}). Started fresh; the old file was copied to {}.",
                         backup.display()
@@ -687,7 +723,7 @@ impl App {
             source_auth: HashMap::new(),
             publish_status: HashMap::new(),
             remote: HashMap::new(),
-            collapsed: HashSet::new(),
+            expanded_sections: HashSet::new(),
             busy: false,
             save_blocked,
             last_check: None,
@@ -810,13 +846,13 @@ impl App {
         ))
     }
 
-    /// Extra remote hosts allowed for icon and README image fetches.
-    pub fn allowed_image_hosts(&self) -> Vec<String> {
-        let mut hosts = Vec::new();
+    /// Extra remote `(scheme, host, port)` origins allowed for icon and README image fetches.
+    pub fn allowed_image_origins(&self) -> Vec<markdown::AllowedOrigin> {
+        let mut origins = Vec::new();
         let mut push = |raw: &str| {
-            if let Some(h) = markdown::host_from_url(raw) {
-                if !hosts.iter().any(|x: &String| x.eq_ignore_ascii_case(&h)) {
-                    hosts.push(h);
+            if let Some(origin) = markdown::AllowedOrigin::from_url(raw) {
+                if !origins.contains(&origin) {
+                    origins.push(origin);
                 }
             }
         };
@@ -827,7 +863,7 @@ impl App {
                 push("https://assets.gaijin.dev");
             }
         }
-        hosts
+        origins
     }
 
     /// True when plain `http://` image fetches are allowed (dev mode or local test raw host).
@@ -865,8 +901,8 @@ impl App {
     }
 
     pub fn toggle_section(&mut self, key: &str) {
-        if !self.collapsed.remove(key) {
-            self.collapsed.insert(key.to_string());
+        if !self.expanded_sections.remove(key) {
+            self.expanded_sections.insert(key.to_string());
         }
     }
 
@@ -883,11 +919,7 @@ impl App {
             bail!("{url} is not an https:// address");
         }
         if !self.settings.allow_http {
-            bail!(
-                "{url} uses plain http://, which anyone on the network can read and change. \
-                 Use an https:// address, or for development turn on Settings → Development → \
-                 \"Allow plain http\"."
-            );
+            bail!("{url} uses plain http:// — use https:// or enable \"Allow plain http\" in Settings → Advanced.");
         }
         Ok(())
     }
@@ -1076,13 +1108,18 @@ impl App {
             }
             (SourceKind::Signed, None) => format!("Added {name} without a publisher key (development only)."),
         };
-        self.settings.sources.push(Source {
+        let new_source = Source {
             name,
             url,
             key,
             kind,
             auto_update: false,
-        });
+        };
+        if kind == SourceKind::Classic {
+            self.settings.sources.insert(0, new_source);
+        } else {
+            self.settings.sources.push(new_source);
+        }
         self.save()?;
         Ok(message)
     }
@@ -1174,12 +1211,22 @@ impl App {
         self.save()
     }
 
+    /// Defaults the active sidebar view to Dashboard on launch when addons are installed
+    /// and no explicit source was previously saved (without overriding pending bundled configs).
+    pub fn apply_default_landing_source(&mut self) {
+        if self.settings.selected_source.is_none()
+            && self.pending_bundled.is_none()
+            && (!self.settings.addons.is_empty() || !self.detected.is_empty())
+        {
+            self.settings.selected_source = Some(DASHBOARD_KEY.to_string());
+        }
+    }
+
     pub fn set_selected_source(&mut self, key: &str) -> Result<()> {
-        let next = if key == ALL_SOURCES_KEY {
-            None
-        } else {
-            Some(key.to_string())
-        };
+        if key == DASHBOARD_KEY && self.filter == FilterBy::Installed {
+            self.filter = FilterBy::All;
+        }
+        let next = Some(key.to_string());
         if self.settings.selected_source == next {
             return Ok(());
         }
@@ -1301,6 +1348,147 @@ impl App {
         self.settings.accent = color.clone();
         self.save()?;
         Ok(format!("Accent colour set to {color}."))
+    }
+
+    pub fn set_theme(&mut self, key: &str) -> Result<String> {
+        let preset = ThemePreset::from_key(key).ok_or_else(|| {
+            anyhow!("unknown theme {key:?}; use dark, midnight, light, high-contrast, nord, catppuccin, rose or custom")
+        })?;
+        self.settings.theme = preset;
+        if preset != ThemePreset::Custom {
+            self.settings.custom_theme = CustomThemeColors::default();
+        }
+        self.save()?;
+        Ok(format!("Theme set to {}.", preset.label()))
+    }
+
+    /// Exports the currently active palette and accent colour as a compact shareable code.
+    pub fn export_theme_code(&self) -> String {
+        let (bw, bb, bc, bt) = self.settings.theme.base_hexes();
+        let use_custom = self.settings.theme == ThemePreset::Custom;
+        let w = if use_custom {
+            self.settings.custom_theme.window.as_deref().unwrap_or(bw)
+        } else {
+            bw
+        };
+        let b = if use_custom {
+            self.settings.custom_theme.bar.as_deref().unwrap_or(bb)
+        } else {
+            bb
+        };
+        let c = if use_custom {
+            self.settings.custom_theme.card.as_deref().unwrap_or(bc)
+        } else {
+            bc
+        };
+        let t = if use_custom {
+            self.settings.custom_theme.text.as_deref().unwrap_or(bt)
+        } else {
+            bt
+        };
+        format!("add-on-me-theme:{w},{b},{c},{t},{}", self.settings.accent)
+    }
+
+    /// Parses and applies a shareable theme code (`add-on-me-theme:#window,#bar,#card,#text[,#accent]`).
+    pub fn import_theme_code(&mut self, raw: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        let body = if trimmed
+            .get(..16)
+            .is_some_and(|p| p.eq_ignore_ascii_case("add-on-me-theme:"))
+        {
+            &trimmed[16..]
+        } else {
+            trimmed
+        }
+        .trim();
+        let parts: Vec<&str> = if body.contains(',') {
+            body.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+        } else {
+            body.split_whitespace().collect()
+        };
+        if parts.len() != 4 && parts.len() != 5 {
+            bail!("Theme code must contain 4 or 5 hex colours (add-on-me-theme:#window,#bar,#card,#text,#accent).");
+        }
+        let mut parsed = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let color = normalize_color(part)
+                .ok_or_else(|| anyhow!("{part:?} is not a valid #rrggbb colour in the theme code"))?;
+            parsed.push(color);
+        }
+        self.settings.theme = ThemePreset::Custom;
+        self.settings.custom_theme = CustomThemeColors {
+            window: Some(parsed[0].clone()),
+            bar: Some(parsed[1].clone()),
+            card: Some(parsed[2].clone()),
+            text: Some(parsed[3].clone()),
+        };
+        if let Some(accent) = parsed.get(4) {
+            self.settings.accent = accent.clone();
+        }
+        self.save()?;
+        Ok("Applied shared theme.".into())
+    }
+
+    pub fn set_custom_theme_color(&mut self, slot: &str, text: &str) -> Result<String> {
+        let trimmed = text.trim();
+        let value = if trimmed.is_empty() {
+            None
+        } else {
+            Some(normalize_color(trimmed).ok_or_else(|| anyhow!("{trimmed:?} is not a colour; use the form #17171a"))?)
+        };
+        if !matches!(slot, "window" | "bar" | "card" | "text") {
+            bail!("unknown theme color slot {slot:?}");
+        }
+        // Preserve the currently active preset's other colours when customizing from a built-in palette.
+        if value.is_some() && self.settings.theme != ThemePreset::Custom {
+            let (bw, bb, bc, bt) = self.settings.theme.base_hexes();
+            self.settings.custom_theme = CustomThemeColors {
+                window: Some(bw.into()),
+                bar: Some(bb.into()),
+                card: Some(bc.into()),
+                text: Some(bt.into()),
+            };
+        }
+        match slot {
+            "window" => self.settings.custom_theme.window = value.clone(),
+            "bar" => self.settings.custom_theme.bar = value.clone(),
+            "card" => self.settings.custom_theme.card = value.clone(),
+            "text" => self.settings.custom_theme.text = value.clone(),
+            _ => unreachable!(),
+        }
+        if !self.settings.custom_theme.is_empty() {
+            self.settings.theme = ThemePreset::Custom;
+        } else if self.settings.theme == ThemePreset::Custom {
+            self.settings.theme = ThemePreset::Dark;
+        }
+        self.save()?;
+        Ok(match value {
+            Some(c) => format!("Updated custom {slot} colour to {c}."),
+            None => format!("Reset custom {slot} colour."),
+        })
+    }
+
+    pub fn update_source_key(&mut self, url: &str, new_key: &str) -> Result<String> {
+        let trimmed = new_key.trim();
+        if parse_public_key(trimmed).is_none() {
+            bail!("{trimmed:?} is not a valid publisher key; it should look like ed25519:…");
+        }
+        let Some(src) = self.settings.sources.iter_mut().find(|s| s.url == url) else {
+            bail!("Source {url:?} not found.");
+        };
+        if src.kind != SourceKind::Signed {
+            bail!("{} is not a signed addon server.", src.name);
+        }
+        let name = src.name.clone();
+        src.key = Some(trimmed.to_string());
+        for addon in &mut self.settings.addons {
+            if addon.source.url == url {
+                addon.source.key = Some(trimmed.to_string());
+            }
+        }
+        self.trust_cache.lock_or_recover().remove(url);
+        self.save()?;
+        Ok(format!("Updated pinned publisher key for {name}."))
     }
 
     /// Chooses how the window is drawn. The choice is read at start-up.

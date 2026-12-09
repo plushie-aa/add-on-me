@@ -1,0 +1,34 @@
+# Optional fast-dev Cargo configuration (Bevy-style).
+# Requires Rust nightly + `rustup component add rustc-codegen-cranelift-preview`.
+#
+# Use per-command without affecting stable CI or release builds:
+#   cargo --config .cargo/config.fast.toml test --workspace
+#   cargo --config .cargo/config.fast.toml build -p add-on-me
+#
+# Or copy into ~/.cargo/config.toml to make it your local default for dev builds.
+
+[unstable]
+codegen-backend = true
+
+[profile.dev]
+codegen-backend = "cranelift"
+
+# Keep third-party dependencies and Slint's monolithic generated `addon-ui` on LLVM:
+# - Third-party crates compile once and may rely on SIMD/intrinsics.
+# - `addon-ui` is a single ~28 MB generated file where LLVM at `-O0` (`debug = false`)
+#   outperforms Cranelift (~3m vs ~5m), while Cranelift speeds up `addon-core`, `addon-server`,
+#   and `add-on-me` during day-to-day Rust edits.
+[profile.dev.package."*"]
+codegen-backend = "llvm"
+
+[profile.dev.package.addon-ui]
+codegen-backend = "llvm"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-Z", "unstable-options", "-C", "linker-features=+lld", "-Zthreads=4"]
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-Z", "unstable-options", "-C", "linker-features=+lld", "-Zthreads=4"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Z", "unstable-options", "-C", "linker-features=+lld", "-Zthreads=4"]

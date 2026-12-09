@@ -258,7 +258,7 @@ async fn certificate_size_symlink_and_image_host_restrictions() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("untrusted host"), "{err}");
+    assert!(err.contains("untrusted origin"), "{err}");
 
     use axum::{
         http::{header, StatusCode},
@@ -277,12 +277,49 @@ async fn certificate_size_symlink_and_image_host_restrictions() {
         }),
     ))
     .await;
+    let redir_origin = crate::markdown::AllowedOrigin::from_url(&redir_srv).unwrap();
     let err = api
-        .fetch_image(&format!("{redir_srv}/img.png"), &["127.0.0.1".into()], true, None)
+        .fetch_image(
+            &format!("{redir_srv}/img.png"),
+            std::slice::from_ref(&redir_origin),
+            true,
+            None,
+        )
         .await
         .unwrap_err()
         .to_string();
-    assert!(err.contains("untrusted host"), "{err}");
+    assert!(err.contains("untrusted origin"), "{err}");
+
+    // Authenticated image fetches must refuse redirects outright, even to the same origin.
+    let same_redir_srv = start(Router::new().route(
+        "/api/addons/foo/icon",
+        get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/other")]).into_response() }),
+    ))
+    .await;
+    let same_origin_allow = crate::markdown::AllowedOrigin::from_url(&same_redir_srv).unwrap();
+    let err = api
+        .fetch_image(
+            &format!("{same_redir_srv}/api/addons/foo/icon"),
+            &[same_origin_allow],
+            true,
+            Some("secret-token"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("refusing redirect on authenticated"), "{err}");
+
+    // Same host on a different port must be rejected even when allow_http=true.
+    let other_port_url = format!(
+        "http://127.0.0.1:{}/img.png",
+        redir_origin.port.wrapping_add(1).max(1024)
+    );
+    let err = api
+        .fetch_image(&other_port_url, &[redir_origin], true, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("untrusted origin"), "{err}");
 }
 
 #[tokio::test]

@@ -41,8 +41,8 @@ use crate::{
     },
     publish_callbacks::{inspect_publish_source_async, sync_publish_view},
     view_model::{
-        apply, apply_changelog, apply_publish, grid_columns_for_width, set_status, sync_update_preview_ui,
-        window_grid_columns, PublishViewData,
+        apply, apply_changelog, apply_publish, grid_columns_for_width, set_status, sync_custom_theme_inputs,
+        sync_update_preview_ui, window_grid_columns, PublishViewData,
     },
 };
 
@@ -74,6 +74,7 @@ struct Ctx {
     changelog_cache: Arc<Mutex<ChangelogCache>>,
     loading_changelog: Arc<AtomicBool>,
     refresh_pending: Arc<AtomicBool>,
+    auto_collapsed_sidebar: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +85,34 @@ struct Drawing {
 
 thread_local! {
     static WINDOW: RefCell<Option<AppWindow>> = const { RefCell::new(None) };
+    static TOAST_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+}
+
+static TOAST_GEN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn show_toast(ui: &AppWindow, text: &str, is_error: bool) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        ui.set_toast_visible(false);
+        return;
+    }
+    let gen = TOAST_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    ui.set_toast_message(trimmed.into());
+    ui.set_toast_is_error(is_error);
+    ui.set_toast_visible(true);
+    let weak = ui.as_weak();
+    let duration = std::time::Duration::from_millis(if is_error { 7000 } else { 4000 });
+    TOAST_TIMER.with(|cell| {
+        let timer = slint::Timer::default();
+        timer.start(slint::TimerMode::SingleShot, duration, move || {
+            if TOAST_GEN.load(Ordering::SeqCst) == gen {
+                if let Some(ui) = weak.upgrade() {
+                    ui.set_toast_visible(false);
+                }
+            }
+        });
+        *cell.borrow_mut() = Some(timer);
+    });
 }
 
 impl Ctx {
@@ -141,7 +170,8 @@ fn main() -> Result<()> {
     let bundled_path = settings::bundled_config_path();
     let (app, startup_message) = App::open_with_bundled_deferred(settings_path, bundled_path.as_deref());
 
-    // Default to Slint's CPU renderer unless OpenGL is chosen or `SLINT_BACKEND` overrides it.
+    // Default to Slint's OpenGL renderer (which falls back to CPU automatically if unavailable)
+    // unless Software is explicitly chosen in settings or `SLINT_BACKEND` overrides it.
     let drawing = Drawing {
         gpu: app.settings.renderer == settings::Renderer::OpenGl,
         forced: std::env::var_os("SLINT_BACKEND").is_some(),
@@ -211,12 +241,14 @@ fn main() -> Result<()> {
         changelog_cache: Arc::default(),
         loading_changelog: Arc::new(AtomicBool::new(false)),
         refresh_pending: Arc::new(AtomicBool::new(false)),
+        auto_collapsed_sidebar: Arc::new(AtomicBool::new(false)),
     };
     *ctx_slot.lock_or_recover() = Some(ctx.clone());
 
     if let Some(msg) = &startup_message {
         eprintln!("{msg}");
     }
+    ctx.shared.write_or_recover().apply_default_landing_source();
     if !start_in_tray {
         open_window(&ctx);
         if let Some(msg) = startup_message {
@@ -228,6 +260,7 @@ fn main() -> Result<()> {
         let scan_ctx = ctx.clone();
         ctx.runtime.clone().spawn(async move {
             app::rescan_detected_async(&scan_ctx.shared).await;
+            scan_ctx.shared.write_or_recover().apply_default_landing_source();
             refresh_view_and_icons(&scan_ctx);
         });
     }
@@ -334,12 +367,15 @@ fn open_window(ctx: &Ctx) {
         ss.set_self_update_key(first.self_update_key.clone().into());
         ss.set_running_gpu(ctx.drawing.gpu);
         ss.set_renderer_forced(ctx.drawing.forced);
+        sync_custom_theme_inputs(&ui, first.theme, &first.custom_theme);
     }
     ui.set_search(saved_query.into());
     ui.set_can_browse(file_chooser().is_some());
-    // Compute initial grid column count for the restored logical window width and sidebar state.
+    // Compute initial grid column count and compact layout flag for the restored logical window width.
     let cols = grid_columns_for_width(saved_size.0 as f32, first.sidebar_open);
     ctx.grid_columns.store(cols, Ordering::Relaxed);
+    let initial_content_w = saved_size.0 as f32 - if first.sidebar_open { 224.0 } else { 0.0 };
+    ui.set_compact_window(initial_content_w < 560.0);
     view_model::init_static_models(&ui);
     let initial_icons = first.icon_targets.clone();
     apply(&ui, first, cols, &signing_in);
@@ -347,6 +383,68 @@ fn open_window(ctx: &Ctx) {
 
     ui_callbacks::wire_ui_callbacks(&ui, ctx);
     publish_callbacks::wire_publish_callbacks(&ui, ctx);
+
+    // Custom frameless title bar controls (drag, edge-resize, minimize, maximize/restore, close).
+    ui.on_window_drag({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    let _ = w.drag_window();
+                });
+            }
+        }
+    });
+    ui.on_window_resize({
+        let weak = ui.as_weak();
+        move |edge| {
+            use slint::winit_030::winit::window::ResizeDirection;
+            let dir = match edge.as_str() {
+                "n" => ResizeDirection::North,
+                "s" => ResizeDirection::South,
+                "e" => ResizeDirection::East,
+                "w" => ResizeDirection::West,
+                "ne" => ResizeDirection::NorthEast,
+                "nw" => ResizeDirection::NorthWest,
+                "se" => ResizeDirection::SouthEast,
+                "sw" => ResizeDirection::SouthWest,
+                _ => return,
+            };
+            if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| {
+                    let _ = w.drag_resize_window(dir);
+                });
+            }
+        }
+    });
+    ui.on_window_minimize({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.window().with_winit_window(|w| w.set_minimized(true));
+            }
+        }
+    });
+    ui.on_window_toggle_maximize({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let next = !ui.window().is_maximized();
+                ui.window().set_maximized(next);
+                ui.set_window_maximized(next);
+            }
+        }
+    });
+    ui.on_window_close({
+        let ctx = ctx.clone();
+        move || {
+            if ctx.tray.available() {
+                close_to_tray(&ctx);
+            } else {
+                let _ = slint::quit_event_loop();
+            }
+        }
+    });
 
     // Native OS file drag-and-drop, window-size persistence & live responsive Grid recalculation.
     let resize_save_timer = Rc::new(slint::Timer::default());
@@ -365,7 +463,17 @@ fn open_window(ctx: &Ctx) {
                     let logical_w = size.width as f32 / scale;
                     let logical_h = size.height as f32 / scale;
                     if logical_w > 0.0 {
-                        let cols = grid_columns_for_width(logical_w, ui.get_sidebar_open());
+                        if logical_w < 760.0 && ui.get_sidebar_open() {
+                            ctx.auto_collapsed_sidebar.store(true, Ordering::Relaxed);
+                            ui.set_sidebar_open(false);
+                        } else if logical_w >= 780.0 && ctx.auto_collapsed_sidebar.swap(false, Ordering::Relaxed) {
+                            let saved_open = ctx.shared.read_or_recover().settings.sidebar_open;
+                            ui.set_sidebar_open(saved_open);
+                        }
+                        let sidebar_now = ui.get_sidebar_open();
+                        let content_w = logical_w - if sidebar_now { 224.0 } else { 0.0 };
+                        ui.set_compact_window(content_w < 560.0);
+                        let cols = grid_columns_for_width(logical_w, sidebar_now);
                         let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
                         if prev != cols && ctx.shared.read_or_recover().settings.view_mode == settings::ViewMode::Grid {
                             ui.set_expanded_row_y(-1.0);
@@ -373,10 +481,14 @@ fn open_window(ctx: &Ctx) {
                             refresh_view(&ctx);
                         }
                     }
+                    let is_max = ui.window().is_maximized();
+                    if ui.get_window_maximized() != is_max {
+                        ui.set_window_maximized(is_max);
+                    }
                     let w = logical_w.round() as u32;
                     let h = logical_h.round() as u32;
-                    // Ignore minimized (0x0) or transient tiny sizes on Windows.
-                    if w >= settings::MIN_WINDOW_WIDTH && h >= settings::MIN_WINDOW_HEIGHT {
+                    // Ignore minimized (0x0), maximized, or transient tiny sizes on Windows.
+                    if !is_max && w >= settings::MIN_WINDOW_WIDTH && h >= settings::MIN_WINDOW_HEIGHT {
                         *ctx.window_size.lock_or_recover() = Some((w, h));
                         let save_ctx = ctx.clone();
                         resize_save_timer.start(
@@ -387,10 +499,17 @@ fn open_window(ctx: &Ctx) {
                     }
                 }
                 WindowEvent::HoveredFile(_) => {
+                    let in_publish_submit = ui.get_show_publish()
+                        && !ui.get_show_settings()
+                        && ui.global::<PublishState>().get_publish_tab() == 0;
+                    let on_addons_page = !ui.get_show_settings() && !ui.get_show_publish();
                     if !ui.get_busy()
                         && !ui.get_show_bundled_prompt()
                         && !ui.get_show_autostart_prompt()
-                        && ui.get_show_local()
+                        && !ui.get_show_profile_import()
+                        && !ui.get_show_update_preview()
+                        && !ui.get_show_readme()
+                        && (ui.get_show_local() || in_publish_submit || on_addons_page)
                     {
                         ui.set_dragging_file(true);
                     }
@@ -460,7 +579,10 @@ fn open_window(ctx: &Ctx) {
                             Err(msg) if dialog_open => {
                                 ui.set_local_error(msg.into());
                             }
-                            Err(_) => {}
+                            Err(msg) => {
+                                set_status(&ui, &msg, true);
+                                show_toast(&ui, &msg, true);
+                            }
                         });
                     });
                 }
@@ -496,7 +618,12 @@ fn open_window(ctx: &Ctx) {
 }
 
 fn sync_grid_columns(ctx: &Ctx, ui: &AppWindow, sidebar_override: Option<bool>) {
-    let cols = window_grid_columns(ui, sidebar_override);
+    let scale = ui.window().scale_factor().max(0.5);
+    let phys_w = ui.window().size().width;
+    let logical_w = if phys_w > 0 { phys_w as f32 / scale } else { 1120.0 };
+    let sidebar = sidebar_override.unwrap_or_else(|| ui.get_sidebar_open());
+    ui.set_compact_window((logical_w - if sidebar { 224.0 } else { 0.0 }) < 560.0);
+    let cols = grid_columns_for_width(logical_w, sidebar);
     let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
     if prev != cols && ctx.shared.read_or_recover().settings.view_mode == settings::ViewMode::Grid {
         ui.set_expanded_row_y(-1.0);
@@ -662,23 +789,40 @@ where
     F: FnOnce(Ctx) -> Fut,
     Fut: Future<Output = Result<String>> + Send + 'static,
 {
+    run_inner(ctx, None, busy_message, op)
+}
+
+/// Runs one serialized background task tied to a specific addon card (`source_url|id` or `id`).
+fn run_for_addon<F, Fut>(ctx: &Ctx, addon_key: String, busy_message: String, op: F) -> bool
+where
+    F: FnOnce(Ctx) -> Fut,
+    Fut: Future<Output = Result<String>> + Send + 'static,
+{
+    run_inner(ctx, Some(addon_key), busy_message, op)
+}
+
+fn run_inner<F, Fut>(ctx: &Ctx, addon_key: Option<String>, busy_message: String, op: F) -> bool
+where
+    F: FnOnce(Ctx) -> Fut,
+    Fut: Future<Output = Result<String>> + Send + 'static,
+{
     {
         let mut app = ctx.shared.write_or_recover();
         if app.busy {
             drop(app);
             ctx.with_ui(|ui| {
-                set_status(
-                    &ui,
-                    "Another operation is in progress — please wait for it to finish.",
-                    true,
-                );
+                let msg = "Another operation is in progress — please wait for it to finish.";
+                set_status(&ui, msg, true);
+                show_toast(&ui, msg, true);
             });
             return false;
         }
         app.busy = true;
     }
+    let busy_addon_key = addon_key.unwrap_or_default();
     ctx.with_ui(move |ui| {
         ui.set_busy(true);
+        ui.set_busy_addon_key(busy_addon_key.into());
         ui.set_download_progress(-1.0);
         set_status(&ui, &busy_message, false);
     });
@@ -719,7 +863,10 @@ where
             )),
         };
         ctx.shared.write_or_recover().busy = false;
-        ctx.with_ui(|ui| ui.set_download_progress(-1.0));
+        ctx.with_ui(|ui| {
+            ui.set_download_progress(-1.0);
+            ui.set_busy_addon_key("".into());
+        });
         refresh_view_and_icons(&ctx);
         // When running minimized in the tray, notify on completed auto-updates
         // or newly detected pending addon updates (deduplicated per session).
@@ -809,6 +956,9 @@ fn refresh_view_returning_icons(ctx: &Ctx) -> Option<Vec<markdown::ImageSource>>
         return None;
     }
     let mut snapshot = ctx.shared.read_or_recover().snapshot();
+    if ctx.auto_collapsed_sidebar.load(Ordering::Relaxed) {
+        snapshot.sidebar_open = false;
+    }
     let targets = std::mem::take(&mut snapshot.icon_targets);
     let cols = ctx.grid_columns.load(Ordering::Relaxed).clamp(1, 4);
     let signing_in = ctx.signing_in.lock_or_recover().clone();
@@ -828,5 +978,10 @@ fn show_result(ctx: &Ctx, result: Result<String>) {
         Ok(msg) => (msg, false),
         Err(e) => (format!("{e:#}"), true),
     };
-    ctx.with_ui(move |ui| set_status(&ui, &text, is_error));
+    ctx.with_ui(move |ui| {
+        set_status(&ui, &text, is_error);
+        if !text.trim().is_empty() {
+            show_toast(&ui, &text, is_error);
+        }
+    });
 }

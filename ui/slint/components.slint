@@ -1,7 +1,215 @@
 // Reusable UI building blocks for add on me.
 
-import { LineEdit, ScrollView, Spinner } from "std-widgets.slint";
+import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, MarkdownBlock, SidebarSourceItem } from "theme.slint";
+
+// Fully themed single-line text input replacing std-widgets' hardcoded Fluent LineEdit.
+export component LineEdit inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    in property <bool> enabled: true;
+    in property <length> font-size: 13px;
+    in property <length> pad-right: 10px;
+    callback edited(string);
+    callback accepted(string);
+
+    forward-focus: ti;
+
+    height: 32px;
+    min-width: 60px;
+    border-radius: 6px;
+    border-width: ti.has-focus ? 1.5px : 1px;
+    border-color: !root.enabled ? Colors.border.with-alpha(0.5)
+        : ti.has-focus ? Theme.accent
+        : hover-ta.has-hover ? Colors.border.brighter(0.25)
+        : Colors.border;
+    background: !root.enabled ? Colors.subtle-disabled
+        : ti.has-focus ? Colors.inset
+        : hover-ta.has-hover ? Colors.subtle-hover
+        : Colors.inset;
+    animate border-color { duration: 90ms; }
+    animate background { duration: 90ms; }
+    accessible-role: text-input;
+    accessible-value: root.text;
+    accessible-placeholder-text: root.placeholder-text;
+
+    changed text => {
+        if ti.preferred-width <= sc.width {
+            sc.viewport-x = 0px;
+        }
+    }
+
+    hover-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.text;
+        clicked => { ti.focus(); }
+    }
+
+    Rectangle {
+        x: 10px;
+        y: 0px;
+        width: max(0px, parent.width - 10px - root.pad-right);
+        height: 100%;
+        clip: true;
+
+        if root.text == "" && root.placeholder-text != "": Text {
+            width: 100%;
+            height: 100%;
+            text: root.placeholder-text;
+            color: Colors.muted;
+            font-size: root.font-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        sc := Flickable {
+            width: 100%;
+            height: 100%;
+            interactive: false;
+            viewport-width: max(self.width, ti.preferred-width + 6px);
+            viewport-height: self.height;
+
+            ti := TextInput {
+                width: max(sc.width, self.preferred-width + 4px);
+                height: 100%;
+                text <=> root.text;
+                enabled: root.enabled;
+                single-line: true;
+                font-size: root.font-size;
+                color: root.enabled ? Colors.text : Colors.muted;
+                selection-background-color: Theme.accent.with-alpha(0.35);
+                selection-foreground-color: Colors.text;
+                vertical-alignment: center;
+                cursor-position-changed(pos) => {
+                    if pos.x + sc.viewport-x > sc.width - 6px {
+                        sc.viewport-x = min(0px, sc.width - 6px - pos.x);
+                    } else if pos.x + sc.viewport-x < 2px {
+                        sc.viewport-x = min(0px, 2px - pos.x);
+                    }
+                }
+                edited => {
+                    if self.preferred-width <= sc.width {
+                        sc.viewport-x = 0px;
+                    }
+                    root.edited(self.text);
+                }
+                accepted => { root.accepted(self.text); }
+            }
+        }
+    }
+}
+
+// Fully themed numeric stepper replacing std-widgets' hardcoded Fluent SpinBox.
+export component NumberStepper inherits Rectangle {
+    in property <int> minimum: 1;
+    in property <int> maximum: 10080;
+    in-out property <int> value: 30;
+    in property <bool> enabled: true;
+    callback edited(int);
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: !root.enabled ? Colors.border.with-alpha(0.5) : Colors.border;
+    background: !root.enabled ? Colors.subtle-disabled : Colors.inset;
+    opacity: root.enabled ? 1.0 : 0.55;
+    clip: true;
+
+    changed value => {
+        num-input.text = "" + root.value;
+    }
+
+    HorizontalLayout {
+        spacing: 0px;
+        Rectangle {
+            width: 28px;
+            background: !root.enabled || root.value <= root.minimum ? transparent
+                : dec-ta.pressed ? Colors.subtle-pressed
+                : dec-ta.has-hover ? Colors.subtle-hover
+                : Colors.subtle-fill;
+            Text {
+                text: "−";
+                color: !root.enabled || root.value <= root.minimum ? Colors.muted : Colors.text;
+                font-size: 14px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            dec-ta := TouchArea {
+                enabled: root.enabled && root.value > root.minimum;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.value = max(root.minimum, root.value - (root.value > 60 ? 15 : root.value > 15 ? 5 : 1));
+                    num-input.text = "" + root.value;
+                    root.edited(root.value);
+                }
+            }
+        }
+        Rectangle { width: 1px; background: Colors.border; }
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 44px;
+            num-input := TextInput {
+                width: 100%;
+                height: 100%;
+                text: "" + root.value;
+                input-type: number;
+                single-line: true;
+                enabled: root.enabled;
+                color: root.enabled ? Colors.text : Colors.muted;
+                selection-background-color: Theme.accent.with-alpha(0.35);
+                selection-foreground-color: Colors.text;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                changed has-focus => {
+                    if !self.has-focus {
+                        if self.text.is-float() {
+                            let next = clamp(round(self.text.to-float()), root.minimum, root.maximum);
+                            if next != root.value {
+                                root.value = next;
+                                root.edited(root.value);
+                            }
+                        }
+                        self.text = "" + root.value;
+                    }
+                }
+                accepted => {
+                    if self.text.is-float() {
+                        root.value = clamp(round(self.text.to-float()), root.minimum, root.maximum);
+                        root.edited(root.value);
+                    }
+                    self.text = "" + root.value;
+                }
+            }
+        }
+        Rectangle { width: 1px; background: Colors.border; }
+        Rectangle {
+            width: 28px;
+            background: !root.enabled || root.value >= root.maximum ? transparent
+                : inc-ta.pressed ? Colors.subtle-pressed
+                : inc-ta.has-hover ? Colors.subtle-hover
+                : Colors.subtle-fill;
+            Text {
+                text: "+";
+                color: !root.enabled || root.value >= root.maximum ? Colors.muted : Colors.text;
+                font-size: 14px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            inc-ta := TouchArea {
+                enabled: root.enabled && root.value < root.maximum;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.value = min(root.maximum, root.value + (root.value >= 60 ? 15 : root.value >= 15 ? 5 : 1));
+                    num-input.text = "" + root.value;
+                    root.edited(root.value);
+                }
+            }
+        }
+    }
+}
 
 // A button filled with the accent colour, for the main action.
 export component AccentButton inherits Rectangle {
@@ -74,11 +282,321 @@ export component Chevron inherits Rectangle {
     }
 }
 
-// Segmented List / Grid view mode toggle with active mode highlight.
+// Crisp vector checkmark drawn with Path (no font-glyph dependency on Windows/Linux).
+export component Checkmark inherits Rectangle {
+    in property <color> stroke-color: Theme.accent;
+    width: 12px;
+    height: 12px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.stroke-color;
+        stroke-width: 1.9px;
+        commands: "M 2 6.5 L 4.8 9.2 L 10 3";
+    }
+}
+
+// Crisp vector 5-point star drawn with Path (avoids missing U+2605 glyph in Segoe UI).
+export component StarIcon inherits Rectangle {
+    in property <color> fill-color: Colors.attention;
+    width: 10px;
+    height: 10px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        fill: root.fill-color;
+        commands: "M 5 0.6 L 6.3 3.4 L 9.4 3.8 L 7.1 5.9 L 7.7 9.0 L 5 7.4 L 2.3 9.0 L 2.9 5.9 L 0.6 3.8 L 3.7 3.4 Z";
+    }
+}
+
+// Crisp vector icon-only button (drawn with Path/shapes; zero font-glyph dependency).
+export component IconButton inherits Rectangle {
+    in property <string> icon; // "refresh", "settings", "sort-asc", "sort-desc"
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> size: 32px;
+    out property <bool> hovered: touch.has-hover;
+    callback clicked();
+
+    width: root.size;
+    height: root.size;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: fs.has-focus ? Colors.text
+        : root.active ? Theme.accent.with-alpha(0.55)
+        : Colors.border;
+    background: !root.enabled ? Colors.subtle-disabled
+        : touch.pressed ? Colors.subtle-pressed
+        : touch.has-hover ? Colors.subtle-hover
+        : root.active ? Theme.accent.with-alpha(0.14)
+        : Colors.subtle-fill;
+    animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    property <color> fg: !root.enabled ? Colors.muted.with-alpha(0.55)
+        : root.active ? Theme.accent
+        : touch.has-hover ? Colors.text
+        : Colors.text-soft;
+
+    if root.icon == "refresh": Path {
+        x: (parent.width - 16px) / 2;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.fg;
+        stroke-width: 1.65px;
+        commands: "M 12.8 8 A 4.8 4.8 0 1 1 11.4 4.6 M 11.7 2.1 L 11.7 5.0 L 8.8 5.0";
+    }
+
+    if root.icon == "settings": Rectangle {
+        x: (parent.width - 16px) / 2;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            stroke: root.fg;
+            stroke-width: 1.85px;
+            commands: "M 8 1.7 L 8 3.6 M 8 12.4 L 8 14.3 M 1.7 8 L 3.6 8 M 12.4 8 L 14.3 8 M 3.55 3.55 L 4.9 4.9 M 11.1 11.1 L 12.45 12.45 M 12.45 3.55 L 11.1 4.9 M 4.9 11.1 L 3.55 12.45";
+        }
+        Rectangle {
+            x: 3.5px;
+            y: 3.5px;
+            width: 9px;
+            height: 9px;
+            border-radius: 4.5px;
+            border-width: 1.75px;
+            border-color: root.fg;
+            background: transparent;
+        }
+    }
+
+    if root.icon == "sort-asc" || root.icon == "sort-desc": Path {
+        x: (parent.width - 16px) / 2;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.fg;
+        stroke-width: 1.7px;
+        commands: root.icon == "sort-asc"
+            ? "M 8 12.5 L 8 3.5 M 4.5 7 L 8 3.5 L 11.5 7"
+            : "M 8 3.5 L 8 12.5 M 4.5 9 L 8 12.5 L 11.5 9";
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Fully themed dropdown selector replacing std-widgets' hardcoded Fluent ComboBox.
+export component SelectBox inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index: 0;
+    in property <bool> enabled: true;
+    in property <string> placeholder: "Select…";
+    callback selected(string);
+
+    property <string> current-value: (root.current-index >= 0 && root.current-index < root.model.length)
+        ? root.model[root.current-index]
+        : root.placeholder;
+    property <length> popup-max-height: 240px;
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus ? Theme.accent : Colors.border;
+    background: !root.enabled ? Colors.subtle-disabled
+        : trigger-ta.pressed ? Colors.subtle-pressed
+        : trigger-ta.has-hover ? Colors.subtle-hover
+        : Colors.subtle-fill;
+    animate border-color { duration: 90ms; }
+    animate background { duration: 90ms; }
+    accessible-role: combobox;
+    accessible-label: root.current-value;
+    accessible-value: root.current-value;
+    accessible-action-default => {
+        if root.enabled && root.model.length > 0 {
+            fs.focus();
+            popup.show();
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                if root.model.length > 0 {
+                    popup.show();
+                }
+                return accept;
+            }
+            if ev.text == Key.DownArrow && root.current-index + 1 < root.model.length {
+                root.current-index += 1;
+                root.selected(root.model[root.current-index]);
+                return accept;
+            }
+            if ev.text == Key.UpArrow && root.current-index > 0 {
+                root.current-index -= 1;
+                root.selected(root.model[root.current-index]);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.current-value;
+            color: !root.enabled ? Colors.muted : Colors.text;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            Chevron {
+                width: 10px;
+                height: 10px;
+                direction: "down";
+                stroke-color: fs.has-focus ? Theme.accent : Colors.text-soft;
+            }
+        }
+    }
+
+    trigger-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            if root.model.length > 0 {
+                fs.focus();
+                popup.show();
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: max(root.width, 148px);
+        height: min(root.popup-max-height, root.model.length * 30px + 10px);
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Colors.card;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Colors.border;
+            drop-shadow-blur: 16px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: #00000070;
+            clip: true;
+
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.visible-width;
+                VerticalLayout {
+                    padding: 5px;
+                    spacing: 2px;
+                    alignment: start;
+                    for entry[idx] in root.model: Rectangle {
+                        height: 28px;
+                        border-radius: 5px;
+                        background: idx == root.current-index
+                            ? Theme.accent.with-alpha(0.18)
+                            : opt-ta.has-hover ? Colors.subtle-hover : transparent;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 7px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 3px;
+                                    height: 14px;
+                                    border-radius: 1.5px;
+                                    background: idx == root.current-index ? Theme.accent : transparent;
+                                }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: entry;
+                                color: idx == root.current-index ? Colors.text : Colors.text-soft;
+                                font-size: 12px;
+                                font-weight: idx == root.current-index ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            if idx == root.current-index: VerticalLayout {
+                                alignment: center;
+                                Checkmark { width: 11px; height: 11px; stroke-color: Theme.accent; }
+                            }
+                        }
+                        opt-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.current-index = idx;
+                                root.selected(entry);
+                                popup.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Compact icon-only segmented List / Grid view mode toggle.
 export component ViewToggleButton inherits Rectangle {
     in property <bool> grid-view;
+    out property <bool> hovered: list-touch.has-hover || grid-touch.has-hover;
     callback clicked();
-    height: 28px;
+    height: 30px;
     border-radius: 6px;
     border-width: 1px;
     border-color: fs.has-focus ? Theme.accent : Colors.border;
@@ -99,30 +617,21 @@ export component ViewToggleButton inherits Rectangle {
         padding: 2px;
         spacing: 2px;
         Rectangle {
+            width: 26px;
             border-radius: 4px;
             background: !root.grid-view ? Theme.accent.with-alpha(0.22)
-                : list-touch.has-hover ? #ffffff12 : transparent;
+                : list-touch.has-hover ? Colors.subtle-hover : transparent;
             border-width: !root.grid-view ? 1px : 0px;
             border-color: Theme.accent.with-alpha(0.45);
             animate background { duration: 90ms; }
             HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                spacing: 5px;
                 alignment: center;
                 VerticalLayout {
                     alignment: center;
                     spacing: 2px;
-                    Rectangle { width: 10px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
-                    Rectangle { width: 10px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
-                    Rectangle { width: 10px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
-                }
-                Text {
-                    text: "List";
-                    font-size: 11.5px;
-                    font-weight: !root.grid-view ? 600 : 500;
-                    color: !root.grid-view ? Colors.text : Colors.muted;
-                    vertical-alignment: center;
+                    Rectangle { width: 11px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
+                    Rectangle { width: 11px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
+                    Rectangle { width: 11px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
                 }
             }
             list-touch := TouchArea {
@@ -135,37 +644,28 @@ export component ViewToggleButton inherits Rectangle {
             }
         }
         Rectangle {
+            width: 26px;
             border-radius: 4px;
             background: root.grid-view ? Theme.accent.with-alpha(0.22)
-                : grid-touch.has-hover ? #ffffff12 : transparent;
+                : grid-touch.has-hover ? Colors.subtle-hover : transparent;
             border-width: root.grid-view ? 1px : 0px;
             border-color: Theme.accent.with-alpha(0.45);
             animate background { duration: 90ms; }
             HorizontalLayout {
-                padding-left: 8px;
-                padding-right: 8px;
-                spacing: 5px;
                 alignment: center;
                 VerticalLayout {
                     alignment: center;
                     spacing: 2px;
                     HorizontalLayout {
                         spacing: 2px;
-                        Rectangle { width: 4px; height: 4px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
-                        Rectangle { width: 4px; height: 4px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                        Rectangle { width: 4.5px; height: 4.5px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                        Rectangle { width: 4.5px; height: 4.5px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
                     }
                     HorizontalLayout {
                         spacing: 2px;
-                        Rectangle { width: 4px; height: 4px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
-                        Rectangle { width: 4px; height: 4px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                        Rectangle { width: 4.5px; height: 4.5px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                        Rectangle { width: 4.5px; height: 4.5px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
                     }
-                }
-                Text {
-                    text: "Grid";
-                    font-size: 11.5px;
-                    font-weight: root.grid-view ? 600 : 500;
-                    color: root.grid-view ? Colors.text : Colors.muted;
-                    vertical-alignment: center;
                 }
             }
             grid-touch := TouchArea {
@@ -192,10 +692,10 @@ export component SoftButton inherits Rectangle {
     border-radius: 6px;
     border-width: 1px;
     border-color: fs.has-focus ? Theme.accent : Colors.border;
-    background: !root.enabled ? #ffffff08
-        : touch.pressed ? #ffffff26
-        : touch.has-hover ? #ffffff1c
-        : #ffffff10;
+    background: !root.enabled ? Colors.subtle-disabled
+        : touch.pressed ? Colors.subtle-pressed
+        : touch.has-hover ? Colors.subtle-hover
+        : Colors.subtle-fill;
     animate background { duration: 90ms; }
     accessible-role: button;
     accessible-label: root.text;
@@ -238,7 +738,7 @@ export component CheckBox inherits Rectangle {
     border-radius: 4px;
     border-width: 1.5px;
     border-color: fs.has-focus ? Colors.text : (root.checked ? Theme.accent : Colors.muted);
-    background: root.checked ? Theme.accent : (touch.has-hover ? #ffffff14 : transparent);
+    background: root.checked ? Theme.accent : (touch.has-hover ? Colors.subtle-hover : transparent);
     opacity: root.enabled ? 1.0 : 0.45;
     animate background { duration: 90ms; }
     accessible-role: checkbox;
@@ -317,7 +817,7 @@ export component Switch inherits Rectangle {
                 border-radius: 10px;
                 border-width: fs.has-focus ? 1.5px : 0px;
                 border-color: Colors.text;
-                background: root.checked ? Theme.accent : #ffffff24;
+                background: root.checked ? Theme.accent : Colors.switch-off;
                 opacity: root.enabled ? 1.0 : 0.45;
                 animate background { duration: 120ms; }
                 Rectangle {
@@ -357,7 +857,7 @@ export component Badge inherits Rectangle {
         Text {
             text: root.text;
             color: root.tint;
-            font-size: 10.5px;
+            font-size: 11px;
             font-weight: 600;
             vertical-alignment: center;
             overflow: elide;
@@ -367,14 +867,25 @@ export component Badge inherits Rectangle {
 
 export component Tag inherits Rectangle {
     in property <string> text;
+    in property <bool> active: false;
     callback clicked();
     border-radius: 4px;
-    background: touch.has-hover ? Theme.accent.with-alpha(0.3) : Theme.accent.with-alpha(0.14);
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.accent;
+    background: root.active
+        ? (touch.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
+        : (touch.has-hover ? Theme.accent.with-alpha(0.3) : Theme.accent.with-alpha(0.14));
     height: 17px;
     HorizontalLayout {
         padding-left: 5px;
         padding-right: 5px;
-        Text { text: root.text; color: Theme.accent; font-size: 10.5px; vertical-alignment: center; }
+        Text {
+            text: root.active ? "#" + root.text : root.text;
+            color: root.active ? Theme.on-accent : Theme.accent;
+            font-size: 11px;
+            font-weight: root.active ? 700 : 400;
+            vertical-alignment: center;
+        }
     }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 }
@@ -385,16 +896,16 @@ export component FilterPill inherits Rectangle {
     in property <bool> active;
     in property <bool> attention: false;
     callback clicked();
-    height: 22px;
-    border-radius: 11px;
+    height: 26px;
+    border-radius: 13px;
     border-width: 1px;
     border-color: fs.has-focus ? Colors.text
         : root.active ? Theme.accent.with-alpha(0.75)
         : root.attention && root.count > 0 ? Colors.attention.with-alpha(0.45)
         : Colors.border;
     background: root.active ? Theme.accent.with-alpha(0.2)
-        : touch.has-hover ? #ffffff18
-        : #ffffff0a;
+        : touch.has-hover ? Colors.subtle-hover
+        : Colors.subtle-fill;
     animate background { duration: 90ms; }
     accessible-role: button;
     accessible-label: root.label + " (" + root.count + ")";
@@ -409,14 +920,14 @@ export component FilterPill inherits Rectangle {
         }
     }
     HorizontalLayout {
-        padding-left: 8px;
-        padding-right: 8px;
-        spacing: 4px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
         alignment: center;
         Text {
             text: root.label;
             color: root.active ? Theme.accent : Colors.text-soft;
-            font-size: 11px;
+            font-size: 12px;
             font-weight: root.active ? 600 : 500;
             vertical-alignment: center;
         }
@@ -425,7 +936,7 @@ export component FilterPill inherits Rectangle {
             color: root.active ? Theme.accent
                 : root.attention && root.count > 0 ? Colors.attention
                 : Colors.muted;
-            font-size: 10px;
+            font-size: 11px;
             font-weight: 600;
             vertical-alignment: center;
         }
@@ -446,7 +957,7 @@ export component SettingsTab inherits Rectangle {
     border-width: fs.has-focus ? 1px : 0px;
     border-color: Theme.accent;
     background: root.active ? Theme.accent.with-alpha(0.14)
-        : touch.has-hover ? #ffffff0d
+        : touch.has-hover ? Colors.subtle-hover
         : transparent;
     animate background { duration: 90ms; }
     accessible-role: tab;
@@ -510,8 +1021,8 @@ export component Card inherits Rectangle {
     border-width: 1px;
     border-color: Colors.border;
     VerticalLayout {
-        padding: 18px;
-        spacing: 12px;
+        padding: 20px;
+        spacing: 14px;
         if root.title != "" || root.hint != "": CardHeader {
             title: root.title;
             hint: root.hint;
@@ -545,7 +1056,7 @@ component FormSectionHeader inherits VerticalLayout {
     if root.hint != "": Text {
         text: root.hint;
         color: Colors.muted;
-        font-size: 11.5px;
+        font-size: 12px;
         wrap: word-wrap;
     }
 }
@@ -575,20 +1086,29 @@ export component FormSection inherits VerticalLayout {
     }
 }
 
-// Standard labeled LineEdit field with optional helper hint.
+// Standard labeled LineEdit field with optional helper hint and inline validation error.
 export component LabeledInput inherits VerticalLayout {
     in property <string> label;
     in property <string> placeholder;
     in property <string> hint;
+    in property <string> error;
     in-out property <string> text;
+    callback edited(string);
     spacing: 6px;
 
     FieldLabel { text: root.label; }
     LineEdit {
         placeholder-text: root.placeholder;
         text <=> root.text;
+        edited(val) => { root.edited(val); }
     }
-    if root.hint != "": FieldHint { text: root.hint; }
+    if root.error != "": Text {
+        text: root.error;
+        color: Colors.error;
+        font-size: 11px;
+        wrap: word-wrap;
+    }
+    if root.error == "" && root.hint != "": FieldHint { text: root.hint; }
 }
 
 // Reusable modal dialog shell shared across all overlay dialogs.
@@ -724,14 +1244,14 @@ export component MarkdownView inherits VerticalLayout {
                 Text { text: b.text; color: Colors.text-soft; font-size: root.compact ? 12px : 13px; wrap: word-wrap; horizontal-stretch: 1; }
             }
             if b.kind == "quote": Rectangle {
-                background: #ffffff08;
+                background: Colors.subtle-disabled;
                 border-radius: 4px;
                 HorizontalLayout {
                     padding: root.compact ? 5px : 6px;
                     padding-left: 10px;
                     spacing: 8px;
                     Rectangle { width: 3px; border-radius: 1.5px; background: Theme.accent.with-alpha(0.6); }
-                    Text { text: b.text; color: Colors.muted; font-size: root.compact ? 11.5px : 12px; wrap: word-wrap; horizontal-stretch: 1; }
+                    Text { text: b.text; color: Colors.muted; font-size: root.compact ? 12px : 12px; wrap: word-wrap; horizontal-stretch: 1; }
                 }
             }
             if b.kind == "code": Rectangle {
@@ -745,7 +1265,7 @@ export component MarkdownView inherits VerticalLayout {
                         text: b.text;
                         color: Colors.text;
                         font-family: "monospace";
-                        font-size: root.compact ? 11.5px : 12px;
+                        font-size: root.compact ? 12px : 12px;
                         wrap: word-wrap;
                         horizontal-stretch: 1;
                     }
@@ -791,16 +1311,16 @@ export component MarkdownView inherits VerticalLayout {
 // Compact sidebar toggle icon button (vector drawn, no font-glyph dependency).
 export component SidebarToggleButton inherits Rectangle {
     in property <bool> open;
+    out property <bool> hovered: touch.has-hover;
     callback clicked();
     width: 32px;
     height: 32px;
     border-radius: 6px;
     border-width: 1px;
-    border-color: fs.has-focus ? Colors.text : (root.open ? Theme.accent.with-alpha(0.55) : Colors.border);
-    background: touch.pressed ? #ffffff26
-        : touch.has-hover ? #ffffff1c
-        : root.open ? Theme.accent.with-alpha(0.14)
-        : #ffffff10;
+    border-color: fs.has-focus ? Colors.text : Colors.border;
+    background: touch.pressed ? Colors.subtle-pressed
+        : touch.has-hover ? Colors.subtle-hover
+        : Colors.subtle-fill;
     animate background { duration: 90ms; }
     accessible-role: button;
     accessible-label: root.open ? "Hide sources sidebar" : "Show sources sidebar";
@@ -821,14 +1341,14 @@ export component SidebarToggleButton inherits Rectangle {
         height: 14px;
         border-radius: 2.5px;
         border-width: 1.5px;
-        border-color: root.open ? Theme.accent : Colors.text-soft;
+        border-color: touch.has-hover ? Colors.text : Colors.text-soft;
         Rectangle {
             x: 1.5px;
             y: 1.5px;
             width: 5px;
             height: 11px;
             border-radius: 1px;
-            background: root.open ? Theme.accent : Colors.muted;
+            background: root.open ? (touch.has-hover ? Colors.text : Colors.text-soft) : Colors.muted.with-alpha(0.45);
         }
     }
     touch := TouchArea {
@@ -841,18 +1361,18 @@ component SidebarRow inherits Rectangle {
     in property <SidebarSourceItem> item;
     callback clicked();
 
-    height: 30px;
+    height: 34px;
     border-radius: 6px;
     background: item.selected ? Theme.accent.with-alpha(0.16)
-        : touch.has-hover ? #ffffff0e
+        : touch.has-hover ? Colors.subtle-fill
         : transparent;
     animate background { duration: 90ms; }
     touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
 
     HorizontalLayout {
-        padding-left: 5px;
-        padding-right: 7px;
-        spacing: 7px;
+        padding-left: 6px;
+        padding-right: 8px;
+        spacing: 8px;
         alignment: start;
         VerticalLayout {
             alignment: center;
@@ -869,11 +1389,49 @@ component SidebarRow inherits Rectangle {
                 width: 20px;
                 height: 20px;
                 border-radius: 5px;
-                background: item.selected ? Theme.accent.with-alpha(0.24)
+                background: (item.is-classic || item.has-icon) ? transparent
+                    : item.selected ? Theme.accent.with-alpha(0.24)
                     : item.kind == "server" || item.kind == "github" ? Theme.accent.with-alpha(0.12)
                     : Colors.inset;
-                border-width: 1px;
+                border-width: item.is-classic ? 0px : 1px;
                 border-color: item.selected ? Theme.accent.with-alpha(0.55) : Colors.border;
+                if item.is-classic: Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    border-radius: 5px;
+                    clip: true;
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: @image-url("../../client/assets/aac-icon.png");
+                        image-fit: contain;
+                    }
+                }
+                if !item.is-classic && item.has-icon: Rectangle {
+                    width: 100%;
+                    height: 100%;
+                    border-radius: 4px;
+                    clip: true;
+                    Image {
+                        width: 100%;
+                        height: 100%;
+                        source: item.icon;
+                        image-fit: cover;
+                    }
+                }
+                if item.kind == "dashboard": Path {
+                    x: 4px;
+                    y: 4px;
+                    width: 12px;
+                    height: 12px;
+                    viewbox-x: 0;
+                    viewbox-y: 0;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    stroke: item.selected ? Theme.accent : Colors.text-soft;
+                    stroke-width: 1.5px;
+                    commands: "M 1.5 6 L 6 2 L 10.5 6 M 3 5.5 L 3 10 L 9 10 L 9 5.5";
+                }
                 if item.kind == "all": VerticalLayout {
                     alignment: center;
                     spacing: 2px;
@@ -898,10 +1456,10 @@ component SidebarRow inherits Rectangle {
                     Rectangle { x: 0; y: 0; width: 4.5px; height: 2.5px; border-radius: 1px; background: item.selected ? Theme.accent : Colors.text-soft; }
                     Rectangle { x: 0; y: 1.8px; width: 10px; height: 6.2px; border-radius: 1.5px; background: item.selected ? Theme.accent : Colors.text-soft; }
                 }
-                if item.kind != "all" && item.kind != "local": Text {
+                if item.kind != "dashboard" && item.kind != "all" && item.kind != "local" && !item.is-classic && !item.has-icon: Text {
                     text: item.kind == "other" ? "?" : item.initial;
                     color: item.selected || item.kind == "server" || item.kind == "github" ? Theme.accent : Colors.text-soft;
-                    font-size: 10.5px;
+                    font-size: 11px;
                     font-weight: 800;
                     horizontal-alignment: center;
                     vertical-alignment: center;
@@ -924,7 +1482,7 @@ component SidebarRow inherits Rectangle {
         Text {
             horizontal-stretch: 1;
             text: item.name;
-            font-size: 12.5px;
+            font-size: 13px;
             font-weight: item.selected ? 600 : 500;
             color: item.selected ? Colors.text : Colors.text-soft;
             vertical-alignment: center;
@@ -962,20 +1520,19 @@ component SidebarRow inherits Rectangle {
 // Collapsible left Sources sidebar for the Addons page.
 export component SourcesSidebar inherits Rectangle {
     in property <[SidebarSourceItem]> items;
-    in property <bool> has-servers;
-    in property <bool> has-local-group;
     in property <int> pending-review-count: 0;
     callback select-source(string);
     callback open-add-source();
+    callback open-install-local();
     callback open-publish();
 
-    width: 204px;
+    width: 224px;
     background: Colors.bar;
 
     VerticalLayout {
-        padding: 8px;
-        padding-top: 10px;
-        spacing: 6px;
+        padding: 10px;
+        padding-top: 12px;
+        spacing: 8px;
 
         ScrollView {
             vertical-stretch: 1;
@@ -986,54 +1543,20 @@ export component SourcesSidebar inherits Rectangle {
                 padding-right: 4px;
                 alignment: start;
 
-                // Overview ("All sources")
                 for item in root.items: VerticalLayout {
-                    if item.kind == "all": VerticalLayout {
-                        padding-bottom: 3px;
-                        SidebarRow {
-                            item: item;
-                            clicked => { root.select-source(item.key); }
+                    if item.group-header != "": VerticalLayout {
+                        padding-top: 12px;
+                        padding-left: 8px;
+                        padding-bottom: 6px;
+                        Text {
+                            text: item.group-header;
+                            color: Colors.muted;
+                            font-size: 10px;
+                            font-weight: 700;
                         }
                     }
-                }
-
-                // Configured servers & catalogs
-                if root.has-servers: VerticalLayout {
-                    padding-top: 8px;
-                    padding-left: 8px;
-                    padding-bottom: 5px;
-                    Text {
-                        text: "SERVERS";
-                        color: Colors.muted;
-                        font-size: 10px;
-                        font-weight: 700;
-                    }
-                }
-                for item in root.items: VerticalLayout {
-                    if item.kind == "server": VerticalLayout {
-                        padding-bottom: 3px;
-                        SidebarRow {
-                            item: item;
-                            clicked => { root.select-source(item.key); }
-                        }
-                    }
-                }
-
-                // Local, GitHub & Other installed
-                if root.has-local-group: VerticalLayout {
-                    padding-top: 8px;
-                    padding-left: 8px;
-                    padding-bottom: 5px;
-                    Text {
-                        text: "LOCAL & DIRECT";
-                        color: Colors.muted;
-                        font-size: 10px;
-                        font-weight: 700;
-                    }
-                }
-                for item in root.items: VerticalLayout {
-                    if item.kind == "github" || item.kind == "local" || item.kind == "other": VerticalLayout {
-                        padding-bottom: 3px;
+                    VerticalLayout {
+                        padding-bottom: 4px;
                         SidebarRow {
                             item: item;
                             clicked => { root.select-source(item.key); }
@@ -1054,12 +1577,90 @@ export component SourcesSidebar inherits Rectangle {
             height: 30px;
             clicked => { root.open-publish(); }
         }
-        SoftButton {
-            text: "+ Add server";
-            height: 30px;
-            clicked => { root.open-add-source(); }
+        HorizontalLayout {
+            spacing: 6px;
+            SoftButton {
+                horizontal-stretch: 1;
+                text: "+ Server";
+                height: 30px;
+                text-size: 12px;
+                pad-x: 6px;
+                clicked => { root.open-add-source(); }
+            }
+            SoftButton {
+                horizontal-stretch: 1;
+                text: "Zip / URL";
+                height: 30px;
+                text-size: 12px;
+                pad-x: 6px;
+                clicked => { root.open-install-local(); }
+            }
         }
     }
 
     Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Colors.border; }
+}
+
+// Crisp vector window control button (minimize, maximize, restore, close) for the integrated title bar.
+export component WindowControlButton inherits Rectangle {
+    in property <string> icon; // "minimize", "maximize", "restore", "close"
+    in property <string> label;
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: 34px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: fs.has-focus ? 1px : 0px;
+    border-color: Theme.accent;
+    background: root.danger
+        ? (touch.pressed ? Colors.error.darker(0.2)
+            : touch.has-hover ? Colors.error
+            : transparent)
+        : (touch.pressed ? Colors.subtle-pressed
+            : touch.has-hover ? Colors.subtle-hover
+            : transparent);
+    animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    fs := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    property <color> fg: root.danger && (touch.has-hover || touch.pressed)
+        ? #ffffff
+        : (touch.has-hover ? Colors.text : Colors.text-soft);
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 12px;
+        height: 12px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.fg;
+        stroke-width: 1.4px;
+        commands: root.icon == "minimize"
+            ? "M 1.5 6.5 L 10.5 6.5"
+            : root.icon == "maximize"
+                ? "M 2 2 L 10 2 L 10 10 L 2 10 Z"
+                : root.icon == "restore"
+                    ? "M 2 4 L 8 4 L 8 10 L 2 10 Z M 4 4 L 4 2 L 10 2 L 10 8 L 8 8"
+                    : "M 2.2 2.2 L 9.8 9.8 M 9.8 2.2 L 2.2 9.8";
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
 }

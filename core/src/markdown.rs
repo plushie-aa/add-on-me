@@ -25,14 +25,41 @@ const SAFE_IMAGE_HOSTS: &[&str] = &[
     "i.imgur.com",
 ];
 
+/// Exact `(scheme, host, port)` origin allowed for image fetches.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AllowedOrigin {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+}
+
+impl AllowedOrigin {
+    pub fn from_url(raw: &str) -> Option<Self> {
+        let u = reqwest::Url::parse(raw.trim()).ok()?;
+        let scheme = u.scheme().to_ascii_lowercase();
+        if scheme != "https" && scheme != "http" {
+            return None;
+        }
+        let host = u.host_str()?.to_ascii_lowercase();
+        let port = u.port_or_known_default()?;
+        Some(Self { scheme, host, port })
+    }
+
+    pub fn matches(&self, url: &reqwest::Url) -> bool {
+        url.scheme().eq_ignore_ascii_case(&self.scheme)
+            && url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(&self.host))
+            && url.port_or_known_default() == Some(self.port)
+    }
+}
+
 pub fn host_from_url(raw: &str) -> Option<String> {
     reqwest::Url::parse(raw.trim())
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
 }
 
-/// Returns true when `url` has no credentials, uses HTTPS (or HTTP if `allow_http`), and matches `SAFE_IMAGE_HOSTS` or `extra_hosts`.
-pub fn is_safe_image_url(url: &reqwest::Url, extra_hosts: &[String], allow_http: bool) -> bool {
+/// Returns true when `url` has no credentials and matches a built-in HTTPS:443 safe host or an exact `extra_origins` entry.
+pub fn is_safe_image_url(url: &reqwest::Url, extra_origins: &[AllowedOrigin], allow_http: bool) -> bool {
     if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
@@ -44,8 +71,16 @@ pub fn is_safe_image_url(url: &reqwest::Url, extra_hosts: &[String], allow_http:
     let Some(host) = url.host_str() else {
         return false;
     };
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
     let host_lower = host.to_ascii_lowercase();
-    SAFE_IMAGE_HOSTS.iter().any(|&h| h == host_lower) || extra_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host_lower))
+    if url.scheme() == "https" && port == 443 && SAFE_IMAGE_HOSTS.iter().any(|&h| h == host_lower) {
+        return true;
+    }
+    extra_origins
+        .iter()
+        .any(|o| o.matches(url) && (o.scheme == "https" || allow_http))
 }
 
 pub const MAX_README_BYTES: usize = 512 * 1024;
@@ -65,11 +100,19 @@ pub struct DecodedImage {
     pub rgba: Vec<u8>,
 }
 
-/// Where an image referenced by a README should be loaded from.
+/// Where an image referenced by a README or addon icon should be loaded from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ImageSource {
     Remote(String),
-    Local { base_dir: PathBuf, rel: String },
+    /// Server-relative `/api/addons/<id>/icon` bound to the specific configured source that served it.
+    SourceIcon {
+        source_url: String,
+        url: String,
+    },
+    Local {
+        base_dir: PathBuf,
+        rel: String,
+    },
 }
 
 /// One rendered Markdown block.
@@ -507,7 +550,7 @@ pub fn parse(input: &str) -> Vec<Block> {
             }
             Event::TaskListMarker(checked) => {
                 if let Some((_, prefix)) = &mut b.item_prefix {
-                    *prefix = if checked { "☑".into() } else { "☐".into() };
+                    *prefix = if checked { "[x]".into() } else { "[ ]".into() };
                 }
             }
             Event::Html(html) => {
@@ -759,27 +802,27 @@ pub fn resolve_image_source(
     repo: &str,
     branch: &str,
     local_dir: Option<&Path>,
-    extra_hosts: &[String],
+    extra_origins: &[AllowedOrigin],
     allow_http: bool,
 ) -> Option<ImageSource> {
-    let mut allowed: Vec<String> = extra_hosts.to_vec();
-    if let Some(h) = host_from_url(raw_base) {
-        if !allowed.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
-            allowed.push(h);
+    let mut allowed: Vec<AllowedOrigin> = extra_origins.to_vec();
+    if let Some(origin) = AllowedOrigin::from_url(raw_base) {
+        if !allowed.contains(&origin) {
+            allowed.push(origin);
         }
     }
     let allow_http_eff = allow_http || raw_base.to_ascii_lowercase().starts_with("http://");
-    resolve_image_source_with_hosts(raw, raw_base, repo, branch, local_dir, &allowed, allow_http_eff)
+    resolve_image_source_with_origins(raw, raw_base, repo, branch, local_dir, &allowed, allow_http_eff)
 }
 
-/// Batch fast path for [`resolve_image_source`] with precomputed `allowed_hosts`.
-pub fn resolve_image_source_with_hosts(
+/// Batch fast path for [`resolve_image_source`] with precomputed `allowed_origins`.
+pub fn resolve_image_source_with_origins(
     raw: &str,
     raw_base: &str,
     repo: &str,
     branch: &str,
     local_dir: Option<&Path>,
-    allowed_hosts: &[String],
+    allowed_origins: &[AllowedOrigin],
     allow_http_eff: bool,
 ) -> Option<ImageSource> {
     let url = clean_image_dest(raw);
@@ -796,7 +839,7 @@ pub fn resolve_image_source_with_hosts(
             url
         };
         let parsed = reqwest::Url::parse(&rewritten).ok()?;
-        if !is_safe_image_url(&parsed, allowed_hosts, allow_http_eff) {
+        if !is_safe_image_url(&parsed, allowed_origins, allow_http_eff) {
             return None;
         }
         return Some(ImageSource::Remote(parsed.into()));
@@ -822,7 +865,7 @@ pub fn resolve_image_source_with_hosts(
         let base = raw_base.trim_end_matches('/');
         let candidate = format!("{base}/{repo}/refs/heads/{branch}/{rel}");
         let parsed = reqwest::Url::parse(&candidate).ok()?;
-        if !is_safe_image_url(&parsed, allowed_hosts, allow_http_eff) {
+        if !is_safe_image_url(&parsed, allowed_origins, allow_http_eff) {
             return None;
         }
         return Some(ImageSource::Remote(parsed.into()));
@@ -1018,7 +1061,7 @@ print(x)
             Block {
                 kind: "bullet",
                 text: "Done task".into(),
-                prefix: "☑".into(),
+                prefix: "[x]".into(),
                 indent: 0,
                 image_url: String::new(),
             }
@@ -1188,7 +1231,7 @@ Read [the guide][g].
                 "",
                 "",
                 None,
-                &["addons.myguild.example".into()],
+                &[AllowedOrigin::from_url("https://addons.myguild.example").unwrap()],
                 false,
             ),
             Some(ImageSource::Remote(

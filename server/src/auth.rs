@@ -478,6 +478,17 @@ impl DiscordAuth {
             #[serde(default)]
             position: i32,
         }
+        if let Some(until) = *self.discord_backoff_until.lock().unwrap() {
+            if Instant::now() < until {
+                return self
+                    .guild_roles
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or_default();
+            }
+        }
         let Ok(res) = self
             .http
             .get(&url)
@@ -493,6 +504,25 @@ impl DiscordAuth {
                 .map(|(_, r)| r.clone())
                 .unwrap_or_default();
         };
+        if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.discord_429_total.fetch_add(1, Ordering::Relaxed);
+            let secs = res
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .map(|s| s.clamp(1.0, 60.0))
+                .unwrap_or(5.0);
+            *self.discord_backoff_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs_f64(secs));
+            return self
+                .guild_roles
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default();
+        }
         if !res.status().is_success() {
             return self
                 .guild_roles
@@ -568,11 +598,13 @@ impl DiscordAuth {
             .collect();
         for xff in values.into_iter().rev() {
             for part in xff.rsplit(',') {
-                if let Ok(ip) = part.trim().parse::<IpAddr>() {
-                    let canon = ip.to_canonical();
-                    if !self.is_trusted_proxy(canon) {
-                        return Some(canon);
-                    }
+                let Ok(ip) = part.trim().parse::<IpAddr>() else {
+                    // Fail closed on malformed/forged X-Forwarded-For tokens instead of skipping to attacker-controlled values.
+                    return Some(peer_ip);
+                };
+                let canon = ip.to_canonical();
+                if !self.is_trusted_proxy(canon) {
+                    return Some(canon);
                 }
             }
         }

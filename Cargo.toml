@@ -3,7 +3,7 @@ resolver = "3"
 members = ["shared", "core", "ui", "server", "client"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.91"
 license = "MIT"

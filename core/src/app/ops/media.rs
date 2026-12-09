@@ -38,7 +38,11 @@ pub async fn finish_readme_fetch(shared: &Shared, api: &Api, raw_base: &str, rep
         .insert(key, ReadmeState::Loaded(fetched));
 }
 
-pub fn readme_targets_for(shared: &Shared, source_url: &str, id: &str) -> (String, String, Vec<ImageSource>) {
+pub fn readme_targets_for(
+    shared: &Shared,
+    source_url: &str,
+    id: &str,
+) -> (String, String, Option<ImageSource>, Vec<ImageSource>) {
     shared.read_or_recover().single_card_readme_targets(source_url, id)
 }
 
@@ -69,8 +73,21 @@ pub fn begin_image_fetches(shared: &Shared, sources: Vec<ImageSource>) -> Vec<Im
             continue;
         }
         if cache.images.len() >= MAX_CACHED_IMAGES {
-            // Evict finished entries before adding more so memory stays bounded.
-            cache.images.retain(|_, v| matches!(v, ImageState::Loading));
+            // Evict failed fetches first, then at most 25% of loaded entries so active icons stay cached.
+            cache.images.retain(|_, v| !matches!(v, ImageState::Loaded(None)));
+            if cache.images.len() >= MAX_CACHED_IMAGES {
+                let target_drop = (MAX_CACHED_IMAGES / 4).max(1);
+                let to_drop: Vec<ImageSource> = cache
+                    .images
+                    .iter()
+                    .filter(|(_, v)| matches!(v, ImageState::Loaded(_)))
+                    .map(|(k, _)| k.clone())
+                    .take(target_drop)
+                    .collect();
+                for k in to_drop {
+                    cache.images.remove(&k);
+                }
+            }
         }
         if cache.images.len() >= MAX_CACHED_IMAGES {
             break;
@@ -106,43 +123,63 @@ async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSourc
             .ok()
             .flatten()
         }
-        ImageSource::Remote(url) => {
-            let (allowed_hosts, allow_http, auth_token) = {
+        ImageSource::SourceIcon { source_url, url } => {
+            let (allowed_origins, allow_http, auth_token) = {
                 let app = shared.read_or_recover();
-                // Attach a source's Discord Bearer token ONLY for addon icon fetches matching that
-                // source's full origin + base path prefix (`/api/addons/<id>/icon`), never for
-                // third-party README images or sibling subpaths on shared hosts.
+                // Attach a source's Discord Bearer token ONLY for icon fetches resolved from that
+                // specific configured source and matching its exact origin + `/api/addons/<id>/icon`.
                 let tok = if is_icon {
                     reqwest::Url::parse(url).ok().and_then(|img_u| {
-                        let img_path = img_u.path();
-                        app.settings.sources.iter().find_map(|s| {
-                            let src_u = reqwest::Url::parse(&s.url).ok()?;
-                            let base_path = src_u.path().trim_end_matches('/');
-                            let icon_prefix = format!("{base_path}/api/addons/");
-                            if src_u.scheme() == img_u.scheme()
-                                && src_u
-                                    .host_str()
-                                    .zip(img_u.host_str())
-                                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
-                                && src_u.port_or_known_default() == img_u.port_or_known_default()
-                                && img_path.starts_with(&icon_prefix)
-                                && img_path.ends_with("/icon")
-                            {
-                                app.credentials.get(&s.url)
-                            } else {
-                                None
-                            }
-                        })
+                        let src = app.source_by_url(source_url)?;
+                        let src_u = reqwest::Url::parse(&src.url).ok()?;
+                        let base_path = src_u.path().trim_end_matches('/');
+                        let icon_prefix = format!("{base_path}/api/addons/");
+                        let valid_icon_id = img_u
+                            .path()
+                            .strip_prefix(&icon_prefix)
+                            .and_then(|rest| rest.strip_suffix("/icon"))
+                            .is_some_and(|id| !id.contains('/') && addon_shared::is_valid_id(id));
+                        if src_u.scheme() == img_u.scheme()
+                            && src_u
+                                .host_str()
+                                .zip(img_u.host_str())
+                                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                            && src_u.port_or_known_default() == img_u.port_or_known_default()
+                            && valid_icon_id
+                        {
+                            app.credentials.get(&src.url)
+                        } else {
+                            None
+                        }
                     })
                 } else {
                     None
                 };
-                (app.allowed_image_hosts(), app.allow_http_images(), tok)
+                (app.allowed_image_origins(), app.allow_http_images(), tok)
             };
             match api
-                .fetch_image(url, &allowed_hosts, allow_http, auth_token.as_deref())
+                .fetch_image(url, &allowed_origins, allow_http, auth_token.as_deref())
                 .await
             {
+                Ok(bytes) => tokio::task::spawn_blocking(move || {
+                    if is_icon {
+                        markdown::decode_icon(&bytes)
+                    } else {
+                        markdown::decode_image(&bytes)
+                    }
+                })
+                .await
+                .ok()
+                .flatten(),
+                Err(_) => None,
+            }
+        }
+        ImageSource::Remote(url) => {
+            let (allowed_origins, allow_http) = {
+                let app = shared.read_or_recover();
+                (app.allowed_image_origins(), app.allow_http_images())
+            };
+            match api.fetch_image(url, &allowed_origins, allow_http, None).await {
                 Ok(bytes) => tokio::task::spawn_blocking(move || {
                     if is_icon {
                         markdown::decode_icon(&bytes)

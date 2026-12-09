@@ -947,6 +947,133 @@ pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<Str
     }
 }
 
+/// Enables or disables all managed addons (and detected unmanaged addons) in a single pass.
+pub async fn set_all_enabled(shared: &Shared, enabled: bool) -> Result<String> {
+    let (managed_targets, detected_targets) = {
+        let app = shared.read_or_recover();
+        if let Some(why) = &app.save_blocked {
+            bail!("{why}");
+        }
+        let managed: Vec<(String, String, PathBuf, String)> = app
+            .settings
+            .addons
+            .iter()
+            .filter(|m| m.disabled == enabled && !m.path.is_empty())
+            .map(|m| (m.id.clone(), m.name.clone(), m.install_dir.clone(), m.path.clone()))
+            .collect();
+        let detected: Vec<(String, PathBuf, String)> = app
+            .detected_unmanaged()
+            .into_iter()
+            .filter(|d| d.in_addons_txt != enabled)
+            .map(|d| (d.folder.clone(), d.install_dir.clone(), d.folder.clone()))
+            .collect();
+        (managed, detected)
+    };
+    if managed_targets.is_empty() && detected_targets.is_empty() {
+        return Ok(if enabled {
+            "All installed addons are already enabled.".into()
+        } else {
+            "All installed addons are already disabled.".into()
+        });
+    }
+
+    let managed_for_task = managed_targets.clone();
+    let detected_for_task = detected_targets.clone();
+    let (changed_managed_ids, changed_count, skipped, touched_dirs) = tokio::task::spawn_blocking(move || {
+        let mut changed_ids = Vec::new();
+        let mut changed_count = 0usize;
+        let mut skipped: Vec<String> = Vec::new();
+        let mut touched_dirs: Vec<PathBuf> = Vec::new();
+        let mut mark_dir = |d: &Path| {
+            if !touched_dirs.iter().any(|existing| existing == d) {
+                touched_dirs.push(d.to_path_buf());
+            }
+        };
+
+        for (id, name, dir, folder) in managed_for_task {
+            if !dir.is_dir() {
+                skipped.push(format!("{name}: folder missing"));
+                continue;
+            }
+            if let Err(e) = addons_txt::check_readable(&dir) {
+                skipped.push(format!("{name}: {e:#}"));
+                continue;
+            }
+            if enabled {
+                let status = addon_shared::main_lua::inspect_addon_dir(&dir.join(&folder));
+                if let Some(problem) = status.problem() {
+                    skipped.push(format!("{name}: {problem}"));
+                    continue;
+                }
+                if let Err(e) = addons_txt::add(&dir, &folder) {
+                    skipped.push(format!("{name}: {e:#}"));
+                    continue;
+                }
+            } else if let Err(e) = addons_txt::remove(&dir, &folder) {
+                skipped.push(format!("{name}: {e:#}"));
+                continue;
+            }
+            changed_ids.push(id);
+            changed_count += 1;
+            mark_dir(&dir);
+        }
+
+        for (display, dir, folder) in detected_for_task {
+            if !dir.is_dir() || addons_txt::check_readable(&dir).is_err() {
+                continue;
+            }
+            if enabled {
+                let status = addon_shared::main_lua::inspect_addon_dir(&dir.join(&folder));
+                if let Some(problem) = status.problem() {
+                    skipped.push(format!("{display}: {problem}"));
+                    continue;
+                }
+                if addons_txt::add(&dir, &folder).is_err() {
+                    continue;
+                }
+            } else if addons_txt::remove(&dir, &folder).is_err() {
+                continue;
+            }
+            changed_count += 1;
+            mark_dir(&dir);
+        }
+
+        (changed_ids, changed_count, skipped, touched_dirs)
+    })
+    .await
+    .context("bulk enable/disable task failed")?;
+
+    if !changed_managed_ids.is_empty() {
+        let mut app = shared.write_or_recover();
+        for m in &mut app.settings.addons {
+            if changed_managed_ids.iter().any(|id| id == &m.id) {
+                m.disabled = !enabled;
+            }
+        }
+        app.save()?;
+    }
+    if enabled {
+        for dir in &touched_dirs {
+            sort_addons_txt_for(shared, dir).await;
+        }
+    }
+    rescan_detected_async(shared).await;
+
+    let verb = if enabled { "Enabled" } else { "Disabled" };
+    let plural = if changed_count == 1 { "" } else { "s" };
+    if skipped.is_empty() {
+        Ok(format!("{verb} {changed_count} addon{plural}."))
+    } else if changed_count == 0 {
+        bail!("Could not change addons: {}", skipped.join("; "));
+    } else {
+        Ok(format!(
+            "{verb} {changed_count} addon{plural} (skipped {}: {}).",
+            skipped.len(),
+            skipped.join("; ")
+        ))
+    }
+}
+
 /// Removes a managed or detected addon from `addons.txt` and disk.
 pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
     let (managed, detected_opt) = {

@@ -1,10 +1,10 @@
 // Publish Studio Tab 1: Published & Server Addons, Collaborators, Sync Files, History & Policy.
 
-import { LineEdit, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme, Colors } from "theme.slint";
 import { PublishState } from "state.slint";
 import {
-    AccentButton, SoftButton, Badge, Card, Switch,
+    AccentButton, SoftButton, LineEdit, Badge, Card, Switch, Checkmark,
     FieldLabel, FieldHint
 } from "components.slint";
 
@@ -24,7 +24,7 @@ export component PublishAddonsTab inherits VerticalLayout {
         if PublishState.my-addons.length == 0: Text {
             text: "No published addons yet. Submit a new addon from the Submit / Update tab.";
             color: Colors.muted;
-            font-size: 12.5px;
+            font-size: 13px;
         }
         for addon in PublishState.my-addons: Rectangle {
             background: Colors.inset;
@@ -45,7 +45,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                             Text {
                                 text: addon.name;
                                 color: Colors.text;
-                                font-size: 13.5px;
+                                font-size: 14px;
                                 font-weight: 600;
                                 vertical-alignment: center;
                                 overflow: elide;
@@ -121,6 +121,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                                 PublishState.draft-icon = "";
                                 PublishState.icon-path-changed("");
                                 PublishState.draft-warnings = "";
+                                PublishState.draft-field-edited();
                                 PublishState.publish-tab = 0;
                             }
                         }
@@ -146,7 +147,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                             text: "Remove";
                             danger: true;
                             height: 26px;
-                            text-size: 11.5px;
+                            text-size: 12px;
                             pad-x: 9px;
                             enabled: !root.busy;
                             clicked => { PublishState.remove-collaborator(addon.id, c.discord-id); }
@@ -173,7 +174,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                             text: "Cancel";
                             danger: true;
                             height: 26px;
-                            text-size: 11.5px;
+                            text-size: 12px;
                             pad-x: 9px;
                             enabled: !root.busy;
                             clicked => { PublishState.remove-collaborator(addon.id, pc.collaborator-id); }
@@ -206,7 +207,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                         SoftButton {
                             text: "Update";
                             height: 26px;
-                            text-size: 11.5px;
+                            text-size: 12px;
                             pad-x: 9px;
                             enabled: !root.busy;
                             clicked => {
@@ -220,7 +221,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                             text: "Remove";
                             danger: true;
                             height: 26px;
-                            text-size: 11.5px;
+                            text-size: 12px;
                             pad-x: 9px;
                             enabled: !root.busy;
                             clicked => { PublishState.remove-sync-file(addon.id, sf.target); }
@@ -395,19 +396,20 @@ export component PublishAddonsTab inherits VerticalLayout {
                                         border-radius: 5px;
                                         background: role.selected
                                             ? Theme.accent.with-alpha(0.20)
-                                            : (role-ta.has-hover ? #ffffff0e : transparent);
+                                            : (role-ta.has-hover ? Colors.subtle-fill : transparent);
                                         HorizontalLayout {
                                             padding-left: 8px;
                                             padding-right: 8px;
                                             spacing: 8px;
-                                            Text {
+                                            Rectangle {
                                                 width: 14px;
-                                                text: role.selected ? "✓" : "";
-                                                color: Theme.accent;
-                                                font-size: 12px;
-                                                font-weight: 700;
-                                                vertical-alignment: center;
-                                                horizontal-alignment: center;
+                                                if role.selected: Checkmark {
+                                                    x: 1px;
+                                                    y: (parent.height - 12px) / 2;
+                                                    width: 12px;
+                                                    height: 12px;
+                                                    stroke-color: Theme.accent;
+                                                }
                                             }
                                             Text {
                                                 horizontal-stretch: 1;
@@ -422,7 +424,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                                                 text: role.id;
                                                 color: Colors.muted;
                                                 font-family: "monospace";
-                                                font-size: 10.5px;
+                                                font-size: 11px;
                                                 vertical-alignment: center;
                                             }
                                         }
@@ -620,7 +622,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                             SoftButton {
                                 text: "Roll back to r" + h.release;
                                 height: 26px;
-                                text-size: 11.5px;
+                                text-size: 12px;
                                 pad-x: 10px;
                                 enabled: !root.busy && !PublishState.author-key-mismatch;
                                 clicked => { PublishState.rollback-addon(addon.id, h.release, PublishState.manage-reason); }
@@ -717,7 +719,7 @@ export component PublishAddonsTab inherits VerticalLayout {
         if PublishState.my-submissions.length == 0: Text {
             text: "No submissions yet on this server.";
             color: Colors.muted;
-            font-size: 12.5px;
+            font-size: 13px;
         }
         for sub in PublishState.my-submissions: Rectangle {
             background: Colors.inset;
@@ -735,7 +737,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                         horizontal-stretch: 1;
                         text: sub.name + " (" + sub.addon-id + ") v" + sub.version;
                         color: Colors.text;
-                        font-size: 12.5px;
+                        font-size: 13px;
                         font-weight: 600;
                         vertical-alignment: center;
                         overflow: elide;
@@ -753,7 +755,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                 if sub.review-note != "": Text {
                     text: "Moderator note: " + sub.review-note;
                     color: Colors.text-soft;
-                    font-size: 11.5px;
+                    font-size: 12px;
                     wrap: word-wrap;
                 }
             }

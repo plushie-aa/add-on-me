@@ -1,15 +1,15 @@
 // Publish Studio Tab 2 (Author Key) & Tab 3 (Moderator Review Queue).
 
-import { LineEdit, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 import { Theme, Colors } from "theme.slint";
-import { PublishState } from "state.slint";
+import { SettingsState, PublishState } from "state.slint";
 import {
-    AccentButton, SoftButton, Badge, Card, FieldLabel
+    AccentButton, SoftButton, LineEdit, Badge, Card, FieldLabel
 } from "components.slint";
 
 export component PublishKeyTab inherits Card {
     in property <bool> busy;
-    callback copy-text(string);
+    callback copy-text(string, string);
 
     title: "Author Signing Key";
     hint: "Per-server Ed25519 key stored locally in your OS credential store — the private key never leaves this device.";
@@ -53,14 +53,14 @@ export component PublishKeyTab inherits Card {
                     text: PublishState.local-author-key != "" ? PublishState.local-author-key : "(Generated automatically when you link or submit)";
                     color: PublishState.local-author-key != "" ? Colors.text : Colors.muted;
                     font-family: "monospace";
-                    font-size: 11.5px;
+                    font-size: 12px;
                     vertical-alignment: center;
                     overflow: elide;
                 }
             }
             if PublishState.local-author-key != "": SoftButton {
-                text: "Copy";
-                clicked => { root.copy-text(PublishState.local-author-key); }
+                text: SettingsState.copied-tag == "author-key" ? "Copied" : "Copy";
+                clicked => { root.copy-text(PublishState.local-author-key, "author-key"); }
             }
         }
     }
@@ -108,7 +108,7 @@ export component PublishReviewTab inherits VerticalLayout {
     in property <bool> busy;
     in property <bool> can-browse;
     in property <bool> wide;
-    callback copy-text(string);
+    callback copy-text(string, string);
 
         spacing: 14px;
 
@@ -129,7 +129,7 @@ export component PublishReviewTab inherits VerticalLayout {
             if PublishState.pending-reviews.length == 0: Text {
                 text: "No addon submissions waiting for review.";
                 color: Colors.muted;
-                font-size: 12.5px;
+                font-size: 13px;
             }
             for sub in PublishState.pending-reviews: Rectangle {
                 background: Colors.inset;
@@ -145,7 +145,7 @@ export component PublishReviewTab inherits VerticalLayout {
                             horizontal-stretch: 1;
                             text: sub.name + " (" + sub.addon-id + ") v" + sub.version;
                             color: Colors.text;
-                            font-size: 13.5px;
+                            font-size: 14px;
                             font-weight: 600;
                             vertical-alignment: center;
                             overflow: elide;
@@ -187,14 +187,41 @@ export component PublishReviewTab inherits VerticalLayout {
                     if sub.notes != "": Text {
                         text: "Author notes: " + sub.notes;
                         color: Colors.text-soft;
-                        font-size: 11.5px;
+                        font-size: 12px;
                         wrap: word-wrap;
                     }
-                    if sub.warnings != "": Text {
-                        text: "Lua warnings: " + sub.warnings;
-                        color: Colors.attention;
-                        font-size: 11.5px;
-                        wrap: word-wrap;
+                    if sub.warning-lines.length > 0 || sub.warnings != "": Rectangle {
+                        background: Colors.attention.with-alpha(0.11);
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: Colors.attention.with-alpha(0.4);
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 3px;
+                            Text {
+                                text: "Package warnings";
+                                color: Colors.attention;
+                                font-size: 11px;
+                                font-weight: 700;
+                            }
+                            for w in sub.warning-lines: HorizontalLayout {
+                                spacing: 5px;
+                                Text { text: "•"; color: Colors.attention; font-size: 12px; }
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: w;
+                                    color: Colors.text-soft;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            if sub.warning-lines.length == 0 && sub.warnings != "": Text {
+                                text: sub.warnings;
+                                color: Colors.text-soft;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
                     }
                     VerticalLayout {
                         spacing: 6px;
@@ -222,35 +249,97 @@ export component PublishReviewTab inherits VerticalLayout {
                                 clicked => { PublishState.download-submission(sub.submission-id, sub.addon-id, sub.version); }
                             }
                             if root.wide: Rectangle { horizontal-stretch: 1; }
-                            if root.wide: SoftButton {
+                            if root.wide && PublishState.reject-confirm-id != sub.submission-id: SoftButton {
                                 text: "Reject";
                                 danger: true;
                                 height: 30px;
                                 enabled: !root.busy;
-                                clicked => { PublishState.review-submission(sub.submission-id, false, PublishState.review-note); }
+                                clicked => {
+                                    if PublishState.review-note == "" {
+                                        PublishState.reject-confirm-id = sub.submission-id;
+                                    } else {
+                                        PublishState.reject-confirm-id = "";
+                                        PublishState.review-submission(sub.submission-id, false, PublishState.review-note);
+                                    }
+                                }
+                            }
+                            if root.wide && PublishState.reject-confirm-id == sub.submission-id: HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: "Reject without a note?";
+                                    color: Colors.attention;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                SoftButton {
+                                    text: "Confirm reject";
+                                    danger: true;
+                                    height: 30px;
+                                    enabled: !root.busy;
+                                    clicked => {
+                                        PublishState.reject-confirm-id = "";
+                                        PublishState.review-submission(sub.submission-id, false, PublishState.review-note);
+                                    }
+                                }
+                                SoftButton {
+                                    text: "Cancel";
+                                    height: 30px;
+                                    clicked => { PublishState.reject-confirm-id = ""; }
+                                }
                             }
                             if root.wide: AccentButton {
                                 text: "Approve & Publish";
                                 height: 30px;
                                 enabled: !root.busy;
-                                clicked => { PublishState.review-submission(sub.submission-id, true, PublishState.review-note); }
+                                clicked => {
+                                    PublishState.reject-confirm-id = "";
+                                    PublishState.review-submission(sub.submission-id, true, PublishState.review-note);
+                                }
                             }
                         }
                         if !root.wide: HorizontalLayout {
                             alignment: start;
                             spacing: 8px;
-                            SoftButton {
+                            if PublishState.reject-confirm-id != sub.submission-id: SoftButton {
                                 text: "Reject";
                                 danger: true;
                                 height: 30px;
                                 enabled: !root.busy;
-                                clicked => { PublishState.review-submission(sub.submission-id, false, PublishState.review-note); }
+                                clicked => {
+                                    if PublishState.review-note == "" {
+                                        PublishState.reject-confirm-id = sub.submission-id;
+                                    } else {
+                                        PublishState.reject-confirm-id = "";
+                                        PublishState.review-submission(sub.submission-id, false, PublishState.review-note);
+                                    }
+                                }
+                            }
+                            if PublishState.reject-confirm-id == sub.submission-id: HorizontalLayout {
+                                spacing: 6px;
+                                SoftButton {
+                                    text: "Confirm reject (no note)";
+                                    danger: true;
+                                    height: 30px;
+                                    enabled: !root.busy;
+                                    clicked => {
+                                        PublishState.reject-confirm-id = "";
+                                        PublishState.review-submission(sub.submission-id, false, PublishState.review-note);
+                                    }
+                                }
+                                SoftButton {
+                                    text: "Cancel";
+                                    height: 30px;
+                                    clicked => { PublishState.reject-confirm-id = ""; }
+                                }
                             }
                             AccentButton {
                                 text: "Approve & Publish";
                                 height: 30px;
                                 enabled: !root.busy;
-                                clicked => { PublishState.review-submission(sub.submission-id, true, PublishState.review-note); }
+                                clicked => {
+                                    PublishState.reject-confirm-id = "";
+                                    PublishState.review-submission(sub.submission-id, true, PublishState.review-note);
+                                }
                             }
                         }
                     }
@@ -291,12 +380,36 @@ export component PublishReviewTab inherits VerticalLayout {
                                             Text {
                                                 text: PublishState.inspect-diff-summary;
                                                 color: Colors.text-soft;
-                                                font-size: 10.5px;
+                                                font-size: 11px;
                                                 vertical-alignment: center;
                                             }
                                         }
                                     }
                                     Rectangle { horizontal-stretch: 1; }
+                                    if PublishState.inspect-files.length > 1: HorizontalLayout {
+                                        spacing: 4px;
+                                        SoftButton {
+                                            text: "↑ Prev";
+                                            height: 24px;
+                                            text-size: 11px;
+                                            pad-x: 7px;
+                                            clicked => { PublishState.step-inspect-file(-1); }
+                                        }
+                                        SoftButton {
+                                            text: "↓ Next";
+                                            height: 24px;
+                                            text-size: 11px;
+                                            pad-x: 7px;
+                                            clicked => { PublishState.step-inspect-file(1); }
+                                        }
+                                    }
+                                    SoftButton {
+                                        text: "Expand";
+                                        height: 24px;
+                                        text-size: 11px;
+                                        pad-x: 8px;
+                                        clicked => { PublishState.inspect-modal-open = true; }
+                                    }
                                     if PublishState.inspect-is-update && PublishState.inspect-changed-count > 0: HorizontalLayout {
                                         spacing: 4px;
                                         SoftButton {
@@ -307,12 +420,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                             enabled: !PublishState.inspect-changed-only;
                                             clicked => {
                                                 PublishState.inspect-changed-only = true;
-                                                if PublishState.inspect-selected >= 0
-                                                    && PublishState.inspect-selected < PublishState.inspect-files.length
-                                                    && PublishState.inspect-files[PublishState.inspect-selected].change == "unchanged"
-                                                {
-                                                    PublishState.inspect-selected = 0;
-                                                }
+                                                PublishState.step-inspect-file(0);
                                             }
                                         }
                                         SoftButton {
@@ -344,7 +452,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                                     border-radius: 5px;
                                                     background: PublishState.inspect-selected == idx
                                                         ? Theme.accent.with-alpha(0.18)
-                                                        : (file-ta.has-hover ? #ffffff0e : transparent);
+                                                        : (file-ta.has-hover ? Colors.subtle-fill : transparent);
                                                     HorizontalLayout {
                                                         padding-left: 8px;
                                                         padding-right: 8px;
@@ -366,7 +474,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                                                 ? Colors.error
                                                                 : (PublishState.inspect-selected == idx ? Colors.text : Colors.text-soft);
                                                             font-family: "monospace";
-                                                            font-size: 11.5px;
+                                                            font-size: 12px;
                                                             vertical-alignment: center;
                                                             overflow: elide;
                                                         }
@@ -417,7 +525,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                                 + PublishState.inspect-files[PublishState.inspect-selected].sha256;
                                             color: Colors.muted;
                                             font-family: "monospace";
-                                            font-size: 10.5px;
+                                            font-size: 11px;
                                             vertical-alignment: center;
                                             overflow: elide;
                                         }
@@ -441,11 +549,11 @@ export component PublishReviewTab inherits VerticalLayout {
                                             }
                                         }
                                         if PublishState.inspect-files[PublishState.inspect-selected].has-preview: SoftButton {
-                                            text: "Copy";
+                                            text: SettingsState.copied-tag == "inspect-inline" ? "Copied" : "Copy";
                                             height: 24px;
                                             text-size: 11px;
                                             pad-x: 8px;
-                                            clicked => { root.copy-text(PublishState.inspect-files[PublishState.inspect-selected].preview); }
+                                            clicked => { root.copy-text(PublishState.inspect-files[PublishState.inspect-selected].preview, "inspect-inline"); }
                                         }
                                     }
                                     if PublishState.inspect-files[PublishState.inspect-selected].change == "removed" && PublishState.inspect-files[PublishState.inspect-selected].has-preview: Text {
@@ -486,7 +594,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                                                 text: dl.old-line;
                                                                 color: Colors.muted;
                                                                 font-family: "monospace";
-                                                                font-size: 10.5px;
+                                                                font-size: 11px;
                                                                 horizontal-alignment: right;
                                                             }
                                                             Text {
@@ -494,7 +602,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                                                 text: dl.new-line;
                                                                 color: Colors.muted;
                                                                 font-family: "monospace";
-                                                                font-size: 10.5px;
+                                                                font-size: 11px;
                                                                 horizontal-alignment: right;
                                                             }
                                                             Text {
@@ -502,7 +610,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                                                 text: dl.kind == "add" ? "+" : (dl.kind == "del" ? "-" : " ");
                                                                 color: dl.kind == "add" ? Colors.ok : (dl.kind == "del" ? Colors.error : Colors.muted);
                                                                 font-family: "monospace";
-                                                                font-size: 11.5px;
+                                                                font-size: 12px;
                                                                 font-weight: 700;
                                                                 horizontal-alignment: center;
                                                             }
@@ -511,7 +619,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                                                 text: dl.text;
                                                                 color: dl.kind == "hunk" ? Theme.accent : Colors.text;
                                                                 font-family: "monospace";
-                                                                font-size: 11.5px;
+                                                                font-size: 12px;
                                                                 wrap: word-wrap;
                                                             }
                                                         }
@@ -548,7 +656,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                                         text: PublishState.inspect-files[PublishState.inspect-selected].preview;
                                                         color: Colors.text;
                                                         font-family: "monospace";
-                                                        font-size: 11.5px;
+                                                        font-size: 12px;
                                                         wrap: word-wrap;
                                                     }
                                                 }
@@ -558,7 +666,7 @@ export component PublishReviewTab inherits VerticalLayout {
                                     if !PublishState.inspect-files[PublishState.inspect-selected].has-preview && !PublishState.inspect-files[PublishState.inspect-selected].has-diff: Text {
                                         text: "Binary or non-text file (preview unavailable; verified by SHA-256 above).";
                                         color: Colors.muted;
-                                        font-size: 11.5px;
+                                        font-size: 12px;
                                     }
                                 }
                             }
@@ -575,7 +683,7 @@ export component PublishReviewTab inherits VerticalLayout {
             if PublishState.pending-collab-reviews.length == 0: Text {
                 text: "No collaborator requests waiting for review.";
                 color: Colors.muted;
-                font-size: 12.5px;
+                font-size: 13px;
             }
             for req in PublishState.pending-collab-reviews: Rectangle {
                 background: Colors.inset;
@@ -588,7 +696,7 @@ export component PublishReviewTab inherits VerticalLayout {
                     Text {
                         text: req.addon-name + " (" + req.addon-id + ")";
                         color: Colors.text;
-                        font-size: 13.5px;
+                        font-size: 14px;
                         font-weight: 600;
                         overflow: elide;
                     }

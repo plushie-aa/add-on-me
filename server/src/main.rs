@@ -72,7 +72,8 @@ fn env_secret(name: &str) -> anyhow::Result<Option<String>> {
             std::fs::read_to_string(&path)
                 .with_context(|| format!("reading {file_var} ({})", PathBuf::from(&path).display()))?,
         );
-        return Ok(Some(text.trim().to_string()));
+        let trimmed = text.trim();
+        return Ok((!trimmed.is_empty()).then(|| trimmed.to_string()));
     }
     Ok(std::env::var(name)
         .ok()
@@ -603,10 +604,16 @@ async fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         "ADDON_METRICS_TOKEN",
         args.cfg_secrets.metrics_token.take(),
     )?;
+    if let Some(ref icon_path) = args.icon {
+        if let Err(why) = addon_server::validate_server_icon_path(icon_path) {
+            tracing::warn!(path = %icon_path.display(), error = %why, "configured server --icon is invalid and will not be served");
+        }
+    }
     let limits = Limits {
         max_connections: args.max_connections,
         max_connections_per_ip: args.max_connections_per_ip,
         metrics_token,
+        server_icon: args.icon.take(),
         ..Limits::default()
     };
     let dir = std::mem::take(&mut args.dir);
@@ -768,6 +775,7 @@ mod tests {
             ServeArgs {
                 config_loaded_from: None,
                 dir: "example-addons".into(),
+                icon: None,
                 bind: "127.0.0.1:3000".parse().unwrap(),
                 tls: None,
                 max_connections: defaults.max_connections,
@@ -832,6 +840,7 @@ mod tests {
             ServeArgs {
                 config_loaded_from: None,
                 dir: "addons".into(),
+                icon: None,
                 bind: "0.0.0.0:8443".parse().unwrap(),
                 tls: Some(("c.pem".into(), "k.pem".into())),
                 max_connections: 1024,
@@ -1056,6 +1065,15 @@ metrics-token "super-secret-metrics"
 
         // Missing explicit --config fails.
         assert!(parse(&["--config", &tmp.path().join("missing.kdl").to_string_lossy()]).is_err());
+
+        // Optional server icon from addon-server.kdl and --icon CLI override.
+        let icon_cfg = tmp.path().join("with-icon.kdl");
+        std::fs::write(&icon_cfg, "dev-http #true\nicon \"assets/guild.png\"\n").unwrap();
+        let icon_loaded = serve_args(parse(&["--config", &icon_cfg.to_string_lossy()]).unwrap());
+        assert_eq!(icon_loaded.icon, Some(tmp.path().join("assets/guild.png")));
+        let icon_overridden =
+            serve_args(parse(&["--config", &icon_cfg.to_string_lossy(), "--icon", "custom.webp"]).unwrap());
+        assert_eq!(icon_overridden.icon, Some(PathBuf::from("custom.webp")));
     }
 
     #[test]

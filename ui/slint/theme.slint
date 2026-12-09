@@ -6,21 +6,31 @@ export global Theme {
 }
 
 export global Colors {
-    out property <color> window: #17171a;
-    out property <color> bar: #1f1f23;
-    out property <color> card: #232328;
-    out property <color> card-hover: #28282e;
-    out property <color> section: #1e1e23;
-    out property <color> inset: #1a1a1e;
-    out property <color> border: #ffffff17;
-    out property <color> text: #f2f2f3;
-    out property <color> text-soft: #c9c9ce;
-    out property <color> muted: #94949c;
-    out property <color> ok: #5cc878;
-    out property <color> attention: #f0a030;
-    out property <color> error: #ff7070;
-    out property <color> members: #9b87f5;
-    out property <color> live: #3ec9b6;
+    in-out property <color> window: #17171a;
+    in-out property <color> bar: #1f1f23;
+    in-out property <color> card: #232328;
+    in-out property <color> card-hover: #28282e;
+    in-out property <color> card-expanded: #26262d;
+    in-out property <color> section: #1e1e23;
+    in-out property <color> section-hover: #25252c;
+    in-out property <color> surface-alt: #1b1b20;
+    in-out property <color> inset: #1a1a1e;
+    in-out property <color> border: #ffffff17;
+    in-out property <color> divider: #ffffff0e;
+    in-out property <color> subtle-fill: #ffffff10;
+    in-out property <color> subtle-hover: #ffffff1c;
+    in-out property <color> subtle-pressed: #ffffff26;
+    in-out property <color> subtle-disabled: #ffffff08;
+    in-out property <color> switch-off: #ffffff24;
+    in-out property <color> text: #f2f2f3;
+    in-out property <color> text-soft: #c9c9ce;
+    in-out property <color> muted: #94949c;
+    in-out property <color> ok: #5cc878;
+    in-out property <color> attention: #f0a030;
+    in-out property <color> on-attention: #141008;
+    in-out property <color> error: #ff7070;
+    in-out property <color> members: #9b87f5;
+    in-out property <color> live: #3ec9b6;
 }
 
 export struct FileEntry {
@@ -79,6 +89,7 @@ export struct AddonRow {
     readme-repo: string,
     readme-branch: string,
     tags: [string],
+    tag-active: [bool],
     warning: string,
     library: bool,
     initial: string,
@@ -91,9 +102,11 @@ export struct AddonRow {
     unsigned: bool,
     restricted: bool,
     disabled: bool,
+    has-live-sync: bool,
     dependents-warning: string,
-    // Optional compact catalog metrics (e.g. "★ 96% · 1.2k").
+    // Optional compact catalog metrics (e.g. "96% · 1.2k") and whether a rating star is shown.
     metrics: string,
+    has-rating: bool,
     note: string,
     // Main button label; empty when there is nothing to install.
     action: string,
@@ -121,9 +134,14 @@ export struct ListItem {
     auth-user: string,
     auth-status: string,
     signing-in: bool,
+    key-mismatch-count: int,
     count: int,
     installed: int,
+    updates: int,
     initial: string,    // the letter on a server's icon
+    source-icon: image,
+    has-source-icon: bool,
+    is-classic: bool,
     // Grouped panel continuity flags (populated by build_list_items):
     section-has-body: bool,
     section-first: bool,
@@ -139,6 +157,9 @@ export struct SourceItem {
     key: string,
     // "signed" or "classic".
     kind: string,
+    initial: string,
+    icon: image,
+    has-icon: bool,
     // Plain http:// (only allowed in development mode).
     insecure: bool,
     auth-enabled: bool,
@@ -233,6 +254,7 @@ export struct PublishSubmissionItem {
     size: string,
     sync-count: int,
     warnings: string,
+    warning-lines: [string],
     notes: string,
     created-at: string,
     review-note: string,
@@ -280,12 +302,17 @@ export struct ChangelogItem {
 export struct SidebarSourceItem {
     key: string,
     name: string,
-    // "all", "server", "github", "local", or "other".
+    // "dashboard", "all", "server", "github", "local", or "other".
     kind: string,
     initial: string,
+    icon: image,
+    has-icon: bool,
+    is-classic: bool,
     count: int,
     updates: int,
     // "", "ok", "auth", "attention", or "error".
     status-tone: string,
     selected: bool,
+    // Non-empty on the first item of a sidebar group ("SERVERS" or "LOCAL & DIRECT").
+    group-header: string,
 }

@@ -1,6 +1,6 @@
 // Main window for add on me.
 
-import { ComboBox, LineEdit, ScrollView, Spinner } from "std-widgets.slint";
+import { ScrollView, Spinner } from "std-widgets.slint";
 import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
@@ -10,19 +10,20 @@ import {
 } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
 import {
-    AccentButton, SoftButton, ViewToggleButton, Switch, FilterPill,
-    SidebarToggleButton, SourcesSidebar, MarkdownView
+    AccentButton, SoftButton, LineEdit, IconButton, SelectBox, ViewToggleButton, FilterPill,
+    SidebarToggleButton, SourcesSidebar, MarkdownView, WindowControlButton
 } from "components.slint";
 import { SourceHeading, DiscordSignInCard, TagHeading, AddonCard, AddonDetailsPanel, SectionPanelRow } from "addon_card.slint";
 import { SettingsPage } from "settings.slint";
 import { PublishPage } from "publish.slint";
 import {
     InstallLocalDialog, ReadmeDialog, UpdatePreviewDialog,
-    BundledConfigDialog, ProfileImportDialog, AutostartDialog
+    BundledConfigDialog, ProfileImportDialog, AutostartDialog,
+    ShortcutsDialog, InspectDiffDialog, ColorPickerDialog
 } from "dialogs.slint";
 
 export {
-    Theme, SettingsState, PublishState, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
+    Theme, Colors, SettingsState, PublishState, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
     PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem, PublishGuildRoleItem,
@@ -32,20 +33,30 @@ export {
 export component AppWindow inherits Window {
     title: "add on me";
     icon: @image-url("../../client/assets/icon.png");
+    no-frame: true;
     background: Colors.window;
-    preferred-width: 860px;
-    preferred-height: 600px;
+    preferred-width: 1120px;
+    preferred-height: 660px;
     min-width: 640px;
     min-height: 420px;
     forward-focus: main-focus;
+
+    in-out property <bool> window-maximized: false;
 
     in property <[SourceItem]> sources;
     in property <bool> has-sources;
     in property <[ListItem]> items;
     in property <int> addon-count;
+    in property <int> total-addon-count;
     in property <bool> busy;
+    in-out property <string> busy-addon-key;
     in property <string> status;
     in property <bool> status-is-error;
+    in-out property <bool> show-status-popover: false;
+    in-out property <string> toast-message;
+    in-out property <bool> toast-is-error: false;
+    in-out property <bool> toast-visible: false;
+    property <string> hover-tip;
     // -1.0 = hidden, 0.0..=1.0 = progress
     in property <float> download-progress: -1.0;
     in property <string> last-refreshed-label;
@@ -57,10 +68,12 @@ export component AppWindow inherits Window {
     in-out property <bool> grid-view;
     in-out property <bool> sidebar-open: true;
     in property <string> selected-source: "__all__";
+    changed selected-source => { root.hover-tip = ""; }
+    in property <string> selected-source-name;
     in property <[SidebarSourceItem]> sidebar-sources;
-    in property <bool> sidebar-has-servers;
-    in property <bool> sidebar-has-local;
-    property <length> content-width: root.width - ((!root.show-settings && !root.show-publish && root.sidebar-open) ? 204px : 0px);
+    property <length> content-width: root.width - ((!root.show-settings && !root.show-publish && root.sidebar-open) ? 224px : 0px);
+    in-out property <bool> compact-window: false;
+    changed compact-window => { root.hover-tip = ""; }
     in-out property <int> filter-index: 0;
     in property <int> count-all;
     in property <int> count-installed;
@@ -68,6 +81,11 @@ export component AppWindow inherits Window {
     in property <int> count-disabled;
     in property <int> count-warnings;
     in property <int> pending-update-count;
+    changed pending-update-count => {
+        if root.pending-update-count == 0 {
+            root.hover-tip = "";
+        }
+    }
     in-out property <bool> show-autostart-prompt: false;
     in-out property <bool> show-update-preview: false;
     changed show-update-preview => {
@@ -121,7 +139,17 @@ export component AppWindow inherits Window {
     in-out property <string> readme-dialog-subtitle;
     in-out property <[MarkdownBlock]> readme-dialog-blocks;
     in-out property <bool> show-settings: false;
+    changed show-settings => { root.hover-tip = ""; }
     in-out property <bool> show-publish: false;
+    changed show-publish => { root.hover-tip = ""; }
+    in-out property <bool> show-shortcuts: false;
+    changed show-shortcuts => {
+        if root.show-shortcuts {
+            shortcuts-dialog.focus-dialog();
+        } else {
+            main-focus.focus();
+        }
+    }
     in property <int> total-pending-reviews: 0;
     property <string> confirm-remove-key;
     in-out property <string> expanded-key;
@@ -139,6 +167,7 @@ export component AppWindow inherits Window {
     callback discord-sign-out(string);
     callback install(string, string);   // source address, addon id
     callback set-enabled(string, bool); // addon id, enabled
+    callback bulk-set-enabled(bool);    // enable or disable all installed addons
     callback toggle-file-sync(string, string, string, bool); // source address, addon id, file path, enabled
     callback remove(string);
     callback open-url(string);
@@ -153,6 +182,7 @@ export component AppWindow inherits Window {
     callback apply-bundled-config();
     callback ignore-bundled-config();
     callback search-changed(string);
+    callback toggle-search-tag(string);
     callback set-filter(int);
     callback set-sort(int, bool);
     callback set-installed-first(bool);
@@ -162,9 +192,14 @@ export component AppWindow inherits Window {
     callback browse();
     callback open-details(string, string); // source-url, addon id
     callback expanded-changed(string);
-    callback copied-to-clipboard();
+    callback copied-to-clipboard(string); // button tag for inline "Copied ✓" feedback
     callback dismiss-status();
     callback open-publish();
+    callback window-drag();
+    callback window-resize(string);
+    callback window-minimize();
+    callback window-toggle-maximize();
+    callback window-close();
 
     // Off-screen clipboard helper (disabled at rest so Tab focus never lands here).
     copy-helper := TextInput {
@@ -176,14 +211,14 @@ export component AppWindow inherits Window {
         enabled: false;
     }
 
-    function copy-to-clipboard(value: string) {
+    function copy-to-clipboard(value: string, tag: string) {
         copy-helper.enabled = true;
         copy-helper.text = value;
         copy-helper.select-all();
         copy-helper.copy();
         copy-helper.text = "";
         copy-helper.enabled = false;
-        root.copied-to-clipboard();
+        root.copied-to-clipboard(tag);
     }
 
     public function reset-list-scroll() {
@@ -233,28 +268,39 @@ export component AppWindow inherits Window {
         readme-dialog.focus-dialog();
     }
 
-    // Shortcuts: Ctrl+F search, Ctrl+B sidebar, Ctrl+1..9 source, F5/Ctrl+R refresh, Esc close.
+    // Shortcuts: Ctrl+F search, Ctrl+B sidebar, Ctrl+1..9 source, F5/Ctrl+R refresh, ?/F1 shortcuts, Esc close.
     main-focus := FocusScope {
         key-pressed(event) => {
+            if (event.text == "?" || event.text == Key.F1)
+                && !root.show-local && !root.show-readme && !root.show-update-preview
+                && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt
+                && !PublishState.inspect-modal-open && !SettingsState.color-picker-open
+            {
+                root.show-shortcuts = !root.show-shortcuts;
+                return accept;
+            }
             if event.modifiers.control && (event.text == "f" || event.text == "F") {
-                if !root.busy && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-profile-import {
+                if !root.busy && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-profile-import && !SettingsState.color-picker-open {
+                    root.hover-tip = "";
                     root.show-settings = false;
                     root.show-publish = false;
                     root.show-local = false;
                     root.show-readme = false;
                     root.show-update-preview = false;
+                    root.show-shortcuts = false;
+                    PublishState.inspect-modal-open = false;
                     search-box.focus();
                     return accept;
                 }
             }
             if event.modifiers.control && (event.text == "b" || event.text == "B") {
-                if !root.show-settings && !root.show-publish && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt {
+                if !root.show-settings && !root.show-publish && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-shortcuts && !PublishState.inspect-modal-open && !SettingsState.color-picker-open {
                     root.sidebar-open = !root.sidebar-open;
                     root.set-sidebar-open(root.sidebar-open);
                     return accept;
                 }
             }
-            if event.modifiers.control && !root.show-settings && !root.show-publish && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt {
+            if event.modifiers.control && !root.show-settings && !root.show-publish && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-shortcuts && !PublishState.inspect-modal-open && !SettingsState.color-picker-open {
                 if event.text == "1" { root.select-source-index(0); return accept; }
                 if event.text == "2" { root.select-source-index(1); return accept; }
                 if event.text == "3" { root.select-source-index(2); return accept; }
@@ -266,7 +312,7 @@ export component AppWindow inherits Window {
                 if event.text == "9" { root.select-source-index(8); return accept; }
             }
             if event.text == Key.F5 || (event.modifiers.control && (event.text == "r" || event.text == "R")) {
-                if !root.busy && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt {
+                if !root.busy && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-shortcuts && !PublishState.inspect-modal-open && !SettingsState.color-picker-open {
                     root.refresh();
                     return accept;
                 }
@@ -274,6 +320,22 @@ export component AppWindow inherits Window {
             if event.text == Key.Escape {
                 if root.show-bundled-prompt || root.show-autostart-prompt {
                     return reject;
+                }
+                if SettingsState.color-picker-open {
+                    SettingsState.picker-cancel();
+                    return accept;
+                }
+                if root.show-shortcuts {
+                    root.show-shortcuts = false;
+                    return accept;
+                }
+                if PublishState.inspect-modal-open {
+                    PublishState.inspect-modal-open = false;
+                    return accept;
+                }
+                if root.show-status-popover {
+                    root.show-status-popover = false;
+                    return accept;
                 }
                 if root.show-readme {
                     root.show-readme = false;
@@ -315,14 +377,38 @@ export component AppWindow inherits Window {
         }
 
         VerticalLayout {
-            // ---- Header
+            // ---- Integrated Frameless Title Bar & Header
             Rectangle {
                 vertical-stretch: 0;
                 background: Colors.bar;
+                titlebar-drag := TouchArea {
+                    property <length> press-x;
+                    property <length> press-y;
+                    property <bool> drag-started: false;
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                            self.press-x = self.mouse-x;
+                            self.press-y = self.mouse-y;
+                            self.drag-started = false;
+                        } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                            self.drag-started = false;
+                        }
+                    }
+                    moved => {
+                        if self.pressed && !self.drag-started
+                            && (abs(self.mouse-x - self.press-x) > 4px || abs(self.mouse-y - self.press-y) > 4px)
+                        {
+                            self.drag-started = true;
+                            root.window-drag();
+                        }
+                    }
+                    double-clicked => { root.window-toggle-maximize(); }
+                }
                 HorizontalLayout {
-                    padding: 10px;
-                    padding-left: 16px;
-                    padding-right: 14px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    padding-left: 14px;
+                    padding-right: 10px;
                     spacing: 8px;
                     VerticalLayout {
                         alignment: center;
@@ -344,7 +430,13 @@ export component AppWindow inherits Window {
                         alignment: center;
                         SidebarToggleButton {
                             open: root.sidebar-open;
+                            changed hovered => {
+                                root.hover-tip = self.hovered
+                                    ? (root.sidebar-open ? "Hide sources sidebar (Ctrl+B)" : "Show sources sidebar (Ctrl+B)")
+                                    : "";
+                            }
                             clicked => {
+                                root.hover-tip = "";
                                 root.sidebar-open = !root.sidebar-open;
                                 root.set-sidebar-open(root.sidebar-open);
                             }
@@ -357,6 +449,7 @@ export component AppWindow inherits Window {
                             visible: !root.show-settings && !root.show-publish;
                             width: 100%;
                             height: 100%;
+                            pad-right: root.search != "" ? 32px : 10px;
                             placeholder-text: "Search name, alias, tag… (Ctrl+F)";
                             text <=> root.search;
                             edited(text) => { root.search-changed(text); }
@@ -367,7 +460,7 @@ export component AppWindow inherits Window {
                             width: 22px;
                             height: 22px;
                             border-radius: 11px;
-                            background: clear-search.has-hover ? #ffffff24 : #ffffff10;
+                            background: clear-search.has-hover ? Colors.subtle-hover : Colors.subtle-fill;
                             Text {
                                 text: "×";
                                 color: Colors.text-soft;
@@ -385,43 +478,130 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if !root.show-settings && !root.show-publish: SoftButton {
-                        text: "Refresh";
-                        enabled: !root.busy;
-                        clicked => { root.refresh(); }
+                    if !root.show-settings && !root.show-publish && root.pending-update-count > 0: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 32px;
+                            border-radius: 6px;
+                            border-width: 1.5px;
+                            border-color: upd-fs.has-focus ? Colors.text : Colors.attention.brighter(0.25);
+                            background: root.busy ? Colors.attention.with-alpha(0.35)
+                                : upd-ta.pressed ? Colors.attention.darker(0.2)
+                                : upd-ta.has-hover ? Colors.attention.brighter(0.1)
+                                : Colors.attention;
+                            animate background { duration: 90ms; }
+                            accessible-role: button;
+                            accessible-label: root.pending-update-count == 1 ? "1 update available" : root.pending-update-count + " updates available";
+                            accessible-action-default => { if !root.busy { root.update-all(); } }
+                            upd-fs := FocusScope {
+                                enabled: !root.busy;
+                                key-pressed(ev) => {
+                                    if ev.text == Key.Return || ev.text == " " {
+                                        root.update-all();
+                                        return accept;
+                                    }
+                                    reject
+                                }
+                            }
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 5px;
+                                Text {
+                                    text: root.compact-window
+                                        ? "↑ " + root.pending-update-count + (root.pending-update-count == 1 ? " update" : " updates")
+                                        : (root.pending-update-count == 1
+                                            ? "↑ 1 update available"
+                                            : "↑ " + root.pending-update-count + " updates available");
+                                    color: Colors.on-attention;
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            upd-ta := TouchArea {
+                                enabled: !root.busy;
+                                mouse-cursor: pointer;
+                                changed has-hover => {
+                                    root.hover-tip = self.has-hover ? "Review and install available updates" : "";
+                                }
+                                clicked => {
+                                    root.hover-tip = "";
+                                    root.update-all();
+                                }
+                            }
+                        }
                     }
-                    if !root.show-settings && !root.show-publish && root.pending-update-count > 0: AccentButton {
-                        text: "Update all (" + root.pending-update-count + ")";
+                    if !root.show-settings && !root.show-publish: IconButton {
+                        icon: "refresh";
+                        label: "Refresh addons";
                         enabled: !root.busy;
-                        clicked => { root.update-all(); }
-                    }
-                    if !root.show-settings && !root.show-publish && root.pending-update-count == 0: SoftButton {
-                        text: "Update all";
-                        enabled: !root.busy;
-                        clicked => { root.update-all(); }
-                    }
-                    if !root.show-settings && !root.show-publish: SoftButton {
-                        text: "Install zip / URL";
+                        changed hovered => { root.hover-tip = self.hovered ? "Refresh addons (F5 / Ctrl+R)" : ""; }
                         clicked => {
-                            root.local-error = "";
-                            root.show-local = true;
-                            install-local-dialog.focus-path();
+                            root.hover-tip = "";
+                            root.refresh();
                         }
                     }
                     if root.show-publish && !root.show-settings: SoftButton {
                         text: "← Back to addons";
                         clicked => {
+                            root.hover-tip = "";
                             root.confirm-remove-key = "";
                             root.show-publish = false;
                         }
                     }
-                    if !root.show-publish: SoftButton {
-                        text: root.show-settings ? "← Back to addons" : "Settings";
+                    if root.show-settings: SoftButton {
+                        text: "← Back to addons";
                         clicked => {
+                            root.hover-tip = "";
                             root.confirm-remove-key = "";
-                            root.show-settings = !root.show-settings;
-                            if root.show-settings && SettingsState.settings-tab == 4 {
+                            root.show-settings = false;
+                        }
+                    }
+                    if !root.show-publish && !root.show-settings: IconButton {
+                        icon: "settings";
+                        label: "Settings";
+                        changed hovered => { root.hover-tip = self.hovered ? "Settings" : ""; }
+                        clicked => {
+                            root.hover-tip = "";
+                            root.confirm-remove-key = "";
+                            root.show-settings = true;
+                            if SettingsState.settings-tab == 4 {
                                 SettingsState.load-changelog(false);
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        padding-left: 2px;
+                        padding-right: 2px;
+                        Rectangle { width: 1px; height: 18px; background: Colors.border; }
+                    }
+                    HorizontalLayout {
+                        spacing: 2px;
+                        VerticalLayout {
+                            alignment: center;
+                            WindowControlButton {
+                                icon: "minimize";
+                                label: "Minimize";
+                                clicked => { root.window-minimize(); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            WindowControlButton {
+                                icon: root.window-maximized ? "restore" : "maximize";
+                                label: root.window-maximized ? "Restore window" : "Maximize window";
+                                clicked => { root.window-toggle-maximize(); }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            WindowControlButton {
+                                icon: "close";
+                                label: "Close";
+                                danger: true;
+                                clicked => { root.window-close(); }
                             }
                         }
                     }
@@ -536,112 +716,205 @@ export component AppWindow inherits Window {
                     if root.sidebar-open: SourcesSidebar {
                         horizontal-stretch: 0;
                         items: root.sidebar-sources;
-                        has-servers: root.sidebar-has-servers;
-                        has-local-group: root.sidebar-has-local;
                         pending-review-count: root.total-pending-reviews;
                         select-source(key) => { root.select-source(key); }
                         open-publish => {
+                            root.hover-tip = "";
                             root.confirm-remove-key = "";
                             root.show-settings = false;
                             root.show-publish = true;
                             root.open-publish();
                         }
                         open-add-source => {
+                            root.hover-tip = "";
                             root.confirm-remove-key = "";
                             SettingsState.settings-tab = 0;
                             root.show-settings = true;
+                        }
+                        open-install-local => {
+                            root.confirm-remove-key = "";
+                            root.local-error = "";
+                            root.show-local = true;
+                            install-local-dialog.focus-path();
                         }
                     }
 
                     VerticalLayout {
                         horizontal-stretch: 1;
 
-                        // ---- Sort bar
-                        HorizontalLayout {
+                        // ---- Unified single-row filter, sort, and view toolbar
+                        VerticalLayout {
                             vertical-stretch: 0;
-                            padding-top: 6px;
-                            padding-bottom: 4px;
-                            padding-left: 14px;
-                            padding-right: 14px;
+                            padding-top: 10px;
+                            padding-bottom: 8px;
+                            padding-left: 20px;
+                            padding-right: 20px;
                             spacing: 8px;
-                            Text { text: "Sort by"; color: Colors.muted; font-size: 12px; vertical-alignment: center; }
-                            ComboBox {
-                                width: 130px;
-                                model: root.sort-names;
-                                current-index <=> root.sort-index;
-                                selected => { root.set-sort(self.current-index, root.sort-descending); }
-                            }
-                            SoftButton {
-                                text: root.sort-descending ? "↓ Descending" : "↑ Ascending";
-                                height: 28px;
-                                text-size: 12px;
-                                pad-x: 10px;
-                                clicked => { root.set-sort(root.sort-index, !root.sort-descending); }
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                Switch {
-                                    text: "Installed first";
-                                    checked <=> root.installed-first;
-                                    toggled => { root.set-installed-first(self.checked); }
+                            HorizontalLayout {
+                                spacing: 7px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: "All";
+                                        count: root.count-all;
+                                        active: root.filter-index == 0;
+                                        clicked => { root.filter-index = 0; root.set-filter(0); }
+                                    }
+                                }
+                                if root.selected-source != "__dashboard__": VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: "Installed";
+                                        count: root.count-installed;
+                                        active: root.filter-index == 1;
+                                        clicked => { root.filter-index = 1; root.set-filter(1); }
+                                    }
+                                }
+                                if root.count-updates > 0 || root.filter-index == 2: VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: "Updates";
+                                        count: root.count-updates;
+                                        active: root.filter-index == 2;
+                                        attention: true;
+                                        clicked => { root.filter-index = 2; root.set-filter(2); }
+                                    }
+                                }
+                                if root.count-disabled > 0 || root.filter-index == 3: VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: "Disabled";
+                                        count: root.count-disabled;
+                                        active: root.filter-index == 3;
+                                        clicked => { root.filter-index = 3; root.set-filter(3); }
+                                    }
+                                }
+                                if root.count-warnings > 0 || root.filter-index == 4: VerticalLayout {
+                                    alignment: center;
+                                    FilterPill {
+                                        label: "Warnings";
+                                        count: root.count-warnings;
+                                        active: root.filter-index == 4;
+                                        attention: true;
+                                        clicked => { root.filter-index = 4; root.set-filter(4); }
+                                    }
+                                }
+                                if (root.selected-source == "__dashboard__" || root.filter-index == 1 || root.filter-index == 3) && root.count-disabled > 0 && !root.compact-window: VerticalLayout {
+                                    alignment: center;
+                                    SoftButton {
+                                        text: "Enable all";
+                                        height: 26px;
+                                        text-size: 12px;
+                                        pad-x: 9px;
+                                        enabled: !root.busy;
+                                        clicked => { root.bulk-set-enabled(true); }
+                                    }
+                                }
+                                if (root.selected-source == "__dashboard__" || root.filter-index == 1 || root.filter-index == 3) && root.count-installed > root.count-disabled && !root.compact-window: VerticalLayout {
+                                    alignment: center;
+                                    SoftButton {
+                                        text: "Disable all";
+                                        height: 26px;
+                                        text-size: 12px;
+                                        pad-x: 9px;
+                                        enabled: !root.busy;
+                                        clicked => { root.bulk-set-enabled(false); }
+                                    }
+                                }
+                                if (root.search != "" || root.filter-index != 0) && root.total-addon-count > 0: VerticalLayout {
+                                    alignment: center;
+                                    Text {
+                                        text: root.addon-count + " of " + root.total-addon-count;
+                                        color: Colors.muted;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                if !root.compact-window: VerticalLayout {
+                                    alignment: center;
+                                    SelectBox {
+                                        width: 124px;
+                                        height: 30px;
+                                        model: root.sort-names;
+                                        current-index <=> root.sort-index;
+                                        selected => { root.set-sort(self.current-index, root.sort-descending); }
+                                    }
+                                }
+                                if !root.compact-window: VerticalLayout {
+                                    alignment: center;
+                                    IconButton {
+                                        size: 30px;
+                                        icon: root.sort-descending ? "sort-desc" : "sort-asc";
+                                        label: root.sort-descending ? "Sort descending" : "Sort ascending";
+                                        changed hovered => {
+                                            root.hover-tip = self.hovered
+                                                ? (root.sort-descending ? "Descending order — click for ascending" : "Ascending order — click for descending")
+                                                : "";
+                                        }
+                                        clicked => { root.set-sort(root.sort-index, !root.sort-descending); }
+                                    }
+                                }
+                                if !root.compact-window: VerticalLayout {
+                                    alignment: center;
+                                    ViewToggleButton {
+                                        height: 30px;
+                                        grid-view: root.grid-view;
+                                        changed hovered => {
+                                            root.hover-tip = self.hovered
+                                                ? (root.grid-view ? "Switch to list view" : "Switch to grid view")
+                                                : "";
+                                        }
+                                        clicked => {
+                                            root.grid-view = !root.grid-view;
+                                            root.set-view-mode(root.grid-view);
+                                        }
+                                    }
                                 }
                             }
-                            Rectangle { horizontal-stretch: 1; }
-                            ViewToggleButton {
-                                height: 28px;
-                                grid-view: root.grid-view;
-                                clicked => {
-                                    root.grid-view = !root.grid-view;
-                                    root.set-view-mode(root.grid-view);
+                            if root.compact-window: HorizontalLayout {
+                                spacing: 7px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    SelectBox {
+                                        width: 124px;
+                                        height: 30px;
+                                        model: root.sort-names;
+                                        current-index <=> root.sort-index;
+                                        selected => { root.set-sort(self.current-index, root.sort-descending); }
+                                    }
                                 }
-                            }
-                            Text {
-                                text: root.addon-count == 1 ? "1 addon" : root.addon-count + " addons";
-                                color: Colors.muted;
-                                font-size: 12px;
-                                vertical-alignment: center;
-                            }
-                        }
-
-                        // ---- Quick filter pills (scoped to selected source)
-                        HorizontalLayout {
-                            vertical-stretch: 0;
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            padding-bottom: 5px;
-                            spacing: 5px;
-                            alignment: start;
-                            FilterPill {
-                                label: "All";
-                                count: root.count-all;
-                                active: root.filter-index == 0;
-                                clicked => { root.filter-index = 0; root.set-filter(0); }
-                            }
-                            FilterPill {
-                                label: "Installed";
-                                count: root.count-installed;
-                                active: root.filter-index == 1;
-                                clicked => { root.filter-index = 1; root.set-filter(1); }
-                            }
-                            FilterPill {
-                                label: "Updates";
-                                count: root.count-updates;
-                                active: root.filter-index == 2;
-                                attention: true;
-                                clicked => { root.filter-index = 2; root.set-filter(2); }
-                            }
-                            FilterPill {
-                                label: "Disabled";
-                                count: root.count-disabled;
-                                active: root.filter-index == 3;
-                                clicked => { root.filter-index = 3; root.set-filter(3); }
-                            }
-                            FilterPill {
-                                label: "Warnings";
-                                count: root.count-warnings;
-                                active: root.filter-index == 4;
-                                attention: true;
-                                clicked => { root.filter-index = 4; root.set-filter(4); }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconButton {
+                                        size: 30px;
+                                        icon: root.sort-descending ? "sort-desc" : "sort-asc";
+                                        label: root.sort-descending ? "Sort descending" : "Sort ascending";
+                                        changed hovered => {
+                                            root.hover-tip = self.hovered
+                                                ? (root.sort-descending ? "Descending order — click for ascending" : "Ascending order — click for descending")
+                                                : "";
+                                        }
+                                        clicked => { root.set-sort(root.sort-index, !root.sort-descending); }
+                                    }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                VerticalLayout {
+                                    alignment: center;
+                                    ViewToggleButton {
+                                        height: 30px;
+                                        grid-view: root.grid-view;
+                                        changed hovered => {
+                                            root.hover-tip = self.hovered
+                                                ? (root.grid-view ? "Switch to list view" : "Switch to grid view")
+                                                : "";
+                                        }
+                                        clicked => {
+                                            root.grid-view = !root.grid-view;
+                                            root.set-view-mode(root.grid-view);
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -652,15 +925,73 @@ export component AppWindow inherits Window {
                             if root.items.length == 0: VerticalLayout {
                                 alignment: center;
                                 spacing: 12px;
+                                padding: 24px;
                                 Text {
                                     text: root.search != "" ? "No addons match your search."
                                         : root.filter-index != 0 ? "No addons match the selected filter."
-                                        : !root.has-sources ? "No sources yet. Add a server under Settings, or install an addon from a file."
+                                        : root.selected-source == "__dashboard__" ? "No addons installed yet"
+                                        : !root.has-sources ? "Welcome to add on me"
                                         : "No addons to show. Press Refresh to ask the servers again.";
-                                    color: Colors.muted;
+                                    color: ((!root.has-sources || root.selected-source == "__dashboard__") && root.search == "" && root.filter-index == 0) ? Colors.text : Colors.muted;
+                                    font-size: ((!root.has-sources || root.selected-source == "__dashboard__") && root.search == "" && root.filter-index == 0) ? 16px : 13px;
+                                    font-weight: ((!root.has-sources || root.selected-source == "__dashboard__") && root.search == "" && root.filter-index == 0) ? 700 : 400;
                                     horizontal-alignment: center;
                                 }
-                                if root.search != "" || root.filter-index != 0 || root.selected-source != "__all__": HorizontalLayout {
+                                if root.selected-source == "__dashboard__" && root.search == "" && root.filter-index == 0: Text {
+                                    text: "Install addons from ArcheAge Classic, a configured server, or a local .zip file and they'll show up here for quick updates and management.";
+                                    color: Colors.muted;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
+                                if root.selected-source == "__dashboard__" && root.search == "" && root.filter-index == 0: HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 10px;
+                                    AccentButton {
+                                        text: "Browse addons";
+                                        clicked => { root.select-source("__all__"); }
+                                    }
+                                    SoftButton {
+                                        text: "Install from Zip / URL";
+                                        clicked => {
+                                            root.local-error = "";
+                                            root.show-local = true;
+                                            install-local-dialog.focus-path();
+                                        }
+                                    }
+                                }
+                                if !root.has-sources && root.selected-source != "__dashboard__" && root.search == "" && root.filter-index == 0: Text {
+                                    text: "Add the ArcheAge Classic catalog to browse community addons, connect a custom signed server, or drop a .zip file onto this window.";
+                                    color: Colors.muted;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                    horizontal-alignment: center;
+                                }
+                                if !root.has-sources && root.selected-source != "__dashboard__" && root.search == "" && root.filter-index == 0: HorizontalLayout {
+                                    alignment: center;
+                                    spacing: 10px;
+                                    AccentButton {
+                                        text: "Add ArcheAge Classic catalog";
+                                        enabled: !root.busy && !SettingsState.has-classic-catalog;
+                                        clicked => { SettingsState.add-classic-catalog(); }
+                                    }
+                                    SoftButton {
+                                        text: "+ Add custom server";
+                                        clicked => {
+                                            SettingsState.settings-tab = 0;
+                                            root.show-settings = true;
+                                        }
+                                    }
+                                    SoftButton {
+                                        text: "Install zip / URL";
+                                        clicked => {
+                                            root.local-error = "";
+                                            root.show-local = true;
+                                            install-local-dialog.focus-path();
+                                        }
+                                    }
+                                }
+                                if root.search != "" || root.filter-index != 0 || (root.selected-source != "__all__" && root.selected-source != "__dashboard__"): HorizontalLayout {
                                     alignment: center;
                                     spacing: 8px;
                                     if root.search != "" || root.filter-index != 0: SoftButton {
@@ -696,9 +1027,23 @@ export component AppWindow inherits Window {
                                                 root.toggle-section(item.key);
                                             }
                                             refresh-source => { root.refresh-source(item.key); }
+                                            refresh-hovered(on) => { root.hover-tip = on ? "Refresh " + item.title : ""; }
+                                            open-advanced-settings => {
+                                                root.hover-tip = "";
+                                                SettingsState.settings-tab = 3;
+                                                root.show-publish = false;
+                                                root.show-settings = true;
+                                            }
                                             sign-in => { root.discord-sign-in(item.key); }
                                             cancel-sign-in => { root.cancel-discord-sign-in(item.key); }
                                             sign-out => { root.discord-sign-out(item.key); }
+                                            review-source-key => {
+                                                SettingsState.highlighted-source-url = item.key;
+                                                SettingsState.settings-tab = 0;
+                                                root.show-publish = false;
+                                                root.show-settings = true;
+                                                SettingsState.probe-existing-source-key(item.key);
+                                            }
                                         }
                                         if item.kind == "discord-signin": DiscordSignInCard {
                                             item: item;
@@ -710,11 +1055,12 @@ export component AppWindow inherits Window {
                                         if item.kind == "addon": SectionPanelRow {
                                             section-last: item.section-last;
                                             show-divider: true;
-                                            fill: Colors.card;
+                                            fill: root.expanded-key == item.addon.source-url + "|" + item.addon.id ? Colors.card-expanded : Colors.card;
                                             AddonCard {
                                                 flat: true;
                                                 addon: item.addon;
                                                 busy: root.busy;
+                                                card-busy: root.busy && (root.busy-addon-key == item.addon.source-url + "|" + item.addon.id || root.busy-addon-key == item.addon.id);
                                                 confirming: root.confirm-remove-key == item.addon.source-url + "|" + item.addon.id;
                                                 expanded: root.expanded-key == item.addon.source-url + "|" + item.addon.id;
                                                 install => { root.confirm-remove-key = ""; root.install(item.addon.source-url, item.addon.id); }
@@ -722,18 +1068,29 @@ export component AppWindow inherits Window {
                                                 ask-remove => { root.confirm-remove-key = item.addon.source-url + "|" + item.addon.id; }
                                                 cancel-remove => { root.confirm-remove-key = ""; }
                                                 remove => { root.confirm-remove-key = ""; root.remove(item.addon.id); }
-                                                open-url(u) => { root.open-url(u); }
-                                                open-folder(p) => { root.open-folder(p); }
-                                                toggle-file-sync(path, on) => { root.toggle-file-sync(item.addon.source-url, item.addon.id, path, on); }
-                                                tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
+                                                tag-clicked(tag) => { root.toggle-search-tag(tag); }
                                                 toggle-details => { root.toggle-card-details(item.addon.source-url, item.addon.id, self.expanded, row-box.y); }
-                                                open-readme => { root.open-card-readme(item.addon); }
+                                            }
+                                            if root.expanded-key == item.addon.source-url + "|" + item.addon.id: VerticalLayout {
+                                                padding-left: 16px;
+                                                padding-right: 16px;
+                                                padding-bottom: 12px;
+                                                AddonDetailsPanel {
+                                                    addon: item.addon;
+                                                    busy: root.busy;
+                                                    show-header: false;
+                                                    open-url(u) => { root.open-url(u); }
+                                                    open-folder(p) => { root.open-folder(p); }
+                                                    open-readme => { root.open-card-readme(item.addon); }
+                                                    toggle-file-sync(path, on) => { root.toggle-file-sync(item.addon.source-url, item.addon.id, path, on); }
+                                                    copy-text(val, tag) => { root.copy-to-clipboard(val, tag); }
+                                                }
                                             }
                                         }
                                         if item.kind == "addon-grid-row": SectionPanelRow {
                                             section-last: item.section-last;
                                             show-divider: false;
-                                            fill: #1b1b20;
+                                            fill: Colors.surface-alt;
                                             HorizontalLayout {
                                                 padding-left: 10px;
                                                 padding-right: 10px;
@@ -742,13 +1099,13 @@ export component AppWindow inherits Window {
                                                 spacing: 8px;
                                                 alignment: start;
                                                 for card in item.grid-cards: AddonCard {
-                                                    width: max(160px, ((addon-list.visible-width > 0px ? addon-list.visible-width : root.content-width) - 52px - (max(1, item.grid-cols) - 1) * 8px) / max(1, item.grid-cols));
-                                                    min-height: 112px;
+                                                    width: max(180px, ((addon-list.visible-width > 0px ? addon-list.visible-width : root.content-width) - 64px - (max(1, item.grid-cols) - 1) * 8px) / max(1, item.grid-cols));
+                                                    min-height: 126px;
                                                     compact: true;
                                                     flat: false;
-                                                    inline-details: false;
                                                     addon: card;
                                                     busy: root.busy;
+                                                    card-busy: root.busy && (root.busy-addon-key == card.source-url + "|" + card.id || root.busy-addon-key == card.id);
                                                     confirming: root.confirm-remove-key == card.source-url + "|" + card.id;
                                                     expanded: root.expanded-key == card.source-url + "|" + card.id;
                                                     install => { root.confirm-remove-key = ""; root.install(card.source-url, card.id); }
@@ -756,12 +1113,8 @@ export component AppWindow inherits Window {
                                                     ask-remove => { root.confirm-remove-key = card.source-url + "|" + card.id; }
                                                     cancel-remove => { root.confirm-remove-key = ""; }
                                                     remove => { root.confirm-remove-key = ""; root.remove(card.id); }
-                                                    open-url(u) => { root.open-url(u); }
-                                                    open-folder(p) => { root.open-folder(p); }
-                                                    toggle-file-sync(path, on) => { root.toggle-file-sync(card.source-url, card.id, path, on); }
-                                                    tag-clicked(tag) => { root.search = "#" + tag; root.search-changed(root.search); }
+                                                    tag-clicked(tag) => { root.toggle-search-tag(tag); }
                                                     toggle-details => { root.toggle-card-details(card.source-url, card.id, self.expanded, row-box.y); }
-                                                    open-readme => { root.open-card-readme(card); }
                                                 }
                                             }
                                             for card in item.grid-cards: VerticalLayout {
@@ -777,6 +1130,7 @@ export component AppWindow inherits Window {
                                                         open-folder(p) => { root.open-folder(p); }
                                                         open-readme => { root.open-card-readme(card); }
                                                         toggle-file-sync(path, on) => { root.toggle-file-sync(card.source-url, card.id, path, on); }
+                                                        copy-text(val, tag) => { root.copy-to-clipboard(val, tag); }
                                                         close-requested => { root.toggle-card-details(card.source-url, card.id, true, row-box.y); }
                                                     }
                                                 }
@@ -799,7 +1153,7 @@ export component AppWindow inherits Window {
                     discord-sign-out(url) => { root.discord-sign-out(url); }
                     open-folder(p) => { root.open-folder(p); }
                     open-url(u) => { root.open-url(u); }
-                    copy-text(val) => { root.copy-to-clipboard(val); }
+                    copy-text(val, tag) => { root.copy-to-clipboard(val, tag); }
                 }
 
                 // Publish Studio & Moderator Review Queue page.
@@ -807,14 +1161,15 @@ export component AppWindow inherits Window {
                     visible: root.show-publish;
                     busy: root.busy;
                     can-browse: root.can-browse;
+                    dragging-file: root.dragging-file;
                     sources: root.sources;
                     discord-sign-in(url) => { root.discord-sign-in(url); }
                     cancel-discord-sign-in(url) => { root.cancel-discord-sign-in(url); }
-                    copy-text(val) => { root.copy-to-clipboard(val); }
+                    copy-text(val, tag) => { root.copy-to-clipboard(val, tag); }
                 }
             }
 
-            // ---- Status bar with determinate download progress track & dismissible errors
+            // ---- Status bar with determinate download progress track & expandable errors
             Rectangle {
                 vertical-stretch: 0;
                 background: Colors.bar;
@@ -822,7 +1177,7 @@ export component AppWindow inherits Window {
                     // Thin 3 px progress track along the top edge of the footer.
                     Rectangle {
                         height: 3px;
-                        background: (root.busy || root.download-progress >= 0.0) ? #ffffff0e : Colors.border;
+                        background: (root.busy || root.download-progress >= 0.0) ? Colors.divider : Colors.border;
                         if root.download-progress >= 0.0: Rectangle {
                             x: 0;
                             y: 0;
@@ -849,12 +1204,36 @@ export component AppWindow inherits Window {
                             alignment: center;
                             Spinner { indeterminate: true; width: 16px; height: 16px; }
                         }
-                        Text {
+                        Rectangle {
                             horizontal-stretch: 1;
-                            text: root.status;
-                            wrap: word-wrap;
-                            vertical-alignment: center;
-                            color: root.status-is-error ? Colors.error : Colors.muted;
+                            HorizontalLayout {
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: (root.busy || root.status-is-error) && root.status != "" ? root.status
+                                        : root.hover-tip != "" ? root.hover-tip
+                                        : "";
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    color: (root.busy || root.status-is-error) && root.status != ""
+                                        ? (root.status-is-error ? Colors.error : Colors.muted)
+                                        : Colors.text-soft;
+                                }
+                            }
+                            TouchArea {
+                                enabled: root.status-is-error && root.status != "";
+                                mouse-cursor: (root.status-is-error && root.status != "") ? pointer : default;
+                                clicked => { root.show-status-popover = !root.show-status-popover; }
+                            }
+                        }
+                        if root.status-is-error && root.status != "": VerticalLayout {
+                            alignment: center;
+                            SoftButton {
+                                text: root.show-status-popover ? "Hide details" : "Details";
+                                height: 22px;
+                                text-size: 11px;
+                                pad-x: 8px;
+                                clicked => { root.show-status-popover = !root.show-status-popover; }
+                            }
                         }
                         if root.status-is-error && root.status != "": VerticalLayout {
                             alignment: center;
@@ -872,7 +1251,10 @@ export component AppWindow inherits Window {
                                 }
                                 dismiss-err := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.dismiss-status(); }
+                                    clicked => {
+                                        root.show-status-popover = false;
+                                        root.dismiss-status();
+                                    }
                                 }
                             }
                         }
@@ -882,7 +1264,204 @@ export component AppWindow inherits Window {
                             font-size: 11px;
                             vertical-alignment: center;
                         }
+                        if SettingsState.saved-install-dir != "": VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                border-radius: 4px;
+                                background: folder-link-ta.has-hover ? Colors.subtle-hover : transparent;
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    padding-top: 2px;
+                                    padding-bottom: 2px;
+                                    Text {
+                                        text: "Addons folder";
+                                        color: folder-link-ta.has-hover ? Colors.text : Colors.muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                folder-link-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-folder(SettingsState.saved-install-dir); }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                border-radius: 4px;
+                                background: shortcuts-link-ta.has-hover ? Colors.subtle-hover : transparent;
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 6px;
+                                    padding-top: 2px;
+                                    padding-bottom: 2px;
+                                    Text {
+                                        text: "? Shortcuts";
+                                        color: shortcuts-link-ta.has-hover ? Colors.text : Colors.muted;
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                shortcuts-link-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.show-shortcuts = !root.show-shortcuts; }
+                                }
+                            }
+                        }
                     }
+                }
+            }
+        }
+    }
+
+    // ---- Expandable footer status / error detail popover
+    if root.show-status-popover && root.status != "": Rectangle {
+        x: 14px;
+        y: max(56px, root.height - self.height - 46px);
+        width: min(680px, root.width - 28px);
+        height: min(190px, max(110px, root.height - 110px));
+        background: Colors.card;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: root.status-is-error ? Colors.error.with-alpha(0.55) : Colors.border;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #00000088;
+        TouchArea { }
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    text: root.status-is-error ? "Error details" : "Status message";
+                    color: root.status-is-error ? Colors.error : Colors.text;
+                    font-size: 12px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+                SoftButton {
+                    text: SettingsState.copied-tag == "status-msg" ? "Copied" : "Copy";
+                    height: 22px;
+                    text-size: 11px;
+                    pad-x: 8px;
+                    clicked => { root.copy-to-clipboard(root.status, "status-msg"); }
+                }
+                SoftButton {
+                    text: "Close";
+                    height: 22px;
+                    text-size: 11px;
+                    pad-x: 8px;
+                    clicked => { root.show-status-popover = false; }
+                }
+            }
+            ScrollView {
+                vertical-stretch: 1;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.visible-width;
+                pop-body := VerticalLayout {
+                    Text {
+                        text: root.status;
+                        color: Colors.text-soft;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Non-blocking bottom-right toast notification
+    if root.toast-visible && root.toast-message != "" && !root.show-status-popover: Rectangle {
+        width: min(380px, root.width - 32px);
+        height: toast-body.preferred-height;
+        x: root.width - self.width - 16px;
+        y: max(56px, root.height - self.height - 48px);
+        background: Colors.card;
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: root.toast-is-error ? Colors.error.with-alpha(0.55) : Colors.ok.with-alpha(0.5);
+        drop-shadow-blur: 20px;
+        drop-shadow-offset-y: 4px;
+        drop-shadow-color: #00000080;
+        toast-body := HorizontalLayout {
+            padding-top: 9px;
+            padding-bottom: 9px;
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 9px;
+            Rectangle {
+                width: 4px;
+                border-radius: 2px;
+                background: root.toast-is-error ? Colors.error : Colors.ok;
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: root.toast-message;
+                color: Colors.text;
+                font-size: 12px;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 20px;
+                    height: 20px;
+                    border-radius: 10px;
+                    background: toast-close.has-hover ? Colors.subtle-hover : transparent;
+                    Text {
+                        text: "×";
+                        color: Colors.muted;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    toast-close := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.toast-visible = false; }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Full-window drag-and-drop overlay on the Addons page
+    if root.dragging-file && !root.show-local && !root.show-publish && !root.show-settings: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: Colors.window.with-alpha(0.84);
+        Rectangle {
+            x: 28px;
+            y: 28px;
+            width: max(0px, parent.width - 56px);
+            height: max(0px, parent.height - 56px);
+            border-radius: 14px;
+            border-width: 2px;
+            border-color: Theme.accent;
+            background: Theme.accent.with-alpha(0.10);
+            VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+                padding: 24px;
+                Text {
+                    text: "Drop .zip to install";
+                    color: Colors.text;
+                    font-size: 22px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Release anywhere in the window to open the local addon installer.";
+                    color: Colors.text-soft;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
                 }
             }
         }
@@ -951,5 +1530,78 @@ export component AppWindow inherits Window {
     AutostartDialog {
         open: !root.show-bundled-prompt && root.show-autostart-prompt;
         respond(enable) => { root.respond-autostart-prompt(enable); }
+    }
+
+    shortcuts-dialog := ShortcutsDialog {
+        open: root.show-shortcuts;
+        close-requested => { root.show-shortcuts = false; }
+    }
+
+    inspect-diff-dialog := InspectDiffDialog {
+        open: PublishState.inspect-modal-open;
+        copy-text(val, tag) => { root.copy-to-clipboard(val, tag); }
+        close-requested => {
+            PublishState.inspect-modal-open = false;
+            main-focus.focus();
+        }
+    }
+
+    ColorPickerDialog {
+        open: SettingsState.color-picker-open;
+        close-requested => {
+            SettingsState.picker-cancel();
+            main-focus.focus();
+        }
+    }
+
+    // ---- Frameless window perimeter border & invisible resize handles (when not maximized)
+    if !root.window-maximized: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        border-width: 1px;
+        border-color: Colors.border;
+    }
+    if !root.window-maximized: TouchArea {
+        x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 4px;
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("n"); } }
+    }
+    if !root.window-maximized: TouchArea {
+        x: 8px; y: parent.height - 5px; width: max(0px, parent.width - 16px); height: 5px;
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("s"); } }
+    }
+    if !root.window-maximized: TouchArea {
+        x: 0px; y: 8px; width: 5px; height: max(0px, parent.height - 16px);
+        mouse-cursor: ew-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("w"); } }
+    }
+    if !root.window-maximized: TouchArea {
+        x: parent.width - 5px; y: 8px; width: 5px; height: max(0px, parent.height - 16px);
+        mouse-cursor: ew-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("e"); } }
+    }
+    if !root.window-maximized: TouchArea {
+        x: 0px; y: 0px; width: 8px; height: 8px;
+        mouse-cursor: nwse-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("nw"); } }
+    }
+    if !root.window-maximized: TouchArea {
+        x: parent.width - 8px; y: 0px; width: 8px; height: 8px;
+        mouse-cursor: nesw-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("ne"); } }
+    }
+    if !root.window-maximized: TouchArea {
+        x: 0px; y: parent.height - 8px; width: 8px; height: 8px;
+        mouse-cursor: nesw-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("sw"); } }
+    }
+    if !root.window-maximized: TouchArea {
+        x: parent.width - 8px; y: parent.height - 8px; width: 8px; height: 8px;
+        mouse-cursor: nwse-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("se"); } }
     }
 }

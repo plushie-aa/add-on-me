@@ -2,6 +2,24 @@
 
 use crate::*;
 
+static PROBE_SOURCE_GEN: AtomicU64 = AtomicU64::new(0);
+static COPIED_TAG_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Toggles `#tag` in or out of a whitespace-separated search query (case-insensitive).
+pub(crate) fn toggle_search_tag_query(current: &str, tag: &str) -> String {
+    let clean = tag.trim().trim_start_matches('#');
+    if clean.is_empty() {
+        return current.to_string();
+    }
+    let mut tokens: Vec<String> = current.split_whitespace().map(str::to_string).collect();
+    let before = tokens.len();
+    tokens.retain(|tok| !tok.strip_prefix('#').is_some_and(|t| t.eq_ignore_ascii_case(clean)));
+    if tokens.len() == before {
+        tokens.push(format!("#{clean}"));
+    }
+    tokens.join(" ")
+}
+
 pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     ui.on_refresh({
         let ctx = ctx.clone();
@@ -42,6 +60,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         move |open| {
+            ctx.auto_collapsed_sidebar.store(false, Ordering::Relaxed);
             let result = ctx.shared.write_or_recover().set_sidebar_open(open);
             if let Some(ui) = weak.upgrade() {
                 sync_grid_columns(&ctx, &ui, Some(open));
@@ -103,15 +122,153 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 let message = app::add_source(&c.shared, &c.api, &name, &url, &key).await?;
                 // Clear the boxes, then show the new source's addons.
                 c.with_ui(|ui| {
-                    ui.global::<SettingsState>().set_new_source_name("".into());
-                    ui.global::<SettingsState>().set_new_source_url("".into());
-                    ui.global::<SettingsState>().set_new_source_key("".into());
+                    let ss = ui.global::<SettingsState>();
+                    ss.set_new_source_name("".into());
+                    ss.set_new_source_url("".into());
+                    ss.set_new_source_key("".into());
+                    ss.set_probe_result_summary("".into());
+                    ss.set_probe_result_key("".into());
+                    ss.set_probe_result_error(false);
                 });
                 let listed = app::refresh(&c.shared, &c.api)
                     .await
                     .unwrap_or_else(|e| format!("{e:#}"));
                 Ok(format!("{message} {listed}"))
             });
+        }
+    });
+
+    ui.global::<SettingsState>().on_test_new_source({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let ss = ui.global::<SettingsState>();
+            let url = ss.get_new_source_url().to_string();
+            if url.trim().is_empty() {
+                ss.set_probe_result_error(true);
+                ss.set_probe_result_summary("Enter a server URL first.".into());
+                ss.set_probe_result_key("".into());
+                return;
+            }
+            let gen = PROBE_SOURCE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            ss.set_probing_source(true);
+            ss.set_probe_result_summary("".into());
+            ss.set_probe_result_key("".into());
+            ss.set_probe_result_error(false);
+            let c = ctx.clone();
+            ctx.runtime.spawn(async move {
+                let res = app::probe_source(&c.shared, &c.api, &url).await;
+                c.with_ui(move |ui| {
+                    if PROBE_SOURCE_GEN.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    let ss = ui.global::<SettingsState>();
+                    ss.set_probing_source(false);
+                    match res {
+                        Ok(probe) => {
+                            let mut parts = vec![match probe.kind {
+                                settings::SourceKind::Classic => {
+                                    "Reachable · Classic Addon Manager catalog".to_string()
+                                }
+                                settings::SourceKind::Signed => "Reachable · Signed addon server".to_string(),
+                            }];
+                            if probe.auth_enabled {
+                                parts.push(if probe.auth_required {
+                                    "Discord auth required".into()
+                                } else {
+                                    "Discord auth".into()
+                                });
+                            }
+                            if probe.publish_enabled {
+                                parts.push("Publishing".into());
+                            }
+                            if probe.key.is_some() {
+                                parts.push("Publisher key offered".into());
+                            }
+                            ss.set_probe_result_summary(parts.join(" · ").into());
+                            ss.set_probe_result_key(probe.key.unwrap_or_default().into());
+                            ss.set_probe_result_error(false);
+                        }
+                        Err(e) => {
+                            ss.set_probe_result_summary(format!("{e:#}").into());
+                            ss.set_probe_result_key("".into());
+                            ss.set_probe_result_error(true);
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    ui.global::<SettingsState>().on_probe_existing_source_key({
+        let ctx = ctx.clone();
+        move |url| {
+            let url = url.to_string();
+            let gen = PROBE_SOURCE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            let url_ui = url.clone();
+            ctx.with_ui(move |ui| {
+                let ss = ui.global::<SettingsState>();
+                ss.set_key_update_url(url_ui.into());
+                ss.set_probing_source(true);
+            });
+            let c = ctx.clone();
+            ctx.runtime.spawn(async move {
+                let res = app::probe_source(&c.shared, &c.api, &url).await;
+                c.with_ui(move |ui| {
+                    if PROBE_SOURCE_GEN.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    let ss = ui.global::<SettingsState>();
+                    ss.set_probing_source(false);
+                    match res {
+                        Ok(probe) => {
+                            if let Some(key) = probe.key {
+                                ss.set_key_update_draft(key.into());
+                                let msg = "Fetched publisher key from server — verify it, then click Save key.";
+                                set_status(&ui, msg, false);
+                                show_toast(&ui, msg, false);
+                            } else {
+                                let msg = "Server did not advertise a publisher key at /api/public-key.";
+                                set_status(&ui, msg, true);
+                                show_toast(&ui, msg, true);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            set_status(&ui, &msg, true);
+                            show_toast(&ui, &msg, true);
+                        }
+                    }
+                });
+            });
+        }
+    });
+
+    ui.global::<SettingsState>().on_update_source_key({
+        let ctx = ctx.clone();
+        move |url, new_key| {
+            let url_str = url.to_string();
+            let result = ctx.shared.write_or_recover().update_source_key(&url_str, &new_key);
+            let ok = result.is_ok();
+            if ok {
+                ctx.with_ui(|ui| {
+                    let ss = ui.global::<SettingsState>();
+                    ss.set_key_update_url("".into());
+                    ss.set_key_update_draft("".into());
+                    ss.set_highlighted_source_url("".into());
+                });
+            }
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+            if ok {
+                let key = url_str;
+                run(
+                    &ctx,
+                    "Re-verifying source with updated key…".into(),
+                    move |c| async move { app::refresh_source(&c.shared, &c.api, &key).await },
+                );
+            }
         }
     });
 
@@ -426,6 +583,24 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    ui.global::<SettingsState>().on_browse_install_dir({
+        let ctx = ctx.clone();
+        move || {
+            spawn_folder_dialog(&ctx, "Choose your ArcheAge addons folder", |ctx, picked| {
+                let (result, saved) = {
+                    let mut app = ctx.shared.write_or_recover();
+                    let r = app.set_install_dir(&picked);
+                    let s = r.is_ok().then(|| app.install_dir_display());
+                    (r, s)
+                };
+                let shown = saved.unwrap_or(picked);
+                ctx.with_ui(move |ui| ui.global::<SettingsState>().set_install_dir(shown.into()));
+                refresh_view(&ctx);
+                show_result(&ctx, result);
+            });
+        }
+    });
+
     ui.global::<SettingsState>().on_set_auto_detect_install_dir({
         let ctx = ctx.clone();
         move |on| {
@@ -447,7 +622,8 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |source_url, id| {
             let (source_url, id) = (source_url.to_string(), id.to_string());
-            run(&ctx, format!("Downloading {id}…"), move |c| async move {
+            let card_key = format!("{source_url}|{id}");
+            run_for_addon(&ctx, card_key, format!("Downloading {id}…"), move |c| async move {
                 app::install(&c.shared, &c.api, &source_url, &id).await
             });
         }
@@ -521,8 +697,22 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         move |id, enabled| {
             let id = id.to_string();
             let verb = if enabled { "Enabling" } else { "Disabling" };
-            run(&ctx, format!("{verb} {id}…"), move |c| async move {
+            run_for_addon(&ctx, id.clone(), format!("{verb} {id}…"), move |c| async move {
                 app::set_enabled(&c.shared, &id, enabled).await
+            });
+        }
+    });
+
+    ui.on_bulk_set_enabled({
+        let ctx = ctx.clone();
+        move |enabled| {
+            let verb = if enabled {
+                "Enabling all installed addons…".into()
+            } else {
+                "Disabling all installed addons…".into()
+            };
+            run(&ctx, verb, move |c| async move {
+                app::set_all_enabled(&c.shared, enabled).await
             });
         }
     });
@@ -548,7 +738,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |id| {
             let id = id.to_string();
-            run(&ctx, format!("Removing {id}…"), move |c| async move {
+            run_for_addon(&ctx, id.clone(), format!("Removing {id}…"), move |c| async move {
                 app::remove(&c.shared, &id).await
             });
         }
@@ -912,6 +1102,234 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    ui.global::<SettingsState>().on_set_theme({
+        let ctx = ctx.clone();
+        move |key| {
+            let result = ctx.shared.write_or_recover().set_theme(&key);
+            if result.is_ok() {
+                let (preset, custom) = {
+                    let app = ctx.shared.read_or_recover();
+                    (app.settings.theme, app.settings.custom_theme.clone())
+                };
+                ctx.with_ui(move |ui| sync_custom_theme_inputs(&ui, preset, &custom));
+            }
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.global::<SettingsState>().on_set_custom_theme_color({
+        let ctx = ctx.clone();
+        move |slot, hex| {
+            let slot_str = slot.to_string();
+            let result = ctx.shared.write_or_recover().set_custom_theme_color(&slot_str, &hex);
+            if result.is_ok() {
+                let (preset, custom) = {
+                    let app = ctx.shared.read_or_recover();
+                    (app.settings.theme, app.settings.custom_theme.clone())
+                };
+                ctx.with_ui(move |ui| view_model::sync_custom_theme_input_slot(&ui, preset, &custom, &slot_str));
+            }
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    ui.global::<SettingsState>().on_import_theme_code({
+        let ctx = ctx.clone();
+        move |code| {
+            let result = ctx.shared.write_or_recover().import_theme_code(&code);
+            if result.is_ok() {
+                let (preset, custom, accent) = {
+                    let app = ctx.shared.read_or_recover();
+                    (
+                        app.settings.theme,
+                        app.settings.custom_theme.clone(),
+                        app.settings.accent.clone(),
+                    )
+                };
+                ctx.with_ui(move |ui| {
+                    let ss = ui.global::<SettingsState>();
+                    ss.set_accent_text(accent.into());
+                    ss.set_theme_import_draft("".into());
+                    sync_custom_theme_inputs(&ui, preset, &custom);
+                });
+            }
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+        }
+    });
+
+    let picker_hsv = Rc::new(RefCell::new((200.0_f32, 0.6_f32, 1.0_f32)));
+    ui.global::<SettingsState>().on_open_color_picker({
+        let weak = ui.as_weak();
+        let picker_hsv = picker_hsv.clone();
+        move |slot| {
+            let Some(ui) = weak.upgrade() else { return };
+            let colors = ui.global::<Colors>();
+            let (title, current) = match slot.as_str() {
+                "window" => ("Window background", colors.get_window()),
+                "bar" => ("Header & sidebar", colors.get_bar()),
+                "card" => ("Cards & panels", colors.get_card()),
+                "text" => ("Primary text", colors.get_text()),
+                "accent" => ("Accent colour", ui.global::<Theme>().get_accent()),
+                _ => return,
+            };
+            let (h, s, v) = view_model::rgb_to_hsv(current.red(), current.green(), current.blue());
+            *picker_hsv.borrow_mut() = (h, s, v);
+            let ss = ui.global::<SettingsState>();
+            ss.set_color_picker_slot(slot);
+            ss.set_color_picker_title(title.into());
+            ss.set_color_picker_original(current);
+            view_model::apply_color_picker_hsv(&ui, h, s, v, true);
+            ss.set_color_picker_open(true);
+        }
+    });
+
+    let preview_picker_theme = |ui: &AppWindow, ctx: &Ctx| {
+        let ss = ui.global::<SettingsState>();
+        let slot = ss.get_color_picker_slot().to_string();
+        let hex = ss.get_color_picker_hex().to_string();
+        let Some(norm) = settings::normalize_color(&hex) else {
+            return;
+        };
+        let (mut preset, mut custom, mut accent) = {
+            let app = ctx.shared.read_or_recover();
+            (
+                app.settings.theme,
+                app.settings.custom_theme.clone(),
+                app.settings.accent.clone(),
+            )
+        };
+        if slot == "accent" {
+            accent = norm;
+        } else {
+            if preset != settings::ThemePreset::Custom {
+                let (bw, bb, bc, bt) = preset.base_hexes();
+                custom = settings::CustomThemeColors {
+                    window: Some(bw.into()),
+                    bar: Some(bb.into()),
+                    card: Some(bc.into()),
+                    text: Some(bt.into()),
+                };
+                preset = settings::ThemePreset::Custom;
+            }
+            match slot.as_str() {
+                "window" => custom.window = Some(norm),
+                "bar" => custom.bar = Some(norm),
+                "card" => custom.card = Some(norm),
+                "text" => custom.text = Some(norm),
+                _ => return,
+            }
+        }
+        view_model::apply_theme(ui, preset, &custom, &accent);
+    };
+
+    ui.global::<SettingsState>().on_picker_set_wheel({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        let picker_hsv = picker_hsv.clone();
+        move |nx, ny| {
+            let Some(ui) = weak.upgrade() else { return };
+            let h = ny.atan2(nx).to_degrees().rem_euclid(360.0);
+            let s = (nx * nx + ny * ny).sqrt().clamp(0.0, 1.0);
+            let v = {
+                let mut state = picker_hsv.borrow_mut();
+                state.0 = h;
+                state.1 = s;
+                state.2
+            };
+            view_model::apply_color_picker_hsv(&ui, h, s, v, true);
+            preview_picker_theme(&ui, &ctx);
+        }
+    });
+
+    ui.global::<SettingsState>().on_picker_set_value({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        let picker_hsv = picker_hsv.clone();
+        move |val| {
+            let Some(ui) = weak.upgrade() else { return };
+            let v = val.clamp(0.0, 1.0);
+            let (h, s) = {
+                let mut state = picker_hsv.borrow_mut();
+                state.2 = v;
+                (state.0, state.1)
+            };
+            view_model::apply_color_picker_hsv(&ui, h, s, v, true);
+            preview_picker_theme(&ui, &ctx);
+        }
+    });
+
+    ui.global::<SettingsState>().on_picker_set_hex({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        let picker_hsv = picker_hsv.clone();
+        move |text| {
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(norm) = settings::normalize_color(&text) {
+                if let Some(c) = view_model::parse_color(&norm) {
+                    let (h, s, v) = view_model::rgb_to_hsv(c.red(), c.green(), c.blue());
+                    *picker_hsv.borrow_mut() = (h, s, v);
+                    view_model::apply_color_picker_hsv(&ui, h, s, v, false);
+                    preview_picker_theme(&ui, &ctx);
+                }
+            }
+        }
+    });
+
+    ui.global::<SettingsState>().on_picker_cancel({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            ui.global::<SettingsState>().set_color_picker_open(false);
+            let (preset, custom, accent) = {
+                let app = ctx.shared.read_or_recover();
+                (
+                    app.settings.theme,
+                    app.settings.custom_theme.clone(),
+                    app.settings.accent.clone(),
+                )
+            };
+            view_model::apply_theme(&ui, preset, &custom, &accent);
+        }
+    });
+
+    ui.global::<SettingsState>().on_picker_apply({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let ss = ui.global::<SettingsState>();
+            let slot = ss.get_color_picker_slot().to_string();
+            let hex = ss.get_color_picker_hex().to_string();
+            let result = if slot == "accent" {
+                let res = ctx.shared.write_or_recover().set_accent(&hex);
+                if res.is_ok() {
+                    let accent = ctx.shared.read_or_recover().settings.accent.clone();
+                    ss.set_accent_text(accent.into());
+                }
+                res
+            } else {
+                let res = ctx.shared.write_or_recover().set_custom_theme_color(&slot, &hex);
+                if res.is_ok() {
+                    let (preset, custom) = {
+                        let app = ctx.shared.read_or_recover();
+                        (app.settings.theme, app.settings.custom_theme.clone())
+                    };
+                    view_model::sync_custom_theme_input_slot(&ui, preset, &custom, &slot);
+                }
+                res
+            };
+            if result.is_ok() {
+                ss.set_color_picker_open(false);
+                refresh_view(&ctx);
+            }
+            show_result(&ctx, result);
+        }
+    });
+
     ui.global::<SettingsState>().on_set_renderer({
         let ctx = ctx.clone();
         move |gpu| {
@@ -956,6 +1374,22 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     });
 
     ui.on_set_installed_first({
+        let ctx = ctx.clone();
+        move |installed_first| {
+            let result = {
+                let mut app = ctx.shared.write_or_recover();
+                let (sort, descending) = (app.settings.sort, app.settings.descending);
+                app.set_list_order(sort, descending, installed_first)
+            };
+            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+            refresh_view(&ctx);
+            if let Err(e) = result {
+                show_result(&ctx, Err(e));
+            }
+        }
+    });
+
+    ui.global::<SettingsState>().on_set_installed_first({
         let ctx = ctx.clone();
         move |installed_first| {
             let result = {
@@ -1039,6 +1473,24 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    ui.on_toggle_search_tag({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        let search_timer = search_timer.clone();
+        let pending_query = pending_query.clone();
+        move |tag| {
+            let Some(ui) = weak.upgrade() else { return };
+            search_timer.stop();
+            let current = ui.get_search().to_string();
+            let next = toggle_search_tag_query(&current, &tag);
+            *pending_query.borrow_mut() = next.clone();
+            ui.set_search(next.clone().into());
+            ctx.shared.write_or_recover().query = next;
+            ui.invoke_reset_list_scroll();
+            refresh_view_and_icons(&ctx);
+        }
+    });
+
     ui.on_expanded_changed({
         let ctx = ctx.clone();
         move |key| {
@@ -1047,9 +1499,30 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    let copied_timer = Rc::new(slint::Timer::default());
     ui.on_copied_to_clipboard({
         let ctx = ctx.clone();
-        move || show_result(&ctx, Ok("Copied to clipboard.".into()))
+        let weak = ui.as_weak();
+        let copied_timer = copied_timer.clone();
+        move |tag| {
+            let gen = COPIED_TAG_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<SettingsState>().set_copied_tag(tag);
+            }
+            let weak_clear = weak.clone();
+            copied_timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(1500),
+                move || {
+                    if COPIED_TAG_GEN.load(Ordering::SeqCst) == gen {
+                        if let Some(ui) = weak_clear.upgrade() {
+                            ui.global::<SettingsState>().set_copied_tag("".into());
+                        }
+                    }
+                },
+            );
+            show_result(&ctx, Ok("Copied to clipboard.".into()));
+        }
     });
 
     ui.on_dismiss_status({
@@ -1120,16 +1593,18 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |source_url, id| {
             let (source_url, id) = (source_url.to_string(), id.to_string());
-            let (repo, branch, initial_images) = app::readme_targets_for(&ctx.shared, &source_url, &id);
+            let (repo, branch, initial_icon, initial_images) = app::readme_targets_for(&ctx.shared, &source_url, &id);
             let readme_job = (!repo.is_empty())
                 .then(|| app::begin_readme_fetch(&ctx.shared, &repo, &branch))
                 .flatten();
+            let icon_job =
+                initial_icon.and_then(|ic| app::begin_image_fetches(&ctx.shared, vec![ic]).into_iter().next());
             let initial_image_jobs = if readme_job.is_none() {
                 app::begin_image_fetches(&ctx.shared, initial_images)
             } else {
                 Vec::new()
             };
-            if readme_job.is_none() && initial_image_jobs.is_empty() {
+            if readme_job.is_none() && icon_job.is_none() && initial_image_jobs.is_empty() {
                 return;
             }
             refresh_view(&ctx);
@@ -1137,18 +1612,27 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             ctx.runtime.clone().spawn(async move {
                 let image_jobs = if let Some((raw_base, r, b)) = readme_job {
                     app::finish_readme_fetch(&ctx.shared, &ctx.api, &raw_base, &r, &b).await;
-                    let (_, _, images) = app::readme_targets_for(&ctx.shared, &source_url, &id);
+                    let (_, _, _, images) = app::readme_targets_for(&ctx.shared, &source_url, &id);
                     let jobs = app::begin_image_fetches(&ctx.shared, images);
                     refresh_view_coalesced(&ctx);
                     jobs
                 } else {
                     initial_image_jobs
                 };
-                if image_jobs.is_empty() {
+                if icon_job.is_none() && image_jobs.is_empty() {
                     return;
                 }
                 let sem = Arc::new(tokio::sync::Semaphore::new(4));
                 let mut tasks = tokio::task::JoinSet::new();
+                if let Some(icon_src) = icon_job {
+                    let permit = sem.clone().acquire_owned().await.ok();
+                    let shared = ctx.shared.clone();
+                    let api = ctx.api.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        app::finish_icon_fetch(&shared, &api, icon_src).await;
+                    });
+                }
                 for src in image_jobs {
                     let permit = sem.clone().acquire_owned().await.ok();
                     let shared = ctx.shared.clone();

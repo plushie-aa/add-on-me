@@ -921,9 +921,14 @@ impl PublishService {
                     "Only the addon owner can request or remove collaborators.",
                 ));
             }
-            if addon.collaborators.len() >= MAX_COLLABORATORS_PER_ADDON {
+            let addon_pending = st_pre
+                .collaborator_requests
+                .iter()
+                .filter(|r| r.addon_id == addon_id && r.status == "pending")
+                .count();
+            if addon.collaborators.len().saturating_add(addon_pending) >= MAX_COLLABORATORS_PER_ADDON {
                 return Err(PublishError::bad_request(format!(
-                    "An addon can have at most {MAX_COLLABORATORS_PER_ADDON} collaborators."
+                    "An addon can have at most {MAX_COLLABORATORS_PER_ADDON} collaborators (including pending requests)."
                 )));
             }
             if addon.collaborators.iter().any(|c| c.discord_id == collab_id) {
@@ -993,9 +998,14 @@ impl PublishService {
                 "Only the addon owner can request or remove collaborators.",
             ));
         }
-        if addon.collaborators.len() >= MAX_COLLABORATORS_PER_ADDON {
+        let addon_pending = st
+            .collaborator_requests
+            .iter()
+            .filter(|r| r.addon_id == addon_id && r.status == "pending")
+            .count();
+        if addon.collaborators.len().saturating_add(addon_pending) >= MAX_COLLABORATORS_PER_ADDON {
             return Err(PublishError::bad_request(format!(
-                "An addon can have at most {MAX_COLLABORATORS_PER_ADDON} collaborators."
+                "An addon can have at most {MAX_COLLABORATORS_PER_ADDON} collaborators (including pending requests)."
             )));
         }
         if addon.collaborators.iter().any(|c| c.discord_id == collab_id) {
@@ -1260,7 +1270,14 @@ impl PublishService {
                 bail!("staged zip hash mismatch for submission {sub_id_for_err}");
             }
             let icon_data = match icon_req {
-                Some((ext, icon_path)) => read_no_symlink(&icon_path).ok().flatten().map(|b| (ext, b)),
+                Some((ext, icon_path)) => {
+                    let bytes = read_no_symlink_bounded(&icon_path, MAX_PUBLISH_ICON_BYTES as u64)?
+                        .ok_or_else(|| anyhow::anyhow!("staged icon {} missing", icon_path.display()))?;
+                    if bytes.is_empty() || !has_valid_image_magic(&ext, &bytes) {
+                        bail!("staged icon {} failed image magic verification", icon_path.display());
+                    }
+                    Some((ext, bytes))
+                }
                 None => None,
             };
             let mut staged_sync = Vec::with_capacity(sync_reqs.len());
@@ -1492,6 +1509,12 @@ impl PublishService {
 
         let addon = st.addons.get_mut(&cr.addon_id).expect("checked above");
         if !addon.collaborators.iter().any(|c| c.discord_id == cr.collaborator_id) {
+            if addon.collaborators.len() >= MAX_COLLABORATORS_PER_ADDON {
+                return Err(PublishError::conflict(format!(
+                    "Addon {:?} already has the maximum of {MAX_COLLABORATORS_PER_ADDON} collaborators.",
+                    cr.addon_id
+                )));
+            }
             let username = if !cr.collaborator_name.is_empty() {
                 cr.collaborator_name.clone()
             } else {

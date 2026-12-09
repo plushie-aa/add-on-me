@@ -202,6 +202,10 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
     let results = fetch_all_sources(shared, api, std::slice::from_ref(&source)).await?;
     let mut app = shared.write_or_recover();
     app.last_refreshed = Some(std::time::Instant::now());
+    app.media
+        .write_or_recover()
+        .images
+        .retain(|_, v| !matches!(v, ImageState::Loaded(None)));
     let mut found = 0usize;
     let mut rejected = 0usize;
     for (src, auth_info, result) in results {
@@ -231,6 +235,61 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
         msg += &format!(" {rejected} of them can't be trusted and won't be installed.");
     }
     Ok(msg)
+}
+
+/// Result of probing a candidate or existing server URL for its protocol, key, and auth status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceProbeResult {
+    pub url: String,
+    pub kind: SourceKind,
+    pub key: Option<String>,
+    pub auth_enabled: bool,
+    pub auth_required: bool,
+    pub publish_enabled: bool,
+}
+
+/// Probes `raw_url` without modifying settings, returning its offered publisher key & auth info.
+pub async fn probe_source(shared: &Shared, api: &Api, raw_url: &str) -> Result<SourceProbeResult> {
+    let (url, allow_http) = {
+        let app = shared.read_or_recover();
+        let url = normalize_url(raw_url)?;
+        app.check_url_allowed(&url)?;
+        (url, app.settings.allow_http)
+    };
+    let auth_info = api.auth_info(&url, None, allow_http).await.ok();
+    match api.publisher_key(&url).await {
+        Ok(k) => Ok(SourceProbeResult {
+            url,
+            kind: SourceKind::Signed,
+            key: Some(k),
+            auth_enabled: auth_info.as_ref().is_some_and(|a| a.enabled),
+            auth_required: auth_info.as_ref().is_some_and(|a| a.required),
+            publish_enabled: auth_info.as_ref().is_some_and(|a| a.publish_enabled),
+        }),
+        Err(key_err) => {
+            if api.probe_classic(&url).await.unwrap_or(false) {
+                return Ok(SourceProbeResult {
+                    url,
+                    kind: SourceKind::Classic,
+                    key: None,
+                    auth_enabled: false,
+                    auth_required: false,
+                    publish_enabled: false,
+                });
+            }
+            if let Some(ai) = auth_info {
+                return Ok(SourceProbeResult {
+                    url,
+                    kind: SourceKind::Signed,
+                    key: None,
+                    auth_enabled: ai.enabled,
+                    auth_required: ai.required,
+                    publish_enabled: ai.publish_enabled,
+                });
+            }
+            Err(key_err.context("could not reach server or read its publisher key"))
+        }
+    }
 }
 
 /// Adds a source, pinning its publisher key (or auto-detecting Classic catalogs when key is empty).
