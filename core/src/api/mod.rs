@@ -901,13 +901,7 @@ fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::deserialize(d)?.unwrap_or_default())
-}
+use crate::{normalize_go_time, null_default};
 
 /// Deserializes `null`, a JSON string array, or a comma-separated string (`aac.gaijin.dev` `keywords`).
 fn string_or_vec<'de, D>(d: D) -> std::result::Result<Vec<String>, D::Error>
@@ -1044,15 +1038,6 @@ fn decode_classic_envelope<T: serde::de::DeserializeOwned + Default>(body: &[u8]
         Some(data) => {
             serde_json::from_value(data).with_context(|| format!("{base_url} sent an unexpected data payload"))
         }
-    }
-}
-
-fn normalize_go_time(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim();
-    if s.is_empty() || s.starts_with("0001-01-01") {
-        None
-    } else {
-        Some(s.to_string())
     }
 }
 

@@ -15,7 +15,7 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// Addon catalog entry advertised by a server.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AddonInfo {
     pub id: String,
     pub name: String,
@@ -93,7 +93,7 @@ pub struct AddonInfo {
 }
 
 /// Synced file kept identical to the server's copy.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SyncFile {
     pub path: String,
     pub target: String,
@@ -1119,6 +1119,157 @@ pub fn is_valid_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Splits a comma/whitespace-separated list of Discord role tokens, preserving order and deduplicating.
+pub fn parse_role_tokens(raw: &str) -> Vec<String> {
+    let mut roles = Vec::new();
+    for part in raw.split([',', ' ', '\n', '\r', '\t']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !roles.iter().any(|r| r == trimmed) {
+            roles.push(trimmed.to_string());
+        }
+    }
+    roles
+}
+
+/// File or directory names omitted when packing an addon directory into a release zip.
+pub fn is_skipped_pack_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".data")
+        || name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case("__macosx")
+        || name.eq_ignore_ascii_case(".ds_store")
+        || name.eq_ignore_ascii_case("thumbs.db")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackSymlinkPolicy {
+    Reject,
+    Skip,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PackWalkOptions {
+    pub max_files: usize,
+    pub max_depth: usize,
+    pub max_unpacked_bytes: Option<u64>,
+    pub symlinks: PackSymlinkPolicy,
+    pub reject_special_files: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct PackWalkResult {
+    pub files: Vec<(String, std::path::PathBuf)>,
+    pub skipped_symlinks: usize,
+    pub total_bytes: u64,
+}
+
+/// Recursively walks an addon folder for zip packing, enforcing UTF-8 names, reserved-name and
+/// traversal guards, case-collision checks, symlink policy, and file/depth/byte caps.
+pub fn collect_addon_pack_files(root: &std::path::Path, opts: &PackWalkOptions) -> anyhow::Result<PackWalkResult> {
+    let mut result = PackWalkResult::default();
+    let mut seen_files_lower = std::collections::HashSet::new();
+    let mut seen_dirs_lower = std::collections::HashSet::new();
+    collect_addon_pack_files_rec(
+        root,
+        "",
+        0,
+        opts,
+        &mut result,
+        &mut seen_files_lower,
+        &mut seen_dirs_lower,
+    )?;
+    Ok(result)
+}
+
+fn collect_addon_pack_files_rec(
+    dir: &std::path::Path,
+    prefix: &str,
+    depth: usize,
+    opts: &PackWalkOptions,
+    out: &mut PackWalkResult,
+    seen_files_lower: &mut std::collections::HashSet<String>,
+    seen_dirs_lower: &mut std::collections::HashSet<String>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if depth > opts.max_depth {
+        anyhow::bail!("Addon folder nesting exceeds {} levels.", opts.max_depth);
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .with_context(|| format!("reading {}", dir.display()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("listing {}", dir.display()))?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let os_name = entry.file_name();
+        let Some(name) = os_name.to_str() else {
+            anyhow::bail!("Refusing to pack non-UTF-8 file name in {}.", dir.display());
+        };
+        if is_skipped_pack_name(name) {
+            continue;
+        }
+        if let Some(why) = path_segment_problem(name) {
+            anyhow::bail!(
+                "Refusing to pack disallowed file name {name:?} in {}: {why}",
+                dir.display()
+            );
+        }
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            match opts.symlinks {
+                PackSymlinkPolicy::Reject => {
+                    anyhow::bail!(
+                        "Addon folder contains a symbolic link ({}), which is not allowed.",
+                        path.display()
+                    );
+                }
+                PackSymlinkPolicy::Skip => {
+                    out.skipped_symlinks += 1;
+                    continue;
+                }
+            }
+        }
+        let rel = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if clean_rel_path(&rel).as_deref() != Some(rel.as_str()) {
+            anyhow::bail!("Refusing to pack unsafe relative path {rel:?}.");
+        }
+        let low = rel.to_ascii_lowercase();
+        if meta.is_dir() {
+            if seen_files_lower.contains(&low) || !seen_dirs_lower.insert(low) {
+                anyhow::bail!("Addon folder contains case-colliding directory {rel:?}.");
+            }
+            collect_addon_pack_files_rec(&path, &rel, depth + 1, opts, out, seen_files_lower, seen_dirs_lower)?;
+        } else if meta.is_file() {
+            if !seen_files_lower.insert(low.clone()) || seen_dirs_lower.contains(&low) {
+                anyhow::bail!("Addon folder contains duplicate or case-colliding file {rel:?}.");
+            }
+            if out.files.len() >= opts.max_files {
+                anyhow::bail!("Addon folder contains more than {} files.", opts.max_files);
+            }
+            out.total_bytes = out.total_bytes.saturating_add(meta.len());
+            if let Some(max_bytes) = opts.max_unpacked_bytes {
+                if out.total_bytes > max_bytes {
+                    anyhow::bail!(
+                        "Addon folder exceeds the {} MiB unpacked limit.",
+                        max_bytes / (1024 * 1024)
+                    );
+                }
+            }
+            out.files.push((rel, path));
+        } else if opts.reject_special_files {
+            anyhow::bail!(
+                "Addon folder contains a special file ({}), which is not allowed.",
+                path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

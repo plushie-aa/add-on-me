@@ -3,7 +3,7 @@
 import { ListView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, AddonRow, AddonDetails, ListItem } from "theme.slint";
 import { SettingsState } from "state.slint";
-import { AccentButton, SoftButton, IconButton, Badge, Tag, Chevron, StarIcon, MarkdownView } from "components.slint";
+import { AccentButton, SoftButton, IconButton, Badge, Tag, Chevron, StarIcon, MarkdownView, SourceAvatar, DiscordAuthStrip } from "components.slint";
 
 // Grouped source panel row container (1px borders, divider, rounded bottom on last row).
 export component SectionPanelRow inherits Rectangle {
@@ -22,28 +22,32 @@ export component SectionPanelRow inherits Rectangle {
             VerticalLayout {
                 @children
             }
-            if !root.section-last: Rectangle {
+            Rectangle {
+                visible: !root.section-last;
                 x: 0px;
                 y: 0px;
                 width: 1px;
                 height: 100%;
                 background: Colors.border;
             }
-            if !root.section-last: Rectangle {
+            Rectangle {
+                visible: !root.section-last;
                 x: parent.width - 1px;
                 y: 0px;
                 width: 1px;
                 height: 100%;
                 background: Colors.border;
             }
-            if !root.section-last && root.show-divider: Rectangle {
+            Rectangle {
+                visible: !root.section-last && root.show-divider;
                 x: 1px;
                 y: parent.height - 1px;
                 width: max(0px, parent.width - 2px);
                 height: 1px;
                 background: Colors.divider;
             }
-            if root.section-last: Rectangle {
+            Rectangle {
+                visible: root.section-last;
                 x: 0px;
                 y: -2px;
                 width: 100%;
@@ -121,57 +125,12 @@ export component SourceHeading inherits Rectangle {
                 }
                 VerticalLayout {
                     alignment: center;
-                    Rectangle {
-                        width: 20px;
-                        height: 20px;
-                        border-radius: 5px;
-                        clip: true;
-                        background: (item.is-classic || item.has-source-icon) ? transparent
-                            : (item.section == "server" || item.section == "dashboard") ? Theme.accent.with-alpha(0.16)
-                            : Colors.inset;
-                        border-width: item.is-classic ? 0px : 1px;
-                        border-color: (item.section == "server" || item.section == "dashboard") ? Theme.accent.with-alpha(0.32) : Colors.border;
-                        if item.is-classic: Image {
-                            width: 100%;
-                            height: 100%;
-                            source: @image-url("../../client/assets/aac-icon.png");
-                            image-fit: contain;
-                        }
-                        if !item.is-classic && item.has-source-icon: Image {
-                            width: 100%;
-                            height: 100%;
-                            source: item.source-icon;
-                            image-fit: cover;
-                        }
-                        if item.section == "dashboard": Path {
-                            x: 4px;
-                            y: 4px;
-                            width: 12px;
-                            height: 12px;
-                            viewbox-x: 0;
-                            viewbox-y: 0;
-                            viewbox-width: 12;
-                            viewbox-height: 12;
-                            stroke: Theme.accent;
-                            stroke-width: 1.5px;
-                            commands: "M 1.5 6 L 6 2 L 10.5 6 M 3 5.5 L 3 10 L 9 10 L 9 5.5";
-                        }
-                        if item.section != "local" && item.section != "dashboard" && !item.is-classic && !item.has-source-icon: Text {
-                            text: item.section == "other" ? "?" : item.initial;
-                            color: item.section == "server" ? Theme.accent : Colors.text-soft;
-                            font-size: 11px;
-                            font-weight: 800;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                        if item.section == "local": Rectangle {
-                            width: 10px;
-                            height: 8px;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            Rectangle { x: 0; y: 0; width: 4.5px; height: 2.5px; border-radius: 1px; background: Colors.text-soft; }
-                            Rectangle { x: 0; y: 1.8px; width: 10px; height: 6.2px; border-radius: 1.5px; background: Colors.text-soft; }
-                        }
+                    SourceAvatar {
+                        kind: item.section;
+                        is-classic: item.is-classic;
+                        has-icon: item.has-source-icon;
+                        icon: item.source-icon;
+                        initial: item.initial;
                     }
                 }
                 VerticalLayout {
@@ -222,58 +181,15 @@ export component SourceHeading inherits Rectangle {
                         overflow: elide;
                     }
                 }
-                if item.auth-enabled && item.auth-user == "" && !item.signing-in: VerticalLayout {
-                    alignment: center;
-                    AccentButton {
-                        text: "Sign in";
-                        height: 22px;
-                        text-size: 11px;
-                        pad-x: 9px;
-                        enabled: !root.busy;
-                        clicked => { root.sign-in(); }
-                    }
-                }
-                if item.auth-enabled && item.auth-user == "" && item.signing-in: VerticalLayout {
-                    alignment: center;
-                    HorizontalLayout {
-                        spacing: 5px;
-                        VerticalLayout {
-                            alignment: center;
-                            Spinner { indeterminate: true; width: 12px; height: 12px; }
-                        }
-                        SoftButton {
-                            text: "Cancel";
-                            height: 22px;
-                            text-size: 11px;
-                            pad-x: 8px;
-                            clicked => { root.cancel-sign-in(); }
-                        }
-                    }
-                }
-                if item.auth-enabled && item.auth-user != "": VerticalLayout {
-                    alignment: center;
-                    Badge {
-                        max-width: 160px;
-                        text: item.auth-status == "unavailable"
-                            ? "@" + item.auth-user + " · retrying"
-                            : item.auth-status == "forbidden"
-                                ? "@" + item.auth-user + " · no role"
-                                : "@" + item.auth-user;
-                        tint: item.auth-status == "unavailable" ? Colors.attention
-                            : item.auth-status == "forbidden" ? Colors.error
-                            : Colors.ok;
-                    }
-                }
-                if item.auth-enabled && item.auth-user != "": VerticalLayout {
-                    alignment: center;
-                    SoftButton {
-                        text: "Sign out";
-                        height: 22px;
-                        text-size: 11px;
-                        pad-x: 8px;
-                        enabled: !root.busy;
-                        clicked => { root.sign-out(); }
-                    }
+                if item.auth-enabled: DiscordAuthStrip {
+                    auth-user: item.auth-user;
+                    auth-status: item.auth-status;
+                    signing-in: item.signing-in;
+                    busy: root.busy;
+                    compact: true;
+                    sign-in => { root.sign-in(); }
+                    cancel-sign-in => { root.cancel-sign-in(); }
+                    sign-out => { root.sign-out(); }
                 }
                 if item.error && item.insecure: VerticalLayout {
                     alignment: center;
@@ -475,19 +391,14 @@ component AddonActions inherits HorizontalLayout {
         pad-x: root.compact ? 7px : 9px;
         clicked => { root.cancel-remove(); }
     }
-    if !root.confirming && addon.action != "" && addon.action != "Reinstall": AccentButton {
+    if !root.confirming && addon.action != "": SoftButton {
+        accent: addon.action != "Reinstall";
         text: addon.action;
         height: root.compact ? 24px : 25px;
         text-size: root.compact ? 11px : 12px;
-        pad-x: root.compact ? 8px : 10px;
-        enabled: !busy;
-        clicked => { root.install(); }
-    }
-    if !root.confirming && addon.action == "Reinstall": SoftButton {
-        text: addon.action;
-        height: root.compact ? 24px : 25px;
-        text-size: root.compact ? 11px : 12px;
-        pad-x: root.compact ? 7px : 9px;
+        pad-x: addon.action != "Reinstall"
+            ? (root.compact ? 8px : 10px)
+            : (root.compact ? 7px : 9px);
         enabled: !busy;
         clicked => { root.install(); }
     }
@@ -506,6 +417,46 @@ component AddonActions inherits HorizontalLayout {
         pad-x: root.compact ? 7px : 9px;
         enabled: !busy;
         clicked => { root.ask-remove(); }
+    }
+}
+
+component DetailsTogglePill inherits Rectangle {
+    in property <bool> expanded;
+    in property <string> hide-label: "Hide details";
+    in property <length> pad-y: 1px;
+    callback clicked();
+
+    border-radius: 4px;
+    background: pill-ta.has-hover ? Colors.subtle-hover
+        : root.expanded ? Theme.accent.with-alpha(0.14)
+        : transparent;
+    HorizontalLayout {
+        padding-left: 5px;
+        padding-right: 5px;
+        padding-top: root.pad-y;
+        padding-bottom: root.pad-y;
+        spacing: 3px;
+        alignment: start;
+        Text {
+            text: root.expanded ? root.hide-label : "Details";
+            color: root.expanded || pill-ta.has-hover ? Theme.accent : Colors.muted;
+            font-size: 11px;
+            font-weight: root.expanded ? 600 : 400;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Chevron {
+                width: 9px;
+                height: 9px;
+                direction: root.expanded ? "up" : "down";
+                stroke-color: root.expanded || pill-ta.has-hover ? Theme.accent : Colors.muted;
+            }
+        }
+    }
+    pill-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
     }
 }
 
@@ -988,39 +939,11 @@ export component AddonCard inherits Rectangle {
                         overflow: elide;
                         vertical-alignment: center;
                     }
-                    if !root.compact: Rectangle {
-                        border-radius: 4px;
-                        background: details-pill-ta.has-hover ? Colors.subtle-hover
-                            : root.expanded ? Theme.accent.with-alpha(0.14)
-                            : transparent;
-                        HorizontalLayout {
-                            padding-left: 5px;
-                            padding-right: 5px;
-                            padding-top: 1px;
-                            padding-bottom: 1px;
-                            spacing: 3px;
-                            alignment: start;
-                            Text {
-                                text: root.expanded ? "Hide details" : "Details";
-                                color: root.expanded || details-pill-ta.has-hover ? Theme.accent : Colors.muted;
-                                font-size: 11px;
-                                font-weight: root.expanded ? 600 : 400;
-                                vertical-alignment: center;
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                Chevron {
-                                    width: 9px;
-                                    height: 9px;
-                                    direction: root.expanded ? "up" : "down";
-                                    stroke-color: root.expanded || details-pill-ta.has-hover ? Theme.accent : Colors.muted;
-                                }
-                            }
-                        }
-                        details-pill-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.toggle-details(); }
-                        }
+                    if !root.compact: DetailsTogglePill {
+                        expanded: root.expanded;
+                        hide-label: "Hide details";
+                        pad-y: 1px;
+                        clicked => { root.toggle-details(); }
                     }
                 }
             }
@@ -1049,39 +972,11 @@ export component AddonCard inherits Rectangle {
                 alignment: center;
                 HorizontalLayout {
                     alignment: start;
-                    Rectangle {
-                        border-radius: 4px;
-                        background: compact-details-ta.has-hover ? Colors.subtle-hover
-                            : root.expanded ? Theme.accent.with-alpha(0.14)
-                            : transparent;
-                        HorizontalLayout {
-                            padding-left: 5px;
-                            padding-right: 5px;
-                            padding-top: 2px;
-                            padding-bottom: 2px;
-                            spacing: 3px;
-                            alignment: start;
-                            Text {
-                                text: root.expanded ? "Hide" : "Details";
-                                color: root.expanded || compact-details-ta.has-hover ? Theme.accent : Colors.muted;
-                                font-size: 11px;
-                                font-weight: root.expanded ? 600 : 400;
-                                vertical-alignment: center;
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                Chevron {
-                                    width: 9px;
-                                    height: 9px;
-                                    direction: root.expanded ? "up" : "down";
-                                    stroke-color: root.expanded || compact-details-ta.has-hover ? Theme.accent : Colors.muted;
-                                }
-                            }
-                        }
-                        compact-details-ta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.toggle-details(); }
-                        }
+                    DetailsTogglePill {
+                        expanded: root.expanded;
+                        hide-label: "Hide";
+                        pad-y: 2px;
+                        clicked => { root.toggle-details(); }
                     }
                 }
             }

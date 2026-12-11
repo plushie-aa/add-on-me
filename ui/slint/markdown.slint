@@ -1,0 +1,105 @@
+// Renders parsed Markdown blocks (headings, paragraphs, lists, quotes, code, rules, images).
+
+import { Spinner } from "std-widgets.slint";
+import { Theme, Colors, MarkdownBlock } from "theme.slint";
+
+export component MarkdownView inherits VerticalLayout {
+    in property <[MarkdownBlock]> blocks;
+    // 0 = show all blocks; > 0 = cap to the first N blocks (preview mode).
+    in property <int> max-blocks: 0;
+    in property <length> max-image-height: 360px;
+    in property <bool> compact: false;
+    spacing: 0px;
+
+    for b[i] in root.blocks: VerticalLayout {
+        if root.max-blocks == 0 || i < root.max-blocks: VerticalLayout {
+            padding-bottom: (i + 1 < root.blocks.length && (root.max-blocks == 0 || i + 1 < root.max-blocks))
+                ? (root.compact ? 4px : 6px)
+                : 0px;
+            if b.kind == "h1" || b.kind == "h2": VerticalLayout {
+                padding-top: i == 0 ? 0px
+                    : b.kind == "h1" ? (root.compact ? 4px : 6px)
+                    : (root.compact ? 3px : 4px);
+                spacing: root.compact ? 2px : (b.kind == "h1" ? 4px : 3px);
+                Text {
+                    text: b.text;
+                    color: Colors.text;
+                    font-size: b.kind == "h1"
+                        ? (root.compact ? 14px : 16px)
+                        : (root.compact ? 13px : 14px);
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 1px; background: Colors.border; }
+            }
+            if b.kind == "h3" || b.kind == "p" || (b.kind == "image" && !b.has-image && !b.image-loading && b.text != ""): Text {
+                text: b.text;
+                color: b.kind == "h3" ? Theme.accent : (b.kind == "p" ? Colors.text-soft : Colors.muted);
+                font-size: b.kind == "image" ? 11px : (root.compact ? 12px : 13px);
+                font-weight: b.kind == "h3" ? 600 : 400;
+                wrap: word-wrap;
+            }
+            if b.kind == "bullet": HorizontalLayout {
+                padding-left: b.indent * 14px;
+                spacing: 6px;
+                Text { text: b.prefix; color: Theme.accent; font-size: root.compact ? 12px : 13px; }
+                Text { text: b.text; color: Colors.text-soft; font-size: root.compact ? 12px : 13px; wrap: word-wrap; horizontal-stretch: 1; }
+            }
+            if b.kind == "quote": Rectangle {
+                background: Colors.subtle-disabled;
+                border-radius: 4px;
+                HorizontalLayout {
+                    padding: root.compact ? 5px : 6px;
+                    padding-left: 10px;
+                    spacing: 8px;
+                    Rectangle { width: 3px; border-radius: 1.5px; background: Theme.accent.with-alpha(0.6); }
+                    Text { text: b.text; color: Colors.muted; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
+                }
+            }
+            if b.kind == "code": Rectangle {
+                background: Colors.window;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                HorizontalLayout {
+                    padding: root.compact ? 6px : 8px;
+                    Text {
+                        text: b.text;
+                        color: Colors.text;
+                        font-family: "monospace";
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+            if b.kind == "rule": Rectangle {
+                height: 1px;
+                background: Colors.border;
+            }
+            if b.kind == "image" && b.has-image: Rectangle {
+                horizontal-stretch: 1;
+                height: min(b.image-height * 1px, root.max-image-height) + 8px;
+                background: Colors.window;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                clip: true;
+                Image {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    source: b.image;
+                    image-fit: contain;
+                }
+            }
+            if b.kind == "image" && !b.has-image && b.image-loading: HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Spinner { indeterminate: true; width: 12px; height: 12px; }
+                Text { text: "Loading image…"; color: Colors.muted; font-size: 11px; vertical-alignment: center; }
+            }
+        }
+    }
+}

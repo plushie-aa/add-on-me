@@ -10,6 +10,57 @@ pub(super) fn find_tracked_addon_ci(st: &PersistedState, raw_id: &str) -> Option
         .map(|(k, v)| (k.clone(), v.clone()))
 }
 
+/// Looks up a tracked addon by ID, rejecting mismatched ASCII casing.
+pub(super) fn require_exact_tracked_addon(
+    st: &PersistedState,
+    addon_id: &str,
+) -> Result<Option<PublishedAddonRecord>, PublishError> {
+    match find_tracked_addon_ci(st, addon_id) {
+        Some((canon, addon)) => {
+            if canon != addon_id {
+                return Err(PublishError::bad_request(format!(
+                    "Addon ID casing ({addon_id:?}) must match canonical ID ({canon:?})."
+                )));
+            }
+            Ok(Some(addon))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Verifies an on-disk catalog addon exists with exact canonical casing.
+pub(super) fn require_exact_disk_addon(catalog_dir: &Path, addon_id: &str) -> Result<(), PublishError> {
+    let Some(canon) = resolve_disk_addon_id(catalog_dir, addon_id) else {
+        return Err(PublishError::not_found(format!(
+            "Catalog addon {addon_id:?} not found."
+        )));
+    };
+    if canon != addon_id {
+        return Err(PublishError::bad_request(format!(
+            "Addon ID casing ({addon_id:?}) must match canonical ID ({canon:?})."
+        )));
+    }
+    Ok(())
+}
+
+/// Async wrapper for `require_exact_disk_addon` on `spawn_blocking`.
+pub(super) async fn require_exact_disk_addon_async(catalog_dir: PathBuf, addon_id: &str) -> Result<(), PublishError> {
+    let raw = addon_id.to_string();
+    tokio::task::spawn_blocking(move || require_exact_disk_addon(&catalog_dir, &raw))
+        .await
+        .map_err(|e| PublishError::internal(e.into()))?
+}
+
+/// Persists a verified action signature and prunes expired/excess replay-cache entries.
+pub(super) fn record_replay_sig(tx: &mut DbTx<'_>, sig_key: &str, now_ts: i64) -> anyhow::Result<()> {
+    tx.put_replay_sig(sig_key, now_ts)?;
+    tx.prune_replay_sigs(
+        now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
+        MAX_REPLAY_ENTRIES,
+    )?;
+    Ok(())
+}
+
 pub(super) fn resolve_disk_addon_id(catalog_dir: &Path, raw_id: &str) -> Option<String> {
     let entries = std::fs::read_dir(catalog_dir).ok()?;
     for entry in entries.flatten() {

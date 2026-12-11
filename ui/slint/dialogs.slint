@@ -1,9 +1,12 @@
 // Modal overlay dialogs built on the shared ModalDialog shell.
 
-import { ListView, ScrollView, Spinner } from "std-widgets.slint";
+import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, MarkdownBlock, UpdatePreviewItem } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
-import { AccentButton, SoftButton, LineEdit, CheckBox, Badge, ModalDialog, MarkdownView } from "components.slint";
+import {
+    AccentButton, SoftButton, LineEdit, CheckBox, Badge, ModalDialog, MarkdownView,
+    DropZone, SubmissionFileList, SubmissionDiffBody
+} from "components.slint";
 
 // Local .zip install pane with auto-focusing path input.
 component LocalZipForm inherits VerticalLayout {
@@ -31,45 +34,14 @@ component LocalZipForm inherits VerticalLayout {
         color: Colors.text-soft;
         wrap: word-wrap;
     }
-    Rectangle {
+    DropZone {
         height: 68px;
-        border-radius: 10px;
-        border-width: root.dragging-file ? 2px : 1px;
-        border-color: root.dragging-file ? Theme.accent : Colors.border;
-        background: root.dragging-file
-            ? Theme.accent.with-alpha(0.16)
-            : drop-touch.has-hover && root.can-browse && !root.busy
-                ? Colors.card-hover
-                : Colors.inset;
-        animate background { duration: 100ms; }
-        VerticalLayout {
-            alignment: center;
-            spacing: 4px;
-            padding-left: 14px;
-            padding-right: 14px;
-            Text {
-                text: root.dragging-file
-                    ? "Release to select .zip file"
-                    : "Drag and drop a .zip file here";
-                color: root.dragging-file ? Theme.accent : Colors.text;
-                font-size: 13px;
-                font-weight: 600;
-                horizontal-alignment: center;
-            }
-            Text {
-                text: root.can-browse
-                    ? "or click here to browse"
-                    : "or enter the full path below";
-                color: Colors.muted;
-                font-size: 11px;
-                horizontal-alignment: center;
-            }
-        }
-        drop-touch := TouchArea {
-            enabled: root.can-browse && !root.busy;
-            mouse-cursor: root.can-browse ? pointer : default;
-            clicked => { root.browse(); }
-        }
+        dragging: root.dragging-file;
+        clickable: root.can-browse && !root.busy;
+        title: "Drag and drop a .zip file here";
+        dragging-title: "Release to select .zip file";
+        subtitle: root.can-browse ? "or click here to browse" : "or enter the full path below";
+        clicked => { root.browse(); }
     }
     HorizontalLayout {
         spacing: 8px;
@@ -552,6 +524,94 @@ export component UpdatePreviewDialog inherits ModalDialog {
     }
 }
 
+// Shared warning banner + scrollable change list body for BundledConfigDialog and ProfileImportDialog.
+component ReviewChangesBody inherits VerticalLayout {
+    in property <bool> warning-tone: true;
+    in property <string> banner-heading;
+    in property <string> banner-body;
+    in property <string> list-heading;
+    in property <[string]> items;
+    in property <string> cancel-label;
+    in property <string> confirm-label;
+    in property <bool> busy: false;
+    callback cancel-clicked();
+    callback confirm-clicked();
+
+    vertical-stretch: 1;
+    spacing: 12px;
+
+    Rectangle {
+        background: (root.warning-tone ? Colors.attention : Theme.accent).with-alpha(0.12);
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: (root.warning-tone ? Colors.attention : Theme.accent).with-alpha(0.45);
+        VerticalLayout {
+            padding: 10px;
+            spacing: 4px;
+            Text {
+                text: root.banner-heading;
+                color: root.warning-tone ? Colors.attention : Colors.text;
+                font-size: 12px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            Text {
+                text: root.banner-body;
+                color: Colors.text-soft;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+    }
+    Text {
+        text: root.list-heading;
+        color: Colors.muted;
+        font-size: 12px;
+        font-weight: 600;
+    }
+    ScrollView {
+        vertical-stretch: 1;
+        horizontal-scrollbar-policy: always-off;
+        viewport-width: self.visible-width;
+        VerticalLayout {
+            spacing: 6px;
+            padding-right: 8px;
+            alignment: start;
+            for item in root.items: Rectangle {
+                background: Colors.inset;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                HorizontalLayout {
+                    padding: 8px;
+                    Text {
+                        text: item;
+                        color: Colors.text-soft;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        padding-top: 4px;
+        SoftButton {
+            text: root.cancel-label;
+            enabled: !root.busy;
+            clicked => { root.cancel-clicked(); }
+        }
+        AccentButton {
+            text: root.confirm-label;
+            enabled: !root.busy;
+            clicked => { root.confirm-clicked(); }
+        }
+    }
+}
+
 // Security consent gate for an unreviewed bundled `add-on-me.kdl` beside the binary.
 export component BundledConfigDialog inherits ModalDialog {
     in property <string> config-path;
@@ -567,77 +627,16 @@ export component BundledConfigDialog inherits ModalDialog {
     accent-color: Colors.attention;
     card-border-color: Colors.attention.with-alpha(0.55);
 
-    VerticalLayout {
-        vertical-stretch: 1;
-        spacing: 12px;
-        Rectangle {
-            background: Colors.attention.with-alpha(0.12);
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Colors.attention.with-alpha(0.45);
-            VerticalLayout {
-                padding: 10px;
-                spacing: 4px;
-                Text {
-                    text: "Only apply this file if you trust whoever gave you this download.";
-                    color: Colors.attention;
-                    font-size: 12px;
-                    font-weight: 600;
-                    wrap: word-wrap;
-                }
-                Text {
-                    text: "An untrusted or planted add-on-me.kdl (for example, in a shared Downloads folder or a repackaged zip) can add third-party addon servers. Delete the file if you did not expect it.";
-                    color: Colors.text-soft;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-            }
-        }
-        Text {
-            text: "Changes this file wants to apply:";
-            color: Colors.muted;
-            font-size: 12px;
-            font-weight: 600;
-        }
-        ScrollView {
-            vertical-stretch: 1;
-            horizontal-scrollbar-policy: always-off;
-            viewport-width: self.visible-width;
-            VerticalLayout {
-                spacing: 6px;
-                padding-right: 8px;
-                alignment: start;
-                for item in root.items: Rectangle {
-                    background: Colors.inset;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: Colors.border;
-                    HorizontalLayout {
-                        padding: 8px;
-                        Text {
-                            text: item;
-                            color: Colors.text-soft;
-                            font-size: 12px;
-                            wrap: word-wrap;
-                            horizontal-stretch: 1;
-                        }
-                    }
-                }
-            }
-        }
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            padding-top: 4px;
-            SoftButton {
-                text: "Ignore";
-                clicked => { root.ignore(); }
-            }
-            AccentButton {
-                text: "Apply config";
-                clicked => { root.apply(); }
-            }
-        }
+    ReviewChangesBody {
+        warning-tone: true;
+        banner-heading: "Only apply this file if you trust whoever gave you this download.";
+        banner-body: "An untrusted or planted add-on-me.kdl (for example, in a shared Downloads folder or a repackaged zip) can add third-party addon servers. Delete the file if you did not expect it.";
+        list-heading: "Changes this file wants to apply:";
+        items: root.items;
+        cancel-label: "Ignore";
+        confirm-label: "Apply config";
+        cancel-clicked => { root.ignore(); }
+        confirm-clicked => { root.apply(); }
     }
 }
 
@@ -674,81 +673,19 @@ export component ProfileImportDialog inherits ModalDialog {
             }
             reject
         }
-        VerticalLayout {
-            vertical-stretch: 1;
-            spacing: 12px;
-            Rectangle {
-                background: (root.has-unpinned-sources ? Colors.attention : Theme.accent).with-alpha(0.12);
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: (root.has-unpinned-sources ? Colors.attention : Theme.accent).with-alpha(0.42);
-                VerticalLayout {
-                    padding: 10px;
-                    spacing: 4px;
-                    Text {
-                        text: root.has-unpinned-sources
-                            ? "Only import profiles from someone you trust."
-                            : "Review the sources and addons this profile will add.";
-                        color: root.has-unpinned-sources ? Colors.attention : Colors.text;
-                        font-size: 12px;
-                        font-weight: 600;
-                        wrap: word-wrap;
-                    }
-                    Text {
-                        text: "Importing a profile can add remote addon servers and install Lua addons into your game folder. Check every source URL and addon below before continuing.";
-                        color: Colors.text-soft;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-            Text {
-                text: "Planned changes:";
-                color: Colors.muted;
-                font-size: 12px;
-                font-weight: 600;
-            }
-            ScrollView {
-                vertical-stretch: 1;
-                horizontal-scrollbar-policy: always-off;
-                viewport-width: self.visible-width;
-                VerticalLayout {
-                    spacing: 6px;
-                    padding-right: 8px;
-                    alignment: start;
-                    for item in root.items: Rectangle {
-                        background: Colors.inset;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: Colors.border;
-                        HorizontalLayout {
-                            padding: 8px;
-                            Text {
-                                text: item;
-                                color: Colors.text-soft;
-                                font-size: 12px;
-                                wrap: word-wrap;
-                                horizontal-stretch: 1;
-                            }
-                        }
-                    }
-                }
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                padding-top: 4px;
-                SoftButton {
-                    text: "Cancel";
-                    enabled: !root.busy;
-                    clicked => { root.close-requested(); }
-                }
-                AccentButton {
-                    text: "Import profile";
-                    enabled: !root.busy;
-                    clicked => { root.confirm(); }
-                }
-            }
+        ReviewChangesBody {
+            warning-tone: root.has-unpinned-sources;
+            banner-heading: root.has-unpinned-sources
+                ? "Only import profiles from someone you trust."
+                : "Review the sources and addons this profile will add.";
+            banner-body: "Importing a profile can add remote addon servers and install Lua addons into your game folder. Check every source URL and addon below before continuing.";
+            list-heading: "Planned changes:";
+            items: root.items;
+            cancel-label: "Cancel";
+            confirm-label: "Import profile";
+            busy: root.busy;
+            cancel-clicked => { root.close-requested(); }
+            confirm-clicked => { root.confirm(); }
         }
     }
 }
@@ -977,57 +914,11 @@ export component InspectDiffDialog inherits ModalDialog {
                     border-radius: 6px;
                     border-width: 1px;
                     border-color: Colors.border;
-                    ScrollView {
+                    SubmissionFileList {
                         width: 100%;
                         height: 100%;
-                        horizontal-scrollbar-policy: always-off;
-                        viewport-width: self.visible-width;
-                        VerticalLayout {
-                            padding: 4px;
-                            spacing: 0px;
-                            for f[idx] in PublishState.inspect-files: VerticalLayout {
-                                if !(PublishState.inspect-is-update && PublishState.inspect-changed-only && f.change == "unchanged"): VerticalLayout {
-                                    padding-bottom: 2px;
-                                    Rectangle {
-                                        height: 26px;
-                                        border-radius: 5px;
-                                        background: PublishState.inspect-selected == idx
-                                            ? Theme.accent.with-alpha(0.20)
-                                            : (mf-ta.has-hover ? Colors.subtle-fill : transparent);
-                                        HorizontalLayout {
-                                            padding-left: 6px;
-                                            padding-right: 6px;
-                                            spacing: 6px;
-                                            if f.change != "": Text {
-                                                width: 12px;
-                                                text: f.change == "modified" ? "M" : (f.change == "added" ? "A" : (f.change == "removed" ? "D" : "·"));
-                                                color: f.change == "modified" ? Colors.attention : (f.change == "added" ? Colors.ok : (f.change == "removed" ? Colors.error : Colors.muted));
-                                                font-family: "monospace";
-                                                font-size: 11px;
-                                                font-weight: 700;
-                                                vertical-alignment: center;
-                                            }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: f.path;
-                                                color: f.change == "removed" ? Colors.error : (PublishState.inspect-selected == idx ? Colors.text : Colors.text-soft);
-                                                font-family: "monospace";
-                                                font-size: 11px;
-                                                vertical-alignment: center;
-                                                overflow: elide;
-                                            }
-                                        }
-                                        mf-ta := TouchArea {
-                                            mouse-cursor: pointer;
-                                            clicked => {
-                                                PublishState.inspect-selected = idx;
-                                                if f.has-diff { PublishState.inspect-show-diff = true; }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        show-meta: false;
+                        pad: 4px;
                     }
                 }
                 // Right diff / full-file viewer
@@ -1053,50 +944,9 @@ export component InspectDiffDialog inherits ModalDialog {
                             }
                         }
                         Rectangle { height: 1px; background: Colors.border; }
-                        if PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff: ListView {
+                        SubmissionDiffBody {
                             vertical-stretch: 1;
-                            for dl in PublishState.inspect-files[PublishState.inspect-selected].diff: Rectangle {
-                                background: dl.kind == "add"
-                                    ? #2ea04328
-                                    : (dl.kind == "del"
-                                        ? #f8514928
-                                        : (dl.kind == "hunk" ? Theme.accent.with-alpha(0.14) : transparent));
-                                HorizontalLayout {
-                                    padding-left: 6px;
-                                    padding-right: 8px;
-                                    padding-top: 1px;
-                                    padding-bottom: 1px;
-                                    spacing: 6px;
-                                    Text { width: 34px; text: dl.old-line; color: Colors.muted; font-family: "monospace"; font-size: 11px; horizontal-alignment: right; }
-                                    Text { width: 34px; text: dl.new-line; color: Colors.muted; font-family: "monospace"; font-size: 11px; horizontal-alignment: right; }
-                                    Text { width: 12px; text: dl.kind == "add" ? "+" : (dl.kind == "del" ? "-" : " "); color: dl.kind == "add" ? Colors.ok : (dl.kind == "del" ? Colors.error : Colors.muted); font-family: "monospace"; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
-                                    Text { horizontal-stretch: 1; text: dl.text; color: dl.kind == "hunk" ? Theme.accent : Colors.text; font-family: "monospace"; font-size: 12px; wrap: word-wrap; }
-                                }
-                            }
-                        }
-                        if !(PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff) && PublishState.inspect-files[PublishState.inspect-selected].has-preview: ScrollView {
-                            vertical-stretch: 1;
-                            viewport-width: self.visible-width;
-                            VerticalLayout {
-                                padding: 10px;
-                                Text {
-                                    text: PublishState.inspect-files[PublishState.inspect-selected].preview;
-                                    color: Colors.text;
-                                    font-family: "monospace";
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-                        if !PublishState.inspect-files[PublishState.inspect-selected].has-preview && !PublishState.inspect-files[PublishState.inspect-selected].has-diff: VerticalLayout {
-                            vertical-stretch: 1;
-                            alignment: center;
-                            Text {
-                                text: "Binary or non-text file (preview unavailable; verified by SHA-256 above).";
-                                color: Colors.muted;
-                                font-size: 12px;
-                                horizontal-alignment: center;
-                            }
+                            fill-height: true;
                         }
                     }
                 }

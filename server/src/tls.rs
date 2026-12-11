@@ -265,6 +265,9 @@ struct ConnectionLimit {
 
 impl ConnectionLimit {
     fn admit(&self, stream: &TcpStream) -> std::io::Result<(OwnedSemaphorePermit, Option<IpSlot>, ConnMetricGuard)> {
+        // Disable Nagle's algorithm so multi-chunk streamed responses (ZIPs, icons, TLS records)
+        // never stall behind TCP delayed ACKs (~40 ms per response on Linux).
+        let _ = stream.set_nodelay(true);
         let permit = match self.permits.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {

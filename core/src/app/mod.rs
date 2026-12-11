@@ -275,6 +275,8 @@ pub struct ReadmeBlock {
     pub image_loading: bool,
 }
 
+const MAX_TRUST_CACHE_PER_SOURCE: usize = 16_384;
+
 /// Exact-match cached result of [`App::trust_uncached`] for one signed source addon.
 /// Stores a 32-byte SHA-256 fingerprint instead of cloning the full [`AddonInfo`].
 struct CachedTrust {
@@ -284,23 +286,23 @@ struct CachedTrust {
 
 fn trust_cache_fingerprint(source_name: &str, source_key: &str, info: &AddonInfo) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    struct HashWriter(Sha256);
-    impl std::io::Write for HashWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.update(buf);
-            Ok(buf.len())
+    use std::hash::{Hash, Hasher};
+
+    struct Sha256Hasher(Sha256);
+    impl Hasher for Sha256Hasher {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
         }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
+        fn finish(&self) -> u64 {
+            0
         }
     }
-    let mut w = HashWriter(Sha256::new());
-    w.0.update((source_name.len() as u64).to_le_bytes());
-    w.0.update(source_name.as_bytes());
-    w.0.update((source_key.len() as u64).to_le_bytes());
-    w.0.update(source_key.as_bytes());
-    let _ = serde_json::to_writer(&mut w, info);
-    w.0.finalize().into()
+
+    let mut h = Sha256Hasher(Sha256::new());
+    source_name.hash(&mut h);
+    source_key.hash(&mut h);
+    info.hash(&mut h);
+    h.0.finalize().into()
 }
 
 /// Quick filter pill selection on the Addons page.
@@ -1244,7 +1246,7 @@ impl App {
         let computed = self.trust_uncached(source, info);
         let mut cache = self.trust_cache.lock_or_recover();
         let entry = cache.entry(source.url.clone()).or_default();
-        if entry.len() > 2_048 {
+        if entry.len() >= MAX_TRUST_CACHE_PER_SOURCE {
             entry.clear();
         }
         entry.insert(
@@ -1255,6 +1257,86 @@ impl App {
             },
         );
         computed
+    }
+
+    /// Batched cached trust check for a whole source catalog (acquires `trust_cache` at most twice
+    /// instead of once per addon, and checks wall-clock expiry once).
+    pub(in crate::app) fn trust_for_list(&self, source: &Source, list: &[RemoteAddon]) -> Vec<Trust> {
+        if source.kind == SourceKind::Classic {
+            return list
+                .iter()
+                .map(|r| {
+                    if r.info.path.is_empty() {
+                        Trust::Rejected("not trusted: it has no folder (path)".into())
+                    } else {
+                        Trust::Catalog
+                    }
+                })
+                .collect();
+        }
+        let Some(key_text) = source.key.as_deref() else {
+            let t = if self.settings.allow_unsigned {
+                Trust::Unsigned
+            } else {
+                Trust::Rejected(format!(
+                    "{} has no publisher key, so its addons can't be checked",
+                    source.name
+                ))
+            };
+            return vec![t; list.len()];
+        };
+
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let mut results: Vec<Option<Trust>> = Vec::with_capacity(list.len());
+        let mut misses: Vec<(usize, [u8; 32])> = Vec::new();
+        {
+            let cache = self.trust_cache.lock_or_recover();
+            let source_map = cache.get(&source.url);
+            for (idx, remote) in list.iter().enumerate() {
+                let info = &remote.info;
+                let fp = trust_cache_fingerprint(&source.name, key_text, info);
+                let hit = source_map.and_then(|m| m.get(&info.id)).filter(|h| {
+                    let expired = info
+                        .data_expires_at
+                        .as_deref()
+                        .and_then(addon_shared::parse_utc_timestamp_secs)
+                        .is_some_and(|exp| now_unix >= exp);
+                    !expired && h.fingerprint == fp
+                });
+                if let Some(h) = hit {
+                    results.push(Some(h.trust.clone()));
+                } else {
+                    results.push(None);
+                    misses.push((idx, fp));
+                }
+            }
+        }
+        if !misses.is_empty() {
+            let computed: Vec<(usize, [u8; 32], Trust)> = misses
+                .into_iter()
+                .map(|(idx, fp)| (idx, fp, self.trust_uncached(source, &list[idx].info)))
+                .collect();
+            let mut cache = self.trust_cache.lock_or_recover();
+            let entry = cache.entry(source.url.clone()).or_default();
+            if entry.len().saturating_add(computed.len()) > MAX_TRUST_CACHE_PER_SOURCE {
+                entry.clear();
+            }
+            for (idx, fp, trust) in computed {
+                if entry.len() < MAX_TRUST_CACHE_PER_SOURCE {
+                    entry.insert(
+                        list[idx].info.id.clone(),
+                        CachedTrust {
+                            fingerprint: fp,
+                            trust: trust.clone(),
+                        },
+                    );
+                }
+                results[idx] = Some(trust);
+            }
+        }
+        results.into_iter().map(|t| t.unwrap_or(Trust::Unsigned)).collect()
     }
 
     /// Live, uncached Ed25519 trust verification used at install/update time.

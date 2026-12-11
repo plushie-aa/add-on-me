@@ -44,15 +44,23 @@ use crate::{
     auth::{AccessPolicy, AuthFailure, DiscordAuth, VerifiedMember},
     catalog::{
         addon_requires_auth, check_client_signature, check_no_symlinks_under_meta, check_signatures,
-        collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy, open_verified_icon_file,
-        open_verified_regular_file, policy_of, read_bounded_text, read_config, resolve_addon_icon, resolve_server_icon,
-        scan_with_policies, server_icon_url_path, try_cached_listing, AppState, CachedListing, CachedPublicListing,
-        FileStamp,
+        collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy, open_verified_addon_zip,
+        open_verified_icon_file, open_verified_regular_file, policy_of, read_bounded_text, read_config,
+        resolve_addon_icon, resolve_server_icon, scan_with_policies, server_icon_url_path, try_cached_listing,
+        AppState, CachedListing, CachedPublicListing, FileStamp,
     },
     publish::{PublishError, PublishService, UploadPermit},
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
     PUBLISHER_KEY_FILE,
 };
+/// Streaming chunk size for file downloads (64 KiB avoids 4 KiB default `spawn_blocking` churn).
+const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn stream_file_body(file: tokio::fs::File, len: u64) -> Body {
+    let cap = (len as usize).clamp(1, FILE_STREAM_CHUNK_BYTES);
+    Body::from_stream(ReaderStream::with_capacity(file.take(len), cap))
+}
+
 /// Builds the router serving the addons in `dir`.
 pub fn router(dir: PathBuf) -> Router {
     router_with_options(dir, None, None)
@@ -556,7 +564,7 @@ async fn publish_review_download(
             ),
             (header::CACHE_CONTROL, "private, no-store".to_string()),
         ],
-        Body::from_stream(ReaderStream::new(file.take(len))),
+        stream_file_body(file, len),
     )
         .into_response())
 }
@@ -1015,7 +1023,7 @@ async fn download_client_binary(
     } else {
         safe_name.as_str()
     };
-    println!("download client {target} ({len} bytes)");
+    tracing::info!(target = %target, bytes = len, "download client");
     let mut res = (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -1025,7 +1033,7 @@ async fn download_client_binary(
                 format!("attachment; filename=\"{filename}\""),
             ),
         ],
-        Body::from_stream(ReaderStream::new(file.take(len))),
+        stream_file_body(file, len),
     )
         .into_response();
     if restricted {
@@ -1100,9 +1108,9 @@ async fn download_addon(
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let pre_member = precheck_require_auth_all(&state, &headers).await?;
-    let (path, expected_meta) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
     let mut restricted = false;
-    if state.auth.is_some() {
+    let (file, opened_meta) = if state.auth.is_some() {
+        let (path, expected_meta) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
         let config = read_config(&path, &id).await?;
         let policy = policy_of(&config);
         if addon_requires_auth(&state, &policy) {
@@ -1113,16 +1121,25 @@ async fn download_addon(
             };
             check_addon_policy(&state, member.as_ref(), &policy)?;
         }
-    }
-    let Some((file, opened_meta)) = open_verified_regular_file(&path, &expected_meta)
-        .await
-        .with_context(|| format!("opening {}", path.display()))?
-    else {
-        return Err(ADDON_NOT_FOUND);
+        let Some(pair) = open_verified_regular_file(&path, &expected_meta)
+            .await
+            .with_context(|| format!("opening {}", path.display()))?
+        else {
+            return Err(ADDON_NOT_FOUND);
+        };
+        pair
+    } else {
+        let Some(pair) = open_verified_addon_zip(&state, &id)
+            .await
+            .with_context(|| format!("opening {id}.zip"))?
+        else {
+            return Err(ADDON_NOT_FOUND);
+        };
+        pair
     };
     // Take the length from the open file and cap the stream to that exact length.
     let len = opened_meta.len();
-    println!("download {id} ({len} bytes)");
+    tracing::info!(addon = %id, bytes = len, "download addon");
     let mut res = (
         [
             (header::CONTENT_TYPE, "application/zip".to_string()),
@@ -1132,7 +1149,7 @@ async fn download_addon(
                 format!("attachment; filename=\"{id}.zip\""),
             ),
         ],
-        Body::from_stream(ReaderStream::new(file.take(len))),
+        stream_file_body(file, len),
     )
         .into_response();
     if restricted {
@@ -1159,7 +1176,7 @@ async fn download_server_icon(State(state): State<AppState>) -> Result<Response,
             (header::CONTENT_LENGTH, len.to_string()),
             (header::CACHE_CONTROL, "public, max-age=300".to_string()),
         ],
-        Body::from_stream(ReaderStream::new(file.take(len))),
+        stream_file_body(file, len),
     )
         .into_response())
 }
@@ -1203,7 +1220,7 @@ async fn download_addon_icon(
             (header::CONTENT_LENGTH, len.to_string()),
             (header::CACHE_CONTROL, cache_control.to_string()),
         ],
-        Body::from_stream(ReaderStream::new(file.take(len))),
+        stream_file_body(file, len),
     )
         .into_response();
     if restricted {
@@ -1246,7 +1263,7 @@ async fn download_synced_file(
         return Err(ApiError::NotFound("file not found"));
     };
     let len = opened_meta.len();
-    println!("sync {id}/{wanted} ({len} bytes)");
+    tracing::info!(addon = %id, path = %wanted, bytes = len, "download synced file");
     let cache_control = if restricted { "private, no-store" } else { "no-store" };
     let res = (
         [
@@ -1254,7 +1271,7 @@ async fn download_synced_file(
             (header::CONTENT_LENGTH, len.to_string()),
             (header::CACHE_CONTROL, cache_control.to_string()),
         ],
-        Body::from_stream(ReaderStream::new(file.take(len))),
+        stream_file_body(file, len),
     )
         .into_response();
     Ok(res)

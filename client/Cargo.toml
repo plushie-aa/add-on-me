@@ -15,7 +15,7 @@ open = { version = "5", features = ["shellexecute-on-windows"] }
 rfd = "0.17"
 slint.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

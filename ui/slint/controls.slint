@@ -1,0 +1,925 @@
+// Core interactive UI controls: inputs, buttons, switches, badges, pills, and shared callouts.
+
+import { ScrollView, Spinner } from "std-widgets.slint";
+import { Theme, Colors } from "theme.slint";
+import { Chevron, Checkmark } from "icons.slint";
+
+// Fully themed single-line text input replacing std-widgets' hardcoded Fluent LineEdit.
+export component LineEdit inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    in property <bool> enabled: true;
+    in property <length> font-size: 13px;
+    in property <length> pad-right: 10px;
+    callback edited(string);
+    callback accepted(string);
+
+    forward-focus: ti;
+
+    height: 32px;
+    min-width: 60px;
+    border-radius: 6px;
+    border-width: ti.has-focus ? 1.5px : 1px;
+    border-color: !root.enabled ? Colors.border.with-alpha(0.5)
+        : ti.has-focus ? Theme.accent
+        : hover-ta.has-hover ? Colors.border.brighter(0.25)
+        : Colors.border;
+    background: !root.enabled ? Colors.subtle-disabled
+        : ti.has-focus ? Colors.inset
+        : hover-ta.has-hover ? Colors.subtle-hover
+        : Colors.inset;
+    animate border-color { duration: 90ms; }
+    animate background { duration: 90ms; }
+    accessible-role: text-input;
+    accessible-value: root.text;
+    accessible-placeholder-text: root.placeholder-text;
+
+    changed text => {
+        if !ti.has-focus || ti.preferred-width <= sc.width {
+            sc.viewport-x = 0px;
+        } else {
+            sc.viewport-x = clamp(sc.viewport-x, min(0px, sc.width - sc.viewport-width), 0px);
+        }
+    }
+
+    hover-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: MouseCursor.text;
+        clicked => { ti.focus(); }
+    }
+
+    Rectangle {
+        x: 10px;
+        y: 0px;
+        width: max(0px, parent.width - 10px - root.pad-right);
+        height: 100%;
+        clip: true;
+
+        Text {
+            visible: root.text == "" && root.placeholder-text != "";
+            width: 100%;
+            height: 100%;
+            text: root.placeholder-text;
+            color: Colors.muted;
+            font-size: root.font-size;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        sc := Flickable {
+            width: 100%;
+            height: 100%;
+            interactive: false;
+            viewport-width: max(self.width, ti.preferred-width + 6px);
+            viewport-height: self.height;
+
+            ti := TextInput {
+                width: max(sc.width, self.preferred-width + 4px);
+                height: 100%;
+                text <=> root.text;
+                enabled: root.enabled;
+                single-line: true;
+                font-size: root.font-size;
+                color: root.enabled ? Colors.text : Colors.muted;
+                selection-background-color: Theme.accent.with-alpha(0.35);
+                selection-foreground-color: Colors.text;
+                vertical-alignment: center;
+                cursor-position-changed(pos) => {
+                    if pos.x + sc.viewport-x > sc.width - 6px {
+                        sc.viewport-x = min(0px, sc.width - 6px - pos.x);
+                    } else if pos.x + sc.viewport-x < 2px {
+                        sc.viewport-x = min(0px, 2px - pos.x);
+                    }
+                }
+                edited => {
+                    if self.preferred-width <= sc.width {
+                        sc.viewport-x = 0px;
+                    } else {
+                        sc.viewport-x = clamp(sc.viewport-x, min(0px, sc.width - sc.viewport-width), 0px);
+                    }
+                    root.edited(self.text);
+                }
+                accepted => { root.accepted(self.text); }
+            }
+        }
+    }
+}
+
+// Fully themed numeric stepper replacing std-widgets' hardcoded Fluent SpinBox.
+export component NumberStepper inherits Rectangle {
+    in property <int> minimum: 1;
+    in property <int> maximum: 10080;
+    in-out property <int> value: 30;
+    in property <bool> enabled: true;
+    callback edited(int);
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: !root.enabled ? Colors.border.with-alpha(0.5) : Colors.border;
+    background: !root.enabled ? Colors.subtle-disabled : Colors.inset;
+    opacity: root.enabled ? 1.0 : 0.55;
+    clip: true;
+
+    changed value => {
+        num-input.text = "" + root.value;
+    }
+
+    HorizontalLayout {
+        spacing: 0px;
+        Rectangle {
+            width: 28px;
+            background: !root.enabled || root.value <= root.minimum ? transparent
+                : dec-ta.pressed ? Colors.subtle-pressed
+                : dec-ta.has-hover ? Colors.subtle-hover
+                : Colors.subtle-fill;
+            Text {
+                text: "−";
+                color: !root.enabled || root.value <= root.minimum ? Colors.muted : Colors.text;
+                font-size: 14px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            dec-ta := TouchArea {
+                enabled: root.enabled && root.value > root.minimum;
+                mouse-cursor: pointer;
+                clicked => {
+                    if num-input.text.is-float() {
+                        root.value = clamp(round(num-input.text.to-float()), root.minimum, root.maximum);
+                    }
+                    root.value = max(root.minimum, root.value - (root.value > 60 ? 15 : root.value > 15 ? 5 : 1));
+                    num-input.text = "" + root.value;
+                    root.edited(root.value);
+                }
+            }
+        }
+        Rectangle { width: 1px; background: Colors.border; }
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 44px;
+            num-input := TextInput {
+                width: 100%;
+                height: 100%;
+                text: "" + root.value;
+                input-type: number;
+                single-line: true;
+                enabled: root.enabled;
+                color: root.enabled ? Colors.text : Colors.muted;
+                selection-background-color: Theme.accent.with-alpha(0.35);
+                selection-foreground-color: Colors.text;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                changed has-focus => {
+                    if !self.has-focus {
+                        if self.text.is-float() {
+                            let next = clamp(round(self.text.to-float()), root.minimum, root.maximum);
+                            if next != root.value {
+                                root.value = next;
+                                root.edited(root.value);
+                            }
+                        }
+                        self.text = "" + root.value;
+                    }
+                }
+                accepted => {
+                    if self.text.is-float() {
+                        let next = clamp(round(self.text.to-float()), root.minimum, root.maximum);
+                        if next != root.value {
+                            root.value = next;
+                            root.edited(root.value);
+                        }
+                    }
+                    self.text = "" + root.value;
+                }
+            }
+        }
+        Rectangle { width: 1px; background: Colors.border; }
+        Rectangle {
+            width: 28px;
+            background: !root.enabled || root.value >= root.maximum ? transparent
+                : inc-ta.pressed ? Colors.subtle-pressed
+                : inc-ta.has-hover ? Colors.subtle-hover
+                : Colors.subtle-fill;
+            Text {
+                text: "+";
+                color: !root.enabled || root.value >= root.maximum ? Colors.muted : Colors.text;
+                font-size: 14px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            inc-ta := TouchArea {
+                enabled: root.enabled && root.value < root.maximum;
+                mouse-cursor: pointer;
+                clicked => {
+                    if num-input.text.is-float() {
+                        root.value = clamp(round(num-input.text.to-float()), root.minimum, root.maximum);
+                    }
+                    root.value = min(root.maximum, root.value + (root.value >= 60 ? 15 : root.value >= 15 ? 5 : 1));
+                    num-input.text = "" + root.value;
+                    root.edited(root.value);
+                }
+            }
+        }
+    }
+}
+
+// Unified button component supporting quiet (default), danger, and filled-accent variants.
+export component SoftButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> accent: false;
+    in property <bool> danger: false;
+    in property <length> text-size: 13px;
+    in property <length> pad-x: 12px;
+    callback clicked();
+    height: 32px;
+    border-radius: 6px;
+    border-width: root.accent ? (fs.has-focus ? 1.5px : 0px) : 1px;
+    border-color: root.accent ? Colors.text : (fs.has-focus ? Theme.accent : Colors.border);
+    background: root.accent
+        ? (!root.enabled ? Theme.accent.with-alpha(0.3)
+            : touch.pressed ? Theme.accent.darker(0.25)
+            : touch.has-hover ? Theme.accent.brighter(0.12)
+            : Theme.accent)
+        : (!root.enabled ? Colors.subtle-disabled
+            : touch.pressed ? Colors.subtle-pressed
+            : touch.has-hover ? Colors.subtle-hover
+            : Colors.subtle-fill);
+    animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    HorizontalLayout {
+        padding-left: root.pad-x;
+        padding-right: root.pad-x;
+        Text {
+            text: root.text;
+            color: root.accent ? Theme.on-accent
+                : !root.enabled ? Colors.muted.with-alpha(0.6)
+                : root.danger ? Colors.error
+                : Colors.text;
+            font-size: root.text-size;
+            font-weight: root.accent ? 600 : 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// A button filled with the accent colour, for primary actions.
+export component AccentButton inherits SoftButton {
+    accent: true;
+    pad-x: 14px;
+}
+
+// Fully themed dropdown selector replacing std-widgets' hardcoded Fluent ComboBox.
+export component SelectBox inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index: 0;
+    in property <bool> enabled: true;
+    in property <string> placeholder: "Select…";
+    in property <bool> popup-align-right: false;
+    callback selected(string);
+
+    property <string> current-value: (root.current-index >= 0 && root.current-index < root.model.length)
+        ? root.model[root.current-index]
+        : root.placeholder;
+    property <length> popup-max-height: 240px;
+
+    height: 30px;
+    border-radius: 6px;
+    border-width: fs.has-focus ? 1.5px : 1px;
+    border-color: fs.has-focus ? Theme.accent : Colors.border;
+    background: !root.enabled ? Colors.subtle-disabled
+        : trigger-ta.pressed ? Colors.subtle-pressed
+        : trigger-ta.has-hover ? Colors.subtle-hover
+        : Colors.subtle-fill;
+    animate border-color { duration: 90ms; }
+    animate background { duration: 90ms; }
+    accessible-role: combobox;
+    accessible-label: root.current-value;
+    accessible-value: root.current-value;
+    accessible-action-default => {
+        if root.enabled && root.model.length > 0 {
+            fs.focus();
+            popup.show();
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                if root.model.length > 0 {
+                    popup.show();
+                }
+                return accept;
+            }
+            if ev.text == Key.DownArrow && root.model.length > 0 && root.current-index + 1 < root.model.length {
+                root.current-index = max(0, root.current-index + 1);
+                root.selected(root.model[root.current-index]);
+                return accept;
+            }
+            if ev.text == Key.UpArrow && root.model.length > 0 && root.current-index > 0 {
+                root.current-index = min(root.current-index - 1, root.model.length - 1);
+                root.selected(root.model[root.current-index]);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.current-value;
+            color: !root.enabled ? Colors.muted : Colors.text;
+            font-size: 12px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            Chevron {
+                width: 10px;
+                height: 10px;
+                direction: "down";
+                stroke-color: fs.has-focus ? Theme.accent : Colors.text-soft;
+            }
+        }
+    }
+
+    trigger-ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            if root.model.length > 0 {
+                fs.focus();
+                popup.show();
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: root.popup-align-right ? (root.width - self.width) : 0px;
+        y: root.height + 4px;
+        width: max(root.width, 148px);
+        height: min(root.popup-max-height, root.model.length * 30px + 10px);
+        close-policy: close-on-click-outside;
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Colors.card;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Colors.border;
+            drop-shadow-blur: 16px;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-color: #00000070;
+            clip: true;
+
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                horizontal-scrollbar-policy: always-off;
+                viewport-width: self.visible-width;
+                VerticalLayout {
+                    padding: 5px;
+                    spacing: 2px;
+                    alignment: start;
+                    for entry[idx] in root.model: Rectangle {
+                        height: 28px;
+                        border-radius: 5px;
+                        background: idx == root.current-index
+                            ? Theme.accent.with-alpha(0.18)
+                            : opt-ta.has-hover ? Colors.subtle-hover : transparent;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 7px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 3px;
+                                    height: 14px;
+                                    border-radius: 1.5px;
+                                    background: idx == root.current-index ? Theme.accent : transparent;
+                                }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                text: entry;
+                                color: idx == root.current-index ? Colors.text : Colors.text-soft;
+                                font-size: 12px;
+                                font-weight: idx == root.current-index ? 600 : 400;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                width: 11px;
+                                Checkmark {
+                                    visible: idx == root.current-index;
+                                    width: 11px;
+                                    height: 11px;
+                                    stroke-color: Theme.accent;
+                                }
+                            }
+                        }
+                        opt-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.current-index = idx;
+                                root.selected(entry);
+                                popup.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Compact icon-only segmented List / Grid view mode toggle.
+export component ViewToggleButton inherits Rectangle {
+    in property <bool> grid-view;
+    out property <bool> hovered: list-touch.has-hover || grid-touch.has-hover;
+    callback clicked();
+    height: 30px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: fs.has-focus ? Theme.accent : Colors.border;
+    background: Colors.inset;
+    accessible-role: button;
+    accessible-label: root.grid-view ? "Switch to list view" : "Switch to grid view";
+    accessible-action-default => { root.clicked(); }
+    fs := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        Rectangle {
+            width: 26px;
+            border-radius: 4px;
+            background: !root.grid-view ? Theme.accent.with-alpha(0.22)
+                : list-touch.has-hover ? Colors.subtle-hover : transparent;
+            border-width: !root.grid-view ? 1px : 0px;
+            border-color: Theme.accent.with-alpha(0.45);
+            animate background { duration: 90ms; }
+            HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    Rectangle { width: 11px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
+                    Rectangle { width: 11px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
+                    Rectangle { width: 11px; height: 1.5px; border-radius: 0.75px; background: !root.grid-view ? Theme.accent : Colors.muted; }
+                }
+            }
+            list-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.grid-view {
+                        root.clicked();
+                    }
+                }
+            }
+        }
+        Rectangle {
+            width: 26px;
+            border-radius: 4px;
+            background: root.grid-view ? Theme.accent.with-alpha(0.22)
+                : grid-touch.has-hover ? Colors.subtle-hover : transparent;
+            border-width: root.grid-view ? 1px : 0px;
+            border-color: Theme.accent.with-alpha(0.45);
+            animate background { duration: 90ms; }
+            HorizontalLayout {
+                alignment: center;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 2px;
+                    HorizontalLayout {
+                        spacing: 2px;
+                        Rectangle { width: 4.5px; height: 4.5px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                        Rectangle { width: 4.5px; height: 4.5px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                    }
+                    HorizontalLayout {
+                        spacing: 2px;
+                        Rectangle { width: 4.5px; height: 4.5px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                        Rectangle { width: 4.5px; height: 4.5px; border-radius: 1px; background: root.grid-view ? Theme.accent : Colors.muted; }
+                    }
+                }
+            }
+            grid-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    if !root.grid-view {
+                        root.clicked();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Minimal crisp checkbox for Update Preview selection.
+export component CheckBox inherits Rectangle {
+    in property <bool> checked: true;
+    in property <bool> enabled: true;
+    callback toggled();
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    border-width: 1.5px;
+    border-color: fs.has-focus ? Colors.text : (root.checked ? Theme.accent : Colors.muted);
+    background: root.checked ? Theme.accent : (touch.has-hover ? Colors.subtle-hover : transparent);
+    opacity: root.enabled ? 1.0 : 0.45;
+    animate background { duration: 90ms; }
+    accessible-role: checkbox;
+    accessible-checked: root.checked;
+    accessible-action-default => { if root.enabled { root.toggled(); } }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.toggled();
+                return accept;
+            }
+            reject
+        }
+    }
+    Path {
+        visible: root.checked;
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: Theme.on-accent;
+        stroke-width: 2.2px;
+        commands: "M 3.5 8.2 L 6.7 11.4 L 12.6 4.8";
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+// An on/off switch in the accent colour.
+export component Switch inherits Rectangle {
+    in-out property <bool> checked;
+    in property <string> text;
+    in property <bool> enabled: true;
+    // When true, the caller owns `checked` (e.g. bound to a model field) and updates it in `toggled`.
+    in property <bool> controlled: false;
+    callback toggled();
+    height: 24px;
+    accessible-role: switch;
+    accessible-label: root.text;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.enabled {
+            if !root.controlled {
+                root.checked = !root.checked;
+            }
+            root.toggled();
+        }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                if !root.controlled {
+                    root.checked = !root.checked;
+                }
+                root.toggled();
+                return accept;
+            }
+            reject
+        }
+    }
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 38px;
+                height: 20px;
+                border-radius: 10px;
+                border-width: fs.has-focus ? 1.5px : 0px;
+                border-color: Colors.text;
+                background: root.checked ? Theme.accent : Colors.switch-off;
+                opacity: root.enabled ? 1.0 : 0.45;
+                animate background { duration: 120ms; }
+                Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    y: 3px;
+                    x: root.checked ? 21px : 3px;
+                    background: root.checked ? Theme.on-accent : Colors.text;
+                    animate x { duration: 120ms; easing: ease-out; }
+                }
+            }
+        }
+        Text { text: root.text; color: root.enabled ? Colors.text : Colors.muted; vertical-alignment: center; }
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            if !root.controlled {
+                root.checked = !root.checked;
+            }
+            root.toggled();
+        }
+    }
+}
+
+export component Badge inherits Rectangle {
+    in property <string> text;
+    in property <color> tint;
+    border-radius: 5px;
+    background: tint.with-alpha(0.14);
+    height: 17px;
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        Text {
+            text: root.text;
+            color: root.tint;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+export component Tag inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked();
+    border-radius: 4px;
+    border-width: root.active ? 1px : 0px;
+    border-color: Theme.accent;
+    background: root.active
+        ? (touch.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
+        : (touch.has-hover ? Theme.accent.with-alpha(0.3) : Theme.accent.with-alpha(0.14));
+    height: 17px;
+    HorizontalLayout {
+        padding-left: 5px;
+        padding-right: 5px;
+        Text {
+            text: root.active ? "#" + root.text : root.text;
+            color: root.active ? Theme.on-accent : Theme.accent;
+            font-size: 11px;
+            font-weight: root.active ? 700 : 400;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+export component FilterPill inherits Rectangle {
+    in property <string> label;
+    in property <int> count;
+    in property <bool> active;
+    in property <bool> attention: false;
+    callback clicked();
+    height: 26px;
+    border-radius: 13px;
+    border-width: 1px;
+    border-color: fs.has-focus ? Colors.text
+        : root.active ? Theme.accent.with-alpha(0.75)
+        : root.attention && root.count > 0 ? Colors.attention.with-alpha(0.45)
+        : Colors.border;
+    background: root.active ? Theme.accent.with-alpha(0.2)
+        : touch.has-hover ? Colors.subtle-hover
+        : Colors.subtle-fill;
+    animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.label + " (" + root.count + ")";
+    accessible-action-default => { root.clicked(); }
+    fs := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        alignment: center;
+        Text {
+            text: root.label;
+            color: root.active ? Theme.accent : Colors.text-soft;
+            font-size: 12px;
+            font-weight: root.active ? 600 : 500;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.count;
+            color: root.active ? Theme.accent
+                : root.attention && root.count > 0 ? Colors.attention
+                : Colors.muted;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Reusable Discord sign-in / signing-in / signed-in badge + sign-out control strip.
+export component DiscordAuthStrip inherits HorizontalLayout {
+    in property <string> auth-user;
+    in property <string> auth-status;
+    in property <bool> signing-in;
+    in property <bool> busy;
+    in property <bool> compact: true;
+    in property <bool> show-sign-out: true;
+    in property <string> sign-in-label: "Sign in";
+    in property <string> signed-in-prefix: "@";
+    callback sign-in();
+    callback cancel-sign-in();
+    callback sign-out();
+
+    spacing: root.compact ? 6px : 8px;
+    alignment: start;
+
+    if root.auth-user == "" && !root.signing-in: VerticalLayout {
+        alignment: center;
+        AccentButton {
+            text: root.sign-in-label;
+            height: root.compact ? 22px : 26px;
+            text-size: root.compact ? 11px : 12px;
+            pad-x: root.compact ? 9px : 10px;
+            enabled: !root.busy;
+            clicked => { root.sign-in(); }
+        }
+    }
+    if root.auth-user == "" && root.signing-in: VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            spacing: 5px;
+            VerticalLayout {
+                alignment: center;
+                Spinner { indeterminate: true; width: 12px; height: 12px; }
+            }
+            SoftButton {
+                text: "Cancel";
+                height: root.compact ? 22px : 26px;
+                text-size: root.compact ? 11px : 12px;
+                pad-x: 8px;
+                clicked => { root.cancel-sign-in(); }
+            }
+        }
+    }
+    if root.auth-user != "": VerticalLayout {
+        alignment: center;
+        Badge {
+            max-width: root.compact ? 160px : 200px;
+            text: root.auth-status == "unavailable"
+                ? root.signed-in-prefix + root.auth-user + " · retrying"
+                : root.auth-status == "forbidden"
+                    ? root.signed-in-prefix + root.auth-user + " · no role"
+                    : root.signed-in-prefix + root.auth-user;
+            tint: root.auth-status == "unavailable" ? Colors.attention
+                : root.auth-status == "forbidden" ? Colors.error
+                : Colors.ok;
+        }
+    }
+    if root.auth-user != "" && root.show-sign-out: VerticalLayout {
+        alignment: center;
+        SoftButton {
+            text: "Sign out";
+            height: root.compact ? 22px : 26px;
+            text-size: root.compact ? 11px : 12px;
+            pad-x: 8px;
+            enabled: !root.busy;
+            clicked => { root.sign-out(); }
+        }
+    }
+}
+
+// Reusable file drag-and-drop highlight box.
+export component DropZone inherits Rectangle {
+    in property <bool> dragging: false;
+    in property <bool> clickable: true;
+    in property <string> title;
+    in property <string> dragging-title: "Release to use this file";
+    in property <string> subtitle;
+    callback clicked();
+
+    height: 76px;
+    border-radius: 8px;
+    border-width: root.dragging ? 2px : 1px;
+    border-color: root.dragging ? Theme.accent : (drop-ta.has-hover ? Theme.accent.with-alpha(0.6) : Colors.border);
+    background: root.dragging ? Theme.accent.with-alpha(0.14) : Colors.inset;
+    animate border-color { duration: 100ms; }
+    animate background { duration: 100ms; }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 3px;
+        padding: 10px;
+        Text {
+            text: root.dragging ? root.dragging-title : root.title;
+            color: root.dragging ? Theme.accent : Colors.text;
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.subtitle;
+            color: Colors.muted;
+            font-size: 11px;
+            horizontal-alignment: center;
+        }
+    }
+    drop-ta := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Reusable amber callout for addon package warnings in Publish Studio and Review Queue.
+export component PackageWarningsBox inherits Rectangle {
+    in property <string> heading: "Package warnings";
+    in property <[string]> warning-lines;
+    in property <string> fallback-text: "";
+
+    background: Colors.attention.with-alpha(0.11);
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Colors.attention.with-alpha(0.4);
+    VerticalLayout {
+        padding: 8px;
+        spacing: 3px;
+        Text {
+            text: root.heading;
+            color: Colors.attention;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        for w in root.warning-lines: HorizontalLayout {
+            spacing: 5px;
+            Text { text: "•"; color: Colors.attention; font-size: 12px; }
+            Text {
+                horizontal-stretch: 1;
+                text: w;
+                color: Colors.text-soft;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        if root.warning-lines.length == 0 && root.fallback-text != "": Text {
+            text: root.fallback-text;
+            color: Colors.text-soft;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+}

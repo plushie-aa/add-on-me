@@ -8,7 +8,7 @@ use std::{
 };
 
 use addon_shared::main_lua::{self, MainLuaInfo, MainLuaStatus};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 use crate::addons_txt;
 
@@ -143,13 +143,7 @@ pub fn cam_managed_addons_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("ClassicAddonManager").join("managed_addons.json"))
 }
 
-fn null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::deserialize(d)?.unwrap_or_default())
-}
+use crate::{normalize_go_time, null_default};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -185,15 +179,6 @@ struct RawCamAddon {
 struct RawVersionedManaged {
     #[serde(deserialize_with = "null_default")]
     addons: Vec<RawCamAddon>,
-}
-
-fn normalize_go_time(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim();
-    if s.is_empty() || s.starts_with("0001-01-01") {
-        None
-    } else {
-        Some(s.to_string())
-    }
 }
 
 const MAX_CAM_MANAGED_BYTES: u64 = 8 * 1024 * 1024;

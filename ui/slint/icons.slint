@@ -1,0 +1,367 @@
+// Crisp vector icon primitives, icon buttons, source avatar, and window controls.
+
+import { Theme, Colors } from "theme.slint";
+
+// Crisp vector chevron drawn with Path (no font-glyph dependency on Windows/Linux).
+export component Chevron inherits Rectangle {
+    in property <string> direction: "down"; // "down", "up", "right"
+    in property <color> stroke-color: Colors.muted;
+    width: 12px;
+    height: 12px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.stroke-color;
+        stroke-width: 1.8px;
+        commands: root.direction == "up"
+            ? "M 2.5 7.75 L 6 4.25 L 9.5 7.75"
+            : root.direction == "right"
+                ? "M 4.25 2.5 L 7.75 6 L 4.25 9.5"
+                : "M 2.5 4.25 L 6 7.75 L 9.5 4.25";
+    }
+}
+
+// Crisp vector checkmark drawn with Path (no font-glyph dependency on Windows/Linux).
+export component Checkmark inherits Rectangle {
+    in property <color> stroke-color: Theme.accent;
+    width: 12px;
+    height: 12px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.stroke-color;
+        stroke-width: 1.9px;
+        commands: "M 2 6.5 L 4.8 9.2 L 10 3";
+    }
+}
+
+// Crisp vector 5-point star drawn with Path (avoids missing U+2605 glyph in Segoe UI).
+export component StarIcon inherits Rectangle {
+    in property <color> fill-color: Colors.attention;
+    width: 10px;
+    height: 10px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 10;
+        viewbox-height: 10;
+        fill: root.fill-color;
+        commands: "M 5 0.6 L 6.3 3.4 L 9.4 3.8 L 7.1 5.9 L 7.7 9.0 L 5 7.4 L 2.3 9.0 L 2.9 5.9 L 0.6 3.8 L 3.7 3.4 Z";
+    }
+}
+
+// Crisp vector icon-only button (drawn with Path/shapes; zero font-glyph dependency).
+export component IconButton inherits Rectangle {
+    in property <string> icon; // "refresh", "settings", "sort-asc", "sort-desc"
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> size: 32px;
+    out property <bool> hovered: touch.has-hover;
+    callback clicked();
+
+    width: root.size;
+    height: root.size;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: fs.has-focus ? Colors.text
+        : root.active ? Theme.accent.with-alpha(0.55)
+        : Colors.border;
+    background: !root.enabled ? Colors.subtle-disabled
+        : touch.pressed ? Colors.subtle-pressed
+        : touch.has-hover ? Colors.subtle-hover
+        : root.active ? Theme.accent.with-alpha(0.14)
+        : Colors.subtle-fill;
+    animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    property <color> fg: !root.enabled ? Colors.muted.with-alpha(0.55)
+        : root.active ? Theme.accent
+        : touch.has-hover ? Colors.text
+        : Colors.text-soft;
+
+    Path {
+        x: (parent.width - 16px) / 2;
+        y: (parent.height - 16px) / 2;
+        width: 16px;
+        height: 16px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.fg;
+        stroke-width: root.icon == "settings" ? 1.85px : 1.7px;
+        commands: root.icon == "refresh"
+            ? "M 12.8 8 A 4.8 4.8 0 1 1 11.4 4.6 M 11.7 2.1 L 11.7 5.0 L 8.8 5.0"
+            : root.icon == "settings"
+                ? "M 8 1.7 L 8 3.6 M 8 12.4 L 8 14.3 M 1.7 8 L 3.6 8 M 12.4 8 L 14.3 8 M 3.55 3.55 L 4.9 4.9 M 11.1 11.1 L 12.45 12.45 M 12.45 3.55 L 11.1 4.9 M 4.9 11.1 L 3.55 12.45"
+                : root.icon == "sort-asc"
+                    ? "M 8 12.5 L 8 3.5 M 4.5 7 L 8 3.5 L 11.5 7"
+                    : "M 8 3.5 L 8 12.5 M 4.5 9 L 8 12.5 L 11.5 9";
+    }
+
+    Rectangle {
+        visible: root.icon == "settings";
+        x: (parent.width - 9px) / 2;
+        y: (parent.height - 9px) / 2;
+        width: 9px;
+        height: 9px;
+        border-radius: 4.5px;
+        border-width: 1.75px;
+        border-color: root.fg;
+        background: transparent;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Compact sidebar toggle icon button (vector drawn, no font-glyph dependency).
+export component SidebarToggleButton inherits Rectangle {
+    in property <bool> open;
+    out property <bool> hovered: touch.has-hover;
+    callback clicked();
+    width: 32px;
+    height: 32px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: fs.has-focus ? Colors.text : Colors.border;
+    background: touch.pressed ? Colors.subtle-pressed
+        : touch.has-hover ? Colors.subtle-hover
+        : Colors.subtle-fill;
+    animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.open ? "Hide sources sidebar" : "Show sources sidebar";
+    accessible-action-default => { root.clicked(); }
+    fs := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    Rectangle {
+        x: 7px;
+        y: 9px;
+        width: 18px;
+        height: 14px;
+        border-radius: 2.5px;
+        border-width: 1.5px;
+        border-color: touch.has-hover ? Colors.text : Colors.text-soft;
+        Rectangle {
+            x: 1.5px;
+            y: 1.5px;
+            width: 5px;
+            height: 11px;
+            border-radius: 1px;
+            background: root.open ? (touch.has-hover ? Colors.text : Colors.text-soft) : Colors.muted.with-alpha(0.45);
+        }
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Crisp vector window control button (minimize, maximize, restore, close) for the integrated title bar.
+export component WindowControlButton inherits Rectangle {
+    in property <string> icon; // "minimize", "maximize", "restore", "close"
+    in property <string> label;
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: 34px;
+    height: 30px;
+    border-radius: 6px;
+    border-width: fs.has-focus ? 1px : 0px;
+    border-color: Theme.accent;
+    background: root.danger
+        ? (touch.pressed ? Colors.error.darker(0.2)
+            : touch.has-hover ? Colors.error
+            : transparent)
+        : (touch.pressed ? Colors.subtle-pressed
+            : touch.has-hover ? Colors.subtle-hover
+            : transparent);
+    animate background { duration: 90ms; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+
+    fs := FocusScope {
+        key-pressed(ev) => {
+            if ev.text == Key.Return || ev.text == " " {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    property <color> fg: root.danger && (touch.has-hover || touch.pressed)
+        ? #ffffff
+        : (touch.has-hover ? Colors.text : Colors.text-soft);
+
+    Path {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 12px;
+        height: 12px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 12;
+        viewbox-height: 12;
+        stroke: root.fg;
+        stroke-width: 1.4px;
+        commands: root.icon == "minimize"
+            ? "M 1.5 6.5 L 10.5 6.5"
+            : root.icon == "maximize"
+                ? "M 2 2 L 10 2 L 10 10 L 2 10 Z"
+                : root.icon == "restore"
+                    ? "M 2 4 L 8 4 L 8 10 L 2 10 Z M 4 4 L 4 2 L 10 2 L 10 8 L 8 8"
+                    : "M 2.2 2.2 L 9.8 9.8 M 9.8 2.2 L 2.2 9.8";
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Reusable source emblem box shared by sidebar rows, source headings, and settings source cards.
+export component SourceAvatar inherits Rectangle {
+    in property <string> kind: "server"; // "server", "github", "dashboard", "all", "local", "other"
+    in property <bool> is-classic: false;
+    in property <bool> has-icon: false;
+    in property <image> icon;
+    in property <string> initial: "";
+    in property <bool> selected: false;
+    in property <string> status-tone: ""; // "", "ok", "auth", "attention", "error"
+    in property <length> size: 20px;
+    in property <color> dot-border-color: Colors.bar;
+
+    width: root.size;
+    height: root.size;
+    border-radius: 5px;
+    background: (root.is-classic || root.has-icon) ? transparent
+        : root.selected ? Theme.accent.with-alpha(0.24)
+        : (root.kind == "server" || root.kind == "github" || root.kind == "dashboard") ? Theme.accent.with-alpha(0.15)
+        : Colors.inset;
+    border-width: root.is-classic ? 0px : 1px;
+    border-color: root.selected ? Theme.accent.with-alpha(0.55)
+        : (root.kind == "server" || root.kind == "dashboard") ? Theme.accent.with-alpha(0.32)
+        : Colors.border;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: root.is-classic ? 5px : 4px;
+        clip: true;
+
+        Image {
+            visible: root.is-classic;
+            width: 100%;
+            height: 100%;
+            source: @image-url("../../client/assets/aac-icon.png");
+            image-fit: contain;
+        }
+        Image {
+            visible: !root.is-classic && root.has-icon;
+            width: 100%;
+            height: 100%;
+            source: root.icon;
+            image-fit: cover;
+        }
+        Path {
+            visible: root.kind == "dashboard";
+            x: (parent.width - 12px) / 2;
+            y: (parent.height - 12px) / 2;
+            width: 12px;
+            height: 12px;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: 12;
+            viewbox-height: 12;
+            stroke: root.selected || root.status-tone == "" ? Theme.accent : Colors.text-soft;
+            stroke-width: 1.5px;
+            commands: "M 1.5 6 L 6 2 L 10.5 6 M 3 5.5 L 3 10 L 9 10 L 9 5.5";
+        }
+        VerticalLayout {
+            visible: root.kind == "all";
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 2px;
+                Rectangle { width: 3.5px; height: 3.5px; border-radius: 1px; background: root.selected ? Theme.accent : Colors.text-soft; }
+                Rectangle { width: 3.5px; height: 3.5px; border-radius: 1px; background: root.selected ? Theme.accent : Colors.text-soft; }
+            }
+            HorizontalLayout {
+                alignment: center;
+                spacing: 2px;
+                Rectangle { width: 3.5px; height: 3.5px; border-radius: 1px; background: root.selected ? Theme.accent : Colors.text-soft; }
+                Rectangle { width: 3.5px; height: 3.5px; border-radius: 1px; background: root.selected ? Theme.accent : Colors.text-soft; }
+            }
+        }
+        Rectangle {
+            visible: root.kind == "local";
+            width: 10px;
+            height: 8px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            Rectangle { x: 0; y: 0; width: 4.5px; height: 2.5px; border-radius: 1px; background: root.selected ? Theme.accent : Colors.text-soft; }
+            Rectangle { x: 0; y: 1.8px; width: 10px; height: 6.2px; border-radius: 1.5px; background: root.selected ? Theme.accent : Colors.text-soft; }
+        }
+        Text {
+            visible: root.kind != "dashboard" && root.kind != "all" && root.kind != "local" && !root.is-classic && !root.has-icon;
+            text: root.kind == "other" ? "?" : root.initial;
+            color: root.selected || root.kind == "server" || root.kind == "github" ? Theme.accent : Colors.text-soft;
+            font-size: 11px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    Rectangle {
+        visible: root.status-tone != "";
+        x: parent.width - 5.5px;
+        y: parent.height - 5.5px;
+        width: 6.5px;
+        height: 6.5px;
+        border-radius: 3.25px;
+        border-width: 1px;
+        border-color: root.dot-border-color;
+        background: root.status-tone == "ok" ? Colors.ok
+            : root.status-tone == "auth" ? Colors.members
+            : root.status-tone == "attention" ? Colors.attention
+            : Colors.error;
+    }
+}

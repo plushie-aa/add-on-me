@@ -1,0 +1,164 @@
+// Collapsible left Sources sidebar for the Addons page.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme, Colors, SidebarSourceItem } from "theme.slint";
+import { SourceAvatar } from "icons.slint";
+import { SoftButton } from "controls.slint";
+
+component SidebarRow inherits Rectangle {
+    in property <SidebarSourceItem> item;
+    callback clicked();
+
+    height: 34px;
+    border-radius: 6px;
+    background: item.selected ? Theme.accent.with-alpha(0.16)
+        : touch.has-hover ? Colors.subtle-fill
+        : transparent;
+    animate background { duration: 90ms; }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 8px;
+        spacing: 8px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 3px;
+                height: 15px;
+                border-radius: 1.5px;
+                background: item.selected ? Theme.accent : transparent;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            SourceAvatar {
+                kind: item.kind;
+                is-classic: item.is-classic;
+                has-icon: item.has-icon;
+                icon: item.icon;
+                initial: item.initial;
+                selected: item.selected;
+                status-tone: item.status-tone;
+                dot-border-color: Colors.bar;
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: item.name;
+            font-size: 13px;
+            font-weight: item.selected ? 600 : 500;
+            color: item.selected ? Colors.text : Colors.text-soft;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if item.updates > 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 16px;
+                border-radius: 5px;
+                background: Colors.attention.with-alpha(0.2);
+                HorizontalLayout {
+                    padding-left: 5px;
+                    padding-right: 5px;
+                    Text {
+                        text: item.updates + " ↑";
+                        color: Colors.attention;
+                        font-size: 10px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        if item.updates == 0: Text {
+            text: item.count;
+            color: item.selected ? Theme.accent : Colors.muted;
+            font-size: 11px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component SourcesSidebar inherits Rectangle {
+    in property <[SidebarSourceItem]> items;
+    in property <int> pending-review-count: 0;
+    callback select-source(string);
+    callback open-add-source();
+    callback open-install-local();
+    callback open-publish();
+
+    width: 224px;
+    background: Colors.bar;
+
+    VerticalLayout {
+        padding: 10px;
+        padding-top: 12px;
+        spacing: 8px;
+
+        ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            viewport-width: self.visible-width;
+            VerticalLayout {
+                spacing: 0px;
+                padding-right: 4px;
+                alignment: start;
+
+                for item in root.items: VerticalLayout {
+                    if item.group-header != "": VerticalLayout {
+                        padding-top: 12px;
+                        padding-left: 8px;
+                        padding-bottom: 6px;
+                        Text {
+                            text: item.group-header;
+                            color: Colors.muted;
+                            font-size: 10px;
+                            font-weight: 700;
+                        }
+                    }
+                    VerticalLayout {
+                        padding-bottom: 4px;
+                        SidebarRow {
+                            item: item;
+                            clicked => { root.select-source(item.key); }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Colors.border; }
+        SoftButton {
+            accent: root.pending-review-count > 0;
+            text: root.pending-review-count > 0
+                ? "Publish & Review (" + root.pending-review-count + ")"
+                : "Publish & Review";
+            height: 30px;
+            clicked => { root.open-publish(); }
+        }
+        HorizontalLayout {
+            spacing: 6px;
+            SoftButton {
+                horizontal-stretch: 1;
+                text: "+ Server";
+                height: 30px;
+                text-size: 12px;
+                pad-x: 6px;
+                clicked => { root.open-add-source(); }
+            }
+            SoftButton {
+                horizontal-stretch: 1;
+                text: "Zip / URL";
+                height: 30px;
+                text-size: 12px;
+                pad-x: 6px;
+                clicked => { root.open-install-local(); }
+            }
+        }
+    }
+
+    Rectangle { x: parent.width - 1px; width: 1px; height: 100%; background: Colors.border; }
+}

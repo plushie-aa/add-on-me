@@ -1,0 +1,310 @@
+// Integrated frameless window title bar, search header, update CTA, and resize perimeter.
+
+import { Theme, Colors } from "theme.slint";
+import { SettingsState } from "state.slint";
+import { IconButton, SidebarToggleButton, WindowControlButton } from "icons.slint";
+import { LineEdit, SoftButton } from "controls.slint";
+
+export component AppTitleBar inherits Rectangle {
+    in property <bool> show-settings;
+    in property <bool> show-publish;
+    in-out property <bool> sidebar-open;
+    in-out property <string> search;
+    in property <int> pending-update-count;
+    in property <bool> busy;
+    in property <bool> compact-window;
+    in property <bool> window-maximized;
+    in-out property <string> hover-tip;
+
+    callback window-drag();
+    callback window-minimize();
+    callback window-toggle-maximize();
+    callback window-close();
+    callback set-sidebar-open(bool);
+    callback search-changed(string);
+    callback update-all();
+    callback refresh();
+    callback open-settings();
+    callback close-subpage();
+
+    public function focus-search() {
+        search-box.focus();
+    }
+
+    vertical-stretch: 0;
+    background: Colors.bar;
+
+    titlebar-drag := TouchArea {
+        property <length> press-x;
+        property <length> press-y;
+        property <bool> drag-started: false;
+        pointer-event(ev) => {
+            if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                self.press-x = self.mouse-x;
+                self.press-y = self.mouse-y;
+                self.drag-started = false;
+            } else if ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel {
+                self.drag-started = false;
+            }
+        }
+        moved => {
+            if self.pressed && !self.drag-started
+                && (abs(self.mouse-x - self.press-x) > 4px || abs(self.mouse-y - self.press-y) > 4px)
+            {
+                self.drag-started = true;
+                root.window-drag();
+            }
+        }
+        double-clicked => { root.window-toggle-maximize(); }
+    }
+
+    HorizontalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Image {
+                source: @image-url("../../client/assets/icon.png");
+                width: 28px;
+                height: 28px;
+                image-fit: contain;
+            }
+        }
+        Text {
+            text: root.show-settings ? "Settings" : (root.show-publish ? "Publish & Review" : "Addons");
+            font-size: 18px;
+            font-weight: 700;
+            color: Colors.text;
+            vertical-alignment: center;
+        }
+        if !root.show-settings && !root.show-publish: VerticalLayout {
+            alignment: center;
+            SidebarToggleButton {
+                open: root.sidebar-open;
+                changed hovered => {
+                    root.hover-tip = self.hovered
+                        ? (root.sidebar-open ? "Hide sources sidebar (Ctrl+B)" : "Show sources sidebar (Ctrl+B)")
+                        : "";
+                }
+                clicked => {
+                    root.hover-tip = "";
+                    root.sidebar-open = !root.sidebar-open;
+                    root.set-sidebar-open(root.sidebar-open);
+                }
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 110px;
+            search-box := LineEdit {
+                visible: !root.show-settings && !root.show-publish;
+                width: 100%;
+                height: 100%;
+                pad-right: root.search != "" ? 32px : 10px;
+                placeholder-text: "Search name, alias, tag… (Ctrl+F)";
+                text <=> root.search;
+                edited(text) => { root.search-changed(text); }
+            }
+            Rectangle {
+                visible: !root.show-settings && !root.show-publish && root.search != "";
+                x: parent.width - self.width - 6px;
+                y: (parent.height - self.height) / 2;
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                background: clear-search.has-hover ? Colors.subtle-hover : Colors.subtle-fill;
+                Text {
+                    text: "×";
+                    color: Colors.text-soft;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                clear-search := TouchArea {
+                    enabled: !root.show-settings && !root.show-publish && root.search != "";
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.search = "";
+                        root.search-changed("");
+                        search-box.focus();
+                    }
+                }
+            }
+        }
+        if !root.show-settings && !root.show-publish && root.pending-update-count > 0: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 32px;
+                border-radius: 6px;
+                border-width: 1.5px;
+                border-color: upd-fs.has-focus ? Colors.text : Colors.attention.brighter(0.25);
+                background: root.busy ? Colors.attention.with-alpha(0.35)
+                    : upd-ta.pressed ? Colors.attention.darker(0.2)
+                    : upd-ta.has-hover ? Colors.attention.brighter(0.1)
+                    : Colors.attention;
+                animate background { duration: 90ms; }
+                accessible-role: button;
+                accessible-label: root.pending-update-count == 1 ? "1 update available" : root.pending-update-count + " updates available";
+                accessible-action-default => { if !root.busy { root.update-all(); } }
+                upd-fs := FocusScope {
+                    enabled: !root.busy;
+                    key-pressed(ev) => {
+                        if ev.text == Key.Return || ev.text == " " {
+                            root.update-all();
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    spacing: 5px;
+                    Text {
+                        text: root.compact-window
+                            ? "↑ " + root.pending-update-count + (root.pending-update-count == 1 ? " update" : " updates")
+                            : (root.pending-update-count == 1
+                                ? "↑ 1 update available"
+                                : "↑ " + root.pending-update-count + " updates available");
+                        color: Colors.on-attention;
+                        font-size: 13px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                }
+                upd-ta := TouchArea {
+                    enabled: !root.busy;
+                    mouse-cursor: pointer;
+                    changed has-hover => {
+                        root.hover-tip = self.has-hover ? "Review and install available updates" : "";
+                    }
+                    clicked => {
+                        root.hover-tip = "";
+                        root.update-all();
+                    }
+                }
+            }
+        }
+        if !root.show-settings && !root.show-publish: IconButton {
+            icon: "refresh";
+            label: "Refresh addons";
+            enabled: !root.busy;
+            changed hovered => { root.hover-tip = self.hovered ? "Refresh addons (F5 / Ctrl+R)" : ""; }
+            clicked => {
+                root.hover-tip = "";
+                root.refresh();
+            }
+        }
+        if root.show-settings || root.show-publish: SoftButton {
+            text: "← Back to addons";
+            clicked => {
+                root.hover-tip = "";
+                root.close-subpage();
+            }
+        }
+        if !root.show-publish && !root.show-settings: IconButton {
+            icon: "settings";
+            label: "Settings";
+            changed hovered => { root.hover-tip = self.hovered ? "Settings" : ""; }
+            clicked => {
+                root.hover-tip = "";
+                root.open-settings();
+                if SettingsState.settings-tab == 4 {
+                    SettingsState.load-changelog(false);
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            padding-left: 2px;
+            padding-right: 2px;
+            Rectangle { width: 1px; height: 18px; background: Colors.border; }
+        }
+        HorizontalLayout {
+            spacing: 2px;
+            VerticalLayout {
+                alignment: center;
+                WindowControlButton {
+                    icon: "minimize";
+                    label: "Minimize";
+                    clicked => { root.window-minimize(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                WindowControlButton {
+                    icon: root.window-maximized ? "restore" : "maximize";
+                    label: root.window-maximized ? "Restore window" : "Maximize window";
+                    clicked => { root.window-toggle-maximize(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                WindowControlButton {
+                    icon: "close";
+                    label: "Close";
+                    danger: true;
+                    clicked => { root.window-close(); }
+                }
+            }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.accent.with-alpha(0.55); }
+}
+
+// Single-conditional frameless window border + 8 invisible resize touch areas.
+export component WindowResizeHandles inherits Rectangle {
+    callback window-resize(string);
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    border-width: 1px;
+    border-color: Colors.border;
+
+    TouchArea {
+        x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 4px;
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("n"); } }
+    }
+    TouchArea {
+        x: 8px; y: parent.height - 5px; width: max(0px, parent.width - 16px); height: 5px;
+        mouse-cursor: ns-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("s"); } }
+    }
+    TouchArea {
+        x: 0px; y: 8px; width: 5px; height: max(0px, parent.height - 16px);
+        mouse-cursor: ew-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("w"); } }
+    }
+    TouchArea {
+        x: parent.width - 5px; y: 8px; width: 5px; height: max(0px, parent.height - 16px);
+        mouse-cursor: ew-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("e"); } }
+    }
+    TouchArea {
+        x: 0px; y: 0px; width: 8px; height: 8px;
+        mouse-cursor: nwse-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("nw"); } }
+    }
+    TouchArea {
+        x: parent.width - 8px; y: 0px; width: 8px; height: 8px;
+        mouse-cursor: nesw-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("ne"); } }
+    }
+    TouchArea {
+        x: 0px; y: parent.height - 8px; width: 8px; height: 8px;
+        mouse-cursor: nesw-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("sw"); } }
+    }
+    TouchArea {
+        x: parent.width - 8px; y: parent.height - 8px; width: 8px; height: 8px;
+        mouse-cursor: nwse-resize;
+        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("se"); } }
+    }
+}

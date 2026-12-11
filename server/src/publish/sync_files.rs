@@ -114,36 +114,11 @@ impl PublishService {
         let _guard = self.write_lock.lock().await;
         let mut st = self.snapshot_state().await;
 
-        let tracked_pair = find_tracked_addon_ci(&st, &raw_addon_id);
-        let addon_id = match tracked_pair.as_ref() {
-            Some((canon, _)) => {
-                if canon != &raw_addon_id {
-                    return Err(PublishError::bad_request(format!(
-                        "Addon ID casing ({raw_addon_id:?}) must match canonical ID ({canon:?})."
-                    )));
-                }
-                canon.clone()
-            }
-            None => {
-                let dir_scan = canonical_dir.clone();
-                let raw_scan = raw_addon_id.clone();
-                let disk_id = tokio::task::spawn_blocking(move || resolve_disk_addon_id(&dir_scan, &raw_scan))
-                    .await
-                    .map_err(|e| PublishError::internal(e.into()))?;
-                let Some(canon) = disk_id else {
-                    return Err(PublishError::not_found(format!(
-                        "Addon {raw_addon_id:?} was not found in the catalog."
-                    )));
-                };
-                if canon != raw_addon_id {
-                    return Err(PublishError::bad_request(format!(
-                        "Addon ID casing ({raw_addon_id:?}) must match canonical ID ({canon:?})."
-                    )));
-                }
-                canon
-            }
-        };
-        let tracked = tracked_pair.map(|(_, r)| r);
+        let tracked = require_exact_tracked_addon(&st, &raw_addon_id)?;
+        if tracked.is_none() {
+            require_exact_disk_addon_async(canonical_dir.clone(), &raw_addon_id).await?;
+        }
+        let addon_id = raw_addon_id.clone();
 
         let authorized = match tracked.as_ref() {
             Some(addon) => {
@@ -585,11 +560,7 @@ impl PublishService {
                     tx.upsert_addon(addon)?;
                 }
                 if let Some(ref sk) = sig_for_db {
-                    tx.put_replay_sig(sk, now_ts)?;
-                    tx.prune_replay_sigs(
-                        now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
-                        MAX_REPLAY_ENTRIES,
-                    )?;
+                    record_replay_sig(tx, sk, now_ts)?;
                 }
                 Ok(())
             })
@@ -646,36 +617,11 @@ impl PublishService {
         let _guard = self.write_lock.lock().await;
         let mut st = self.snapshot_state().await;
 
-        let tracked_pair = find_tracked_addon_ci(&st, &raw_addon_id);
-        let addon_id = match tracked_pair.as_ref() {
-            Some((canon, _)) => {
-                if canon != &raw_addon_id {
-                    return Err(PublishError::bad_request(format!(
-                        "Addon ID casing ({raw_addon_id:?}) must match canonical ID ({canon:?})."
-                    )));
-                }
-                canon.clone()
-            }
-            None => {
-                let dir_scan = (*app_state.dir).clone();
-                let raw_scan = raw_addon_id.clone();
-                let disk_id = tokio::task::spawn_blocking(move || resolve_disk_addon_id(&dir_scan, &raw_scan))
-                    .await
-                    .map_err(|e| PublishError::internal(e.into()))?;
-                let Some(canon) = disk_id else {
-                    return Err(PublishError::not_found(format!(
-                        "Addon {raw_addon_id:?} was not found in the catalog."
-                    )));
-                };
-                if canon != raw_addon_id {
-                    return Err(PublishError::bad_request(format!(
-                        "Addon ID casing ({raw_addon_id:?}) must match canonical ID ({canon:?})."
-                    )));
-                }
-                canon
-            }
-        };
-        let tracked = tracked_pair.map(|(_, r)| r);
+        let tracked = require_exact_tracked_addon(&st, &raw_addon_id)?;
+        if tracked.is_none() {
+            require_exact_disk_addon_async((*app_state.dir).clone(), &raw_addon_id).await?;
+        }
+        let addon_id = raw_addon_id.clone();
 
         let authorized = match tracked.as_ref() {
             Some(addon) => {
@@ -875,11 +821,7 @@ impl PublishService {
                     tx.upsert_addon(addon)?;
                 }
                 if let Some(ref sk) = sig_for_db {
-                    tx.put_replay_sig(sk, now_ts)?;
-                    tx.prune_replay_sigs(
-                        now_ts.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2),
-                        MAX_REPLAY_ENTRIES,
-                    )?;
+                    record_replay_sig(tx, sk, now_ts)?;
                 }
                 Ok(())
             })

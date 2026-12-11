@@ -1,9 +1,6 @@
 //! Packaging a local addon directory into a validated <id>.zip and <id>.kdl.
 
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{io::Write, path::PathBuf};
 
 use addon_shared::config::parse_config;
 use addon_shared::{clean_rel_path, is_valid_id, kdl_quote, AddonInfo};
@@ -97,17 +94,18 @@ pub async fn pack_addon(
         );
     }
 
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
-    let mut seen_lower = std::collections::HashSet::new();
-    let mut skipped_symlinks = 0usize;
-    collect_pack_files(
+    let walked = addon_shared::collect_addon_pack_files(
         &opts.addon_dir,
-        "",
-        0,
-        &mut files,
-        &mut seen_lower,
-        &mut skipped_symlinks,
+        &addon_shared::PackWalkOptions {
+            max_files: MAX_PACK_FILES,
+            max_depth: MAX_PACK_DEPTH,
+            max_unpacked_bytes: None,
+            symlinks: addon_shared::PackSymlinkPolicy::Skip,
+            reject_special_files: false,
+        },
     )?;
+    let mut files = walked.files;
+    let skipped_symlinks = walked.skipped_symlinks;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let zip_path = opts.out_dir.join(format!("{id}.zip"));
@@ -281,59 +279,6 @@ fn sanitize_id(folder_name: &str) -> String {
 
 const MAX_PACK_FILES: usize = 20_000;
 const MAX_PACK_DEPTH: usize = 32;
-
-fn collect_pack_files(
-    dir: &Path,
-    prefix: &str,
-    depth: usize,
-    out: &mut Vec<(String, PathBuf)>,
-    seen_lower: &mut std::collections::HashSet<String>,
-    skipped_symlinks: &mut usize,
-) -> anyhow::Result<()> {
-    if depth > MAX_PACK_DEPTH {
-        anyhow::bail!("addon directory nesting exceeds {MAX_PACK_DEPTH} levels");
-    }
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .with_context(|| format!("listing {}", dir.display()))?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let os_name = entry.file_name();
-        let Some(name) = os_name.to_str() else {
-            anyhow::bail!("refusing to pack non-UTF-8 file name in {}", dir.display());
-        };
-        if matches!(name, ".data" | ".git" | ".DS_Store" | "Thumbs.db" | "__MACOSX") {
-            continue;
-        }
-        if let Some(why) = addon_shared::path_segment_problem(name) {
-            anyhow::bail!("refusing to pack unsafe file name {name:?} in {}: {why}", dir.display());
-        }
-        let path = entry.path();
-        let meta = std::fs::symlink_metadata(&path).with_context(|| format!("inspecting {}", path.display()))?;
-        if meta.file_type().is_symlink() {
-            *skipped_symlinks += 1;
-            continue;
-        }
-        let rel = if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        if !seen_lower.insert(rel.to_ascii_lowercase()) {
-            anyhow::bail!("refusing to pack case-colliding path {rel:?}");
-        }
-        if meta.is_dir() {
-            collect_pack_files(&path, &rel, depth + 1, out, seen_lower, skipped_symlinks)?;
-        } else if meta.is_file() {
-            if out.len() >= MAX_PACK_FILES {
-                anyhow::bail!("addon contains more than {MAX_PACK_FILES} files");
-            }
-            out.push((rel, path));
-        }
-    }
-    Ok(())
-}
 
 fn find_root_icon(files: &[(String, PathBuf)]) -> Option<(&'static str, PathBuf)> {
     for ext in ICON_EXTENSIONS {

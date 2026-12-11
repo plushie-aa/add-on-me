@@ -1,0 +1,270 @@
+// Addons page filter/sort/view toolbar (single SelectBox across wide & compact layouts) and empty state.
+
+import { Colors } from "theme.slint";
+import { SettingsState } from "state.slint";
+import { IconButton } from "icons.slint";
+import { AccentButton, FilterPill, SelectBox, SoftButton, ViewToggleButton } from "controls.slint";
+
+export component AddonsToolbar inherits Rectangle {
+    in property <string> selected-source;
+    in property <string> search;
+    in property <int> count-all;
+    in property <int> count-installed;
+    in property <int> count-updates;
+    in property <int> count-disabled;
+    in property <int> count-warnings;
+    in property <int> addon-count;
+    in property <int> total-addon-count;
+    in-out property <int> filter-index;
+    in property <[string]> sort-names;
+    in-out property <int> sort-index;
+    in property <bool> sort-descending;
+    in-out property <bool> grid-view;
+    in property <bool> busy;
+    in property <bool> compact-window;
+    in-out property <string> hover-tip;
+
+    callback set-filter(int);
+    callback bulk-set-enabled(bool);
+    callback set-sort(int, bool);
+    callback set-view-mode(bool);
+
+    vertical-stretch: 0;
+    height: root.compact-window ? 86px : 48px;
+
+    Rectangle {
+        x: 20px;
+        y: 10px;
+        width: max(0px, parent.width - 40px);
+        height: max(0px, parent.height - 18px);
+
+        pills-row := HorizontalLayout {
+            x: 0px;
+            y: 0px;
+            height: 30px;
+            width: root.compact-window ? parent.width : max(0px, parent.width - sort-row.preferred-width - 8px);
+            spacing: 7px;
+            alignment: start;
+
+            VerticalLayout {
+                alignment: center;
+                FilterPill {
+                    label: "All";
+                    count: root.count-all;
+                    active: root.filter-index == 0;
+                    clicked => { root.filter-index = 0; root.set-filter(0); }
+                }
+            }
+            if root.selected-source != "__dashboard__": VerticalLayout {
+                alignment: center;
+                FilterPill {
+                    label: "Installed";
+                    count: root.count-installed;
+                    active: root.filter-index == 1;
+                    clicked => { root.filter-index = 1; root.set-filter(1); }
+                }
+            }
+            if root.count-updates > 0 || root.filter-index == 2: VerticalLayout {
+                alignment: center;
+                FilterPill {
+                    label: "Updates";
+                    count: root.count-updates;
+                    active: root.filter-index == 2;
+                    attention: true;
+                    clicked => { root.filter-index = 2; root.set-filter(2); }
+                }
+            }
+            if root.count-disabled > 0 || root.filter-index == 3: VerticalLayout {
+                alignment: center;
+                FilterPill {
+                    label: "Disabled";
+                    count: root.count-disabled;
+                    active: root.filter-index == 3;
+                    clicked => { root.filter-index = 3; root.set-filter(3); }
+                }
+            }
+            if root.count-warnings > 0 || root.filter-index == 4: VerticalLayout {
+                alignment: center;
+                FilterPill {
+                    label: "Warnings";
+                    count: root.count-warnings;
+                    active: root.filter-index == 4;
+                    attention: true;
+                    clicked => { root.filter-index = 4; root.set-filter(4); }
+                }
+            }
+            if (root.selected-source == "__dashboard__" || root.filter-index == 1 || root.filter-index == 3) && root.count-disabled > 0 && !root.compact-window: VerticalLayout {
+                alignment: center;
+                SoftButton {
+                    text: "Enable all";
+                    height: 26px;
+                    text-size: 12px;
+                    pad-x: 9px;
+                    enabled: !root.busy;
+                    clicked => { root.bulk-set-enabled(true); }
+                }
+            }
+            if (root.selected-source == "__dashboard__" || root.filter-index == 1 || root.filter-index == 3) && root.count-installed > root.count-disabled && !root.compact-window: VerticalLayout {
+                alignment: center;
+                SoftButton {
+                    text: "Disable all";
+                    height: 26px;
+                    text-size: 12px;
+                    pad-x: 9px;
+                    enabled: !root.busy;
+                    clicked => { root.bulk-set-enabled(false); }
+                }
+            }
+            if (root.search != "" || root.filter-index != 0) && root.total-addon-count > 0: VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.addon-count + " of " + root.total-addon-count;
+                    color: Colors.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        sort-row := HorizontalLayout {
+            x: root.compact-window ? 0px : max(0px, parent.width - self.preferred-width);
+            y: root.compact-window ? 38px : 0px;
+            width: root.compact-window ? parent.width : self.preferred-width;
+            height: 30px;
+            spacing: 7px;
+
+            VerticalLayout {
+                alignment: center;
+                SelectBox {
+                    width: 124px;
+                    height: 30px;
+                    popup-align-right: !root.compact-window;
+                    model: root.sort-names;
+                    current-index <=> root.sort-index;
+                    selected => { root.set-sort(self.current-index, root.sort-descending); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                IconButton {
+                    size: 30px;
+                    icon: root.sort-descending ? "sort-desc" : "sort-asc";
+                    label: root.sort-descending ? "Sort descending" : "Sort ascending";
+                    changed hovered => {
+                        root.hover-tip = self.hovered
+                            ? (root.sort-descending ? "Descending order — click for ascending" : "Ascending order — click for descending")
+                            : "";
+                    }
+                    clicked => { root.set-sort(root.sort-index, !root.sort-descending); }
+                }
+            }
+            if root.compact-window: Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                ViewToggleButton {
+                    height: 30px;
+                    grid-view: root.grid-view;
+                    changed hovered => {
+                        root.hover-tip = self.hovered
+                            ? (root.grid-view ? "Switch to list view" : "Switch to grid view")
+                            : "";
+                    }
+                    clicked => {
+                        root.grid-view = !root.grid-view;
+                        root.set-view-mode(root.grid-view);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AddonsEmptyState inherits VerticalLayout {
+    in property <string> search;
+    in property <int> filter-index;
+    in property <string> selected-source;
+    in property <bool> has-sources;
+    in property <bool> busy;
+
+    callback select-source(string);
+    callback open-local();
+    callback open-add-source();
+    callback reset-filters();
+
+    alignment: center;
+    spacing: 12px;
+    padding: 24px;
+
+    Text {
+        text: root.search != "" ? "No addons match your search."
+            : root.filter-index != 0 ? "No addons match the selected filter."
+            : root.selected-source == "__dashboard__" ? "No addons installed yet"
+            : !root.has-sources ? "Welcome to add on me"
+            : "No addons to show. Press Refresh to ask the servers again.";
+        color: ((!root.has-sources || root.selected-source == "__dashboard__") && root.search == "" && root.filter-index == 0) ? Colors.text : Colors.muted;
+        font-size: ((!root.has-sources || root.selected-source == "__dashboard__") && root.search == "" && root.filter-index == 0) ? 16px : 13px;
+        font-weight: ((!root.has-sources || root.selected-source == "__dashboard__") && root.search == "" && root.filter-index == 0) ? 700 : 400;
+        horizontal-alignment: center;
+    }
+    if root.selected-source == "__dashboard__" && root.search == "" && root.filter-index == 0: VerticalLayout {
+        spacing: 12px;
+        Text {
+            text: "Install addons from ArcheAge Classic, a configured server, or a local .zip file and they'll show up here for quick updates and management.";
+            color: Colors.muted;
+            font-size: 13px;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 10px;
+            AccentButton {
+                text: "Browse addons";
+                clicked => { root.select-source("__all__"); }
+            }
+            SoftButton {
+                text: "Install from Zip / URL";
+                clicked => { root.open-local(); }
+            }
+        }
+    }
+    if !root.has-sources && root.selected-source != "__dashboard__" && root.search == "" && root.filter-index == 0: VerticalLayout {
+        spacing: 12px;
+        Text {
+            text: "Add the ArcheAge Classic catalog to browse community addons, connect a custom signed server, or drop a .zip file onto this window.";
+            color: Colors.muted;
+            font-size: 13px;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 10px;
+            AccentButton {
+                text: "Add ArcheAge Classic catalog";
+                enabled: !root.busy && !SettingsState.has-classic-catalog;
+                clicked => { SettingsState.add-classic-catalog(); }
+            }
+            SoftButton {
+                text: "+ Add custom server";
+                clicked => { root.open-add-source(); }
+            }
+            SoftButton {
+                text: "Install zip / URL";
+                clicked => { root.open-local(); }
+            }
+        }
+    }
+    if root.search != "" || root.filter-index != 0 || (root.selected-source != "__all__" && root.selected-source != "__dashboard__"): HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        if root.search != "" || root.filter-index != 0: SoftButton {
+            text: "Reset filters";
+            clicked => { root.reset-filters(); }
+        }
+        if root.selected-source != "__all__": SoftButton {
+            text: "Show all sources";
+            clicked => { root.select-source("__all__"); }
+        }
+    }
+}

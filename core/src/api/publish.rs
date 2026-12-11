@@ -10,6 +10,15 @@ struct PublishPost<'a> {
     timeout: Duration,
 }
 
+struct PublishGet<'a> {
+    base_url: &'a str,
+    auth_token: &'a str,
+    allow_http: bool,
+    what: &'a str,
+    timeout: Duration,
+    max_bytes: u64,
+}
+
 impl Api {
     pub async fn publish_status(
         &self,
@@ -20,22 +29,23 @@ impl Api {
         let url = parse_base(base_url)?
             .join(addon_shared::publish::PUBLISH_STATUS_PATH.trim_start_matches('/'))
             .context("building the publish status address")?;
-        ensure_auth_transport_safe(&url, allow_http)?;
-        let mut req = self.http.get(url).timeout(Duration::from_secs(20));
-        if !auth_token.is_empty() {
-            req = req.bearer_auth(auth_token);
-        }
-        let response = req
-            .send()
-            .await
-            .with_context(|| format!("could not reach {base_url}"))?;
-        if response.status().is_redirection() {
-            bail!("{base_url} redirected on publish status; refusing");
-        }
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        let Some(body) = self
+            .publish_get_bytes(
+                url,
+                &PublishGet {
+                    base_url,
+                    auth_token,
+                    allow_http,
+                    what: "publish status",
+                    timeout: Duration::from_secs(20),
+                    max_bytes: 2 * 1024 * 1024,
+                },
+                true,
+            )
+            .await?
+        else {
             return Ok(addon_shared::publish::PublishStatus::default());
-        }
-        let body = read_publish_response(response, base_url, "publish status", 2 * 1024 * 1024).await?;
+        };
         serde_json::from_slice(&body).with_context(|| format!("{base_url} sent invalid publish status"))
     }
 
@@ -200,23 +210,22 @@ impl Api {
         submission_id: &str,
     ) -> Result<addon_shared::publish::SubmissionFilesResponse> {
         let sub_id = validate_url_id_segment(submission_id, "submission ID")?;
-        let mut url = parse_base(base_url)?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow!("base URL {base_url:?} cannot be a base"))?
-            .extend(["api", "publish", "review", "submission", sub_id, "files"]);
-        ensure_auth_transport_safe(&url, allow_http)?;
-        let mut req = self.http.get(url).timeout(Duration::from_secs(30));
-        if !auth_token.is_empty() {
-            req = req.bearer_auth(auth_token);
-        }
-        let response = req
-            .send()
-            .await
-            .with_context(|| format!("could not reach {base_url}"))?;
-        if response.status().is_redirection() {
-            bail!("{base_url} redirected on submission inspection; refusing");
-        }
-        let bytes = read_publish_response(response, base_url, "submission inspection", 4 * 1024 * 1024).await?;
+        let url = publish_segments_url(base_url, &["api", "publish", "review", "submission", sub_id, "files"])?;
+        let bytes = self
+            .publish_get_bytes(
+                url,
+                &PublishGet {
+                    base_url,
+                    auth_token,
+                    allow_http,
+                    what: "submission inspection",
+                    timeout: Duration::from_secs(30),
+                    max_bytes: 4 * 1024 * 1024,
+                },
+                false,
+            )
+            .await?
+            .unwrap_or_default();
         serde_json::from_slice(&bytes)
             .with_context(|| format!("{base_url} sent invalid submission inspection response"))
     }
@@ -230,29 +239,25 @@ impl Api {
         submission_id: &str,
     ) -> Result<Vec<u8>> {
         let sub_id = validate_url_id_segment(submission_id, "submission ID")?;
-        let mut url = parse_base(base_url)?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow!("base URL {base_url:?} cannot be a base"))?
-            .extend(["api", "publish", "review", "submission", sub_id, "download"]);
-        ensure_auth_transport_safe(&url, allow_http)?;
-        let mut req = self.http.get(url).timeout(Duration::from_secs(60));
-        if !auth_token.is_empty() {
-            req = req.bearer_auth(auth_token);
-        }
-        let response = req
-            .send()
-            .await
-            .with_context(|| format!("could not reach {base_url}"))?;
-        if response.status().is_redirection() {
-            bail!("{base_url} redirected on submission download; refusing");
-        }
-        read_publish_response(
-            response,
+        let url = publish_segments_url(
             base_url,
-            "submission download",
-            addon_shared::publish::MAX_PUBLISH_ZIP_BYTES as u64,
-        )
-        .await
+            &["api", "publish", "review", "submission", sub_id, "download"],
+        )?;
+        Ok(self
+            .publish_get_bytes(
+                url,
+                &PublishGet {
+                    base_url,
+                    auth_token,
+                    allow_http,
+                    what: "submission download",
+                    timeout: Duration::from_secs(60),
+                    max_bytes: addon_shared::publish::MAX_PUBLISH_ZIP_BYTES as u64,
+                },
+                false,
+            )
+            .await?
+            .unwrap_or_default())
     }
 
     /// Unpublishes (yanks) a live addon (`POST /api/publish/addon/unpublish`).
@@ -308,23 +313,22 @@ impl Api {
         addon_id: &str,
     ) -> Result<addon_shared::publish::AddonHistoryResponse> {
         let aid = validate_url_id_segment(addon_id, "addon ID")?;
-        let mut url = parse_base(base_url)?;
-        url.path_segments_mut()
-            .map_err(|_| anyhow!("base URL {base_url:?} cannot be a base"))?
-            .extend(["api", "publish", "addon", aid, "history"]);
-        ensure_auth_transport_safe(&url, allow_http)?;
-        let mut req = self.http.get(url).timeout(Duration::from_secs(20));
-        if !auth_token.is_empty() {
-            req = req.bearer_auth(auth_token);
-        }
-        let response = req
-            .send()
-            .await
-            .with_context(|| format!("could not reach {base_url}"))?;
-        if response.status().is_redirection() {
-            bail!("{base_url} redirected on addon history; refusing");
-        }
-        let bytes = read_publish_response(response, base_url, "addon history", 1024 * 1024).await?;
+        let url = publish_segments_url(base_url, &["api", "publish", "addon", aid, "history"])?;
+        let bytes = self
+            .publish_get_bytes(
+                url,
+                &PublishGet {
+                    base_url,
+                    auth_token,
+                    allow_http,
+                    what: "addon history",
+                    timeout: Duration::from_secs(20),
+                    max_bytes: 1024 * 1024,
+                },
+                false,
+            )
+            .await?
+            .unwrap_or_default();
         serde_json::from_slice(&bytes).with_context(|| format!("{base_url} sent invalid addon history response"))
     }
 
@@ -414,6 +418,32 @@ impl Api {
         .await
     }
 
+    async fn publish_get_bytes(
+        &self,
+        url: reqwest::Url,
+        get: &PublishGet<'_>,
+        allow_not_found: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        ensure_auth_transport_safe(&url, get.allow_http)?;
+        let mut req = self.http.get(url).timeout(get.timeout);
+        if !get.auth_token.is_empty() {
+            req = req.bearer_auth(get.auth_token);
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {}", get.base_url))?;
+        if response.status().is_redirection() {
+            bail!("{} redirected on {}; refusing", get.base_url, get.what);
+        }
+        if allow_not_found && response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(
+            read_publish_response(response, get.base_url, get.what, get.max_bytes).await?,
+        ))
+    }
+
     async fn publish_post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
         &self,
         post: &PublishPost<'_>,
@@ -437,6 +467,14 @@ impl Api {
         let bytes = read_publish_response(response, post.base_url, post.what, 1024 * 1024).await?;
         serde_json::from_slice(&bytes).with_context(|| format!("{} sent invalid {} response", post.base_url, post.what))
     }
+}
+
+fn publish_segments_url(base_url: &str, segments: &[&str]) -> Result<reqwest::Url> {
+    let mut url = parse_base(base_url)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow!("base URL {base_url:?} cannot be a base"))?
+        .extend(segments.iter().copied());
+    Ok(url)
 }
 
 fn validate_url_id_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str> {

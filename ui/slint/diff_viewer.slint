@@ -1,0 +1,218 @@
+// Shared staged-submission file list and unified diff / full-file viewer for Review Queue and InspectDiffDialog.
+
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme, Colors } from "theme.slint";
+import { PublishState } from "state.slint";
+
+export component SubmissionFileList inherits ScrollView {
+    in property <bool> show-meta: true;
+    in property <length> pad: 0px;
+
+    horizontal-scrollbar-policy: always-off;
+    viewport-width: self.visible-width;
+
+    VerticalLayout {
+        padding: root.pad;
+        spacing: 0px;
+        for f[idx] in PublishState.inspect-files: VerticalLayout {
+            if !(PublishState.inspect-is-update && PublishState.inspect-changed-only && f.change == "unchanged"): VerticalLayout {
+                padding-bottom: 2px;
+                Rectangle {
+                    height: 26px;
+                    border-radius: 5px;
+                    background: PublishState.inspect-selected == idx
+                        ? Theme.accent.with-alpha(0.19)
+                        : (file-ta.has-hover ? Colors.subtle-fill : transparent);
+                    HorizontalLayout {
+                        padding-left: root.show-meta ? 8px : 6px;
+                        padding-right: root.show-meta ? 8px : 6px;
+                        spacing: root.show-meta ? 8px : 6px;
+                        if f.change != "": Text {
+                            width: root.show-meta ? 14px : 12px;
+                            text: f.change == "modified" ? "M" : (f.change == "added" ? "A" : (f.change == "removed" ? "D" : "·"));
+                            color: f.change == "modified" ? Colors.attention : (f.change == "added" ? Colors.ok : (f.change == "removed" ? Colors.error : Colors.muted));
+                            font-family: "monospace";
+                            font-size: 11px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: f.path;
+                            color: f.change == "removed"
+                                ? Colors.error
+                                : (PublishState.inspect-selected == idx ? Colors.text : Colors.text-soft);
+                            font-family: "monospace";
+                            font-size: root.show-meta ? 12px : 11px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        if root.show-meta && f.change == "modified" && f.has-diff: Text {
+                            text: "diff";
+                            color: Colors.attention;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                        }
+                        if root.show-meta && f.truncated: Text {
+                            text: "truncated";
+                            color: Colors.attention;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                        }
+                        if root.show-meta: Text {
+                            text: f.size;
+                            color: Colors.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    file-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            PublishState.inspect-selected = idx;
+                            if f.has-diff {
+                                PublishState.inspect-show-diff = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component SubmissionDiffBody inherits VerticalLayout {
+    in property <bool> fill-height: false;
+    in property <length> diff-height: 260px;
+    in property <length> preview-height: 240px;
+
+    property <bool> valid-sel: PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length;
+    property <bool> show-diff: root.valid-sel
+        && PublishState.inspect-files[PublishState.inspect-selected].has-diff
+        && PublishState.inspect-show-diff;
+    property <bool> show-preview: root.valid-sel
+        && !root.show-diff
+        && PublishState.inspect-files[PublishState.inspect-selected].has-preview;
+
+    spacing: 4px;
+
+    if root.show-diff: VerticalLayout {
+        vertical-stretch: root.fill-height ? 1 : 0;
+        spacing: 4px;
+        Rectangle {
+            vertical-stretch: root.fill-height ? 1 : 0;
+            min-height: root.fill-height ? 80px : root.diff-height;
+            preferred-height: root.fill-height ? 260px : root.diff-height;
+            max-height: root.fill-height ? 100000px : root.diff-height;
+            background: Colors.window;
+            border-radius: root.fill-height ? 0px : 6px;
+            border-width: root.fill-height ? 0px : 1px;
+            border-color: Colors.border;
+            ListView {
+                width: 100%;
+                height: 100%;
+                for dl in PublishState.inspect-files[PublishState.inspect-selected].diff: Rectangle {
+                    background: dl.kind == "add"
+                        ? #2ea04328
+                        : (dl.kind == "del"
+                            ? #f8514928
+                            : (dl.kind == "hunk" ? Theme.accent.with-alpha(0.14) : transparent));
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 8px;
+                        padding-top: 1px;
+                        padding-bottom: 1px;
+                        spacing: 6px;
+                        Text {
+                            width: 34px;
+                            text: dl.old-line;
+                            color: Colors.muted;
+                            font-family: "monospace";
+                            font-size: 11px;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            width: 34px;
+                            text: dl.new-line;
+                            color: Colors.muted;
+                            font-family: "monospace";
+                            font-size: 11px;
+                            horizontal-alignment: right;
+                        }
+                        Text {
+                            width: 12px;
+                            text: dl.kind == "add" ? "+" : (dl.kind == "del" ? "-" : " ");
+                            color: dl.kind == "add" ? Colors.ok : (dl.kind == "del" ? Colors.error : Colors.muted);
+                            font-family: "monospace";
+                            font-size: 12px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: dl.text;
+                            color: dl.kind == "hunk" ? Theme.accent : Colors.text;
+                            font-family: "monospace";
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+        if !root.fill-height && PublishState.inspect-files[PublishState.inspect-selected].diff-truncated: Text {
+            text: "Diff truncated due to size or line budget; switch to Full file to inspect.";
+            color: Colors.attention;
+            font-size: 11px;
+        }
+    }
+
+    if root.show-preview: VerticalLayout {
+        vertical-stretch: root.fill-height ? 1 : 0;
+        spacing: 4px;
+        if !root.fill-height && PublishState.inspect-files[PublishState.inspect-selected].change == "modified"
+            && PublishState.inspect-files[PublishState.inspect-selected].diff-truncated
+            && !PublishState.inspect-files[PublishState.inspect-selected].has-diff: Text {
+            text: "File exceeded inline diff limit; showing preview:";
+            color: Colors.attention;
+            font-size: 11px;
+        }
+        Rectangle {
+            vertical-stretch: root.fill-height ? 1 : 0;
+            min-height: root.fill-height ? 80px : root.preview-height;
+            preferred-height: root.fill-height ? 240px : root.preview-height;
+            max-height: root.fill-height ? 100000px : root.preview-height;
+            background: Colors.window;
+            border-radius: root.fill-height ? 0px : 6px;
+            border-width: root.fill-height ? 0px : 1px;
+            border-color: Colors.border;
+            ScrollView {
+                width: 100%;
+                height: 100%;
+                viewport-width: self.visible-width;
+                VerticalLayout {
+                    padding: 10px;
+                    Text {
+                        text: PublishState.inspect-files[PublishState.inspect-selected].preview;
+                        color: Colors.text;
+                        font-family: "monospace";
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+
+    if root.valid-sel && !root.show-diff && !root.show-preview: VerticalLayout {
+        vertical-stretch: root.fill-height ? 1 : 0;
+        alignment: root.fill-height ? center : start;
+        Text {
+            text: "Binary or non-text file (preview unavailable; verified by SHA-256 above).";
+            color: Colors.muted;
+            font-size: 12px;
+            horizontal-alignment: root.fill-height ? center : left;
+        }
+    }
+}

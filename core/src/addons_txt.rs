@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     fs, io,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -232,52 +231,7 @@ pub fn sort(dest: &Path, deps_by_name: &HashMap<String, Vec<String>>) -> Result<
 fn write_lines(dest: &Path, names: &[String]) -> Result<()> {
     let target = path(dest);
     let data = names.join("\n");
-    write_atomic(&target, data.as_bytes()).with_context(|| format!("writing {}", target.display()))
-}
-
-/// Atomically writes `target`, preserving existing Unix mode bits (or `0o644` if new).
-fn write_atomic(target: &Path, data: &[u8]) -> Result<()> {
-    let dir = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    reject_symlink(target).with_context(|| format!("checking {}", target.display()))?;
-
-    #[cfg(unix)]
-    let preserved_mode = {
-        use std::os::unix::fs::MetadataExt;
-        match fs::symlink_metadata(target) {
-            Ok(meta) => Some(meta.mode() & 0o777),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(anyhow::Error::new(e).context("inspecting existing addons.txt")),
-        }
-    };
-
-    let prefix = format!(
-        ".{}.tmp-",
-        target.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
-    );
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&prefix)
-        .tempfile_in(dir)
-        .with_context(|| format!("creating temporary file in {}", dir.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = preserved_mode.unwrap_or(0o644);
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))
-            .context("setting addons.txt permissions")?;
-    }
-
-    tmp.write_all(data).context("writing temporary addons.txt")?;
-    tmp.as_file().sync_all().context("syncing temporary addons.txt")?;
-    tmp.persist(target)
-        .map_err(|e| e.error)
-        .context("replacing addons.txt")?;
-    Ok(())
+    crate::write_atomic_file(&target, data.as_bytes(), true).with_context(|| format!("writing {}", target.display()))
 }
 
 #[cfg(test)]

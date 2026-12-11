@@ -1,11 +1,66 @@
 // Publish Studio Tab 2 (Author Key) & Tab 3 (Moderator Review Queue).
 
-import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme, Colors } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
 import {
-    AccentButton, SoftButton, LineEdit, Badge, Card, FieldLabel
+    AccentButton, SoftButton, LineEdit, Badge, Card, FieldLabel,
+    PackageWarningsBox, SubmissionFileList, SubmissionDiffBody
 } from "components.slint";
+
+component ReviewDecisionBar inherits HorizontalLayout {
+    in property <string> submission-id;
+    in property <bool> busy;
+    in property <bool> show-confirm-prompt: true;
+    spacing: 8px;
+
+    if PublishState.reject-confirm-id != root.submission-id: SoftButton {
+        text: "Reject";
+        danger: true;
+        height: 30px;
+        enabled: !root.busy;
+        clicked => {
+            if PublishState.review-note == "" {
+                PublishState.reject-confirm-id = root.submission-id;
+            } else {
+                PublishState.reject-confirm-id = "";
+                PublishState.review-submission(root.submission-id, false, PublishState.review-note);
+            }
+        }
+    }
+    if PublishState.reject-confirm-id == root.submission-id: HorizontalLayout {
+        spacing: 6px;
+        if root.show-confirm-prompt: Text {
+            text: "Reject without a note?";
+            color: Colors.attention;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+        SoftButton {
+            text: root.show-confirm-prompt ? "Confirm reject" : "Confirm reject (no note)";
+            danger: true;
+            height: 30px;
+            enabled: !root.busy;
+            clicked => {
+                PublishState.reject-confirm-id = "";
+                PublishState.review-submission(root.submission-id, false, PublishState.review-note);
+            }
+        }
+        SoftButton {
+            text: "Cancel";
+            height: 30px;
+            clicked => { PublishState.reject-confirm-id = ""; }
+        }
+    }
+    AccentButton {
+        text: "Approve & Publish";
+        height: 30px;
+        enabled: !root.busy;
+        clicked => {
+            PublishState.reject-confirm-id = "";
+            PublishState.review-submission(root.submission-id, true, PublishState.review-note);
+        }
+    }
+}
 
 export component PublishKeyTab inherits Card {
     in property <bool> busy;
@@ -190,38 +245,9 @@ export component PublishReviewTab inherits VerticalLayout {
                         font-size: 12px;
                         wrap: word-wrap;
                     }
-                    if sub.warning-lines.length > 0 || sub.warnings != "": Rectangle {
-                        background: Colors.attention.with-alpha(0.11);
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: Colors.attention.with-alpha(0.4);
-                        VerticalLayout {
-                            padding: 8px;
-                            spacing: 3px;
-                            Text {
-                                text: "Package warnings";
-                                color: Colors.attention;
-                                font-size: 11px;
-                                font-weight: 700;
-                            }
-                            for w in sub.warning-lines: HorizontalLayout {
-                                spacing: 5px;
-                                Text { text: "•"; color: Colors.attention; font-size: 12px; }
-                                Text {
-                                    horizontal-stretch: 1;
-                                    text: w;
-                                    color: Colors.text-soft;
-                                    font-size: 12px;
-                                    wrap: word-wrap;
-                                }
-                            }
-                            if sub.warning-lines.length == 0 && sub.warnings != "": Text {
-                                text: sub.warnings;
-                                color: Colors.text-soft;
-                                font-size: 12px;
-                                wrap: word-wrap;
-                            }
-                        }
+                    if sub.warning-lines.length > 0 || sub.warnings != "": PackageWarningsBox {
+                        warning-lines: sub.warning-lines;
+                        fallback-text: sub.warnings;
                     }
                     VerticalLayout {
                         spacing: 6px;
@@ -251,97 +277,18 @@ export component PublishReviewTab inherits VerticalLayout {
                                 clicked => { PublishState.download-submission(sub.submission-id, sub.addon-id, sub.version); }
                             }
                             if root.wide: Rectangle { horizontal-stretch: 1; }
-                            if root.wide && PublishState.reject-confirm-id != sub.submission-id: SoftButton {
-                                text: "Reject";
-                                danger: true;
-                                height: 30px;
-                                enabled: !root.busy;
-                                clicked => {
-                                    if PublishState.review-note == "" {
-                                        PublishState.reject-confirm-id = sub.submission-id;
-                                    } else {
-                                        PublishState.reject-confirm-id = "";
-                                        PublishState.review-submission(sub.submission-id, false, PublishState.review-note);
-                                    }
-                                }
-                            }
-                            if root.wide && PublishState.reject-confirm-id == sub.submission-id: HorizontalLayout {
-                                spacing: 6px;
-                                Text {
-                                    text: "Reject without a note?";
-                                    color: Colors.attention;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                }
-                                SoftButton {
-                                    text: "Confirm reject";
-                                    danger: true;
-                                    height: 30px;
-                                    enabled: !root.busy;
-                                    clicked => {
-                                        PublishState.reject-confirm-id = "";
-                                        PublishState.review-submission(sub.submission-id, false, PublishState.review-note);
-                                    }
-                                }
-                                SoftButton {
-                                    text: "Cancel";
-                                    height: 30px;
-                                    clicked => { PublishState.reject-confirm-id = ""; }
-                                }
-                            }
-                            if root.wide: AccentButton {
-                                text: "Approve & Publish";
-                                height: 30px;
-                                enabled: !root.busy;
-                                clicked => {
-                                    PublishState.reject-confirm-id = "";
-                                    PublishState.review-submission(sub.submission-id, true, PublishState.review-note);
-                                }
+                            if root.wide: ReviewDecisionBar {
+                                submission-id: sub.submission-id;
+                                busy: root.busy;
+                                show-confirm-prompt: true;
                             }
                         }
                         if !root.wide: HorizontalLayout {
                             alignment: start;
-                            spacing: 8px;
-                            if PublishState.reject-confirm-id != sub.submission-id: SoftButton {
-                                text: "Reject";
-                                danger: true;
-                                height: 30px;
-                                enabled: !root.busy;
-                                clicked => {
-                                    if PublishState.review-note == "" {
-                                        PublishState.reject-confirm-id = sub.submission-id;
-                                    } else {
-                                        PublishState.reject-confirm-id = "";
-                                        PublishState.review-submission(sub.submission-id, false, PublishState.review-note);
-                                    }
-                                }
-                            }
-                            if PublishState.reject-confirm-id == sub.submission-id: HorizontalLayout {
-                                spacing: 6px;
-                                SoftButton {
-                                    text: "Confirm reject (no note)";
-                                    danger: true;
-                                    height: 30px;
-                                    enabled: !root.busy;
-                                    clicked => {
-                                        PublishState.reject-confirm-id = "";
-                                        PublishState.review-submission(sub.submission-id, false, PublishState.review-note);
-                                    }
-                                }
-                                SoftButton {
-                                    text: "Cancel";
-                                    height: 30px;
-                                    clicked => { PublishState.reject-confirm-id = ""; }
-                                }
-                            }
-                            AccentButton {
-                                text: "Approve & Publish";
-                                height: 30px;
-                                enabled: !root.busy;
-                                clicked => {
-                                    PublishState.reject-confirm-id = "";
-                                    PublishState.review-submission(sub.submission-id, true, PublishState.review-note);
-                                }
+                            ReviewDecisionBar {
+                                submission-id: sub.submission-id;
+                                busy: root.busy;
+                                show-confirm-prompt: false;
                             }
                         }
                     }
@@ -435,83 +382,14 @@ export component PublishReviewTab inherits VerticalLayout {
                                         }
                                     }
                                 }
-                                ScrollView {
+                                SubmissionFileList {
+                                    show-meta: true;
                                     height: min(
                                         150px,
                                         ((PublishState.inspect-is-update && PublishState.inspect-changed-only)
                                             ? PublishState.inspect-changed-count
                                             : PublishState.inspect-files.length) * 28px + 4px
                                     );
-                                    horizontal-scrollbar-policy: always-off;
-                                    viewport-width: self.visible-width;
-                                    VerticalLayout {
-                                        spacing: 0px;
-                                        for f[idx] in PublishState.inspect-files: VerticalLayout {
-                                            if !(PublishState.inspect-is-update && PublishState.inspect-changed-only && f.change == "unchanged"): VerticalLayout {
-                                                padding-bottom: 2px;
-                                                Rectangle {
-                                                    height: 26px;
-                                                    border-radius: 5px;
-                                                    background: PublishState.inspect-selected == idx
-                                                        ? Theme.accent.with-alpha(0.18)
-                                                        : (file-ta.has-hover ? Colors.subtle-fill : transparent);
-                                                    HorizontalLayout {
-                                                        padding-left: 8px;
-                                                        padding-right: 8px;
-                                                        spacing: 8px;
-                                                        if f.change != "": Text {
-                                                            width: 14px;
-                                                            text: f.change == "modified" ? "M" : (f.change == "added" ? "A" : (f.change == "removed" ? "D" : "·"));
-                                                            color: f.change == "modified" ? Colors.attention : (f.change == "added" ? Colors.ok : (f.change == "removed" ? Colors.error : Colors.muted));
-                                                            font-family: "monospace";
-                                                            font-size: 11px;
-                                                            font-weight: 700;
-                                                            horizontal-alignment: center;
-                                                            vertical-alignment: center;
-                                                        }
-                                                        Text {
-                                                            horizontal-stretch: 1;
-                                                            text: f.path;
-                                                            color: f.change == "removed"
-                                                                ? Colors.error
-                                                                : (PublishState.inspect-selected == idx ? Colors.text : Colors.text-soft);
-                                                            font-family: "monospace";
-                                                            font-size: 12px;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                        }
-                                                        if f.change == "modified" && f.has-diff: Text {
-                                                            text: "diff";
-                                                            color: Colors.attention;
-                                                            font-size: 10px;
-                                                            vertical-alignment: center;
-                                                        }
-                                                        if f.truncated: Text {
-                                                            text: "truncated";
-                                                            color: Colors.attention;
-                                                            font-size: 10px;
-                                                            vertical-alignment: center;
-                                                        }
-                                                        Text {
-                                                            text: f.size;
-                                                            color: Colors.muted;
-                                                            font-size: 11px;
-                                                            vertical-alignment: center;
-                                                        }
-                                                    }
-                                                    file-ta := TouchArea {
-                                                        mouse-cursor: pointer;
-                                                        clicked => {
-                                                            PublishState.inspect-selected = idx;
-                                                            if f.has-diff {
-                                                                PublishState.inspect-show-diff = true;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
                                 if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length: VerticalLayout {
                                     spacing: 4px;
@@ -563,106 +441,10 @@ export component PublishReviewTab inherits VerticalLayout {
                                         color: Colors.error;
                                         font-size: 11px;
                                     }
-                                    if PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff: VerticalLayout {
-                                        spacing: 4px;
-                                        Rectangle {
-                                            height: 260px;
-                                            background: Colors.window;
-                                            border-radius: 6px;
-                                            border-width: 1px;
-                                            border-color: Colors.border;
-                                            ListView {
-                                                width: 100%;
-                                                height: 100%;
-                                                for dl in PublishState.inspect-files[PublishState.inspect-selected].diff: Rectangle {
-                                                    background: dl.kind == "add"
-                                                        ? #2ea04328
-                                                        : (dl.kind == "del"
-                                                            ? #f8514928
-                                                            : (dl.kind == "hunk" ? Theme.accent.with-alpha(0.14) : transparent));
-                                                    HorizontalLayout {
-                                                        padding-left: 6px;
-                                                        padding-right: 8px;
-                                                        padding-top: 1px;
-                                                        padding-bottom: 1px;
-                                                        spacing: 6px;
-                                                        Text {
-                                                            width: 34px;
-                                                            text: dl.old-line;
-                                                            color: Colors.muted;
-                                                            font-family: "monospace";
-                                                            font-size: 11px;
-                                                            horizontal-alignment: right;
-                                                        }
-                                                        Text {
-                                                            width: 34px;
-                                                            text: dl.new-line;
-                                                            color: Colors.muted;
-                                                            font-family: "monospace";
-                                                            font-size: 11px;
-                                                            horizontal-alignment: right;
-                                                        }
-                                                        Text {
-                                                            width: 12px;
-                                                            text: dl.kind == "add" ? "+" : (dl.kind == "del" ? "-" : " ");
-                                                            color: dl.kind == "add" ? Colors.ok : (dl.kind == "del" ? Colors.error : Colors.muted);
-                                                            font-family: "monospace";
-                                                            font-size: 12px;
-                                                            font-weight: 700;
-                                                            horizontal-alignment: center;
-                                                        }
-                                                        Text {
-                                                            horizontal-stretch: 1;
-                                                            text: dl.text;
-                                                            color: dl.kind == "hunk" ? Theme.accent : Colors.text;
-                                                            font-family: "monospace";
-                                                            font-size: 12px;
-                                                            wrap: word-wrap;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if PublishState.inspect-files[PublishState.inspect-selected].diff-truncated: Text {
-                                            text: "Diff truncated due to size or line budget; switch to Full file to inspect.";
-                                            color: Colors.attention;
-                                            font-size: 11px;
-                                        }
-                                    }
-                                    if !(PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff) && PublishState.inspect-files[PublishState.inspect-selected].has-preview: VerticalLayout {
-                                        spacing: 4px;
-                                        if PublishState.inspect-files[PublishState.inspect-selected].change == "modified" && PublishState.inspect-files[PublishState.inspect-selected].diff-truncated && !PublishState.inspect-files[PublishState.inspect-selected].has-diff: Text {
-                                            text: "File exceeded inline diff limit; showing preview:";
-                                            color: Colors.attention;
-                                            font-size: 11px;
-                                        }
-                                        Rectangle {
-                                            height: 240px;
-                                            background: Colors.window;
-                                            border-radius: 6px;
-                                            border-width: 1px;
-                                            border-color: Colors.border;
-                                            ScrollView {
-                                                width: 100%;
-                                                height: 100%;
-                                                viewport-width: self.visible-width;
-                                                VerticalLayout {
-                                                    padding: 10px;
-                                                    Text {
-                                                        text: PublishState.inspect-files[PublishState.inspect-selected].preview;
-                                                        color: Colors.text;
-                                                        font-family: "monospace";
-                                                        font-size: 12px;
-                                                        wrap: word-wrap;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if !PublishState.inspect-files[PublishState.inspect-selected].has-preview && !PublishState.inspect-files[PublishState.inspect-selected].has-diff: Text {
-                                        text: "Binary or non-text file (preview unavailable; verified by SHA-256 above).";
-                                        color: Colors.muted;
-                                        font-size: 12px;
+                                    SubmissionDiffBody {
+                                        fill-height: false;
+                                        diff-height: 260px;
+                                        preview-height: 240px;
                                     }
                                 }
                             }

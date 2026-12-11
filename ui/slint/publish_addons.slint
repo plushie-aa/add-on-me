@@ -99,31 +99,7 @@ export component PublishAddonsTab inherits VerticalLayout {
                             height: 28px;
                             text-size: 12px;
                             pad-x: 10px;
-                            clicked => {
-                                PublishState.reset-draft();
-                                PublishState.draft-is-update = true;
-                                PublishState.draft-id = addon.id;
-                                PublishState.draft-name = addon.name;
-                                PublishState.draft-version = addon.version;
-                                PublishState.draft-path = addon.path;
-                                PublishState.draft-author = addon.author;
-                                PublishState.draft-description = addon.description;
-                                PublishState.draft-repo = addon.repo;
-                                PublishState.draft-branch = addon.branch;
-                                PublishState.draft-tags = addon.tags-csv;
-                                PublishState.tags-text-changed(addon.tags-csv);
-                                PublishState.draft-keywords = addon.keywords-csv;
-                                PublishState.draft-library = addon.library;
-                                PublishState.draft-dependencies = addon.dependencies-csv;
-                                PublishState.draft-kofi = addon.kofi;
-                                PublishState.draft-notes = "";
-                                PublishState.draft-zip = "";
-                                PublishState.draft-icon = "";
-                                PublishState.icon-path-changed("");
-                                PublishState.draft-warnings = "";
-                                PublishState.draft-field-edited();
-                                PublishState.publish-tab = 0;
-                            }
+                            clicked => { PublishState.start-update-draft(addon.id); }
                         }
                     }
                 }
@@ -266,27 +242,11 @@ export component PublishAddonsTab inherits VerticalLayout {
                                 }
                             }
                         }
-                        if root.wide && (addon.is-owner || PublishState.is-reviewer): SoftButton {
-                            text: PublishState.history-addon-id == addon.id ? "Hide history" : "History / Rollback";
-                            height: 28px;
-                            text-size: 12px;
-                            pad-x: 10px;
-                            enabled: !root.busy;
-                            clicked => {
-                                if PublishState.history-addon-id == addon.id {
-                                    PublishState.history-addon-id = "";
-                                } else {
-                                    PublishState.history-addon-id = addon.id;
-                                    PublishState.manage-reason = "";
-                                    PublishState.load-addon-history(addon.id);
-                                }
-                            }
-                        }
                     }
                     if addon.is-owner || PublishState.is-reviewer: HorizontalLayout {
                         alignment: start;
                         spacing: 8px;
-                        if !root.wide: SoftButton {
+                        SoftButton {
                             text: PublishState.history-addon-id == addon.id ? "Hide history" : "History / Rollback";
                             height: 28px;
                             text-size: 12px;
@@ -319,29 +279,6 @@ export component PublishAddonsTab inherits VerticalLayout {
                                 }
                             }
                         }
-                        if root.wide || !PublishState.is-reviewer: SoftButton {
-                            text: PublishState.manage-addon-id == addon.id
-                                ? "Hide manage"
-                                : (addon.is-server-catalog ? "Assign / Unpublish" : "Transfer / Unpublish");
-                            height: 28px;
-                            text-size: 12px;
-                            pad-x: 10px;
-                            clicked => {
-                                if PublishState.manage-addon-id == addon.id {
-                                    PublishState.manage-addon-id = "";
-                                    PublishState.unpublish-confirm-id = "";
-                                } else {
-                                    PublishState.manage-addon-id = addon.id;
-                                    PublishState.transfer-user-id = "";
-                                    PublishState.manage-reason = "";
-                                    PublishState.unpublish-confirm-id = "";
-                                }
-                            }
-                        }
-                    }
-                    if !root.wide && PublishState.is-reviewer: HorizontalLayout {
-                        alignment: start;
-                        spacing: 8px;
                         SoftButton {
                             text: PublishState.manage-addon-id == addon.id
                                 ? "Hide manage"

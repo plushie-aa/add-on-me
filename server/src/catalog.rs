@@ -939,17 +939,16 @@ fn icon_ext_and_mime(path: &Path) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Opens `path` and verifies it is still the same regular file described by `expected_meta`.
-pub(crate) async fn open_verified_regular_file(
+fn open_verified_regular_file_sync(
     path: &Path,
     expected_meta: &Metadata,
-) -> std::io::Result<Option<(tokio::fs::File, Metadata)>> {
-    let file = match tokio::fs::File::open(path).await {
+) -> std::io::Result<Option<(std::fs::File, Metadata)>> {
+    let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let opened_meta = file.metadata().await?;
+    let opened_meta = file.metadata()?;
     if !opened_meta.is_file() {
         return Ok(None);
     }
@@ -965,36 +964,81 @@ pub(crate) async fn open_verified_regular_file(
     Ok(Some((file, opened_meta)))
 }
 
+/// Opens `path` and verifies it is still the same regular file described by `expected_meta`.
+pub(crate) async fn open_verified_regular_file(
+    path: &Path,
+    expected_meta: &Metadata,
+) -> std::io::Result<Option<(tokio::fs::File, Metadata)>> {
+    let path = path.to_path_buf();
+    let expected_meta = expected_meta.clone();
+    tokio::task::spawn_blocking(move || {
+        open_verified_regular_file_sync(&path, &expected_meta)
+            .map(|opt| opt.map(|(f, m)| (tokio::fs::File::from_std(f), m)))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Validates `id`, checks `<dir>/<id>.zip` is a regular non-symlink, and opens + verifies it
+/// in a single blocking pool call (used by unauthenticated addon ZIP downloads).
+pub(crate) async fn open_verified_addon_zip(
+    state: &AppState,
+    id: &str,
+) -> std::io::Result<Option<(tokio::fs::File, Metadata)>> {
+    if !is_valid_id(id) {
+        return Ok(None);
+    }
+    let path = state.dir.join(format!("{id}.zip"));
+    tokio::task::spawn_blocking(move || {
+        let expected_meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => meta,
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        open_verified_regular_file_sync(&path, &expected_meta)
+            .map(|opt| opt.map(|(f, m)| (tokio::fs::File::from_std(f), m)))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// Opens a regular non-symlink icon file, checks size + image magic bytes, and rewinds to byte 0.
 pub(crate) async fn open_verified_icon_file(
     path: &Path,
     expected_meta: &Metadata,
 ) -> std::io::Result<Option<(tokio::fs::File, Metadata)>> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    use std::io::{Read, Seek};
     let Some((ext, _)) = icon_ext_and_mime(path) else {
         return Ok(None);
     };
-    let Some((mut file, opened_meta)) = open_verified_regular_file(path, expected_meta).await? else {
-        return Ok(None);
-    };
-    let len = opened_meta.len();
-    if len == 0 || len > MAX_ICON_BYTES {
-        return Ok(None);
-    }
-    let mut header = [0u8; 12];
-    let mut read_total = 0usize;
-    while read_total < header.len() {
-        let n = file.read(&mut header[read_total..]).await?;
-        if n == 0 {
-            break;
+    let path = path.to_path_buf();
+    let expected_meta = expected_meta.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some((mut file, opened_meta)) = open_verified_regular_file_sync(&path, &expected_meta)? else {
+            return Ok(None);
+        };
+        let len = opened_meta.len();
+        if len == 0 || len > MAX_ICON_BYTES {
+            return Ok(None);
         }
-        read_total += n;
-    }
-    if !addon_shared::has_valid_image_magic(ext, &header[..read_total]) {
-        return Ok(None);
-    }
-    file.seek(std::io::SeekFrom::Start(0)).await?;
-    Ok(Some((file, opened_meta)))
+        let mut header = [0u8; 12];
+        let mut read_total = 0usize;
+        while read_total < header.len() {
+            let n = file.read(&mut header[read_total..])?;
+            if n == 0 {
+                break;
+            }
+            read_total += n;
+        }
+        if !addon_shared::has_valid_image_magic(ext, &header[..read_total]) {
+            return Ok(None);
+        }
+        file.seek(std::io::SeekFrom::Start(0))?;
+        Ok(Some((tokio::fs::File::from_std(file), opened_meta)))
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Synchronously validates a configured `--icon` path at server startup.

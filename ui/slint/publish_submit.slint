@@ -4,7 +4,7 @@ import { Theme, Colors } from "theme.slint";
 import { PublishState } from "state.slint";
 import {
     AccentButton, SoftButton, LineEdit, SelectBox, Badge, Switch, Chevron, Checkmark,
-    FieldLabel, FieldHint, FormSection, LabeledInput
+    FieldLabel, FieldHint, FormSection, LabeledInput, DropZone, PackageWarningsBox
 } from "components.slint";
 
 component ModeSegment inherits Rectangle {
@@ -173,43 +173,14 @@ export component PublishSubmitTab inherits VerticalLayout {
         title: "Package";
         hint: "Select an addon .zip archive or an unzipped addon folder (zipped automatically on submit).";
 
-        Rectangle {
+        DropZone {
             height: 62px;
-            border-radius: 9px;
-            border-width: root.dragging-file ? 2px : 1px;
-            border-color: root.dragging-file ? Theme.accent : Colors.border;
-            background: root.dragging-file
-                ? Theme.accent.with-alpha(0.16)
-                : pkg-drop-ta.has-hover && root.can-browse && !root.busy
-                    ? Colors.card-hover
-                    : Colors.inset;
-            animate background { duration: 100ms; }
-            VerticalLayout {
-                alignment: center;
-                spacing: 3px;
-                padding-left: 12px;
-                padding-right: 12px;
-                Text {
-                    text: root.dragging-file
-                        ? "Release to load addon .zip or folder"
-                        : "Drag & drop an addon .zip or folder anywhere in Publish Studio";
-                    color: root.dragging-file ? Theme.accent : Colors.text;
-                    font-size: 13px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                }
-                Text {
-                    text: root.can-browse ? "or click here to pick an addon folder" : "or enter the full path below";
-                    color: Colors.muted;
-                    font-size: 11px;
-                    horizontal-alignment: center;
-                }
-            }
-            pkg-drop-ta := TouchArea {
-                enabled: root.can-browse && !root.busy;
-                mouse-cursor: root.can-browse ? pointer : default;
-                clicked => { PublishState.browse-folder(); }
-            }
+            dragging: root.dragging-file;
+            clickable: root.can-browse && !root.busy;
+            title: "Drag & drop an addon .zip or folder anywhere in Publish Studio";
+            dragging-title: "Release to load addon .zip or folder";
+            subtitle: root.can-browse ? "or click here to pick an addon folder" : "or enter the full path below";
+            clicked => { PublishState.browse-folder(); }
         }
 
         VerticalLayout {
@@ -251,38 +222,9 @@ export component PublishSubmitTab inherits VerticalLayout {
             }
         }
 
-        if PublishState.draft-warning-lines.length > 0 || PublishState.draft-warnings != "": Rectangle {
-            background: Colors.attention.with-alpha(0.11);
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: Colors.attention.with-alpha(0.45);
-            VerticalLayout {
-                padding: 12px;
-                spacing: 4px;
-                Text {
-                    text: "Package warnings";
-                    color: Colors.attention;
-                    font-size: 12px;
-                    font-weight: 700;
-                }
-                for w in PublishState.draft-warning-lines: HorizontalLayout {
-                    spacing: 6px;
-                    Text { text: "•"; color: Colors.attention; font-size: 12px; }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: w;
-                        color: Colors.text-soft;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                }
-                if PublishState.draft-warning-lines.length == 0 && PublishState.draft-warnings != "": Text {
-                    text: PublishState.draft-warnings;
-                    color: Colors.text-soft;
-                    font-size: 12px;
-                    wrap: word-wrap;
-                }
-            }
+        if PublishState.draft-warning-lines.length > 0 || PublishState.draft-warnings != "": PackageWarningsBox {
+            warning-lines: PublishState.draft-warning-lines;
+            fallback-text: PublishState.draft-warnings;
         }
     }
 
@@ -559,32 +501,36 @@ export component PublishSubmitTab inherits VerticalLayout {
             FieldLabel { text: "Tags"; }
             VerticalLayout {
                 spacing: 6px;
-                HorizontalLayout {
+                for row in [
+                    [
+                        { label: "Automation", key: "automation", idx: 0 },
+                        { label: "Chat", key: "chat", idx: 1 },
+                        { label: "Combat", key: "combat", idx: 2 },
+                        { label: "Economy", key: "economy", idx: 3 },
+                    ],
+                    [
+                        { label: "Fishing", key: "fishing", idx: 4 },
+                        { label: "Inventory", key: "inventory", idx: 5 },
+                        { label: "Library", key: "library", idx: 6 },
+                        { label: "Map", key: "map", idx: 7 },
+                        { label: "Other", key: "other", idx: 8 },
+                    ],
+                    [
+                        { label: "PvE", key: "pve", idx: 9 },
+                        { label: "PvP", key: "pvp", idx: 10 },
+                        { label: "QoL", key: "qol", idx: 11 },
+                        { label: "Raid", key: "raid", idx: 12 },
+                        { label: "Social", key: "social", idx: 13 },
+                        { label: "UI", key: "ui", idx: 14 },
+                    ],
+                ]: HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
-                    TagPill { label: "Automation"; active: PublishState.draft-tag-active[0]; clicked => { PublishState.toggle-tag("automation"); } }
-                    TagPill { label: "Chat"; active: PublishState.draft-tag-active[1]; clicked => { PublishState.toggle-tag("chat"); } }
-                    TagPill { label: "Combat"; active: PublishState.draft-tag-active[2]; clicked => { PublishState.toggle-tag("combat"); } }
-                    TagPill { label: "Economy"; active: PublishState.draft-tag-active[3]; clicked => { PublishState.toggle-tag("economy"); } }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-                    TagPill { label: "Fishing"; active: PublishState.draft-tag-active[4]; clicked => { PublishState.toggle-tag("fishing"); } }
-                    TagPill { label: "Inventory"; active: PublishState.draft-tag-active[5]; clicked => { PublishState.toggle-tag("inventory"); } }
-                    TagPill { label: "Library"; active: PublishState.draft-tag-active[6]; clicked => { PublishState.toggle-tag("library"); } }
-                    TagPill { label: "Map"; active: PublishState.draft-tag-active[7]; clicked => { PublishState.toggle-tag("map"); } }
-                    TagPill { label: "Other"; active: PublishState.draft-tag-active[8]; clicked => { PublishState.toggle-tag("other"); } }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    alignment: start;
-                    TagPill { label: "PvE"; active: PublishState.draft-tag-active[9]; clicked => { PublishState.toggle-tag("pve"); } }
-                    TagPill { label: "PvP"; active: PublishState.draft-tag-active[10]; clicked => { PublishState.toggle-tag("pvp"); } }
-                    TagPill { label: "QoL"; active: PublishState.draft-tag-active[11]; clicked => { PublishState.toggle-tag("qol"); } }
-                    TagPill { label: "Raid"; active: PublishState.draft-tag-active[12]; clicked => { PublishState.toggle-tag("raid"); } }
-                    TagPill { label: "Social"; active: PublishState.draft-tag-active[13]; clicked => { PublishState.toggle-tag("social"); } }
-                    TagPill { label: "UI"; active: PublishState.draft-tag-active[14]; clicked => { PublishState.toggle-tag("ui"); } }
+                    for t in row: TagPill {
+                        label: t.label;
+                        active: PublishState.draft-tag-active[t.idx];
+                        clicked => { PublishState.toggle-tag(t.key); }
+                    }
                 }
             }
             LineEdit {

@@ -1,6 +1,9 @@
 //! Per-server addon publishing, Ed25519 author key registration, and moderator review queue.
 
 mod catalog_write;
+mod collaborators;
+mod manage;
+mod review;
 mod submissions;
 mod sync_files;
 mod zip_inspect;

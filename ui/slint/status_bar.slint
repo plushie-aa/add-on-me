@@ -1,0 +1,315 @@
+// Footer status bar, expandable status detail popover, toast notification, and zip drop overlay.
+
+import { ScrollView, Spinner } from "std-widgets.slint";
+import { Theme, Colors } from "theme.slint";
+import { SettingsState } from "state.slint";
+import { SoftButton } from "controls.slint";
+
+export component AppStatusFooter inherits Rectangle {
+    in property <bool> busy;
+    in property <float> download-progress;
+    in property <string> status;
+    in property <bool> status-is-error;
+    in property <string> hover-tip;
+    in property <string> last-refreshed-label;
+    in-out property <bool> show-status-popover;
+    in-out property <bool> show-shortcuts;
+
+    callback dismiss-status();
+    callback open-folder(string);
+
+    vertical-stretch: 0;
+    background: Colors.bar;
+
+    VerticalLayout {
+        // Thin 3 px progress track along the top edge of the footer.
+        Rectangle {
+            height: 3px;
+            background: (root.busy || root.download-progress >= 0.0) ? Colors.divider : Colors.border;
+            Rectangle {
+                visible: root.download-progress >= 0.0 || root.busy;
+                x: 0;
+                y: 0;
+                height: 3px;
+                width: root.download-progress >= 0.0
+                    ? parent.width * clamp(root.download-progress, 0.0, 1.0)
+                    : parent.width;
+                background: root.download-progress >= 0.0 ? Theme.accent : Theme.accent.with-alpha(0.35);
+                animate width { duration: 100ms; }
+            }
+        }
+        HorizontalLayout {
+            padding: 8px;
+            padding-left: 16px;
+            padding-right: 14px;
+            spacing: 8px;
+            min-height: 34px;
+            if root.busy: VerticalLayout {
+                alignment: center;
+                Spinner { indeterminate: true; width: 16px; height: 16px; }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                HorizontalLayout {
+                    Text {
+                        horizontal-stretch: 1;
+                        text: (root.busy || root.status-is-error) && root.status != "" ? root.status
+                            : root.hover-tip != "" ? root.hover-tip
+                            : "";
+                        overflow: elide;
+                        vertical-alignment: center;
+                        color: (root.busy || root.status-is-error) && root.status != ""
+                            ? (root.status-is-error ? Colors.error : Colors.muted)
+                            : Colors.text-soft;
+                    }
+                }
+                TouchArea {
+                    enabled: root.status-is-error && root.status != "";
+                    mouse-cursor: (root.status-is-error && root.status != "") ? pointer : default;
+                    clicked => { root.show-status-popover = !root.show-status-popover; }
+                }
+            }
+            if root.status-is-error && root.status != "": HorizontalLayout {
+                spacing: 6px;
+                VerticalLayout {
+                    alignment: center;
+                    SoftButton {
+                        text: root.show-status-popover ? "Hide details" : "Details";
+                        height: 22px;
+                        text-size: 11px;
+                        pad-x: 8px;
+                        clicked => { root.show-status-popover = !root.show-status-popover; }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: dismiss-err.has-hover ? Colors.error.with-alpha(0.22) : transparent;
+                        Text {
+                            text: "×";
+                            color: Colors.error;
+                            font-size: 14px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        dismiss-err := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.show-status-popover = false;
+                                root.dismiss-status();
+                            }
+                        }
+                    }
+                }
+            }
+            if root.last-refreshed-label != "": Text {
+                text: root.last-refreshed-label;
+                color: Colors.muted;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+            if SettingsState.saved-install-dir != "": VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    border-radius: 4px;
+                    background: folder-link-ta.has-hover ? Colors.subtle-hover : transparent;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        Text {
+                            text: "Addons folder";
+                            color: folder-link-ta.has-hover ? Colors.text : Colors.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    folder-link-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-folder(SettingsState.saved-install-dir); }
+                    }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    border-radius: 4px;
+                    background: shortcuts-link-ta.has-hover ? Colors.subtle-hover : transparent;
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        Text {
+                            text: "? Shortcuts";
+                            color: shortcuts-link-ta.has-hover ? Colors.text : Colors.muted;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    shortcuts-link-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.show-shortcuts = !root.show-shortcuts; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component StatusPopover inherits Rectangle {
+    in property <string> status;
+    in property <bool> status-is-error;
+    callback copy-text(string, string);
+    callback close-requested();
+
+    background: Colors.card;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: root.status-is-error ? Colors.error.with-alpha(0.55) : Colors.border;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: #00000088;
+
+    TouchArea { }
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: root.status-is-error ? "Error details" : "Status message";
+                color: root.status-is-error ? Colors.error : Colors.text;
+                font-size: 12px;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            SoftButton {
+                text: SettingsState.copied-tag == "status-msg" ? "Copied" : "Copy";
+                height: 22px;
+                text-size: 11px;
+                pad-x: 8px;
+                clicked => { root.copy-text(root.status, "status-msg"); }
+            }
+            SoftButton {
+                text: "Close";
+                height: 22px;
+                text-size: 11px;
+                pad-x: 8px;
+                clicked => { root.close-requested(); }
+            }
+        }
+        ScrollView {
+            vertical-stretch: 1;
+            horizontal-scrollbar-policy: always-off;
+            viewport-width: self.visible-width;
+            VerticalLayout {
+                Text {
+                    text: root.status;
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}
+
+export component ToastBanner inherits Rectangle {
+    in property <string> message;
+    in property <bool> is-error;
+    callback dismiss();
+
+    height: toast-body.preferred-height;
+    background: Colors.card;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: root.is-error ? Colors.error.with-alpha(0.55) : Colors.ok.with-alpha(0.5);
+    drop-shadow-blur: 20px;
+    drop-shadow-offset-y: 4px;
+    drop-shadow-color: #00000080;
+
+    toast-body := HorizontalLayout {
+        padding-top: 9px;
+        padding-bottom: 9px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 9px;
+        Rectangle {
+            width: 4px;
+            border-radius: 2px;
+            background: root.is-error ? Colors.error : Colors.ok;
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.message;
+            color: Colors.text;
+            font-size: 12px;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 20px;
+                height: 20px;
+                border-radius: 10px;
+                background: toast-close.has-hover ? Colors.subtle-hover : transparent;
+                Text {
+                    text: "×";
+                    color: Colors.muted;
+                    font-size: 13px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                toast-close := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.dismiss(); }
+                }
+            }
+        }
+    }
+}
+
+export component ZipDropOverlay inherits Rectangle {
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: Colors.window.with-alpha(0.84);
+
+    Rectangle {
+        x: 28px;
+        y: 28px;
+        width: max(0px, parent.width - 56px);
+        height: max(0px, parent.height - 56px);
+        border-radius: 14px;
+        border-width: 2px;
+        border-color: Theme.accent;
+        background: Theme.accent.with-alpha(0.10);
+        VerticalLayout {
+            alignment: center;
+            spacing: 10px;
+            padding: 24px;
+            Text {
+                text: "Drop .zip to install";
+                color: Colors.text;
+                font-size: 22px;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+            Text {
+                text: "Release anywhere in the window to open the local addon installer.";
+                color: Colors.text-soft;
+                font-size: 13px;
+                horizontal-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

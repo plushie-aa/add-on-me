@@ -3,7 +3,7 @@
 import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, SourceItem } from "theme.slint";
 import { SettingsState } from "state.slint";
-import { AccentButton, SoftButton, LineEdit, NumberStepper, Switch, Badge, Tag, Chevron, Checkmark, SettingsTab, Card, MarkdownView } from "components.slint";
+import { AccentButton, SoftButton, LineEdit, NumberStepper, Switch, Badge, Tag, Chevron, Checkmark, SettingsTab, Card, MarkdownView, SourceAvatar, DiscordAuthStrip } from "components.slint";
 
 component SettingsSourcesTab inherits ScrollView {
     in property <bool> busy;
@@ -42,34 +42,13 @@ component SettingsSourcesTab inherits ScrollView {
                         spacing: 8px;
                         VerticalLayout {
                             alignment: center;
-                            Rectangle {
-                                width: 22px;
-                                height: 22px;
-                                border-radius: 5px;
-                                clip: true;
-                                background: (s.kind == "classic" || s.has-icon) ? transparent : Theme.accent.with-alpha(0.14);
-                                border-width: s.kind == "classic" ? 0px : 1px;
-                                border-color: s.has-icon ? Colors.border : Theme.accent.with-alpha(0.32);
-                                if s.kind == "classic": Image {
-                                    width: 100%;
-                                    height: 100%;
-                                    source: @image-url("../../client/assets/aac-icon.png");
-                                    image-fit: contain;
-                                }
-                                if s.kind != "classic" && s.has-icon: Image {
-                                    width: 100%;
-                                    height: 100%;
-                                    source: s.icon;
-                                    image-fit: cover;
-                                }
-                                if s.kind != "classic" && !s.has-icon: Text {
-                                    text: s.initial;
-                                    color: Theme.accent;
-                                    font-size: 11px;
-                                    font-weight: 800;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
+                            SourceAvatar {
+                                size: 22px;
+                                kind: "server";
+                                is-classic: s.kind == "classic";
+                                has-icon: s.has-icon;
+                                icon: s.icon;
+                                initial: s.initial;
                             }
                         }
                         if root.renaming-index != i: HorizontalLayout {
@@ -268,56 +247,17 @@ component SettingsSourcesTab inherits ScrollView {
                             }
                         }
                         Rectangle { horizontal-stretch: 1; }
-                        if s.auth-enabled && s.auth-user == "" && !s.signing-in: VerticalLayout {
-                            alignment: center;
-                            AccentButton {
-                                text: "Sign in with Discord";
-                                height: 28px;
-                                text-size: 12px;
-                                pad-x: 12px;
-                                enabled: !root.busy;
-                                clicked => { root.discord-sign-in(s.url); }
-                            }
-                        }
-                        if s.auth-enabled && s.auth-user == "" && s.signing-in: VerticalLayout {
-                            alignment: center;
-                            HorizontalLayout {
-                                spacing: 6px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Spinner { indeterminate: true; width: 14px; height: 14px; }
-                                }
-                                SoftButton {
-                                    text: "Cancel sign-in";
-                                    height: 26px;
-                                    text-size: 12px;
-                                    clicked => { root.cancel-discord-sign-in(s.url); }
-                                }
-                            }
-                        }
-                        if s.auth-enabled && s.auth-user != "": VerticalLayout {
-                            alignment: center;
-                            Badge {
-                                text: s.auth-status == "unavailable"
-                                    ? "Discord · @" + s.auth-user + " (retrying)"
-                                    : s.auth-status == "forbidden"
-                                        ? "Discord · @" + s.auth-user + " (no role)"
-                                        : "Discord · @" + s.auth-user;
-                                tint: s.auth-status == "unavailable" ? Colors.attention
-                                    : s.auth-status == "forbidden" ? Colors.error
-                                    : Colors.ok;
-                            }
-                        }
-                        if s.auth-enabled && s.auth-user != "": VerticalLayout {
-                            alignment: center;
-                            SoftButton {
-                                text: "Sign out";
-                                height: 26px;
-                                text-size: 12px;
-                                pad-x: 10px;
-                                enabled: !root.busy;
-                                clicked => { root.discord-sign-out(s.url); }
-                            }
+                        if s.auth-enabled: DiscordAuthStrip {
+                            auth-user: s.auth-user;
+                            auth-status: s.auth-status;
+                            signing-in: s.signing-in;
+                            busy: root.busy;
+                            compact: false;
+                            sign-in-label: "Sign in with Discord";
+                            signed-in-prefix: "Discord · @";
+                            sign-in => { root.discord-sign-in(s.url); }
+                            cancel-sign-in => { root.cancel-discord-sign-in(s.url); }
+                            sign-out => { root.discord-sign-out(s.url); }
                         }
                     }
 
@@ -501,12 +441,8 @@ component SettingsInstallingTab inherits ScrollView {
                     enabled: !root.busy;
                     clicked => { SettingsState.browse-install-dir(); }
                 }
-                if root.dir-dirty: AccentButton {
-                    text: "Save";
-                    enabled: !root.busy;
-                    clicked => { SettingsState.set-install-dir(dir.text); }
-                }
-                if !root.dir-dirty: SoftButton {
+                SoftButton {
+                    accent: root.dir-dirty;
                     text: "Save";
                     enabled: !root.busy;
                     clicked => { SettingsState.set-install-dir(dir.text); }
@@ -670,12 +606,8 @@ component SettingsInstallingTab inherits ScrollView {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: start;
-                if root.self-update-dirty: AccentButton {
-                    text: "Save";
-                    enabled: !root.busy;
-                    clicked => { SettingsState.save-self-update(); }
-                }
-                if !root.self-update-dirty: SoftButton {
+                SoftButton {
+                    accent: root.self-update-dirty;
                     text: "Save";
                     enabled: !root.busy;
                     clicked => { SettingsState.save-self-update(); }
@@ -987,8 +919,7 @@ component SettingsAppearanceTab inherits ScrollView {
                     placeholder-text: "#60cdff";
                     accepted => { SettingsState.set-accent(self.text); }
                 }
-                if root.accent-dirty: AccentButton { text: "Apply"; clicked => { SettingsState.set-accent(SettingsState.accent-text); } }
-                if !root.accent-dirty: SoftButton { text: "Apply"; clicked => { SettingsState.set-accent(SettingsState.accent-text); } }
+                SoftButton { accent: root.accent-dirty; text: "Apply"; clicked => { SettingsState.set-accent(SettingsState.accent-text); } }
             }
             Rectangle { height: 1px; background: Colors.border; }
             HorizontalLayout {
