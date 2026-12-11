@@ -746,6 +746,7 @@ async fn healthz_listing_cache_symlink_rejection_and_pack_addon() {
             version: None,
             bump: true,
             replace_key: false,
+            ..PackOptions::default()
         },
         Some(&key),
     )
@@ -772,6 +773,7 @@ async fn healthz_listing_cache_symlink_rejection_and_pack_addon() {
             version: Some("1.0.0".into()),
             bump: true,
             replace_key: false,
+            ..PackOptions::default()
         },
         Some(&key),
     )
@@ -795,6 +797,7 @@ async fn healthz_listing_cache_symlink_rejection_and_pack_addon() {
             version: None,
             bump: false,
             replace_key: false,
+            ..PackOptions::default()
         },
         None
     )
@@ -818,6 +821,7 @@ async fn healthz_listing_cache_symlink_rejection_and_pack_addon() {
             version: None,
             bump: false,
             replace_key: false,
+            ..PackOptions::default()
         },
         None
     )
@@ -833,6 +837,7 @@ async fn healthz_listing_cache_symlink_rejection_and_pack_addon() {
             version: None,
             bump: false,
             replace_key: false,
+            ..PackOptions::default()
         },
         None
     )
@@ -1563,6 +1568,7 @@ async fn serves_standardized_addon_icons_and_packs_root_icon() {
             version: None,
             bump: true,
             replace_key: false,
+            ..PackOptions::default()
         },
         Some(&key),
     )
@@ -2774,6 +2780,7 @@ async fn security_and_icon_hardening_regressions() {
             version: None,
             bump: false,
             replace_key: false,
+            ..PackOptions::default()
         },
         None,
     )
@@ -2844,6 +2851,7 @@ async fn security_and_icon_hardening_regressions() {
                 version: None,
                 bump: false,
                 replace_key: false,
+                ..PackOptions::default()
             },
             None,
         )
@@ -2870,4 +2878,78 @@ async fn security_and_icon_hardening_regressions() {
             "kdl must be group/world readable: {kdl_mode:#o}"
         );
     }
+}
+
+#[tokio::test]
+async fn pack_addon_optional_api_check_uses_bundled_and_custom_specs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("ApiPack");
+    let out_dir = tmp.path().join("out");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(
+        src_dir.join("main.lua"),
+        r#"
+local api = require("api")
+local addon = { name = "ApiPack", version = "1.0.0", author = "Dev" }
+function addon.OnLoad()
+    api.NewMod:BrandNew(1)
+end
+return addon
+"#,
+    )
+    .unwrap();
+
+    // Bundled spec records unknown NewMod as a calm advisory note (separate from pack warnings) without failing pack.
+    let rep_bundled = pack_addon(
+        &PackOptions {
+            addon_dir: src_dir.clone(),
+            out_dir: out_dir.clone(),
+            check_api: true,
+            ..PackOptions::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        rep_bundled.warnings.is_empty(),
+        "advisory api.lua notes must stay separate from pack warnings: {:?}",
+        rep_bundled.warnings
+    );
+    assert!(
+        rep_bundled.api_notes.iter().any(|n| n.contains("api.NewMod")),
+        "expected advisory api note: {:?}",
+        rep_bundled.api_notes
+    );
+
+    // Custom updated api.lua defining NewMod:BrandNew clears the advisory note.
+    let custom_api = tmp.path().join("custom_api.lua");
+    std::fs::write(
+        &custom_api,
+        "ADDON_API = { NewMod = {} }\nfunction ADDON_API.NewMod:BrandNew(x) end\nreturn ADDON_API\n",
+    )
+    .unwrap();
+    let rep_custom = pack_addon(
+        &PackOptions {
+            addon_dir: src_dir,
+            out_dir,
+            check_api: true,
+            api_spec: Some(custom_api),
+            ..PackOptions::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        rep_custom.warnings.is_empty(),
+        "expected no pack warnings: {:?}",
+        rep_custom.warnings
+    );
+    assert!(
+        rep_custom.api_notes.is_empty(),
+        "custom api.lua should clear advisory note: {:?}",
+        rep_custom.api_notes
+    );
 }

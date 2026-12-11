@@ -153,6 +153,16 @@ impl Settings {
                     settings.allow_http = flag("allow-http")?;
                     settings.allow_unsigned = flag("allow-unsigned")?;
                 }
+                "aac-api" => {
+                    if let Some(v) = node.get(0) {
+                        settings.check_aac_api = v.as_bool().context("aac-api needs #true or #false")?;
+                    }
+                    if let Some(v) = node.get("path") {
+                        let text = v.as_string().context("aac-api path needs a quoted file path")?;
+                        let trimmed = text.trim();
+                        settings.aac_api_spec_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+                    }
+                }
                 "trusted-certificate" => {
                     let file = arg(node, 0).context("trusted-certificate needs a file")?;
                     settings.trusted_certificate = Some(PathBuf::from(file));
@@ -301,6 +311,13 @@ impl Settings {
             kdl_bool(self.allow_http),
             kdl_bool(self.allow_unsigned)
         );
+        if self.check_aac_api || self.aac_api_spec_path.is_some() {
+            out += &format!("aac-api {}", kdl_bool(self.check_aac_api));
+            if let Some(p) = &self.aac_api_spec_path {
+                out += &format!(" path={}", kdl_string(&path_to_string(p)));
+            }
+            out += "\n";
+        }
         if let Some(ca) = &self.trusted_certificate {
             out += &format!("trusted-certificate {}\n", kdl_string(&path_to_string(ca)));
         }

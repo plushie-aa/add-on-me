@@ -1,7 +1,7 @@
 // Publish Studio Tab 0: Submit New Addon / Push Update.
 
 import { Theme, Colors } from "theme.slint";
-import { PublishState } from "state.slint";
+import { PublishState, SettingsState } from "state.slint";
 import {
     AccentButton, SoftButton, LineEdit, SelectBox, Badge, Switch, Chevron, Checkmark,
     FieldLabel, FieldHint, FormSection, LabeledInput, DropZone, PackageWarningsBox
@@ -220,11 +220,33 @@ export component PublishSubmitTab inherits VerticalLayout {
             FieldHint {
                 text: "Fields below auto-populate from main.lua, addon.kdl, manifest.json, and icon.png.";
             }
+            HorizontalLayout {
+                spacing: 12px;
+                alignment: start;
+                Switch {
+                    text: "Check Lua against AAC api.lua (advisory notes)";
+                    checked <=> SettingsState.check-aac-api;
+                    toggled => { SettingsState.set-check-aac-api(SettingsState.check-aac-api); }
+                }
+                if SettingsState.check-aac-api: Text {
+                    text: SettingsState.aac-api-spec-status;
+                    color: Colors.muted;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                }
+            }
         }
 
         if PublishState.draft-warning-lines.length > 0 || PublishState.draft-warnings != "": PackageWarningsBox {
             warning-lines: PublishState.draft-warning-lines;
             fallback-text: PublishState.draft-warnings;
+        }
+
+        if PublishState.draft-api-note-lines.length > 0: PackageWarningsBox {
+            advisory: true;
+            heading: "AAC API notes (advisory)";
+            subtitle: "Informational only. api.lua does not include every valid ArcheAge Classic API file, so unlisted calls may still work in-game.";
+            warning-lines: PublishState.draft-api-note-lines;
         }
     }
 
@@ -381,7 +403,115 @@ export component PublishSubmitTab inherits VerticalLayout {
         }
     }
 
-    // ---- Expandable toggle for optional metadata & synced files
+    // ---- Section 3: Synced Files (always visible; auto-populated from addon.kdl or added manually)
+    FormSection {
+        title: "Synced Files (" + PublishState.draft-sync-files.length + ")";
+        hint: "Auto-detected from addon.kdl sync entries when picking a folder, or add files manually to upload alongside this release.";
+
+        if PublishState.draft-sync-files.length == 0: FieldHint {
+            text: "No synced files attached. Add a sync { ... } block in addon.kdl or add one below.";
+        }
+
+        for sf[idx] in PublishState.draft-sync-files: Rectangle {
+            background: Colors.inset;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: sf.included ? Theme.accent.with-alpha(0.45) : Colors.border;
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 4px;
+                        border-width: 1px;
+                        border-color: sf.included ? Theme.accent : Colors.border;
+                        background: sf.included ? Theme.accent.with-alpha(0.22) : transparent;
+                        if sf.included: Checkmark {
+                            x: 4px;
+                            y: 4px;
+                            width: 12px;
+                            height: 12px;
+                            stroke-color: Theme.accent;
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { PublishState.toggle-draft-sync-included(idx); }
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: sf.target;
+                        color: sf.included ? Colors.text : Colors.muted;
+                        font-family: "monospace";
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    SoftButton {
+                        text: sf.live ? "Live" : "Static";
+                        height: 24px;
+                        text-size: 11px;
+                        pad-x: 8px;
+                        clicked => { PublishState.toggle-draft-sync-live(idx); }
+                    }
+                    if root.can-browse: SoftButton {
+                        text: sf.file-path == "" ? "Browse…" : "Change…";
+                        height: 24px;
+                        text-size: 11px;
+                        pad-x: 8px;
+                        enabled: !root.busy;
+                        clicked => { PublishState.browse-draft-sync-file(idx); }
+                    }
+                    SoftButton {
+                        text: "×";
+                        danger: true;
+                        height: 24px;
+                        text-size: 12px;
+                        pad-x: 7px;
+                        clicked => { PublishState.remove-draft-sync-file(idx); }
+                    }
+                }
+                Text {
+                    text: sf.file-path == ""
+                        ? "Not found locally — click Browse… to pick a file (or leave unchecked to skip)"
+                        : sf.file-label + (sf.size != "" ? "  (" + sf.size + ")" : "");
+                    color: sf.file-path == "" ? Colors.attention : Colors.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Add target path (e.g. " + (PublishState.draft-path != "" ? PublishState.draft-path : "Addon") + "/.data/synced/GuildList.txt)";
+                text <=> PublishState.draft-sync-target-input;
+                accepted => { PublishState.add-draft-sync-file(); }
+            }
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    text: "Live";
+                    checked <=> PublishState.draft-sync-live-input;
+                }
+            }
+            SoftButton {
+                text: "+ Add";
+                height: 30px;
+                text-size: 12px;
+                pad-x: 10px;
+                enabled: !root.busy && PublishState.draft-sync-target-input != "";
+                clicked => { PublishState.add-draft-sync-file(); }
+            }
+        }
+    }
+
+    // ---- Expandable toggle for optional metadata
     Rectangle {
         background: opt-ta.has-hover ? Colors.card-hover : Colors.section;
         border-radius: 9px;
@@ -411,25 +541,16 @@ export component PublishSubmitTab inherits VerticalLayout {
                 horizontal-stretch: 1;
                 spacing: 2px;
                 Text {
-                    text: "Optional metadata & synced files";
+                    text: "Optional metadata";
                     color: Colors.text;
                     font-size: 13px;
                     font-weight: 600;
                 }
                 Text {
-                    text: "Repository, tags, keywords, dependencies, Ko-fi, and server-synced files";
+                    text: "Repository, tags, keywords, dependencies, and Ko-fi";
                     color: Colors.muted;
                     font-size: 12px;
                     overflow: elide;
-                }
-            }
-            if PublishState.draft-sync-files.length > 0: VerticalLayout {
-                alignment: center;
-                Badge {
-                    text: PublishState.draft-sync-files.length == 1
-                        ? "1 synced file"
-                        : PublishState.draft-sync-files.length + " synced files";
-                    tint: Theme.accent;
                 }
             }
             if PublishState.draft-tags != "" || PublishState.draft-repo != "" || PublishState.draft-dependencies != "": VerticalLayout {
@@ -584,113 +705,6 @@ export component PublishSubmitTab inherits VerticalLayout {
         }
     }
 
-    // ---- Section 6: Synced Files (auto-populated from addon.kdl or added manually)
-    FormSection {
-        title: "Synced Files (" + PublishState.draft-sync-files.length + ")";
-        hint: "Auto-detected from addon.kdl sync entries when picking a folder, or add files manually to upload alongside this release.";
-
-        if PublishState.draft-sync-files.length == 0: FieldHint {
-            text: "No synced files attached. Add a sync { ... } block in addon.kdl or add one below.";
-        }
-
-        for sf[idx] in PublishState.draft-sync-files: Rectangle {
-            background: Colors.inset;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: sf.included ? Theme.accent.with-alpha(0.45) : Colors.border;
-            VerticalLayout {
-                padding: 8px;
-                spacing: 6px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Rectangle {
-                        width: 20px;
-                        height: 20px;
-                        border-radius: 4px;
-                        border-width: 1px;
-                        border-color: sf.included ? Theme.accent : Colors.border;
-                        background: sf.included ? Theme.accent.with-alpha(0.22) : transparent;
-                        if sf.included: Checkmark {
-                            x: 4px;
-                            y: 4px;
-                            width: 12px;
-                            height: 12px;
-                            stroke-color: Theme.accent;
-                        }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { PublishState.toggle-draft-sync-included(idx); }
-                        }
-                    }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: sf.target;
-                        color: sf.included ? Colors.text : Colors.muted;
-                        font-family: "monospace";
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    SoftButton {
-                        text: sf.live ? "Live" : "Static";
-                        height: 24px;
-                        text-size: 11px;
-                        pad-x: 8px;
-                        clicked => { PublishState.toggle-draft-sync-live(idx); }
-                    }
-                    if root.can-browse: SoftButton {
-                        text: sf.file-path == "" ? "Browse…" : "Change…";
-                        height: 24px;
-                        text-size: 11px;
-                        pad-x: 8px;
-                        enabled: !root.busy;
-                        clicked => { PublishState.browse-draft-sync-file(idx); }
-                    }
-                    SoftButton {
-                        text: "×";
-                        danger: true;
-                        height: 24px;
-                        text-size: 12px;
-                        pad-x: 7px;
-                        clicked => { PublishState.remove-draft-sync-file(idx); }
-                    }
-                }
-                Text {
-                    text: sf.file-path == ""
-                        ? "Not found locally — click Browse… to pick a file (or leave unchecked to skip)"
-                        : sf.file-label + (sf.size != "" ? "  (" + sf.size + ")" : "");
-                    color: sf.file-path == "" ? Colors.attention : Colors.muted;
-                    font-size: 11px;
-                    overflow: elide;
-                }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            LineEdit {
-                horizontal-stretch: 1;
-                placeholder-text: "Add target path (e.g. " + (PublishState.draft-path != "" ? PublishState.draft-path : "Addon") + "/.data/synced/GuildList.txt)";
-                text <=> PublishState.draft-sync-target-input;
-                accepted => { PublishState.add-draft-sync-file(); }
-            }
-            VerticalLayout {
-                alignment: center;
-                Switch {
-                    text: "Live";
-                    checked <=> PublishState.draft-sync-live-input;
-                }
-            }
-            SoftButton {
-                text: "+ Add";
-                height: 30px;
-                text-size: 12px;
-                pad-x: 10px;
-                enabled: !root.busy && PublishState.draft-sync-target-input != "";
-                clicked => { PublishState.add-draft-sync-file(); }
-            }
-        }
-    }
     }
 
     // Submit footer with live readiness status

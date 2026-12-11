@@ -170,6 +170,12 @@ enum SubCmd {
         /// Allow replacing a different key in FOLDER/publisher.pub
         #[arg(long)]
         replace_key: bool,
+        /// Check Lua files against the bundled ArcheAge Classic api.lua (advisory notes only)
+        #[arg(long)]
+        check_api: bool,
+        /// Custom/updated api.lua file for API validation (implies --check-api)
+        #[arg(long, value_name = "FILE")]
+        api_spec: Option<PathBuf>,
     },
 }
 
@@ -838,10 +844,13 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
             key,
             bump,
             replace_key,
+            check_api,
+            api_spec,
         } => {
             let dir = non_empty_path(dir)
                 .or_else(|| cfg.dir.take())
                 .unwrap_or_else(|| PathBuf::from("addons"));
+            let api_spec = non_empty_path(api_spec);
             Ok(Command::Pack {
                 options: PackOptions {
                     addon_dir,
@@ -851,6 +860,8 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                     version,
                     bump,
                     replace_key,
+                    check_api: check_api || api_spec.is_some(),
+                    api_spec,
                 },
                 key: non_empty_path(key),
             })

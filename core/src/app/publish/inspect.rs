@@ -22,6 +22,15 @@ use crate::installer;
 
 /// Inspects a local `.zip` archive or addon folder to validate it and pre-fill Publish form fields.
 pub fn inspect_draft_source(source_path: &Path) -> Result<DraftZipMeta> {
+    inspect_draft_source_with_api(source_path, None)
+}
+
+/// Same as [`inspect_draft_source`], optionally running non-blocking AAC `api.lua` checks
+/// across all Lua files in the draft and recording advisory findings in `api_notes`.
+pub fn inspect_draft_source_with_api(
+    source_path: &Path,
+    api_spec: Option<&addon_shared::api_check::ApiSpec>,
+) -> Result<DraftZipMeta> {
     let meta = std::fs::symlink_metadata(source_path)
         .with_context(|| format!("could not inspect addon source {}", source_path.display()))?;
     if meta.file_type().is_symlink() {
@@ -31,9 +40,9 @@ pub fn inspect_draft_source(source_path: &Path) -> Result<DraftZipMeta> {
         );
     }
     if meta.is_dir() {
-        inspect_draft_folder(source_path)
+        inspect_draft_folder(source_path, api_spec)
     } else if meta.is_file() {
-        inspect_draft_zip_file(source_path)
+        inspect_draft_zip_file(source_path, api_spec)
     } else {
         bail!("{} is not a regular .zip file or folder", source_path.display())
     }
@@ -311,7 +320,10 @@ impl ExtraMetadata {
     }
 }
 
-fn inspect_draft_zip_file(zip_path: &Path) -> Result<DraftZipMeta> {
+fn inspect_draft_zip_file(
+    zip_path: &Path,
+    api_spec: Option<&addon_shared::api_check::ApiSpec>,
+) -> Result<DraftZipMeta> {
     let bytes = read_bounded_no_symlink(zip_path, MAX_PUBLISH_ZIP_BYTES, "addon zip")?;
     let scanned = installer::inspect_zip(&bytes).with_context(|| format!("in {}", zip_path.display()))?;
     let root = scanned.root_name().to_string();
@@ -371,9 +383,9 @@ fn inspect_draft_zip_file(zip_path: &Path) -> Result<DraftZipMeta> {
         })
         .collect();
 
-    Ok(assemble_draft_meta(DraftSourceParts {
+    let mut meta = assemble_draft_meta(DraftSourceParts {
         is_folder: false,
-        root,
+        root: root.clone(),
         default_id,
         lua,
         extra,
@@ -381,10 +393,42 @@ fn inspect_draft_zip_file(zip_path: &Path) -> Result<DraftZipMeta> {
         icon_source,
         icon_bytes,
         sync_files,
-    }))
+    });
+    if let Some(spec) = api_spec {
+        let mut scripts: Vec<(String, Vec<u8>)> = Vec::new();
+        let prefix = format!("{root}/");
+        for i in 0..archive.len().min(4096) {
+            let Ok(entry) = archive.by_index(i) else { continue };
+            if entry.is_dir() || entry.is_symlink() || entry.size() > main_lua::MAX_MAIN_LUA_BYTES as u64 {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            let raw = enclosed.to_string_lossy().replace('\\', "/");
+            let rel = raw.strip_prefix(&prefix).unwrap_or(raw.as_str());
+            if rel.is_empty() || !main_lua::is_lua_rel_path(rel) || main_lua::is_skipped_addon_subpath(rel) {
+                continue;
+            }
+            let mut buf = Vec::with_capacity((entry.size() as usize).min(64 * 1024));
+            if entry
+                .take(main_lua::MAX_MAIN_LUA_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && buf.len() <= main_lua::MAX_MAIN_LUA_BYTES
+            {
+                scripts.push((rel.to_string(), buf));
+            }
+        }
+        let refs: Vec<(&str, &[u8])> = scripts.iter().map(|(r, b)| (r.as_str(), b.as_slice())).collect();
+        for finding in addon_shared::api_check::check_lua_scripts(&refs, spec) {
+            meta.api_notes.push(finding.to_string());
+        }
+    }
+    Ok(meta)
 }
 
-fn inspect_draft_folder(dir_path: &Path) -> Result<DraftZipMeta> {
+fn inspect_draft_folder(dir_path: &Path, api_spec: Option<&addon_shared::api_check::ApiSpec>) -> Result<DraftZipMeta> {
     let (addon_dir, root) = resolve_addon_folder(dir_path)?;
     let mut files = collect_folder_files(&addon_dir)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -471,7 +515,7 @@ fn inspect_draft_folder(dir_path: &Path) -> Result<DraftZipMeta> {
         })
         .collect();
 
-    Ok(assemble_draft_meta(DraftSourceParts {
+    let mut meta = assemble_draft_meta(DraftSourceParts {
         is_folder: true,
         root: effective_root,
         default_id,
@@ -481,7 +525,13 @@ fn inspect_draft_folder(dir_path: &Path) -> Result<DraftZipMeta> {
         icon_source,
         icon_bytes,
         sync_files,
-    }))
+    });
+    if let Some(spec) = api_spec {
+        for finding in addon_shared::api_check::check_addon_dir(&addon_dir, spec) {
+            meta.api_notes.push(finding.to_string());
+        }
+    }
+    Ok(meta)
 }
 
 pub(super) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -617,6 +667,7 @@ fn assemble_draft_meta(parts: DraftSourceParts<'_>) -> DraftZipMeta {
         icon_bytes,
         sync_files,
         warnings: lua.warnings.clone(),
+        api_notes: Vec::new(),
         metadata_sources,
     }
 }

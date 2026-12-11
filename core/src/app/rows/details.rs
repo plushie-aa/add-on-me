@@ -226,6 +226,9 @@ impl App {
         } else if let Some(warnings) = d.lua_warnings(remote.is_some_and(|r| r.info.library)) {
             facts.push(FactItem::plain("Lua check", warnings));
         }
+        if let Some(api_text) = self.check_dir_against_aac_api(&folder) {
+            facts.push(FactItem::plain("API notes (advisory)", api_text));
+        }
         let lua = d.lua_meta();
         if let Some(r) = remote {
             push_metadata_facts(&mut facts, MetadataView::from_info(&r.info));
@@ -528,6 +531,9 @@ impl App {
             facts.push(FactItem::plain(label, problem));
         } else if let Some(warnings) = detected.and_then(|d| d.lua_warnings(is_lib)) {
             facts.push(FactItem::plain("Lua check", warnings));
+        }
+        if let Some(api_text) = self.check_dir_against_aac_api(&folder) {
+            facts.push(FactItem::plain("API notes (advisory)", api_text));
         }
         if let Some(release) = m.release {
             facts.push(FactItem::plain("Release", release.to_string()));

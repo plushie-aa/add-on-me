@@ -684,6 +684,14 @@ impl App {
             renderer: self.settings.renderer,
             allow_http: self.settings.allow_http,
             allow_unsigned: self.settings.allow_unsigned,
+            check_aac_api: self.settings.check_aac_api,
+            aac_api_spec_path: self
+                .settings
+                .aac_api_spec_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            aac_api_spec_status: self.aac_api_spec_status(),
             sort: self.settings.sort,
             descending: self.settings.descending,
             installed_first: self.settings.installed_first,

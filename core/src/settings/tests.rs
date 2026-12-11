@@ -44,6 +44,8 @@ fn sample() -> Settings {
         selected_source: Some("https://aac.gaijin.dev".into()),
         allow_http: true,
         allow_unsigned: false,
+        check_aac_api: true,
+        aac_api_spec_path: Some("/tmp/custom_api.lua".into()),
         trusted_certificate: Some("/etc/my-ca.pem".into()),
         sources: vec![
             Source {

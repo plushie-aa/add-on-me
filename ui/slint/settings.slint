@@ -946,6 +946,7 @@ component SettingsAppearanceTab inherits ScrollView {
 }
 
 component SettingsAdvancedTab inherits ScrollView {
+    in property <bool> can-browse;
     callback copy-text(string, string);
 
     horizontal-scrollbar-policy: always-off;
@@ -969,6 +970,43 @@ component SettingsAdvancedTab inherits ScrollView {
                     : SettingsState.running-gpu ? "In use now: the graphics card. If OpenGL can't be started, the app draws with the CPU instead."
                     : "In use now: the CPU.";
                 color: SettingsState.use-gpu != SettingsState.running-gpu && !SettingsState.renderer-forced ? Colors.attention : Colors.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        Card {
+            title: "Lua API notes (advisory)";
+            hint: "Optional, non-blocking check against ArcheAge Classic's api.lua. Flags likely ':' vs '.' or argument-count mismatches on documented calls and notes unlisted symbols. Because api.lua does not cover every valid AAC API file or newer game update, unlisted calls are shown as calm advisory notes only. You can also point to a custom api.lua below.";
+            Switch {
+                text: "Check addon Lua files against AAC api.lua (advisory notes)";
+                checked <=> SettingsState.check-aac-api;
+                toggled => { SettingsState.set-check-aac-api(SettingsState.check-aac-api); }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> SettingsState.aac-api-spec-path;
+                    placeholder-text: "Bundled api.lua (leave empty for default)";
+                    accepted(p) => { SettingsState.set-aac-api-spec-path(p); }
+                }
+                SoftButton {
+                    text: "Use";
+                    clicked => { SettingsState.set-aac-api-spec-path(SettingsState.aac-api-spec-path); }
+                }
+                if root.can-browse: SoftButton {
+                    text: "Browse…";
+                    clicked => { SettingsState.browse-aac-api-spec(); }
+                }
+                if SettingsState.aac-api-spec-path != "": SoftButton {
+                    text: "Reset";
+                    clicked => { SettingsState.set-aac-api-spec-path(""); }
+                }
+            }
+            Text {
+                text: SettingsState.aac-api-spec-status;
+                color: Colors.muted;
                 font-size: 12px;
                 wrap: word-wrap;
             }
@@ -1292,6 +1330,7 @@ export component SettingsPage inherits Rectangle {
             if SettingsState.settings-tab == 3: SettingsAdvancedTab {
                 width: 100%;
                 height: 100%;
+                can-browse: root.can-browse;
                 copy-text(t, tag) => { root.copy-text(t, tag); }
             }
             if SettingsState.settings-tab == 4: SettingsChangelogTab {

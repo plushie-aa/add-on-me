@@ -6,7 +6,7 @@ mod pack;
 #[cfg(test)]
 mod tests;
 
-pub use inspect::{inspect_draft_source, read_icon_preview_bytes};
+pub use inspect::{inspect_draft_source, inspect_draft_source_with_api, read_icon_preview_bytes};
 pub use ops::{
     download_submission_zip, fetch_addon_history, fetch_publish_status, inspect_submission_files, is_dev_auth_session,
     link_author_key, remove_collaborator, remove_sync_file, request_collaborator, review_collaborator,
@@ -80,6 +80,8 @@ pub struct DraftZipMeta {
     /// Synced files declared in `addon.kdl` (with local paths auto-resolved when inspecting a folder).
     pub sync_files: Vec<DraftSyncFile>,
     pub warnings: Vec<String>,
+    /// Optional, non-blocking advisory notes from checking Lua files against AAC `api.lua`.
+    pub api_notes: Vec<String>,
     pub metadata_sources: Vec<String>,
 }
 

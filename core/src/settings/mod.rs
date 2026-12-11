@@ -249,6 +249,10 @@ pub struct Settings {
     pub selected_source: Option<String>,
     pub allow_http: bool,
     pub allow_unsigned: bool,
+    /// Optional non-blocking Lua validator checked against ArcheAge Classic's `api.lua`.
+    pub check_aac_api: bool,
+    /// Optional custom/updated `api.lua` file path (uses bundled snapshot when `None`).
+    pub aac_api_spec_path: Option<PathBuf>,
     /// Extra PEM CA certificate to trust for HTTPS.
     pub trusted_certificate: Option<PathBuf>,
     pub sources: Vec<Source>,
@@ -497,6 +501,8 @@ impl Default for Settings {
             selected_source: None,
             allow_http: false,
             allow_unsigned: false,
+            check_aac_api: false,
+            aac_api_spec_path: None,
             trusted_certificate: None,
             sources: Vec::new(),
             seeded_sources: Vec::new(),

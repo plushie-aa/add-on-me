@@ -885,28 +885,36 @@ export component DropZone inherits Rectangle {
     }
 }
 
-// Reusable amber callout for addon package warnings in Publish Studio and Review Queue.
+// Reusable callout for package warnings (amber) or calm advisory notes (neutral inset).
 export component PackageWarningsBox inherits Rectangle {
     in property <string> heading: "Package warnings";
+    in property <string> subtitle: "";
     in property <[string]> warning-lines;
     in property <string> fallback-text: "";
+    in property <bool> advisory: false;
 
-    background: Colors.attention.with-alpha(0.11);
+    background: root.advisory ? Colors.inset : Colors.attention.with-alpha(0.11);
     border-radius: 6px;
     border-width: 1px;
-    border-color: Colors.attention.with-alpha(0.4);
+    border-color: root.advisory ? Colors.border : Colors.attention.with-alpha(0.4);
     VerticalLayout {
         padding: 8px;
         spacing: 3px;
         Text {
             text: root.heading;
-            color: Colors.attention;
+            color: root.advisory ? Colors.text-soft : Colors.attention;
             font-size: 11px;
             font-weight: 700;
         }
+        if root.subtitle != "": Text {
+            text: root.subtitle;
+            color: Colors.muted;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
         for w in root.warning-lines: HorizontalLayout {
             spacing: 5px;
-            Text { text: "•"; color: Colors.attention; font-size: 12px; }
+            Text { text: "•"; color: root.advisory ? Colors.muted : Colors.attention; font-size: 12px; }
             Text {
                 horizontal-stretch: 1;
                 text: w;

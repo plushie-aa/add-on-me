@@ -203,3 +203,57 @@ fn normalize_repo_field_handles_multibyte_utf8_without_panicking() {
         Some("Alice/MyAddon".into())
     );
 }
+
+#[test]
+fn inspect_draft_source_with_api_records_advisory_notes_separately_from_warnings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("ApiCheckAddon");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let lua = br#"
+local api = require("api")
+local addon = { name = "ApiCheckAddon", version = "1.0.0", author = "Dev" }
+function addon.OnLoad()
+    api.Log.Info("missing colon")
+    api.Log:Error("typo")
+end
+return addon
+"#;
+    std::fs::write(src_dir.join("main.lua"), lua).unwrap();
+
+    let without_api = inspect_draft_source_with_api(&src_dir, None).unwrap();
+    assert!(without_api.warnings.is_empty(), "{:?}", without_api.warnings);
+    assert!(without_api.api_notes.is_empty(), "{:?}", without_api.api_notes);
+
+    let spec = addon_shared::api_check::ApiSpec::default_bundled();
+    let with_api = inspect_draft_source_with_api(&src_dir, Some(spec)).unwrap();
+    assert!(
+        with_api.warnings.is_empty(),
+        "advisory api.lua notes must not pollute package warnings: {:?}",
+        with_api.warnings
+    );
+    assert!(
+        with_api.api_notes.iter().any(|w| w.contains("api.Log.Info")),
+        "folder draft should report colon mismatch in api_notes: {:?}",
+        with_api.api_notes
+    );
+    assert!(
+        with_api.api_notes.iter().any(|w| w.contains("Err")),
+        "folder draft should suggest Err in api_notes: {:?}",
+        with_api.api_notes
+    );
+
+    let zip_bytes = write_zip_bytes(&[("ApiCheckAddon/main.lua", lua)]);
+    let zip_path = tmp.path().join("api-check.zip");
+    std::fs::write(&zip_path, zip_bytes).unwrap();
+    let zip_meta = inspect_draft_source_with_api(&zip_path, Some(spec)).unwrap();
+    assert!(
+        zip_meta.warnings.is_empty(),
+        "zip advisory api.lua notes must not pollute package warnings: {:?}",
+        zip_meta.warnings
+    );
+    assert!(
+        zip_meta.api_notes.iter().any(|w| w.contains("api.Log.Info")),
+        "zip draft should report colon mismatch in api_notes: {:?}",
+        zip_meta.api_notes
+    );
+}

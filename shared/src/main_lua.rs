@@ -551,7 +551,7 @@ fn skip_long_bracket_close(b: &[u8], mut i: usize, eq_len: usize) -> usize {
     b.len()
 }
 
-fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
+pub(crate) fn parse_lua_ast(bytes: &[u8]) -> Result<Ast, String> {
     let lossy = decode_lua_source(bytes)?;
     let src = lossy.as_ref();
     check_lua_nesting_depth(src)?;
@@ -831,7 +831,7 @@ impl Visitor for ScriptLintVisitor {
     }
 }
 
-fn first_string_arg(args: &FunctionArgs) -> Option<String> {
+pub(crate) fn first_string_arg(args: &FunctionArgs) -> Option<String> {
     match args {
         FunctionArgs::String(tok) => decode_string_token(tok),
         FunctionArgs::Parentheses { arguments, .. } => {
@@ -1293,7 +1293,7 @@ impl ChunkAnalyzer {
     }
 }
 
-fn unwrap_parens(mut expr: &Expression) -> &Expression {
+pub(crate) fn unwrap_parens(mut expr: &Expression) -> &Expression {
     let mut depth = 0usize;
     while let Expression::Parentheses { expression, .. } = expr {
         depth += 1;
@@ -1305,7 +1305,7 @@ fn unwrap_parens(mut expr: &Expression) -> &Expression {
     expr
 }
 
-fn ident_name(tok: &TokenReference) -> Option<&str> {
+pub(crate) fn ident_name(tok: &TokenReference) -> Option<&str> {
     match tok.token_type() {
         TokenType::Identifier { identifier } => Some(identifier.as_str()),
         _ => None,
@@ -1401,7 +1401,7 @@ fn eval_scalar_expr_depth(expr: &Expression, scalars: &HashMap<String, ScalarVal
     }
 }
 
-fn decode_string_token(tok: &TokenReference) -> Option<String> {
+pub(crate) fn decode_string_token(tok: &TokenReference) -> Option<String> {
     let TokenType::StringLiteral {
         literal, quote_type, ..
     } = tok.token_type()

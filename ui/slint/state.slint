@@ -17,6 +17,9 @@ export global SettingsState {
     in-out property <bool> tray-notifications;
     in-out property <bool> allow-http;
     in-out property <bool> allow-unsigned;
+    in-out property <bool> check-aac-api;
+    in-out property <string> aac-api-spec-path;
+    in property <string> aac-api-spec-status;
     in-out property <string> accent-text;
     in property <string> saved-accent;
     in-out property <string> theme-preset: "dark";
@@ -108,6 +111,9 @@ export global SettingsState {
     callback picker-cancel();
     callback set-installed-first(bool);
     callback set-development(bool, bool);
+    callback set-check-aac-api(bool);
+    callback set-aac-api-spec-path(string);
+    callback browse-aac-api-spec();
     callback set-renderer(bool);
     callback load-changelog(bool);
 }
@@ -157,6 +163,7 @@ export global PublishState {
     in-out property <bool> draft-sync-live-input: true;
     in-out property <string> draft-warnings;
     in property <[string]> draft-warning-lines;
+    in property <[string]> draft-api-note-lines;
     in property <string> draft-id-error;
     in property <string> draft-path-error;
     in property <string> draft-version-error;

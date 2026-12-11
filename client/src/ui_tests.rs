@@ -944,6 +944,19 @@ fn publish_draft_sync_files_add_toggle_and_remove() {
         ps.invoke_remove_draft_sync_file(0);
         h.pump_and_render();
         assert_eq!(ps.get_draft_sync_files().row_count(), 0);
+
+        // Advisory API notes render separately from package warnings and clear on draft reset.
+        ps.set_draft_api_note_lines(slint::ModelRc::new(slint::VecModel::from(vec![
+            slint::SharedString::from(
+                "[api note] main.lua:4: `api.CustomMod` is not listed in api.lua (may be a newer or undocumented AAC API)",
+            ),
+        ])));
+        h.pump_and_render();
+        assert_eq!(ps.get_draft_api_note_lines().row_count(), 1);
+        assert_eq!(ps.get_draft_warning_lines().row_count(), 0);
+        ps.invoke_reset_draft();
+        h.pump_and_render();
+        assert_eq!(ps.get_draft_api_note_lines().row_count(), 0);
     });
 }
 

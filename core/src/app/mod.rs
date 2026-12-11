@@ -275,6 +275,20 @@ pub struct ReadmeBlock {
     pub image_loading: bool,
 }
 
+struct CachedCustomApiSpec {
+    path: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    result: std::result::Result<Arc<addon_shared::api_check::ApiSpec>, String>,
+}
+
+/// Cached custom AAC `api.lua` spec and per-folder advisory check results (populated lazily when enabled).
+#[derive(Default)]
+struct AacApiCache {
+    custom_spec: Option<CachedCustomApiSpec>,
+    dir_results: HashMap<PathBuf, String>,
+}
+
 const MAX_TRUST_CACHE_PER_SOURCE: usize = 16_384;
 
 /// Exact-match cached result of [`App::trust_uncached`] for one signed source addon.
@@ -402,6 +416,7 @@ pub struct App {
     canonical_dirs: Mutex<HashMap<PathBuf, PathBuf>>,
     /// Exact-match Ed25519 cache (`source_url -> addon_id -> CachedTrust`) for UI snapshots.
     trust_cache: Mutex<HashMap<String, HashMap<String, CachedTrust>>>,
+    aac_api_cache: Mutex<AacApiCache>,
     pub(crate) detected_cache: Arc<Mutex<detected::ScanCache>>,
     pub(crate) local_zip_cache: Mutex<HashMap<PathBuf, (local::LocalZipStamp, AddonInfo)>>,
 }
@@ -654,6 +669,9 @@ pub struct Snapshot {
     pub renderer: Renderer,
     pub allow_http: bool,
     pub allow_unsigned: bool,
+    pub check_aac_api: bool,
+    pub aac_api_spec_path: String,
+    pub aac_api_spec_status: String,
     pub sort: SortBy,
     pub descending: bool,
     pub installed_first: bool,
@@ -853,6 +871,7 @@ impl App {
             parsed_readmes: Mutex::default(),
             canonical_dirs: Mutex::default(),
             trust_cache: Mutex::default(),
+            aac_api_cache: Mutex::default(),
             detected_cache: Arc::default(),
             local_zip_cache: Mutex::default(),
         }
@@ -985,6 +1004,7 @@ impl App {
             parsed_readmes: Mutex::default(),
             canonical_dirs: Mutex::default(),
             trust_cache: Mutex::default(),
+            aac_api_cache: Mutex::default(),
             detected_cache: Arc::default(),
             local_zip_cache: Mutex::default(),
         };
@@ -1121,6 +1141,7 @@ impl App {
             }
             None => Vec::new(),
         };
+        self.aac_api_cache.lock_or_recover().dir_results.clear();
     }
 
     pub fn save(&self) -> Result<()> {
@@ -1830,6 +1851,135 @@ impl App {
             (false, true) => "Unsigned addons are allowed (development only).".into(),
             (true, true) => "Plain http and unsigned addons are allowed (development only).".into(),
         })
+    }
+
+    pub fn set_check_aac_api(&mut self, enabled: bool) -> Result<String> {
+        self.settings.check_aac_api = enabled;
+        self.aac_api_cache.lock_or_recover().dir_results.clear();
+        self.save()?;
+        Ok(if enabled {
+            "AAC api.lua check enabled (advisory notes only).".into()
+        } else {
+            "AAC api.lua check disabled.".into()
+        })
+    }
+
+    pub fn set_aac_api_spec_path(&mut self, raw: &str) -> Result<String> {
+        let trimmed = raw.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            self.settings.aac_api_spec_path = None;
+            let mut cache = self.aac_api_cache.lock_or_recover();
+            cache.custom_spec = None;
+            cache.dir_results.clear();
+            self.save()?;
+            return Ok("Using the bundled AAC api.lua specification.".into());
+        }
+        let path = expand_tilde(trimmed)?;
+        let spec = addon_shared::api_check::ApiSpec::load_file(&path)
+            .map_err(|e| anyhow!("could not load {}: {e}", path.display()))?;
+        let summary = spec.summary();
+        let meta = std::fs::symlink_metadata(&path).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map_or(0, |m| m.len());
+        self.settings.aac_api_spec_path = Some(path.clone());
+        {
+            let mut cache = self.aac_api_cache.lock_or_recover();
+            cache.custom_spec = Some(CachedCustomApiSpec {
+                path: path.clone(),
+                modified: mtime,
+                len,
+                result: Ok(Arc::new(spec)),
+            });
+            cache.dir_results.clear();
+        }
+        self.save()?;
+        Ok(format!("Loaded custom api.lua ({summary})."))
+    }
+
+    /// Resolves the active `ApiSpec` (custom path if configured, otherwise bundled default).
+    pub fn resolve_aac_api_spec(
+        &self,
+    ) -> std::result::Result<std::borrow::Cow<'static, addon_shared::api_check::ApiSpec>, String> {
+        let Some(ref path) = self.settings.aac_api_spec_path else {
+            return Ok(std::borrow::Cow::Borrowed(
+                addon_shared::api_check::ApiSpec::default_bundled(),
+            ));
+        };
+        let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mtime = meta.modified().ok();
+        let len = meta.len();
+        {
+            let cache = self.aac_api_cache.lock_or_recover();
+            if let Some(ref cached) = cache.custom_spec {
+                if cached.path == *path && cached.modified == mtime && cached.len == len {
+                    return cached.result.clone().map(|arc| std::borrow::Cow::Owned((*arc).clone()));
+                }
+            }
+        }
+        let loaded = addon_shared::api_check::ApiSpec::load_file(path).map(Arc::new);
+        {
+            let mut cache = self.aac_api_cache.lock_or_recover();
+            cache.custom_spec = Some(CachedCustomApiSpec {
+                path: path.clone(),
+                modified: mtime,
+                len,
+                result: loaded.clone(),
+            });
+            cache.dir_results.clear();
+        }
+        loaded.map(|arc| std::borrow::Cow::Owned((*arc).clone()))
+    }
+
+    /// Short human-readable status of the active `api.lua` specification for Settings / Publish Studio.
+    pub fn aac_api_spec_status(&self) -> String {
+        match &self.settings.aac_api_spec_path {
+            None => {
+                if self.settings.check_aac_api {
+                    let s = addon_shared::api_check::ApiSpec::default_bundled();
+                    format!("Bundled api.lua ({})", s.summary())
+                } else {
+                    "Bundled api.lua (ArcheAge Classic)".into()
+                }
+            }
+            Some(path) => {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("api.lua");
+                match self.resolve_aac_api_spec() {
+                    Ok(spec) => format!("Custom {name} ({})", spec.summary()),
+                    Err(e) => format!("Custom {name} error: {e}"),
+                }
+            }
+        }
+    }
+
+    /// Runs the optional advisory `api.lua` check on `dir` (cached until rescan or spec change).
+    pub(crate) fn check_dir_against_aac_api(&self, dir: &Path) -> Option<String> {
+        if !self.settings.check_aac_api || !dir.is_dir() {
+            return None;
+        }
+        let spec = match self.resolve_aac_api_spec() {
+            Ok(s) => s,
+            Err(e) => return Some(format!("Could not load custom api.lua: {e}")),
+        };
+        {
+            let cache = self.aac_api_cache.lock_or_recover();
+            if let Some(hit) = cache.dir_results.get(dir) {
+                return Some(hit.clone());
+            }
+        }
+        let findings = addon_shared::api_check::check_addon_dir(dir, &spec);
+        let text = if findings.is_empty() {
+            "No advisory notes (api.lua)".to_string()
+        } else {
+            findings.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+        };
+        {
+            let mut cache = self.aac_api_cache.lock_or_recover();
+            if cache.dir_results.len() >= 128 {
+                cache.dir_results.clear();
+            }
+            cache.dir_results.insert(dir.to_path_buf(), text.clone());
+        }
+        Some(text)
     }
 
     /// True when automatic updates are on and the interval has passed.

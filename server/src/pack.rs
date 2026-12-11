@@ -8,7 +8,7 @@ use anyhow::Context;
 
 use crate::catalog::{ICON_EXTENSIONS, MAX_ICON_BYTES};
 use crate::signing::{set_top_level_kdl_node, sign_addons_with_options, write_replacing, SignOptions};
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PackOptions {
     pub addon_dir: PathBuf,
     pub out_dir: PathBuf,
@@ -17,6 +17,10 @@ pub struct PackOptions {
     pub version: Option<String>,
     pub bump: bool,
     pub replace_key: bool,
+    /// Optionally check all `.lua` files against ArcheAge Classic's `api.lua` (advisory notes only).
+    pub check_api: bool,
+    /// Optional custom/updated `api.lua` path (implies `check_api`; defaults to the bundled snapshot).
+    pub api_spec: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +34,8 @@ pub struct PackReport {
     pub version: Option<String>,
     pub signed: Option<AddonInfo>,
     pub warnings: Vec<String>,
+    /// Optional, non-blocking advisory notes from checking Lua files against AAC `api.lua`.
+    pub api_notes: Vec<String>,
 }
 
 /// Validates `main.lua`, zips `addon_dir`, updates `<id>.kdl`, and optionally signs the release.
@@ -249,6 +255,20 @@ pub async fn pack_addon(
         );
     }
 
+    let mut api_notes = Vec::new();
+    if opts.check_api || opts.api_spec.is_some() {
+        let spec = match &opts.api_spec {
+            Some(path) => std::borrow::Cow::Owned(
+                addon_shared::api_check::ApiSpec::load_file(path)
+                    .map_err(|e| anyhow::anyhow!("loading --api-spec {}: {e}", path.display()))?,
+            ),
+            None => std::borrow::Cow::Borrowed(addon_shared::api_check::ApiSpec::default_bundled()),
+        };
+        for finding in addon_shared::api_check::check_addon_dir(&opts.addon_dir, &spec) {
+            api_notes.push(finding.to_string());
+        }
+    }
+
     Ok(PackReport {
         id,
         path: addon_path,
@@ -259,6 +279,7 @@ pub async fn pack_addon(
         version: effective_version,
         signed,
         warnings,
+        api_notes,
     })
 }
 

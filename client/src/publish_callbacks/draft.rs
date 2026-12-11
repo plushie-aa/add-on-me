@@ -571,6 +571,8 @@ pub(super) fn clear_publish_draft(ui: &AppWindow) {
     ui.global::<PublishState>().set_draft_warnings("".into());
     ui.global::<PublishState>()
         .set_draft_warning_lines(ModelRc::new(VecModel::<SharedString>::default()));
+    ui.global::<PublishState>()
+        .set_draft_api_note_lines(ModelRc::new(VecModel::<SharedString>::default()));
     ui.global::<PublishState>().set_draft_id_error("".into());
     ui.global::<PublishState>().set_draft_path_error("".into());
     ui.global::<PublishState>().set_draft_version_error("".into());
@@ -739,6 +741,10 @@ fn apply_publish_draft_meta(ui: &AppWindow, m: app::publish::DraftZipMeta) {
         .set_draft_warning_lines(ModelRc::new(VecModel::from(
             m.warnings.iter().cloned().map(SharedString::from).collect::<Vec<_>>(),
         )));
+    ui.global::<PublishState>()
+        .set_draft_api_note_lines(ModelRc::new(VecModel::from(
+            m.api_notes.iter().cloned().map(SharedString::from).collect::<Vec<_>>(),
+        )));
     ui.global::<PublishState>().set_draft_package_error("".into());
     update_publish_draft_validation(ui);
 
@@ -766,6 +772,8 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
             ui.global::<PublishState>().set_draft_warnings("".into());
             ui.global::<PublishState>()
                 .set_draft_warning_lines(ModelRc::new(VecModel::<SharedString>::default()));
+            ui.global::<PublishState>()
+                .set_draft_api_note_lines(ModelRc::new(VecModel::<SharedString>::default()));
             ui.global::<PublishState>().set_draft_package_error("".into());
             if ui.global::<PublishState>().get_draft_icon().trim().starts_with("zip:") {
                 ui.global::<PublishState>().set_draft_icon("".into());
@@ -794,6 +802,8 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
                         ui.global::<PublishState>().set_draft_warnings("".into());
                         ui.global::<PublishState>()
                             .set_draft_warning_lines(ModelRc::new(VecModel::<SharedString>::default()));
+                        ui.global::<PublishState>()
+                            .set_draft_api_note_lines(ModelRc::new(VecModel::<SharedString>::default()));
                         ui.global::<PublishState>().set_draft_package_error(
                             "Path must point to an existing addon folder or .zip file.".into(),
                         );
@@ -803,7 +813,26 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
                 return;
             }
         }
-        let inspected = app::publish::inspect_draft_source(&path);
+        let (check_api, api_spec_res) = {
+            let app = ctx.shared.read_or_recover();
+            if app.settings.check_aac_api {
+                (true, Some(app.resolve_aac_api_spec()))
+            } else {
+                (false, None)
+            }
+        };
+        let inspected = match api_spec_res {
+            Some(Ok(spec)) => app::publish::inspect_draft_source_with_api(&path, Some(&spec)),
+            Some(Err(err)) => app::publish::inspect_draft_source_with_api(&path, None).map(|mut m| {
+                m.api_notes
+                    .push(format!("[api note] Could not load custom api.lua: {err}"));
+                m
+            }),
+            None => {
+                let _ = check_api;
+                app::publish::inspect_draft_source_with_api(&path, None)
+            }
+        };
         let seq_ref = ctx.publish_inspect_seq.clone();
         ctx.with_ui(move |ui| {
             if seq_ref.load(Ordering::SeqCst) != seq {
@@ -819,6 +848,8 @@ pub(crate) fn inspect_publish_source_async(ctx: &Ctx, raw_path: String, set_fiel
                     ui.global::<PublishState>().set_draft_warnings("".into());
                     ui.global::<PublishState>()
                         .set_draft_warning_lines(ModelRc::new(VecModel::<SharedString>::default()));
+                    ui.global::<PublishState>()
+                        .set_draft_api_note_lines(ModelRc::new(VecModel::<SharedString>::default()));
                     ui.global::<PublishState>().set_draft_package_error(msg.clone().into());
                     update_publish_draft_validation(&ui);
                     set_status(&ui, &msg, true);

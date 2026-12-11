@@ -280,6 +280,57 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
             show_result(&ctx, result);
         }
     });
+
+    ui.global::<SettingsState>().on_set_check_aac_api({
+        let ctx = ctx.clone();
+        move |enabled| {
+            let result = ctx.shared.write_or_recover().set_check_aac_api(enabled);
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+            re_inspect_publish_draft_if_present(&ctx);
+        }
+    });
+
+    ui.global::<SettingsState>().on_set_aac_api_spec_path({
+        let ctx = ctx.clone();
+        move |path| {
+            let result = ctx.shared.write_or_recover().set_aac_api_spec_path(path.as_str());
+            refresh_view(&ctx);
+            show_result(&ctx, result);
+            re_inspect_publish_draft_if_present(&ctx);
+        }
+    });
+
+    ui.global::<SettingsState>().on_browse_aac_api_spec({
+        let ctx = ctx.clone();
+        move || {
+            let ctx = ctx.clone();
+            ctx.runtime.clone().spawn_blocking(move || {
+                if let Some(path) = os_dialogs::choose_file(os_dialogs::FileDialogSpec {
+                    title: "Choose ArcheAge Classic api.lua",
+                    filter_name: "Lua files",
+                    extensions: &["lua"],
+                    default_name: "",
+                    save: false,
+                }) {
+                    let result = ctx.shared.write_or_recover().set_aac_api_spec_path(&path);
+                    refresh_view(&ctx);
+                    show_result(&ctx, result);
+                    re_inspect_publish_draft_if_present(&ctx);
+                }
+            });
+        }
+    });
+}
+
+fn re_inspect_publish_draft_if_present(ctx: &Ctx) {
+    let ctx_inner = ctx.clone();
+    ctx.with_ui(move |ui| {
+        let draft = ui.global::<PublishState>().get_draft_zip().to_string();
+        if !draft.trim().is_empty() {
+            crate::publish_callbacks::inspect_publish_source_async(&ctx_inner, draft, false, false);
+        }
+    });
 }
 
 fn close_color_picker(ss: &SettingsState<'_>) {

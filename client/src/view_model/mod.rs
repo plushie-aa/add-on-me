@@ -200,6 +200,9 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     ss.set_saved_self_update_key(s.self_update_key.clone().into());
     ss.set_allow_http(s.allow_http);
     ss.set_allow_unsigned(s.allow_unsigned);
+    ss.set_check_aac_api(s.check_aac_api);
+    ss.set_aac_api_spec_path(s.aac_api_spec_path.into());
+    ss.set_aac_api_spec_status(s.aac_api_spec_status.into());
     ss.set_use_gpu(s.renderer == settings::Renderer::OpenGl);
     ss.set_installed_first(s.installed_first);
     ui.set_sort_index(settings::SortBy::ALL.iter().position(|x| *x == s.sort).unwrap_or(0) as i32);

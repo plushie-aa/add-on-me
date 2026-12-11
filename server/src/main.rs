@@ -240,6 +240,12 @@ async fn run_async(cmd: Command) -> anyhow::Result<()> {
             for warning in &report.warnings {
                 eprintln!("warning: {warning}");
             }
+            if !report.api_notes.is_empty() {
+                println!("api notes (advisory: api.lua does not include all valid AAC API files):");
+                for note in &report.api_notes {
+                    println!("  {note}");
+                }
+            }
             if let Some(info) = &report.signed {
                 println!(
                     "signed {} (release {}, version {}, sha256 {})",
@@ -1231,8 +1237,27 @@ metrics-token "super-secret-metrics"
                     version: None,
                     bump: true,
                     replace_key: false,
+                    check_api: false,
+                    api_spec: None,
                 },
                 key: Some("k".into()),
+            }
+        );
+        assert_eq!(
+            parse(&["pack", "./MyAddon", "--check-api", "--api-spec", "custom_api.lua"]).unwrap(),
+            Command::Pack {
+                options: PackOptions {
+                    addon_dir: "./MyAddon".into(),
+                    out_dir: "addons".into(),
+                    id: None,
+                    path: None,
+                    version: None,
+                    bump: false,
+                    replace_key: false,
+                    check_api: true,
+                    api_spec: Some("custom_api.lua".into()),
+                },
+                key: None,
             }
         );
         assert!(parse(&["pack"]).is_err());

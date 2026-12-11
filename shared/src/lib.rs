@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod api_check;
 pub mod config;
 pub mod main_lua;
 pub mod publish;
