@@ -33,7 +33,7 @@ pub(super) struct SectionBuildState<'a> {
     pub(super) seen_for_counts: &'a mut HashSet<(String, String)>,
     pub(super) seen_installed_ids: &'a mut HashSet<String>,
     pub(super) seen_disabled_ids: &'a mut HashSet<String>,
-    pub(super) seen_shown: &'a mut HashSet<(String, String)>,
+    pub(super) shown_count: &'a mut usize,
 }
 
 pub(super) struct IconLookup<'a> {
@@ -134,14 +134,17 @@ impl<'a> RowIndex<'a> {
         }
 
         let mut offered_folders_lower = HashSet::new();
-        for s in &app.settings.sources {
-            if let Some(Ok(list)) = app.remote.get(&s.url) {
-                for r in list {
-                    if !r.info.path.is_empty() {
-                        offered_folders_lower.insert(r.info.path.to_ascii_lowercase());
-                    }
-                    if !r.info.id.is_empty() {
-                        offered_folders_lower.insert(r.info.id.to_ascii_lowercase());
+        if !unmanaged_detected.is_empty() {
+            for s in &app.settings.sources {
+                if let Some(Ok(list)) = app.remote.get(&s.url) {
+                    offered_folders_lower.reserve(list.len());
+                    for r in list {
+                        if !r.info.path.is_empty() {
+                            offered_folders_lower.insert(r.info.path.to_ascii_lowercase());
+                        }
+                        if !r.info.id.is_empty() && !r.info.id.eq_ignore_ascii_case(&r.info.path) {
+                            offered_folders_lower.insert(r.info.id.to_ascii_lowercase());
+                        }
                     }
                 }
             }

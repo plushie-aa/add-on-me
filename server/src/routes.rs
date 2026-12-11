@@ -47,7 +47,7 @@ use crate::{
         collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy, open_verified_addon_zip,
         open_verified_icon_file, open_verified_regular_file, policy_of, read_bounded_text, read_config,
         resolve_addon_icon, resolve_server_icon, scan_with_policies, server_icon_url_path, try_cached_listing,
-        AppState, CachedListing, CachedPublicListing, FileStamp,
+        AppState, CachedListing, CachedPublicListing, FileStamp, MAX_CACHED_ICON_ITEM_BYTES,
     },
     publish::{PublishError, PublishService, UploadPermit},
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
@@ -779,6 +779,12 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
             if !skipped_any {
                 if let Some(dir_stamp) = dir_stamp {
                     let file_stamps = Arc::new(collect_listing_stamps(&state, &info_refs).await);
+                    let mut by_id = std::collections::HashMap::with_capacity(entries.len());
+                    for (info, policy) in &entries {
+                        if let Ok(raw) = serde_json::to_vec(info) {
+                            by_id.insert(info.id.clone(), (axum::body::Bytes::from(raw), policy.clone()));
+                        }
+                    }
                     let cached_addons = if public_json.is_some() { Vec::new() } else { entries };
                     let built = Arc::new(CachedListing {
                         built_at: Instant::now(),
@@ -786,6 +792,7 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
                         dir_stamp,
                         file_stamps,
                         addons: cached_addons,
+                        by_id,
                         public_json,
                     });
                     state.store_listing_cache(built.clone());
@@ -1058,8 +1065,28 @@ async fn get_addon(
     State(state): State<AppState>,
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
-) -> Result<Json<AddonInfo>, ApiError> {
+) -> Result<Response, ApiError> {
     let pre_member = precheck_require_auth_all(&state, &headers).await?;
+    if !addon_shared::is_valid_id(&id) {
+        return Err(ADDON_NOT_FOUND);
+    }
+    if let Some(cached) = try_cached_listing(&state).await {
+        let Some((json, policy)) = cached.by_id.get(&id) else {
+            return Err(ADDON_NOT_FOUND);
+        };
+        if addon_requires_auth(&state, policy) {
+            let member = match pre_member {
+                Some(m) => Some(m),
+                None => authenticate_request(&state, &headers).await?,
+            };
+            check_addon_policy(&state, member.as_ref(), policy)?;
+        }
+        return Ok((
+            [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+            json.clone(),
+        )
+            .into_response());
+    }
     let (path, meta) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
     // Check per-addon auth policy BEFORE hashing the zip inside `load_info_with_policy`.
     if state.auth.is_some() {
@@ -1075,7 +1102,7 @@ async fn get_addon(
     }
     let (info, _) = load_info_with_policy(&state, &id, &path, &meta).await?;
     check_signatures(&state, &[&info]).await;
-    Ok(Json(info))
+    Ok(Json(info).into_response())
 }
 
 async fn publisher_key(State(state): State<AppState>) -> Result<Response, ApiError> {
@@ -1181,13 +1208,59 @@ async fn download_server_icon(State(state): State<AppState>) -> Result<Response,
         .into_response())
 }
 
+fn icon_response(body: Body, len: u64, content_type: &'static str, restricted: bool) -> Response {
+    let cache_control = if restricted {
+        HeaderValue::from_static("private, no-store")
+    } else {
+        HeaderValue::from_static("public, max-age=300")
+    };
+    let mut res = (
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
+            (
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&len.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0")),
+            ),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        body,
+    )
+        .into_response();
+    if restricted {
+        res.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Authorization"));
+    }
+    res
+}
+
 async fn download_addon_icon(
     State(state): State<AppState>,
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let pre_member = precheck_require_auth_all(&state, &headers).await?;
-    let (zip_path, _) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
+    if !addon_shared::is_valid_id(&id) {
+        return Err(ADDON_NOT_FOUND);
+    }
+    if let Some((bytes, content_type, policy)) = state.try_cached_icon(&id).await {
+        let restricted = addon_requires_auth(&state, &policy);
+        if restricted {
+            let member = match pre_member {
+                Some(m) => Some(m),
+                None => authenticate_request(&state, &headers).await?,
+            };
+            check_addon_policy(&state, member.as_ref(), &policy)?;
+        }
+        let len = bytes.len() as u64;
+        return Ok(icon_response(Body::from(bytes), len, content_type, restricted));
+    }
+    let (zip_path, zip_meta) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
+    let kdl_path = zip_path.with_extension("kdl");
+    let kdl_stamp = tokio::fs::symlink_metadata(&kdl_path)
+        .await
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file())
+        .map(|m| FileStamp::of(&m));
     let config = read_config(&zip_path, &id).await?;
     let policy = policy_of(&config);
     let restricted = addon_requires_auth(&state, &policy);
@@ -1202,32 +1275,45 @@ async fn download_addon_icon(
     else {
         return Err(ApiError::NotFound("icon not found"));
     };
-    let Some((file, opened_meta)) = open_verified_icon_file(&icon_file, &expected_meta)
+    let Some((mut file, opened_meta)) = open_verified_icon_file(&icon_file, &expected_meta)
         .await
         .with_context(|| format!("opening {}", icon_file.display()))?
     else {
         return Err(ApiError::NotFound("icon not found"));
     };
     let len = opened_meta.len();
-    let cache_control = if restricted {
-        "private, no-store"
-    } else {
-        "public, max-age=300"
-    };
-    let mut res = (
-        [
-            (header::CONTENT_TYPE, content_type.to_string()),
-            (header::CONTENT_LENGTH, len.to_string()),
-            (header::CACHE_CONTROL, cache_control.to_string()),
-        ],
-        stream_file_body(file, len),
-    )
-        .into_response();
-    if restricted {
-        res.headers_mut()
-            .insert(header::VARY, HeaderValue::from_static("Authorization"));
+    if len <= MAX_CACHED_ICON_ITEM_BYTES {
+        let mut buf = Vec::with_capacity(len as usize);
+        let mut limited = (&mut file).take(len);
+        limited
+            .read_to_end(&mut buf)
+            .await
+            .with_context(|| format!("reading {}", icon_file.display()))?;
+        if buf.len() as u64 == len {
+            let bytes = axum::body::Bytes::from(buf);
+            state.store_cached_icon(
+                id,
+                bytes.clone(),
+                content_type,
+                policy,
+                zip_path,
+                FileStamp::of(&zip_meta),
+                kdl_path,
+                kdl_stamp,
+                icon_file,
+                FileStamp::of(&opened_meta),
+            );
+            return Ok(icon_response(Body::from(bytes), len, content_type, restricted));
+        }
+        let actual_len = buf.len() as u64;
+        return Ok(icon_response(Body::from(buf), actual_len, content_type, restricted));
     }
-    Ok(res)
+    Ok(icon_response(
+        stream_file_body(file, len),
+        len,
+        content_type,
+        restricted,
+    ))
 }
 
 async fn download_synced_file(

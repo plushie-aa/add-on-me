@@ -320,17 +320,27 @@ impl App {
             _ => Some(format!("in {}", m.install_dir.display())),
         }
     }
+}
 
+pub(super) struct SourceRowsResult {
+    pub(super) rows: Vec<Row>,
+    pub(super) total_count: usize,
+    pub(super) skipped_count: usize,
+    pub(super) skipped_warnings: usize,
+    pub(super) key_mismatch_count: usize,
+}
+
+impl App {
     /// Rows for what `source` lists, plus its installed addons it no longer lists.
     /// When `installed_only` is true, non-installed remote rows are skipped while returning the full
-    /// section count and publisher key-mismatch count.
+    /// section count, warning count among skipped rows, and publisher key-mismatch count.
     pub(super) fn source_rows(
         &self,
         source: &Source,
         list: &[RemoteAddon],
         idx: &RowIndex<'_>,
         installed_only: bool,
-    ) -> (Vec<Row>, usize, usize) {
+    ) -> SourceRowsResult {
         let place = |m: &ManagedAddon| self.place(m);
         let trusts = self.trust_for_list(source, list);
         let key_mismatch_count = if source.kind == SourceKind::Signed && source.key.is_some() {
@@ -345,9 +355,12 @@ impl App {
         let mut rows = Vec::with_capacity(if installed_only { 16 } else { list.len() });
         let mut listed_ids: HashSet<&str> = HashSet::with_capacity(list.len());
         let mut total_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut skipped_warnings = 0usize;
         for (remote, trust) in list.iter().zip(trusts) {
             let info = &remote.info;
-            if listed_ids.insert(info.id.as_str()) {
+            let is_new_id = listed_ids.insert(info.id.as_str());
+            if is_new_id {
                 total_count += 1;
             }
             let installed = idx.managed_by_id.get(info.id.as_str()).copied();
@@ -358,6 +371,14 @@ impl App {
                 None
             };
             if installed_only && installed.is_none() && detected.is_none() {
+                if is_new_id {
+                    skipped_count += 1;
+                    let has_warning = info.warning.as_deref().is_some_and(|w| !w.trim().is_empty())
+                        || matches!(trust, Trust::Unsigned | Trust::Rejected(_));
+                    if has_warning {
+                        skipped_warnings += 1;
+                    }
+                }
                 continue;
             }
             let sync = sync_note(info, |t| match installed {
@@ -776,6 +797,12 @@ impl App {
                 });
             }
         }
-        (rows, total_count, key_mismatch_count)
+        SourceRowsResult {
+            rows,
+            total_count,
+            skipped_count,
+            skipped_warnings,
+            key_mismatch_count,
+        }
     }
 }

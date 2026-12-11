@@ -32,18 +32,44 @@ pub(super) fn same_version_label(a: &str, b: &str) -> bool {
     norm(a).eq_ignore_ascii_case(norm(b))
 }
 
-/// Sorts rows by `sort` (ties by name), precomputing lowercase sort keys in O(N).
+/// Case-insensitive string ordering without allocating when both inputs are ASCII.
+fn cmp_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
+/// Sorts rows by `sort` (ties by name) using a zero-allocation ASCII permutation sort.
 pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_first: bool) {
-    let mut keys: Vec<(usize, String)> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (i, r.name.to_lowercase()))
-        .collect();
-    keys.sort_by(|(ia, na), (ib, nb)| {
-        let (a, b) = (&rows[*ia], &rows[*ib]);
+    if rows.len() <= 1 {
+        return;
+    }
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    order.sort_by(|&ia, &ib| {
+        let (a, b) = (&rows[ia], &rows[ib]);
+        let a_upd = a.status == "Update available";
+        let b_upd = b.status == "Update available";
+        let upd_ord = (!a_upd).cmp(&(!b_upd));
+        if upd_ord != std::cmp::Ordering::Equal {
+            return upd_ord;
+        }
+        if installed_first {
+            let inst_ord = (!a.installed).cmp(&(!b.installed));
+            if inst_ord != std::cmp::Ordering::Equal {
+                return inst_ord;
+            }
+        }
         let primary = match sort {
             // (Tag is shown as groups, see App::items; within a group, by name.)
-            SortBy::Name | SortBy::Tag => na.cmp(nb),
+            SortBy::Name | SortBy::Tag => cmp_ci(&a.name, &b.name),
             SortBy::Status => status_rank(a).cmp(&status_rank(b)),
             SortBy::Size => a.size.cmp(&b.size),
             // Metric sorts put the highest/newest first by default (reversed when descending).
@@ -60,30 +86,20 @@ pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_fir
                 .cmp(a.added_at.as_deref().unwrap_or("")),
         };
         let primary = if descending { primary.reverse() } else { primary };
-        let ord = primary.then_with(|| na.cmp(nb)).then_with(|| a.id.cmp(&b.id));
-        let ord = if installed_first {
-            (!a.installed).cmp(&(!b.installed)).then(ord)
-        } else {
-            ord
-        };
-        let a_upd = a.status == "Update available";
-        let b_upd = b.status == "Update available";
-        (!a_upd).cmp(&(!b_upd)).then(ord)
+        primary
+            .then_with(|| cmp_ci(&a.name, &b.name))
+            .then_with(|| a.id.cmp(&b.id))
     });
     // Apply the computed permutation in place.
-    let mut pos: Vec<usize> = vec![0; rows.len()];
-    for (new_idx, (old_idx, _)) in keys.into_iter().enumerate() {
-        pos[new_idx] = old_idx;
-    }
     let mut visited = vec![false; rows.len()];
     for i in 0..rows.len() {
-        if visited[i] || pos[i] == i {
+        if visited[i] || order[i] == i {
             continue;
         }
         let mut cur = i;
-        while !visited[pos[cur]] {
+        while !visited[order[cur]] {
             visited[cur] = true;
-            let next = pos[cur];
+            let next = order[cur];
             if next == i {
                 break;
             }

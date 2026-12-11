@@ -278,31 +278,32 @@ pub struct ReadmeBlock {
 const MAX_TRUST_CACHE_PER_SOURCE: usize = 16_384;
 
 /// Exact-match cached result of [`App::trust_uncached`] for one signed source addon.
-/// Stores a 32-byte SHA-256 fingerprint instead of cloning the full [`AddonInfo`].
+/// Stores a 128-bit per-process randomly keyed SipHash fingerprint instead of cloning `AddonInfo`.
+/// (Install and update paths always bypass this cache and call [`App::trust_uncached`] directly.)
 struct CachedTrust {
-    fingerprint: [u8; 32],
+    fingerprint: (u64, u64),
     trust: Trust,
 }
 
-fn trust_cache_fingerprint(source_name: &str, source_key: &str, info: &AddonInfo) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
-    use std::hash::{Hash, Hasher};
+fn trust_cache_fingerprint(source_name: &str, source_key: &str, info: &AddonInfo) -> (u64, u64) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::sync::OnceLock;
 
-    struct Sha256Hasher(Sha256);
-    impl Hasher for Sha256Hasher {
-        fn write(&mut self, bytes: &[u8]) {
-            self.0.update(bytes);
-        }
-        fn finish(&self) -> u64 {
-            0
-        }
-    }
+    static SEEDS: OnceLock<(RandomState, RandomState)> = OnceLock::new();
+    let (s1, s2) = SEEDS.get_or_init(|| (RandomState::new(), RandomState::new()));
 
-    let mut h = Sha256Hasher(Sha256::new());
-    source_name.hash(&mut h);
-    source_key.hash(&mut h);
-    info.hash(&mut h);
-    h.0.finalize().into()
+    let mut h1 = s1.build_hasher();
+    source_name.hash(&mut h1);
+    source_key.hash(&mut h1);
+    info.hash(&mut h1);
+
+    let mut h2 = s2.build_hasher();
+    source_name.hash(&mut h2);
+    source_key.hash(&mut h2);
+    info.hash(&mut h2);
+
+    (h1.finish(), h2.finish())
 }
 
 /// Quick filter pill selection on the Addons page.
@@ -1290,7 +1291,7 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
         let mut results: Vec<Option<Trust>> = Vec::with_capacity(list.len());
-        let mut misses: Vec<(usize, [u8; 32])> = Vec::new();
+        let mut misses: Vec<(usize, (u64, u64))> = Vec::new();
         {
             let cache = self.trust_cache.lock_or_recover();
             let source_map = cache.get(&source.url);
@@ -1314,7 +1315,7 @@ impl App {
             }
         }
         if !misses.is_empty() {
-            let computed: Vec<(usize, [u8; 32], Trust)> = misses
+            let computed: Vec<(usize, (u64, u64), Trust)> = misses
                 .into_iter()
                 .map(|(idx, fp)| (idx, fp, self.trust_uncached(source, &list[idx].info)))
                 .collect();

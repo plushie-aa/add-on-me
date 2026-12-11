@@ -99,8 +99,7 @@ pub async fn verify_dir_with_publish(dir: &Path, publish_dir: Option<&Path>) -> 
         }
     };
 
-    let mut addons = Vec::new();
-    for (path, result) in scanned {
+    let verify_one = |(path, result): &(PathBuf, anyhow::Result<AddonInfo>)| -> VerifyEntry {
         let fallback_id = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -109,13 +108,13 @@ pub async fn verify_dir_with_publish(dir: &Path, publish_dir: Option<&Path>) -> 
         match result {
             Ok(info) => {
                 let key = addon_key.expect("addon_key is required when addon zips exist");
-                let status = match verify(&info, &key) {
+                let status = match verify(info, &key) {
                     Ok(()) => {
-                        if has_live_sync(&info) {
+                        if has_live_sync(info) {
                             let now_unix = now_unix_secs();
                             match info.data_key.as_deref().and_then(parse_public_key) {
                                 None => VerifyStatus::Invalid("missing data-key for live synced files".into()),
-                                Some(dk) => match verify_data_at(&info, &dk, now_unix) {
+                                Some(dk) => match verify_data_at(info, &dk, now_unix) {
                                     Ok(()) => VerifyStatus::Ok,
                                     Err(addon_shared::SignatureProblem::Missing) => VerifyStatus::Invalid(
                                         "live data is not signed (run addon-server sign-data)".into(),
@@ -130,21 +129,38 @@ pub async fn verify_dir_with_publish(dir: &Path, publish_dir: Option<&Path>) -> 
                     Err(addon_shared::SignatureProblem::Missing) => VerifyStatus::Unsigned,
                     Err(problem) => VerifyStatus::Invalid(problem.to_string()),
                 };
-                addons.push(VerifyEntry {
-                    id: info.id,
-                    version: info.version,
+                VerifyEntry {
+                    id: info.id.clone(),
+                    version: info.version.clone(),
                     release: info.release,
                     status,
-                });
+                }
             }
-            Err(e) => addons.push(VerifyEntry {
+            Err(e) => VerifyEntry {
                 id: fallback_id,
                 version: String::new(),
                 release: None,
                 status: VerifyStatus::Error(format!("{e:#}")),
-            }),
+            },
         }
-    }
+    };
+    let addons: Vec<VerifyEntry> = if scanned.len() >= 32 {
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        let chunk_size = scanned.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = scanned
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(|| chunk.iter().map(verify_one).collect::<Vec<_>>()))
+                .collect();
+            let mut out = Vec::with_capacity(scanned.len());
+            for h in handles {
+                out.extend(h.join().expect("verify worker thread panicked"));
+            }
+            out
+        })
+    } else {
+        scanned.iter().map(verify_one).collect()
+    };
 
     let mut client_key_used = None;
     let client = if has_client_release(dir) {

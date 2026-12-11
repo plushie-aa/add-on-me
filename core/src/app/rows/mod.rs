@@ -52,9 +52,7 @@ impl App {
         let mut seen_for_counts: HashSet<(String, String)> = HashSet::new();
         let mut seen_installed_ids: HashSet<String> = HashSet::new();
         let mut seen_disabled_ids: HashSet<String> = HashSet::new();
-        let mut seen_shown: HashSet<(String, String)> = HashSet::new();
-        let mut seen_total_addons: HashSet<(String, String)> = HashSet::new();
-        let mut seen_total_updates: HashSet<(String, String)> = HashSet::new();
+        let mut shown_count = 0usize;
         let mut total_updates = 0usize;
         let query_tokens: Vec<String> = self
             .query
@@ -67,8 +65,10 @@ impl App {
         struct SectionEntry {
             heading: SourceHeading,
             rows: Vec<Row>,
-            /// Total addons in this section (equals `rows.len()`, or full count when `rows` only built installed items).
+            /// Total addons in this section (equals `rows.len() + skipped_count`).
             total_count: usize,
+            skipped_count: usize,
+            skipped_warnings: usize,
             sidebar_kind: &'static str,
             status_tone: &'static str,
         }
@@ -126,8 +126,11 @@ impl App {
                 icon_source,
                 ..SourceHeading::new(&source.url, &source.name)
             };
-            let installed_only = is_narrow_selection && selected_hint != Some(source.url.as_str());
-            let (rows, total_count) = match self.remote.get(&source.url) {
+            let collapsed_summary =
+                !expand_all && !filtering && !is_narrow_selection && !self.expanded_sections.contains(&source.url);
+            let installed_only =
+                (is_narrow_selection && selected_hint != Some(source.url.as_str())) || collapsed_summary;
+            let (rows, total_count, skipped_count, skipped_warnings) = match self.remote.get(&source.url) {
                 Some(Ok(list)) => {
                     if heading.note.is_empty() && matches!(auth_status.as_str(), "forbidden" | "unavailable") {
                         heading.note = if !auth_message.is_empty() {
@@ -138,9 +141,9 @@ impl App {
                             "Your Discord account is missing a required role on this server.".into()
                         };
                     }
-                    let (rows, total_count, key_mismatch_count) = self.source_rows(source, list, &idx, installed_only);
-                    heading.key_mismatch_count = key_mismatch_count;
-                    (rows, total_count)
+                    let res = self.source_rows(source, list, &idx, installed_only);
+                    heading.key_mismatch_count = res.key_mismatch_count;
+                    (res.rows, res.total_count, res.skipped_count, res.skipped_warnings)
                 }
                 Some(Err(why)) => {
                     if auth_enabled && auth_required && auth_user.is_empty() && why.contains("Sign in with Discord") {
@@ -152,13 +155,13 @@ impl App {
                     }
                     let rows = self.record_rows(|m| m.source.url == source.url, "Installed", &idx);
                     let len = rows.len();
-                    (rows, len)
+                    (rows, len, 0, 0)
                 }
                 None => {
                     heading.note = "Not checked yet".into();
                     let rows = self.record_rows(|m| m.source.url == source.url, "Installed", &idx);
                     let len = rows.len();
-                    (rows, len)
+                    (rows, len, 0, 0)
                 }
             };
             let status_tone = if heading.error || heading.auth_status == "forbidden" || heading.key_mismatch_count > 0 {
@@ -175,6 +178,8 @@ impl App {
             sections.push(SectionEntry {
                 heading,
                 total_count,
+                skipped_count,
+                skipped_warnings,
                 rows,
                 sidebar_kind: "server",
                 status_tone,
@@ -200,6 +205,8 @@ impl App {
                     ..SourceHeading::new(GITHUB_SECTION, "GitHub")
                 },
                 total_count: github_direct.len(),
+                skipped_count: 0,
+                skipped_warnings: 0,
                 rows: github_direct,
                 sidebar_kind: "github",
                 status_tone: "",
@@ -221,6 +228,8 @@ impl App {
                     ..SourceHeading::new(OTHER_SECTION, "Other installed addons")
                 },
                 total_count: others.len(),
+                skipped_count: 0,
+                skipped_warnings: 0,
                 rows: others,
                 sidebar_kind: "other",
                 status_tone: "",
@@ -235,6 +244,8 @@ impl App {
                     ..SourceHeading::new(LOCAL_SECTION, "This computer")
                 },
                 total_count: locals.len(),
+                skipped_count: 0,
+                skipped_warnings: 0,
                 rows: locals,
                 sidebar_kind: "local",
                 status_tone: "",
@@ -248,6 +259,8 @@ impl App {
                     ..SourceHeading::new(DETECTED_SECTION, "Installed in addon folder")
                 },
                 total_count: detected_rows.len(),
+                skipped_count: 0,
+                skipped_warnings: 0,
                 rows: detected_rows,
                 sidebar_kind: "local",
                 status_tone: "",
@@ -262,16 +275,19 @@ impl App {
             Some(k) if sections.iter().any(|s| s.heading.key == k) => k.to_string(),
             _ => ALL_SOURCES_KEY.to_string(),
         };
-        // If `selected_hint` pointed to a removed source, fall back and rebuild full rows for All sources.
+        // If `selected_hint` pointed to a removed source, fall back and rebuild full rows for expanded sections.
         if is_narrow_selection && effective_selected == ALL_SOURCES_KEY {
             for s in &mut sections {
-                if s.sidebar_kind == "server" && s.rows.len() != s.total_count {
+                let needs_full = expand_all || filtering || self.expanded_sections.contains(&s.heading.key);
+                if s.sidebar_kind == "server" && needs_full && s.skipped_count > 0 {
                     if let Some(source) = self.source_by_url(&s.heading.key) {
                         if let Some(Ok(list)) = self.remote.get(&source.url) {
-                            let (rows, total_count, key_mismatch_count) = self.source_rows(source, list, &idx, false);
-                            s.rows = rows;
-                            s.total_count = total_count;
-                            s.heading.key_mismatch_count = key_mismatch_count;
+                            let res = self.source_rows(source, list, &idx, false);
+                            s.rows = res.rows;
+                            s.total_count = res.total_count;
+                            s.skipped_count = res.skipped_count;
+                            s.skipped_warnings = res.skipped_warnings;
+                            s.heading.key_mismatch_count = res.key_mismatch_count;
                         }
                     }
                 }
@@ -279,7 +295,10 @@ impl App {
         }
         let mut dashboard_by_id: HashMap<String, (u8, usize)> = HashMap::new();
         let mut dashboard_count_updates: HashSet<String> = HashSet::new();
+        let mut seen_total_addons: HashSet<(&str, &str)> = HashSet::new();
+        let mut seen_total_updates: HashSet<(&str, &str)> = HashSet::new();
         let mut all_total_count = 0usize;
+        let mut total_skipped = 0usize;
         let dashboard_rank = |r: &Row| -> u8 {
             if FilterBy::Updates.matches(r) {
                 3
@@ -291,9 +310,10 @@ impl App {
         };
         for s in &sections {
             all_total_count += s.total_count;
+            total_skipped += s.skipped_count;
             for r in &s.rows {
-                seen_total_addons.insert((r.source_url.clone(), r.id.clone()));
-                if FilterBy::Updates.matches(r) && seen_total_updates.insert((r.source_url.clone(), r.id.clone())) {
+                seen_total_addons.insert((r.source_url.as_str(), r.id.as_str()));
+                if FilterBy::Updates.matches(r) && seen_total_updates.insert((r.source_url.as_str(), r.id.as_str())) {
                     total_updates += 1;
                 }
                 if r.installed {
@@ -317,11 +337,13 @@ impl App {
         }
         let dashboard_total = dashboard_by_id.len();
         let dashboard_updates = dashboard_count_updates.len();
-        let all_sources_count = if is_narrow_selection && effective_selected != ALL_SOURCES_KEY {
+        let all_sources_count = if (is_narrow_selection && effective_selected != ALL_SOURCES_KEY) || total_skipped > 0 {
             all_total_count
         } else {
             seen_total_addons.len()
         };
+        drop(seen_total_addons);
+        drop(seen_total_updates);
 
         let mut sidebar_sources: Vec<SidebarSource> = Vec::with_capacity(sections.len() + 2);
         sidebar_sources.push(SidebarSource {
@@ -405,7 +427,7 @@ impl App {
             seen_for_counts: &mut seen_for_counts,
             seen_installed_ids: &mut seen_installed_ids,
             seen_disabled_ids: &mut seen_disabled_ids,
-            seen_shown: &mut seen_shown,
+            shown_count: &mut shown_count,
         };
         if effective_selected == DASHBOARD_KEY {
             // Move winning installed rows directly without cloning.
@@ -437,21 +459,21 @@ impl App {
                     note: "Installed addons across all configured servers and your addon folder.".into(),
                     ..SourceHeading::new(DASHBOARD_KEY, "Dashboard")
                 };
-                self.push_section(heading, dashboard_candidates, &mut state);
+                self.push_section(heading, dashboard_candidates, 0, 0, &mut state);
             }
         } else {
             for s in sections {
                 if single_source && s.heading.key != effective_selected {
                     continue;
                 }
-                self.push_section(s.heading, s.rows, &mut state);
+                self.push_section(s.heading, s.rows, s.skipped_count, s.skipped_warnings, &mut state);
             }
         }
 
         ItemsSummary {
             items,
             filter_counts: counts,
-            shown_addon_count: seen_shown.len(),
+            shown_addon_count: shown_count,
             total_addon_count,
             pending_update_count: total_updates,
             selected_source: effective_selected,
@@ -472,11 +494,22 @@ impl App {
             .collect()
     }
 
-    fn push_section(&self, mut heading: SourceHeading, rows: Vec<Row>, state: &mut SectionBuildState<'_>) {
-        let query_matched: Vec<Row> = rows
-            .into_iter()
-            .filter(|r| matches_query_tokens(r, state.query_tokens))
-            .collect();
+    fn push_section(
+        &self,
+        mut heading: SourceHeading,
+        rows: Vec<Row>,
+        skipped_count: usize,
+        skipped_warnings: usize,
+        state: &mut SectionBuildState<'_>,
+    ) {
+        let query_matched: Vec<Row> = if state.query_tokens.is_empty() {
+            rows
+        } else {
+            rows.into_iter()
+                .filter(|r| matches_query_tokens(r, state.query_tokens))
+                .collect()
+        };
+        let mut unique_shown_in_section = 0usize;
         for r in &query_matched {
             if state.seen_for_counts.insert((r.source_url.clone(), r.id.clone())) {
                 state.counts.all += 1;
@@ -492,17 +525,27 @@ impl App {
                 if FilterBy::Warnings.matches(r) {
                     state.counts.warnings += 1;
                 }
+                if self.filter.matches(r) {
+                    unique_shown_in_section += 1;
+                }
             }
         }
-        let mut rows: Vec<Row> = query_matched.into_iter().filter(|r| self.filter.matches(r)).collect();
+        let mut rows: Vec<Row> = if self.filter == FilterBy::All {
+            query_matched
+        } else {
+            query_matched.into_iter().filter(|r| self.filter.matches(r)).collect()
+        };
         if state.filtering && rows.is_empty() {
             return; // hide sections with no matches while searching or filtering
         }
-        for r in &rows {
-            state.seen_shown.insert((r.source_url.clone(), r.id.clone()));
-        }
         heading.collapsed = !state.force_expanded && !state.filtering && !self.expanded_sections.contains(&heading.key);
-        heading.count = rows.len();
+        if heading.collapsed && skipped_count > 0 {
+            state.counts.all += skipped_count;
+            state.counts.warnings += skipped_warnings;
+            unique_shown_in_section += skipped_count;
+        }
+        *state.shown_count += unique_shown_in_section;
+        heading.count = rows.len() + if heading.collapsed { skipped_count } else { 0 };
         heading.installed = rows.iter().filter(|r| r.installed).count();
         heading.updates = rows.iter().filter(|r| FilterBy::Updates.matches(r)).count();
         let collapsed = heading.collapsed;
@@ -520,19 +563,22 @@ impl App {
             state.items.extend(rows.into_iter().map(Box::new).map(Item::Addon));
             return;
         }
-        // Group by tag in one pass (avoiding repeated to_lowercase() across nested loops).
+        // Pre-sort once by Name so every tag bucket is already in final display order (zero per-group sorts).
+        sort_rows(&mut rows, SortBy::Name, false, installed_first);
         let mut by_tag: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut untagged_indices: Vec<usize> = Vec::new();
         for (i, r) in rows.iter().enumerate() {
             if r.tags.is_empty() {
                 untagged_indices.push(i);
-                continue;
-            }
-            let mut row_tags: Vec<String> = r.tags.iter().map(|t| t.to_lowercase()).collect();
-            row_tags.sort();
-            row_tags.dedup();
-            for tag in row_tags {
-                by_tag.entry(tag).or_default().push(i);
+            } else if r.tags.len() == 1 {
+                by_tag.entry(r.tags[0].to_lowercase()).or_default().push(i);
+            } else {
+                let mut row_tags: Vec<String> = r.tags.iter().map(|t| t.to_lowercase()).collect();
+                row_tags.sort();
+                row_tags.dedup();
+                for tag in row_tags {
+                    by_tag.entry(tag).or_default().push(i);
+                }
             }
         }
         let tag_groups: Vec<(String, Vec<usize>)> = if descending {
@@ -541,22 +587,24 @@ impl App {
             by_tag.into_iter().collect()
         };
         for (tag, indices) in tag_groups {
-            let mut group: Vec<Row> = indices.into_iter().map(|i| rows[i].clone()).collect();
-            sort_rows(&mut group, SortBy::Name, false, installed_first);
             state.items.push(Item::Tag {
                 name: tag,
-                count: group.len(),
+                count: indices.len(),
             });
-            state.items.extend(group.into_iter().map(Box::new).map(Item::Addon));
+            state
+                .items
+                .extend(indices.into_iter().map(|i| Item::Addon(Box::new(rows[i].clone()))));
         }
         if !untagged_indices.is_empty() {
-            let mut untagged: Vec<Row> = untagged_indices.into_iter().map(|i| rows[i].clone()).collect();
-            sort_rows(&mut untagged, SortBy::Name, false, installed_first);
             state.items.push(Item::Tag {
                 name: String::new(),
-                count: untagged.len(),
+                count: untagged_indices.len(),
             });
-            state.items.extend(untagged.into_iter().map(Box::new).map(Item::Addon));
+            state.items.extend(
+                untagged_indices
+                    .into_iter()
+                    .map(|i| Item::Addon(Box::new(rows[i].clone()))),
+            );
         }
     }
 

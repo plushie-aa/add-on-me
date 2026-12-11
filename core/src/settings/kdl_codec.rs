@@ -392,11 +392,14 @@ impl Settings {
             out += &format!("    sha256 {}\n", kdl_string(&addon.sha256));
             out += &format!("    {}\n", source_line(&addon.source));
             out += &format!("    install-dir {}\n", kdl_string(&path_to_string(&addon.install_dir)));
-            out += "    files {\n";
-            for file in &addon.files {
-                out += &format!("        file {}\n", kdl_string(file));
+            for chunk in addon.files.chunks(32) {
+                out += "    files";
+                for file in chunk {
+                    out.push(' ');
+                    out += &kdl_string(file);
+                }
+                out.push('\n');
             }
-            out += "    }\n";
             if !addon.synced.is_empty() {
                 out += "    synced {\n";
                 for s in &addon.synced {
@@ -532,20 +535,34 @@ fn parse_addon(node: &KdlNode) -> Result<ManagedAddon> {
         .ok_or_else(|| anyhow!("is missing \"source\""))
         .and_then(parse_source)
         .with_context(ctx)?;
-    let files = match kids.get("files").and_then(|n| n.children()) {
-        Some(list) => list
-            .nodes()
-            .iter()
-            .filter(|n| n.name().value() == "file")
-            .map(|n| {
-                arg(n, 0)
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow!("a file entry has no path"))
-            })
-            .collect::<Result<Vec<_>>>()
-            .with_context(ctx)?,
-        None => Vec::new(),
-    };
+    let mut files = Vec::new();
+    for node in kids.nodes().iter().filter(|n| n.name().value() == "files") {
+        for entry in node.entries().iter().filter(|e| e.name().is_none()) {
+            let path = entry
+                .value()
+                .as_string()
+                .ok_or_else(|| anyhow!("a files entry is not a string"))
+                .with_context(ctx)?;
+            files.push(path.to_string());
+        }
+        if let Some(list) = node.children() {
+            for n in list.nodes().iter().filter(|n| n.name().value() == "file") {
+                let mut had_any = false;
+                for entry in n.entries().iter().filter(|e| e.name().is_none()) {
+                    let path = entry
+                        .value()
+                        .as_string()
+                        .ok_or_else(|| anyhow!("a file entry is not a string"))
+                        .with_context(ctx)?;
+                    files.push(path.to_string());
+                    had_any = true;
+                }
+                if !had_any {
+                    return Err(anyhow!("a file entry has no path")).with_context(ctx);
+                }
+            }
+        }
+    }
     let synced = match kids.get("synced").and_then(|n| n.children()) {
         Some(list) => list
             .nodes()

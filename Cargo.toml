@@ -16,11 +16,15 @@ debug = false
 
 [profile.dev.package.addon-ui]
 debug = false
+codegen-units = 64
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.addon-ui]
+codegen-units = 16
 
 [workspace.dependencies]
 addon-shared = { path = "shared" }

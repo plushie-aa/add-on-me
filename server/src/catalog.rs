@@ -33,6 +33,9 @@ use crate::{
 pub(crate) const LIST_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_HASH_CACHE_ENTRIES: usize = 4_096;
 pub(crate) const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_CACHED_ICON_ITEM_BYTES: u64 = 256 * 1024;
+const MAX_ICON_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ICON_CACHE_ENTRIES: usize = 512;
 pub(crate) const ICON_EXTENSIONS: &[&str] = &["png", "webp", "jpg", "jpeg"];
 
 #[derive(Clone)]
@@ -56,8 +59,74 @@ pub(crate) struct CachedListing {
     pub(crate) dir_stamp: FileStamp,
     pub(crate) file_stamps: Arc<Vec<(PathBuf, FileStamp)>>,
     pub(crate) addons: Vec<(AddonInfo, AccessPolicy)>,
+    /// Pre-serialized single-addon JSON + policy keyed by addon ID for fast `GET /api/addons/{id}`.
+    pub(crate) by_id: HashMap<String, (axum::body::Bytes, AccessPolicy)>,
     /// Pre-serialized JSON (+ optional pre-compressed gzip) and ETag when auth is disabled.
     pub(crate) public_json: Option<CachedPublicListing>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedIcon {
+    pub(crate) bytes: axum::body::Bytes,
+    pub(crate) content_type: &'static str,
+    pub(crate) policy: AccessPolicy,
+    zip_path: PathBuf,
+    zip_stamp: FileStamp,
+    kdl_path: PathBuf,
+    kdl_stamp: Option<FileStamp>,
+    icon_path: PathBuf,
+    icon_stamp: FileStamp,
+    verified_at: Instant,
+    last_access: u64,
+}
+
+#[derive(Default)]
+struct IconCache {
+    entries: HashMap<String, CachedIcon>,
+    total_bytes: usize,
+    seq: u64,
+}
+
+impl IconCache {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn remove(&mut self, id: &str) {
+        if let Some(old) = self.entries.remove(id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
+        }
+    }
+
+    fn insert(&mut self, id: String, mut entry: CachedIcon) {
+        let len = entry.bytes.len();
+        if len > MAX_ICON_CACHE_BYTES {
+            return;
+        }
+        self.remove(&id);
+        while self.entries.len() >= MAX_ICON_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(len) > MAX_ICON_CACHE_BYTES
+        {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_access)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.remove(&victim);
+        }
+        entry.last_access = self.next_seq();
+        self.total_bytes += len;
+        self.entries.insert(id, entry);
+    }
 }
 
 #[derive(Clone)]
@@ -76,6 +145,7 @@ pub(crate) struct AppState {
     listing_gen: Arc<AtomicU64>,
     listing_verify: ListingVerifySlot,
     listing_verify_freshness: Duration,
+    icon_cache: Arc<Mutex<IconCache>>,
 }
 
 impl AppState {
@@ -124,6 +194,7 @@ impl AppState {
             listing_gen: Arc::new(AtomicU64::new(0)),
             listing_verify: Arc::default(),
             listing_verify_freshness: Duration::ZERO,
+            icon_cache: Arc::default(),
         }
     }
 
@@ -148,7 +219,91 @@ impl AppState {
         let mut cache = self.listing_cache.lock().unwrap();
         *cache = None;
         *verify = None;
+        self.icon_cache.lock().unwrap().clear();
         self.listing_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Returns a verified cached addon icon (zero disk I/O within `listing_verify_freshness`).
+    pub(crate) async fn try_cached_icon(&self, id: &str) -> Option<(axum::body::Bytes, &'static str, AccessPolicy)> {
+        let cached = {
+            let mut guard = self.icon_cache.lock().unwrap();
+            let seq = guard.next_seq();
+            guard.entries.get_mut(id).map(|e| {
+                e.last_access = seq;
+                e.clone()
+            })
+        }?;
+        if !self.listing_verify_freshness.is_zero() && cached.verified_at.elapsed() < self.listing_verify_freshness {
+            return Some((cached.bytes, cached.content_type, cached.policy));
+        }
+        let zip_path = cached.zip_path.clone();
+        let zip_stamp = cached.zip_stamp.clone();
+        let kdl_path = cached.kdl_path.clone();
+        let kdl_stamp = cached.kdl_stamp.clone();
+        let icon_path = cached.icon_path.clone();
+        let icon_stamp = cached.icon_stamp.clone();
+        let still_valid = tokio::task::spawn_blocking(move || {
+            let zip_ok = std::fs::symlink_metadata(&zip_path)
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file() && FileStamp::of(&m) == zip_stamp);
+            if !zip_ok {
+                return false;
+            }
+            let kdl_cur = std::fs::symlink_metadata(&kdl_path)
+                .ok()
+                .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                .map(|m| FileStamp::of(&m));
+            if kdl_cur != kdl_stamp {
+                return false;
+            }
+            std::fs::symlink_metadata(&icon_path)
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file() && FileStamp::of(&m) == icon_stamp)
+        })
+        .await
+        .unwrap_or(false);
+        if still_valid {
+            let mut guard = self.icon_cache.lock().unwrap();
+            if let Some(e) = guard.entries.get_mut(id) {
+                e.verified_at = Instant::now();
+            }
+            Some((cached.bytes, cached.content_type, cached.policy))
+        } else {
+            self.icon_cache.lock().unwrap().remove(id);
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn store_cached_icon(
+        &self,
+        id: String,
+        bytes: axum::body::Bytes,
+        content_type: &'static str,
+        policy: AccessPolicy,
+        zip_path: PathBuf,
+        zip_stamp: FileStamp,
+        kdl_path: PathBuf,
+        kdl_stamp: Option<FileStamp>,
+        icon_path: PathBuf,
+        icon_stamp: FileStamp,
+    ) {
+        self.icon_cache.lock().unwrap().insert(
+            id,
+            CachedIcon {
+                bytes,
+                content_type,
+                policy,
+                zip_path,
+                zip_stamp,
+                kdl_path,
+                kdl_stamp,
+                icon_path,
+                icon_stamp,
+                verified_at: Instant::now(),
+                last_access: 0,
+            },
+        );
     }
 
     /// Atomically installs a freshly built catalog listing and retires any older verification flight.
@@ -409,46 +564,52 @@ async fn scan(state: &AppState) -> anyhow::Result<Vec<(PathBuf, anyhow::Result<A
 pub(crate) async fn scan_with_policies(
     state: &AppState,
 ) -> anyhow::Result<Vec<(PathBuf, anyhow::Result<(AddonInfo, AccessPolicy)>)>> {
-    let mut found = Vec::new();
-    let mut entries = tokio::fs::read_dir(&*state.dir)
-        .await
-        .with_context(|| format!("reading {}", state.dir.display()))?;
-    let mut live_paths = HashSet::new();
-    let mut to_load: Vec<(String, PathBuf, Metadata)> = Vec::new();
-    while let Some(entry) = entries.next_entry().await.context("reading addon folder")? {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("zip") {
-            continue;
+    let dir = (*state.dir).clone();
+    let (mut found, mut live_paths, to_load) = tokio::task::spawn_blocking(move || {
+        let mut found: Vec<(PathBuf, anyhow::Result<(AddonInfo, AccessPolicy)>)> = Vec::new();
+        let mut live_paths = HashSet::new();
+        let mut to_load: Vec<(String, PathBuf, Metadata)> = Vec::new();
+        let entries = std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.context("reading addon folder")?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("zip") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+                continue;
+            };
+            if !is_valid_id(&id) {
+                found.push((
+                    path,
+                    Err(anyhow::anyhow!(
+                        "addon file names may only use letters, digits, '-', '_' and '.'"
+                    )),
+                ));
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                found.push((
+                    path.clone(),
+                    Err(anyhow::anyhow!("refusing to follow symlink {}", path.display())),
+                ));
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            live_paths.insert(path.clone());
+            to_load.push((id, path, meta));
         }
-        let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
-            continue;
-        };
-        if !is_valid_id(&id) {
-            found.push((
-                path,
-                Err(anyhow::anyhow!(
-                    "addon file names may only use letters, digits, '-', '_' and '.'"
-                )),
-            ));
-            continue;
-        }
-        let Ok(meta) = tokio::fs::symlink_metadata(&path).await else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            found.push((
-                path.clone(),
-                Err(anyhow::anyhow!("refusing to follow symlink {}", path.display())),
-            ));
-            continue;
-        }
-        if !meta.is_file() {
-            continue;
-        }
-        live_paths.insert(path.clone());
-        to_load.push((id, path, meta));
-    }
-    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        Ok::<_, anyhow::Error>((found, live_paths, to_load))
+    })
+    .await
+    .context("addon directory scan task failed")??;
+    let concurrency = std::thread::available_parallelism().map_or(8, |n| n.get().clamp(4, 16));
+    let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
     let mut tasks = tokio::task::JoinSet::new();
     for (id, path, meta) in to_load {
         let sem = sem.clone();
@@ -507,16 +668,15 @@ pub async fn read_addon(dir: &Path, id: &str) -> anyhow::Result<Option<AddonInfo
     }
 }
 
-pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -> anyhow::Result<Option<String>> {
-    use tokio::io::AsyncReadExt;
+fn read_bounded_text_sync(path: &Path, max_bytes: u64, what: &str) -> anyhow::Result<Option<String>> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(pm) = tokio::fs::symlink_metadata(parent).await {
+        if let Ok(pm) = std::fs::symlink_metadata(parent) {
             if pm.file_type().is_symlink() {
                 anyhow::bail!("refusing to follow symlink parent for {what} ({})", parent.display());
             }
         }
     }
-    let meta = match tokio::fs::symlink_metadata(path).await {
+    let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
@@ -530,12 +690,9 @@ pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -
     if meta.len() > max_bytes {
         anyhow::bail!("{what} ({}) is larger than {} bytes", path.display(), max_bytes);
     }
-    let file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("opening {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let opened_meta = file
         .metadata()
-        .await
         .with_context(|| format!("inspecting opened {}", path.display()))?;
     if !opened_meta.is_file() {
         anyhow::bail!("{what} ({}) is not a regular file", path.display());
@@ -550,7 +707,6 @@ pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -
     let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(max_bytes as usize));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
-        .await
         .with_context(|| format!("reading {}", path.display()))?;
     if bytes.len() as u64 > max_bytes {
         anyhow::bail!(
@@ -561,6 +717,14 @@ pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -
     }
     let text = String::from_utf8(bytes).with_context(|| format!("{what} ({}) is not valid UTF-8", path.display()))?;
     Ok(Some(text))
+}
+
+pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -> anyhow::Result<Option<String>> {
+    let path = path.to_path_buf();
+    let what = what.to_string();
+    tokio::task::spawn_blocking(move || read_bounded_text_sync(&path, max_bytes, &what))
+        .await
+        .context("bounded text read task failed")?
 }
 
 /// Resolves `rel` under `base`, rejecting symlinks along the path, and returns leaf metadata.
@@ -911,22 +1075,55 @@ pub(crate) async fn load_info_with_policy(
     ))
 }
 
+fn check_no_symlinks_under_sync(base: &Path, rel: &str) -> anyhow::Result<PathBuf> {
+    let clean = clean_rel_path(rel).ok_or_else(|| anyhow::anyhow!("unsafe relative path {rel:?}"))?;
+    let base_meta = std::fs::symlink_metadata(base).with_context(|| format!("inspecting {}", base.display()))?;
+    if base_meta.file_type().is_symlink() {
+        anyhow::bail!("refusing to follow symlink folder {}", base.display());
+    }
+    if !base_meta.is_dir() {
+        anyhow::bail!("{} is not a directory", base.display());
+    }
+    let mut cur = base.to_path_buf();
+    let parts: Vec<&str> = clean.split('/').collect();
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push(part);
+        let meta = std::fs::symlink_metadata(&cur).with_context(|| format!("inspecting {}", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to follow symlink {}", cur.display());
+        }
+        if idx + 1 == parts.len() {
+            if !meta.is_file() {
+                anyhow::bail!("{} is not a regular file", cur.display());
+            }
+        } else if !meta.is_dir() {
+            anyhow::bail!("{} is not a directory", cur.display());
+        }
+    }
+    Ok(cur)
+}
+
 async fn read_addon_readme(state: &AppState, id: &str) -> anyhow::Result<Option<String>> {
     const MAX_README_BYTES: u64 = 512 * 1024;
-    if let Ok(path) = check_no_symlinks_under(&files_dir(state, id), "README.md").await {
-        if let Ok(Some(text)) = read_bounded_text(&path, MAX_README_BYTES, "README.md").await {
+    let sub = files_dir(state, id);
+    let flat = state.dir.join(format!("{id}.md"));
+    tokio::task::spawn_blocking(move || {
+        if let Ok(path) = check_no_symlinks_under_sync(&sub, "README.md") {
+            if let Ok(Some(text)) = read_bounded_text_sync(&path, MAX_README_BYTES, "README.md") {
+                if !text.trim().is_empty() {
+                    return Ok(Some(text));
+                }
+            }
+        }
+        if let Ok(Some(text)) = read_bounded_text_sync(&flat, MAX_README_BYTES, "README.md") {
             if !text.trim().is_empty() {
                 return Ok(Some(text));
             }
         }
-    }
-    let flat = state.dir.join(format!("{id}.md"));
-    if let Ok(Some(text)) = read_bounded_text(&flat, MAX_README_BYTES, "README.md").await {
-        if !text.trim().is_empty() {
-            return Ok(Some(text));
-        }
-    }
-    Ok(None)
+        Ok(None)
+    })
+    .await
+    .context("readme read task failed")?
 }
 
 fn icon_ext_and_mime(path: &Path) -> Option<(&'static str, &'static str)> {
@@ -1063,13 +1260,29 @@ pub fn validate_server_icon_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-async fn validate_icon_file(path: &Path) -> Option<(Metadata, &'static str)> {
-    let (_, mime) = icon_ext_and_mime(path)?;
-    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+fn validate_icon_file_sync(path: &Path) -> Option<(Metadata, &'static str)> {
+    let (ext, mime) = icon_ext_and_mime(path)?;
+    let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ICON_BYTES {
         return None;
     }
-    let (_, opened_meta) = open_verified_icon_file(path, &meta).await.ok()??;
+    let (mut file, opened_meta) = open_verified_regular_file_sync(path, &meta).ok()??;
+    let len = opened_meta.len();
+    if len == 0 || len > MAX_ICON_BYTES {
+        return None;
+    }
+    let mut header = [0u8; 12];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        let n = file.read(&mut header[read_total..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    if !addon_shared::has_valid_image_magic(ext, &header[..read_total]) {
+        return None;
+    }
     Some((opened_meta, mime))
 }
 
@@ -1079,52 +1292,64 @@ pub(crate) async fn resolve_addon_icon(
     id: &str,
     configured: Option<&str>,
 ) -> Option<(PathBuf, Metadata, &'static str)> {
-    if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+    let configured = configured.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(ref raw) = configured {
         let lower = raw.to_ascii_lowercase();
         if lower.starts_with("https://") || lower.starts_with("http://") {
             return None;
         }
-        let rel = clean_rel_path(raw)?;
-        let path = check_no_symlinks_under(&files_dir(state, id), &rel).await.ok()?;
-        let (meta, mime) = validate_icon_file(&path).await?;
-        return Some((path, meta, mime));
     }
     let sub = files_dir(state, id);
-    for ext in ICON_EXTENSIONS {
-        let rel = format!("icon.{ext}");
-        if let Ok(path) = check_no_symlinks_under(&sub, &rel).await {
-            if let Some((meta, mime)) = validate_icon_file(&path).await {
-                return Some((path, meta, mime));
-            }
+    let dir = (*state.dir).clone();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        if let Some(raw) = configured {
+            let rel = clean_rel_path(&raw)?;
+            let path = check_no_symlinks_under_sync(&sub, &rel).ok()?;
+            let (meta, mime) = validate_icon_file_sync(&path)?;
+            return Some((path, meta, mime));
         }
-    }
-    if !id.eq_ignore_ascii_case("icon") {
         for ext in ICON_EXTENSIONS {
-            let flat = state.dir.join(format!("{id}.{ext}"));
-            if let Some((meta, mime)) = validate_icon_file(&flat).await {
-                return Some((flat, meta, mime));
+            let rel = format!("icon.{ext}");
+            if let Ok(path) = check_no_symlinks_under_sync(&sub, &rel) {
+                if let Some((meta, mime)) = validate_icon_file_sync(&path) {
+                    return Some((path, meta, mime));
+                }
             }
         }
-    }
-    None
+        if !id.eq_ignore_ascii_case("icon") {
+            for ext in ICON_EXTENSIONS {
+                let flat = dir.join(format!("{id}.{ext}"));
+                if let Some((meta, mime)) = validate_icon_file_sync(&flat) {
+                    return Some((flat, meta, mime));
+                }
+            }
+        }
+        None
+    })
+    .await
+    .ok()?
 }
 
 /// Resolves the optional server emblem: configured `--icon` / `icon` file, or `<dir>/icon.<ext>`.
 pub(crate) async fn resolve_server_icon(state: &AppState) -> Option<(PathBuf, Metadata, &'static str)> {
-    if let Some(ref configured) = state.server_icon {
-        let path = (**configured).clone();
-        if let Some((meta, mime)) = validate_icon_file(&path).await {
+    let configured = state.server_icon.as_ref().map(|p| (**p).clone());
+    let dir = (*state.dir).clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(path) = configured {
+            let (meta, mime) = validate_icon_file_sync(&path)?;
             return Some((path, meta, mime));
         }
-        return None;
-    }
-    for ext in ICON_EXTENSIONS {
-        let candidate = state.dir.join(format!("icon.{ext}"));
-        if let Some((meta, mime)) = validate_icon_file(&candidate).await {
-            return Some((candidate, meta, mime));
+        for ext in ICON_EXTENSIONS {
+            let candidate = dir.join(format!("icon.{ext}"));
+            if let Some((meta, mime)) = validate_icon_file_sync(&candidate) {
+                return Some((candidate, meta, mime));
+            }
         }
-    }
-    None
+        None
+    })
+    .await
+    .ok()?
 }
 
 /// Returns `Some("/api/icon?v=<12-hex>")` when a valid server icon is available for serving.
