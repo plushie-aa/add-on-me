@@ -8,7 +8,7 @@ impl PublishService {
         app_state: &AppState,
         member: &VerifiedMember,
         req: PublishSyncFileUpsertRequest,
-        _permit: tokio::sync::OwnedSemaphorePermit,
+        _permit: UploadPermit,
     ) -> Result<AddonManageResponse, PublishError> {
         let raw_addon_id = req.addon_id.trim().to_string();
         if !is_valid_id(&raw_addon_id) || is_reserved_addon_id(&raw_addon_id) {

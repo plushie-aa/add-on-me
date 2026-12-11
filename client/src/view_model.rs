@@ -10,15 +10,73 @@ use std::{
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
-    api, app, markdown, settings, AddonRow, AppWindow, ChangelogItem, Colors, Fact, FileEntry, ListItem, MarkdownBlock,
-    PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishGuildRoleItem, PublishState,
-    PublishSubmissionItem, PublishSyncFileItem, SettingsState, SidebarSourceItem, SourceItem, Theme, UpdatePreviewItem,
+    api, app, markdown, settings, AddonDetails, AddonRow, AppWindow, ChangelogItem, Colors, Fact, FileEntry, ListItem,
+    MarkdownBlock, PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishGuildRoleItem,
+    PublishState, PublishSubmissionItem, PublishSyncFileItem, SettingsState, SidebarSourceItem, SourceItem, Theme,
+    UpdatePreviewItem,
 };
+
+const MAX_SLINT_IMAGE_CACHE_ENTRIES: usize = 256;
+// Sized to hold up to MAX_IMAGES_PER_README (24 × ~1.25 MiB) without re-decode thrashing; cleared on tray hide.
+const MAX_SLINT_IMAGE_CACHE_BYTES: usize = 36 * 1024 * 1024;
+const README_PREVIEW_MAX_BLOCKS: usize = 8;
+
+struct SlintImageCache {
+    entries: HashMap<usize, (Weak<markdown::DecodedImage>, slint::Image, usize, u64)>,
+    bytes: usize,
+    seq: u64,
+}
+
+impl SlintImageCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            seq: 0,
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn prune_dead(&mut self) {
+        let mut bytes = 0usize;
+        self.entries.retain(|_, (w, _, b, _)| {
+            if w.strong_count() > 0 {
+                bytes = bytes.saturating_add(*b);
+                true
+            } else {
+                false
+            }
+        });
+        self.bytes = bytes;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.bytes = 0;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IconSlot {
+    ListAddon(usize),
+    GridCard(usize, usize),
+    ListSource(usize),
+    SidebarSource(usize),
+    SettingsSource(usize),
+}
 
 thread_local! {
     /// UI-thread cache mapping live `Arc<DecodedImage>` pointers to `slint::Image` handles.
-    static IMAGE_CACHE: RefCell<HashMap<usize, (Weak<markdown::DecodedImage>, slint::Image)>> =
-        RefCell::new(HashMap::new());
+    static IMAGE_CACHE: RefCell<SlintImageCache> = RefCell::new(SlintImageCache::new());
+    /// Maps icon `ImageSource`s from the last `apply()` to live Slint `VecModel` indices for in-place patching.
+    static ICON_SLOTS: RefCell<HashMap<markdown::ImageSource, Vec<IconSlot>>> = RefCell::new(HashMap::new());
+    /// Lazily generated 220×220 HSV color wheel image (freed when picker closes or on tray hide).
+    static COLOR_WHEEL_CACHE: RefCell<Option<slint::Image>> = const { RefCell::new(None) };
     /// Memoized parsed Markdown blocks for `app_update_notes` so repeated `apply()` calls avoid re-parsing.
     static APP_UPDATE_NOTES_CACHE: RefCell<(String, ModelRc<MarkdownBlock>)> =
         RefCell::new((String::new(), ModelRc::default()));
@@ -28,25 +86,145 @@ pub fn cached_slint_image(img: &Arc<markdown::DecodedImage>) -> slint::Image {
     let key = Arc::as_ptr(img) as usize;
     IMAGE_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some((weak, existing)) = cache.get(&key) {
+        let seq = cache.next_seq();
+        if let Some((weak, existing, _, entry_seq)) = cache.entries.get_mut(&key) {
             if weak.strong_count() > 0 {
+                *entry_seq = seq;
                 return existing.clone();
             }
         }
-        if cache.len() >= 256 {
-            cache.retain(|_, (w, _)| w.strong_count() > 0);
+        if let Some((_, _, old_bytes, _)) = cache.entries.remove(&key) {
+            cache.bytes = cache.bytes.saturating_sub(old_bytes);
         }
-        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.width, img.height);
+        let byte_len = img.decoded_byte_len();
+        if cache.entries.len() >= MAX_SLINT_IMAGE_CACHE_ENTRIES
+            || cache.bytes.saturating_add(byte_len) > MAX_SLINT_IMAGE_CACHE_BYTES
+        {
+            cache.prune_dead();
+        }
+        while cache.entries.len() >= MAX_SLINT_IMAGE_CACHE_ENTRIES
+            || cache.bytes.saturating_add(byte_len) > MAX_SLINT_IMAGE_CACHE_BYTES
+        {
+            let Some(victim) = cache.entries.iter().min_by_key(|(_, (_, _, _, s))| *s).map(|(k, _)| *k) else {
+                break;
+            };
+            if let Some((_, _, removed_bytes, _)) = cache.entries.remove(&victim) {
+                cache.bytes = cache.bytes.saturating_sub(removed_bytes);
+            }
+        }
+        let Some(rgba) = img.to_rgba_cow() else {
+            return slint::Image::default();
+        };
+        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, img.width, img.height);
         let slint_img = slint::Image::from_rgba8(buf);
-        cache.insert(key, (Arc::downgrade(img), slint_img.clone()));
+        cache.bytes = cache.bytes.saturating_add(byte_len);
+        cache
+            .entries
+            .insert(key, (Arc::downgrade(img), slint_img.clone(), byte_len, seq));
         slint_img
     })
+}
+
+/// Drops the cached color wheel bitmap (called when closing the color picker or hiding to tray).
+pub fn clear_color_wheel_cache() {
+    COLOR_WHEEL_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
 /// Drops all cached Slint image handles (called when closing the window to tray).
 pub fn clear_image_cache() {
     IMAGE_CACHE.with(|c| c.borrow_mut().clear());
+    ICON_SLOTS.with(|c| {
+        let mut map = c.borrow_mut();
+        map.clear();
+        map.shrink_to_fit();
+    });
+    clear_color_wheel_cache();
     APP_UPDATE_NOTES_CACHE.with(|c| *c.borrow_mut() = (String::new(), ModelRc::default()));
+}
+
+/// Patches newly decoded icons directly into live Slint `VecModel` rows without rebuilding `App::snapshot()`.
+pub fn patch_icons(ui: &AppWindow, batch: Vec<(markdown::ImageSource, Arc<markdown::DecodedImage>)>) {
+    use slint::Model;
+    if batch.is_empty() {
+        return;
+    }
+    let items_rc = ui.get_items();
+    let items_vm = items_rc.as_any().downcast_ref::<VecModel<ListItem>>();
+    let sidebar_rc = ui.get_sidebar_sources();
+    let sidebar_vm = sidebar_rc.as_any().downcast_ref::<VecModel<SidebarSourceItem>>();
+    let sources_rc = ui.get_sources();
+    let sources_vm = sources_rc.as_any().downcast_ref::<VecModel<SourceItem>>();
+
+    ICON_SLOTS.with(|cell| {
+        let slots_map = cell.borrow();
+        for (src, decoded) in batch {
+            let Some(slots) = slots_map.get(&src) else {
+                continue;
+            };
+            let slint_img = cached_slint_image(&decoded);
+            for &slot in slots {
+                match slot {
+                    IconSlot::ListAddon(idx) => {
+                        if let Some(vm) = items_vm {
+                            if let Some(mut item) = vm.row_data(idx) {
+                                if item.kind == "addon" {
+                                    item.addon.icon = slint_img.clone();
+                                    item.addon.has_icon = true;
+                                    vm.set_row_data(idx, item);
+                                }
+                            }
+                        }
+                    }
+                    IconSlot::GridCard(row_idx, col_idx) => {
+                        if let Some(vm) = items_vm {
+                            if let Some(item) = vm.row_data(row_idx) {
+                                if item.kind == "addon-grid-row" {
+                                    if let Some(cards_vm) =
+                                        item.grid_cards.as_any().downcast_ref::<VecModel<AddonRow>>()
+                                    {
+                                        if let Some(mut card) = cards_vm.row_data(col_idx) {
+                                            card.icon = slint_img.clone();
+                                            card.has_icon = true;
+                                            cards_vm.set_row_data(col_idx, card);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    IconSlot::ListSource(idx) => {
+                        if let Some(vm) = items_vm {
+                            if let Some(mut item) = vm.row_data(idx) {
+                                if item.kind == "source" {
+                                    item.source_icon = slint_img.clone();
+                                    item.has_source_icon = true;
+                                    vm.set_row_data(idx, item);
+                                }
+                            }
+                        }
+                    }
+                    IconSlot::SidebarSource(idx) => {
+                        if let Some(vm) = sidebar_vm {
+                            if let Some(mut item) = vm.row_data(idx) {
+                                item.icon = slint_img.clone();
+                                item.has_icon = true;
+                                vm.set_row_data(idx, item);
+                            }
+                        }
+                    }
+                    IconSlot::SettingsSource(idx) => {
+                        if let Some(vm) = sources_vm {
+                            if let Some(mut item) = vm.row_data(idx) {
+                                item.icon = slint_img.clone();
+                                item.has_icon = true;
+                                vm.set_row_data(idx, item);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn cached_app_update_notes_blocks(raw: &str) -> ModelRc<MarkdownBlock> {
@@ -405,12 +583,9 @@ pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
     (h.rem_euclid(360.0), s, max)
 }
 
-/// Generates and caches a smooth anti-aliased 220×220 circular HSV color wheel image.
+/// Generates and caches a smooth anti-aliased 220×220 circular HSV color wheel image on demand.
 pub fn color_wheel_image() -> slint::Image {
-    thread_local! {
-        static WHEEL: RefCell<Option<slint::Image>> = const { RefCell::new(None) };
-    }
-    WHEEL.with(|cell| {
+    COLOR_WHEEL_CACHE.with(|cell| {
         if let Some(img) = cell.borrow().as_ref() {
             return img.clone();
         }
@@ -679,7 +854,6 @@ pub fn apply_theme(
 pub fn init_static_models(ui: &AppWindow) {
     let sort_names: Vec<SharedString> = settings::SortBy::ALL.iter().map(|s| s.label().into()).collect();
     ui.set_sort_names(ModelRc::from(Rc::new(VecModel::from(sort_names))));
-    ui.global::<SettingsState>().set_color_picker_wheel(color_wheel_image());
 }
 
 pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: &HashSet<String>) {
@@ -710,12 +884,19 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         .map(|it| it.name.clone())
         .unwrap_or_default();
     ui.set_selected_source_name(selected_source_name.into());
+    let mut icon_slots: HashMap<markdown::ImageSource, Vec<IconSlot>> = HashMap::new();
+    let mut source_url_to_icon_src: HashMap<String, markdown::ImageSource> = HashMap::new();
     let mut seen_server_header = false;
     let mut seen_local_header = false;
     let sidebar_items: Vec<SidebarSourceItem> = s
         .sidebar_sources
         .into_iter()
-        .map(|it| {
+        .enumerate()
+        .map(|(idx, it)| {
+            if let Some(src) = it.icon_source {
+                source_url_to_icon_src.insert(it.key.clone(), src.clone());
+                icon_slots.entry(src).or_default().push(IconSlot::SidebarSource(idx));
+            }
             let group_header = if it.kind == "server" && !seen_server_header {
                 seen_server_header = true;
                 "SERVERS"
@@ -774,6 +955,18 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         .filter(|t| !t.is_empty())
         .collect();
     let expanded_before = ui.get_expanded_key().to_string();
+    let full_readme_dialog_blocks = if ui.get_show_readme() {
+        let open_key = ui.get_readme_dialog_key().to_string();
+        s.items.iter().find_map(|it| match it {
+            app::Item::Addon(r) if format!("{}|{}", r.source_url, r.id) == open_key => {
+                Some(readme_blocks_model(&r.details.readme_blocks, usize::MAX))
+            }
+            _ => None,
+        })
+    } else {
+        None
+    };
+    let mut expanded_details: Option<AddonDetails> = None;
     let items: Vec<ListItem> = build_list_items(
         s.items,
         s.view_mode,
@@ -781,37 +974,31 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         signing_in,
         &expanded_before,
         &active_tags,
+        &mut icon_slots,
+        &mut expanded_details,
     );
-    if ui.get_show_readme() {
-        let open_key = ui.get_readme_dialog_key().to_string();
-        let blocks = items.iter().find_map(|it| {
-            if it.kind == "addon" && format!("{}|{}", it.addon.source_url, it.addon.id) == open_key {
-                Some(it.addon.readme_blocks.clone())
-            } else if it.kind == "addon-grid-row" {
-                use slint::Model;
-                (0..it.grid_cards.row_count()).find_map(|i| {
-                    let card = it.grid_cards.row_data(i)?;
-                    (format!("{}|{}", card.source_url, card.id) == open_key).then_some(card.readme_blocks)
-                })
-            } else {
-                None
-            }
-        });
-        if let Some(blocks) = blocks {
-            ui.set_readme_dialog_blocks(blocks);
-        }
+    if let Some(blocks) = full_readme_dialog_blocks {
+        ui.set_readme_dialog_blocks(blocks);
     }
-    if !expanded_before.is_empty() && !items_contain_expanded(&items, &expanded_before) {
+    if !expanded_before.is_empty() && expanded_details.is_none() {
         ui.set_expanded_key("".into());
         ui.set_expanded_row_y(-1.0);
         ui.set_expanded_base_viewport_h(0.0);
     }
+    ui.set_expanded_details(expanded_details.unwrap_or_default());
     sync_list_items(ui, items);
     let mut total_pending_reviews: usize = 0;
     let sources: Vec<SourceItem> = s
         .sources
         .iter()
-        .map(|src| {
+        .enumerate()
+        .map(|(idx, src)| {
+            if let Some(icon_src) = source_url_to_icon_src.get(&src.url) {
+                icon_slots
+                    .entry(icon_src.clone())
+                    .or_default()
+                    .push(IconSlot::SettingsSource(idx));
+            }
             let auth = s.source_auth.get(&src.url);
             let auth_status = auth.and_then(|a| a.status.as_deref()).unwrap_or_else(|| {
                 if auth.is_some_and(|a| a.user.is_some()) {
@@ -863,6 +1050,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         })
         .collect();
     sync_vec_model(ui.get_sources(), sources, |a, b| a == b, |m| ui.set_sources(m));
+    ICON_SLOTS.with(|cell| *cell.borrow_mut() = icon_slots);
     ui.set_total_pending_reviews(total_pending_reviews.min(i32::MAX as usize) as i32);
     ui.set_busy(s.busy);
     ss.set_settings_path(s.settings_path.into());
@@ -890,23 +1078,6 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     }
 }
 
-fn items_contain_expanded(items: &[ListItem], expanded_key: &str) -> bool {
-    use slint::Model;
-    items.iter().any(|it| {
-        if it.kind == "addon" {
-            format!("{}|{}", it.addon.source_url, it.addon.id) == expanded_key
-        } else if it.kind == "addon-grid-row" {
-            (0..it.grid_cards.row_count()).any(|i| {
-                it.grid_cards
-                    .row_data(i)
-                    .is_some_and(|c| format!("{}|{}", c.source_url, c.id) == expanded_key)
-            })
-        } else {
-            false
-        }
-    })
-}
-
 fn model_eq<T, F>(a: &ModelRc<T>, b: &ModelRc<T>, eq: F) -> bool
 where
     T: 'static,
@@ -929,12 +1100,6 @@ fn addon_row_eq(a: &AddonRow, b: &AddonRow) -> bool {
         && a.alias == b.alias
         && a.author == b.author
         && a.description == b.description
-        && a.long_description == b.long_description
-        && a.release_notes == b.release_notes
-        && a.readme_loading == b.readme_loading
-        && a.readme_source == b.readme_source
-        && a.readme_repo == b.readme_repo
-        && a.readme_branch == b.readme_branch
         && a.warning == b.warning
         && a.library == b.library
         && a.initial == b.initial
@@ -953,13 +1118,8 @@ fn addon_row_eq(a: &AddonRow, b: &AddonRow) -> bool {
         && a.note == b.note
         && a.action == b.action
         && a.installed == b.installed
-        && a.folder_path == b.folder_path
         && model_eq(&a.tags, &b.tags, |x, y| x == y)
         && model_eq(&a.tag_active, &b.tag_active, |x, y| x == y)
-        && model_eq(&a.facts, &b.facts, |x, y| x == y)
-        && model_eq(&a.files, &b.files, |x, y| x == y)
-        && model_eq(&a.release_notes_blocks, &b.release_notes_blocks, |x, y| x == y)
-        && model_eq(&a.readme_blocks, &b.readme_blocks, |x, y| x == y)
 }
 
 fn list_item_eq(a: &ListItem, b: &ListItem) -> bool {
@@ -1064,6 +1224,7 @@ fn empty_list_item() -> ListItem {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_list_items(
     items: Vec<app::Item>,
     view_mode: settings::ViewMode,
@@ -1071,6 +1232,8 @@ fn build_list_items(
     signing_in: &HashSet<String>,
     expanded_key: &str,
     active_tags: &HashSet<String>,
+    icon_slots: &mut HashMap<markdown::ImageSource, Vec<IconSlot>>,
+    expanded_details: &mut Option<AddonDetails>,
 ) -> Vec<ListItem> {
     let cols = grid_columns.clamp(1, 4);
     let mut out = Vec::with_capacity(items.len());
@@ -1078,11 +1241,22 @@ fn build_list_items(
     while let Some(item) = iter.next() {
         match item {
             app::Item::Addon(first) if view_mode == settings::ViewMode::Grid => {
+                let row_idx = out.len();
                 let mut cards = Vec::with_capacity(cols);
-                cards.push(addon_row(*first, expanded_key, active_tags));
+                if let Some(src) = first.icon_source.clone() {
+                    icon_slots.entry(src).or_default().push(IconSlot::GridCard(row_idx, 0));
+                }
+                cards.push(addon_row(*first, expanded_key, active_tags, expanded_details));
                 while cards.len() < cols && matches!(iter.peek(), Some(app::Item::Addon(_))) {
                     if let Some(app::Item::Addon(next)) = iter.next() {
-                        cards.push(addon_row(*next, expanded_key, active_tags));
+                        let col_idx = cards.len();
+                        if let Some(src) = next.icon_source.clone() {
+                            icon_slots
+                                .entry(src)
+                                .or_default()
+                                .push(IconSlot::GridCard(row_idx, col_idx));
+                        }
+                        cards.push(addon_row(*next, expanded_key, active_tags, expanded_details));
                     }
                 }
                 out.push(ListItem {
@@ -1093,6 +1267,10 @@ fn build_list_items(
                 });
             }
             app::Item::Source(h) => {
+                let row_idx = out.len();
+                if let Some(src) = h.icon_source.clone() {
+                    icon_slots.entry(src).or_default().push(IconSlot::ListSource(row_idx));
+                }
                 let needs_signin_card =
                     !h.collapsed && h.auth_enabled && h.auth_required && h.auth_user.is_empty() && h.count == 0;
                 let heading_item = source_heading_item(*h, signing_in);
@@ -1110,7 +1288,26 @@ fn build_list_items(
                     out.push(heading_item);
                 }
             }
-            other => out.push(list_item(other, signing_in, expanded_key, active_tags)),
+            app::Item::Addon(r) => {
+                let row_idx = out.len();
+                if let Some(src) = r.icon_source.clone() {
+                    icon_slots.entry(src).or_default().push(IconSlot::ListAddon(row_idx));
+                }
+                out.push(list_item(
+                    app::Item::Addon(r),
+                    signing_in,
+                    expanded_key,
+                    active_tags,
+                    expanded_details,
+                ));
+            }
+            other => out.push(list_item(
+                other,
+                signing_in,
+                expanded_key,
+                active_tags,
+                expanded_details,
+            )),
         }
     }
     // Mark section panel boundaries so each source heading and its rows render
@@ -1164,8 +1361,100 @@ fn format_compact_metrics(like_percentage: Option<u8>, downloads: u64) -> String
     }
 }
 
-/// Converts one [`app::Row`] into a Slint [`AddonRow`].
-fn addon_row(r: app::Row, expanded_key: &str, active_tags: &HashSet<String>) -> AddonRow {
+/// Converts up to `limit` [`app::ReadmeBlock`]s into a Slint model.
+pub fn readme_blocks_model(blocks: &[app::ReadmeBlock], limit: usize) -> ModelRc<MarkdownBlock> {
+    if blocks.is_empty() || limit == 0 {
+        return ModelRc::default();
+    }
+    ModelRc::from(Rc::new(VecModel::from(
+        blocks
+            .iter()
+            .take(limit)
+            .map(|b| {
+                let (image, has_image, image_width, image_height) = match &b.image {
+                    Some(img) => {
+                        let slint_img = cached_slint_image(img);
+                        let sz = slint_img.size();
+                        if sz.width > 0 && sz.height > 0 {
+                            (slint_img, true, img.width as i32, img.height as i32)
+                        } else {
+                            (slint::Image::default(), false, 0, 0)
+                        }
+                    }
+                    None => (slint::Image::default(), false, 0, 0),
+                };
+                MarkdownBlock {
+                    kind: b.kind.into(),
+                    text: b.text.as_str().into(),
+                    prefix: b.prefix.as_str().into(),
+                    indent: b.indent,
+                    image,
+                    has_image,
+                    image_loading: b.image_loading,
+                    image_width,
+                    image_height,
+                }
+            })
+            .collect::<Vec<_>>(),
+    )))
+}
+
+/// Builds the single expanded details payload for the currently expanded card.
+fn build_addon_details(details: app::Details, folder_path: String) -> AddonDetails {
+    let release_notes_blocks = markdown_text_blocks(&details.release_notes);
+    let readme_total_blocks = details.readme_blocks.len() as i32;
+    let readme_blocks = readme_blocks_model(&details.readme_blocks, README_PREVIEW_MAX_BLOCKS);
+    AddonDetails {
+        long_description: details.long_description.into(),
+        release_notes_blocks,
+        release_notes: details.release_notes.into(),
+        readme_blocks,
+        readme_total_blocks,
+        readme_loading: details.readme_loading,
+        readme_source: details.readme_source.into(),
+        folder_path: folder_path.into(),
+        facts: if details.facts.is_empty() {
+            ModelRc::default()
+        } else {
+            ModelRc::from(Rc::new(VecModel::from(
+                details
+                    .facts
+                    .into_iter()
+                    .map(|f| Fact {
+                        label: f.label.into(),
+                        value: f.value.into(),
+                        link: f.link.unwrap_or_default().into(),
+                    })
+                    .collect::<Vec<_>>(),
+            )))
+        },
+        files: if details.files.is_empty() {
+            ModelRc::default()
+        } else {
+            ModelRc::from(Rc::new(VecModel::from(
+                details
+                    .files
+                    .into_iter()
+                    .map(|f| FileEntry {
+                        path: f.path.into(),
+                        syncable: f.syncable,
+                        sync_enabled: f.sync_enabled,
+                        live: f.live,
+                    })
+                    .collect::<Vec<_>>(),
+            )))
+        },
+    }
+}
+
+/// Converts one [`app::Row`] into a compact Slint [`AddonRow`], populating `expanded_details`
+/// only for the single currently expanded card and pre-slicing collapsed tags to the visible set.
+fn addon_row(
+    r: app::Row,
+    expanded_key: &str,
+    active_tags: &HashSet<String>,
+    expanded_details: &mut Option<AddonDetails>,
+) -> AddonRow {
     let (icon, has_icon) = match &r.icon {
         Some(img) => (cached_slint_image(img), true),
         None => (slint::Image::default(), false),
@@ -1182,10 +1471,29 @@ fn addon_row(r: app::Row, expanded_key: &str, active_tags: &HashSet<String>) -> 
         && expanded_key.starts_with(&r.source_url)
         && expanded_key.as_bytes()[r.source_url.len()] == b'|'
         && expanded_key[r.source_url.len() + 1..] == r.id;
-    let release_notes_blocks = if is_expanded {
-        markdown_text_blocks(&r.details.release_notes)
+    if is_expanded {
+        *expanded_details = Some(build_addon_details(r.details, r.folder_path));
+    }
+    let (tags, tag_active) = if r.tags.is_empty() {
+        (ModelRc::default(), ModelRc::default())
     } else {
-        ModelRc::default()
+        let mut visible_tags: Vec<SharedString> = Vec::with_capacity(if is_expanded { r.tags.len() } else { 2 });
+        let mut visible_active: Vec<bool> = Vec::with_capacity(if is_expanded { r.tags.len() } else { 2 });
+        for (ti, tag) in r.tags.into_iter().enumerate() {
+            let active = !active_tags.is_empty() && active_tags.contains(&tag.to_lowercase());
+            if is_expanded || ti < 2 || active {
+                visible_tags.push(tag.into());
+                visible_active.push(active);
+            }
+        }
+        if visible_tags.is_empty() {
+            (ModelRc::default(), ModelRc::default())
+        } else {
+            (
+                ModelRc::from(Rc::new(VecModel::from(visible_tags))),
+                ModelRc::from(Rc::new(VecModel::from(visible_active))),
+            )
+        }
     };
     AddonRow {
         source_url: r.source_url.into(),
@@ -1194,88 +1502,8 @@ fn addon_row(r: app::Row, expanded_key: &str, active_tags: &HashSet<String>) -> 
         alias: r.alias.into(),
         author: r.author.into(),
         description: r.description.into(),
-        long_description: r.details.long_description.into(),
-        release_notes_blocks,
-        release_notes: r.details.release_notes.into(),
-        readme_blocks: if r.details.readme_blocks.is_empty() {
-            ModelRc::default()
-        } else {
-            ModelRc::from(Rc::new(VecModel::from(
-                r.details
-                    .readme_blocks
-                    .into_iter()
-                    .map(|b| {
-                        let (image, has_image, image_width, image_height) = match &b.image {
-                            Some(img) => (cached_slint_image(img), true, img.width as i32, img.height as i32),
-                            None => (slint::Image::default(), false, 0, 0),
-                        };
-                        MarkdownBlock {
-                            kind: b.kind.into(),
-                            text: b.text.into(),
-                            prefix: b.prefix.into(),
-                            indent: b.indent,
-                            image,
-                            has_image,
-                            image_loading: b.image_loading,
-                            image_width,
-                            image_height,
-                        }
-                    })
-                    .collect::<Vec<_>>(),
-            )))
-        },
-        readme_loading: r.details.readme_loading,
-        readme_source: r.details.readme_source.into(),
-        readme_repo: r.details.readme_repo.into(),
-        readme_branch: r.details.readme_branch.into(),
-        facts: if r.details.facts.is_empty() {
-            ModelRc::default()
-        } else {
-            ModelRc::from(Rc::new(VecModel::from(
-                r.details
-                    .facts
-                    .into_iter()
-                    .map(|f| Fact {
-                        label: f.label.into(),
-                        value: f.value.into(),
-                        link: f.link.unwrap_or_default().into(),
-                    })
-                    .collect::<Vec<_>>(),
-            )))
-        },
-        files: if r.details.files.is_empty() {
-            ModelRc::default()
-        } else {
-            ModelRc::from(Rc::new(VecModel::from(
-                r.details
-                    .files
-                    .into_iter()
-                    .map(|f| FileEntry {
-                        path: f.path.into(),
-                        syncable: f.syncable,
-                        sync_enabled: f.sync_enabled,
-                        live: f.live,
-                    })
-                    .collect::<Vec<_>>(),
-            )))
-        },
-        tag_active: if r.tags.is_empty() {
-            ModelRc::default()
-        } else {
-            ModelRc::from(Rc::new(VecModel::from(
-                r.tags
-                    .iter()
-                    .map(|t| !active_tags.is_empty() && active_tags.contains(&t.to_lowercase()))
-                    .collect::<Vec<_>>(),
-            )))
-        },
-        tags: if r.tags.is_empty() {
-            ModelRc::default()
-        } else {
-            ModelRc::from(Rc::new(VecModel::from(
-                r.tags.into_iter().map(SharedString::from).collect::<Vec<_>>(),
-            )))
-        },
+        tag_active,
+        tags,
         warning: r.warning.into(),
         library: r.library,
         initial: initial.into(),
@@ -1300,7 +1528,6 @@ fn addon_row(r: app::Row, expanded_key: &str, active_tags: &HashSet<String>) -> 
         note: r.note.into(),
         action: r.action.into(),
         installed: r.installed,
-        folder_path: r.folder_path.into(),
     }
 }
 
@@ -1357,6 +1584,7 @@ fn list_item(
     signing_in: &HashSet<String>,
     expanded_key: &str,
     active_tags: &HashSet<String>,
+    expanded_details: &mut Option<AddonDetails>,
 ) -> ListItem {
     let empty = empty_list_item();
     match item {
@@ -1373,7 +1601,7 @@ fn list_item(
         },
         app::Item::Addon(r) => ListItem {
             kind: "addon".into(),
-            addon: addon_row(*r, expanded_key, active_tags),
+            addon: addon_row(*r, expanded_key, active_tags, expanded_details),
             ..empty
         },
     }
@@ -1468,8 +1696,6 @@ mod tests {
                 id: id.into(),
                 name: format!("Addon {id}").into(),
                 description: "Sample addon".into(),
-                release_notes: "## Changes\n- Added feature\n- Fixed bug".into(),
-                release_notes_blocks: markdown_text_blocks("## Changes\n- Added feature\n- Fixed bug"),
                 ..AddonRow::default()
             };
             let list_items = vec![
@@ -1499,6 +1725,11 @@ mod tests {
             render();
 
             ui.set_expanded_key("https://example.test|a1".into());
+            ui.set_expanded_details(AddonDetails {
+                release_notes: "## Changes\n- Added feature\n- Fixed bug".into(),
+                release_notes_blocks: markdown_text_blocks("## Changes\n- Added feature\n- Fixed bug"),
+                ..AddonDetails::default()
+            });
             sync_list_items(&ui, list_items);
             render();
 

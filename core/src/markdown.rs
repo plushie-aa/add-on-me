@@ -90,14 +90,72 @@ const MAX_BLOCKS: usize = 400;
 const MAX_DECODE_DIM: u32 = 4096;
 const MAX_DISPLAY_WIDTH: u32 = 680;
 const MAX_DISPLAY_HEIGHT: u32 = 480;
-pub const MAX_ICON_DIM: u32 = 128;
+pub const MAX_ICON_DIM: u32 = 72;
 
-/// Decoded RGBA8 image ready to convert into a Slint `Image` on the UI thread.
+/// Image payload stored inside [`DecodedImage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageData {
+    /// Ready-to-upload RGBA8 pixels (`width * height * 4` bytes).
+    Rgba(Vec<u8>),
+    /// Validated compressed PNG/JPEG/GIF/WebP bytes decoded on demand into Slint's image cache.
+    Compressed(Vec<u8>),
+}
+
+/// Validated image ready to convert into a Slint `Image` on the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub data: ImageData,
+}
+
+impl DecodedImage {
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            data: ImageData::Rgba(rgba),
+        }
+    }
+
+    pub fn from_compressed(width: u32, height: u32, bytes: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            data: ImageData::Compressed(bytes),
+        }
+    }
+
+    /// Cached in-memory payload size in bytes (compressed bytes for README images, RGBA8 for icons).
+    pub fn byte_len(&self) -> usize {
+        match &self.data {
+            ImageData::Rgba(v) | ImageData::Compressed(v) => v.len(),
+        }
+    }
+
+    /// Uncompressed RGBA8 byte size when uploaded to a Slint pixel buffer.
+    pub fn decoded_byte_len(&self) -> usize {
+        (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4)
+    }
+
+    /// Returns RGBA8 pixel bytes, borrowing directly when already decoded or decoding compressed bytes on demand.
+    pub fn to_rgba_cow(&self) -> Option<std::borrow::Cow<'_, [u8]>> {
+        match &self.data {
+            ImageData::Rgba(v) => Some(std::borrow::Cow::Borrowed(v.as_slice())),
+            ImageData::Compressed(bytes) => {
+                let decoded = decode_image(bytes)?;
+                if decoded.width != self.width || decoded.height != self.height {
+                    return None;
+                }
+                match decoded.data {
+                    ImageData::Rgba(v) => Some(std::borrow::Cow::Owned(v)),
+                    ImageData::Compressed(_) => None,
+                }
+            }
+        }
+    }
 }
 
 /// Where an image referenced by a README or addon icon should be loaded from.
@@ -901,15 +959,46 @@ fn rewrite_github_blob(url: &str, raw_base: &str) -> String {
 
 /// Decodes PNG/JPEG/GIF/WebP with dimension/memory limits, downscaling to display bounds.
 pub fn decode_image(bytes: &[u8]) -> Option<DecodedImage> {
-    decode_image_with_max(bytes, MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT)
+    decode_image_with_limits(bytes, MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT, 64 * 1024 * 1024)
 }
 
 /// Decodes and downscales an addon icon to [`MAX_ICON_DIM`].
 pub fn decode_icon(bytes: &[u8]) -> Option<DecodedImage> {
-    decode_image_with_max(bytes, MAX_ICON_DIM, MAX_ICON_DIM)
+    decode_image_with_limits(bytes, MAX_ICON_DIM, MAX_ICON_DIM, 16 * 1024 * 1024)
 }
 
 pub fn decode_image_with_max(bytes: &[u8], max_width: u32, max_height: u32) -> Option<DecodedImage> {
+    decode_image_with_limits(bytes, max_width, max_height, 64 * 1024 * 1024)
+}
+
+fn decode_image_with_limits(bytes: &[u8], max_width: u32, max_height: u32, max_alloc: u64) -> Option<DecodedImage> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+
+    let img = reader.decode().ok()?;
+    let img = if img.width() > max_width || img.height() > max_height {
+        img.resize(max_width, max_height, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(DecodedImage::from_rgba(width, height, rgba.into_raw()))
+}
+
+/// Validates and downscales a README image, keeping compact compressed bytes in `MediaCache`
+/// instead of a permanent uncompressed RGBA8 buffer.
+pub fn cache_readme_image(bytes: &[u8]) -> Option<DecodedImage> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
     }
@@ -921,33 +1010,59 @@ pub fn decode_image_with_max(bytes: &[u8], max_width: u32, max_height: u32) -> O
     reader.limits(limits);
 
     let img = reader.decode().ok()?;
-    let img = if img.width() > max_width || img.height() > max_height {
-        img.resize(max_width, max_height, image::imageops::FilterType::Triangle)
+    let needs_resize = img.width() > MAX_DISPLAY_WIDTH || img.height() > MAX_DISPLAY_HEIGHT;
+    let img = if needs_resize {
+        img.resize(
+            MAX_DISPLAY_WIDTH,
+            MAX_DISPLAY_HEIGHT,
+            image::imageops::FilterType::Triangle,
+        )
     } else {
         img
     };
-    let rgba = img.to_rgba8();
+    let rgba = img.into_rgba8();
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
         return None;
     }
-    Some(DecodedImage {
-        width,
-        height,
-        rgba: rgba.into_raw(),
-    })
+    let raw = rgba.into_raw();
+    if !needs_resize && bytes.len() < raw.len() {
+        return Some(DecodedImage::from_compressed(width, height, bytes.to_vec()));
+    }
+    let mut encoded = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut encoded,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    );
+    if image::ImageEncoder::write_image(encoder, &raw, width, height, image::ExtendedColorType::Rgba8).is_ok()
+        && !encoded.is_empty()
+        && encoded.len() < raw.len()
+    {
+        encoded.shrink_to_fit();
+        return Some(DecodedImage::from_compressed(width, height, encoded));
+    }
+    Some(DecodedImage::from_rgba(width, height, raw))
 }
 
 /// Reads and decodes a local image without following symlinks (capped at `MAX_IMAGE_BYTES`).
 pub fn load_local_image(base_dir: &Path, rel: &str) -> Option<DecodedImage> {
-    load_local_image_with_max(base_dir, rel, MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT)
+    let bytes = read_local_image_bytes(base_dir, rel)?;
+    decode_image_with_max(&bytes, MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT)
+}
+
+/// Reads, validates, and caches a local README image as compressed bytes without following symlinks.
+pub fn load_local_readme_image(base_dir: &Path, rel: &str) -> Option<DecodedImage> {
+    let bytes = read_local_image_bytes(base_dir, rel)?;
+    cache_readme_image(&bytes)
 }
 
 pub fn load_local_icon(base_dir: &Path, rel: &str) -> Option<DecodedImage> {
-    load_local_image_with_max(base_dir, rel, MAX_ICON_DIM, MAX_ICON_DIM)
+    let bytes = read_local_image_bytes(base_dir, rel)?;
+    decode_icon(&bytes)
 }
 
-fn load_local_image_with_max(base_dir: &Path, rel: &str, max_width: u32, max_height: u32) -> Option<DecodedImage> {
+fn read_local_image_bytes(base_dir: &Path, rel: &str) -> Option<Vec<u8>> {
     let clean = clean_rel_path(rel)?;
     let mut cur = base_dir.to_path_buf();
     let base_meta = std::fs::symlink_metadata(&cur).ok()?;
@@ -986,7 +1101,7 @@ fn load_local_image_with_max(base_dir: &Path, rel: &str, max_width: u32, max_hei
     if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
     }
-    decode_image_with_max(&bytes, max_width, max_height)
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -1256,11 +1371,17 @@ Read [the guide][g].
 
         let decoded = decode_image(include_bytes!("../../client/assets/icon.png")).unwrap();
         assert_eq!((decoded.width, decoded.height), (155, 155));
-        assert_eq!(decoded.rgba.len(), 155 * 155 * 4);
+        assert_eq!(decoded.byte_len(), 155 * 155 * 4);
+
+        let cached_readme = cache_readme_image(include_bytes!("../../client/assets/icon.png")).unwrap();
+        assert_eq!((cached_readme.width, cached_readme.height), (155, 155));
+        assert!(matches!(cached_readme.data, ImageData::Compressed(_)));
+        assert!(cached_readme.byte_len() < cached_readme.decoded_byte_len());
+        assert_eq!(cached_readme.to_rgba_cow().unwrap().len(), 155 * 155 * 4);
 
         let icon = decode_icon(include_bytes!("../../client/assets/icon.png")).unwrap();
         assert_eq!((icon.width, icon.height), (MAX_ICON_DIM, MAX_ICON_DIM));
-        assert_eq!(icon.rgba.len(), (MAX_ICON_DIM * MAX_ICON_DIM * 4) as usize);
+        assert_eq!(icon.byte_len(), (MAX_ICON_DIM * MAX_ICON_DIM * 4) as usize);
     }
 
     #[test]

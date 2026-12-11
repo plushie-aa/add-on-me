@@ -180,6 +180,8 @@ impl HeadlessHarness {
             changelog_cache: Arc::default(),
             loading_changelog: Arc::new(AtomicBool::new(false)),
             refresh_pending: Arc::new(AtomicBool::new(false)),
+            snapshot_seq: Arc::new(AtomicU64::new(0)),
+            window_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
             auto_collapsed_sidebar: Arc::new(AtomicBool::new(false)),
         };
 
@@ -1450,13 +1452,13 @@ fn source_icons_render_in_sidebar_headings_and_settings() {
             );
             let icon_src =
                 crate::markdown::ImageSource::Remote("https://mantis.example/api/icon?v=deadbeef0001".into());
-            let decoded = Arc::new(crate::markdown::DecodedImage {
-                width: 2,
-                height: 2,
-                rgba: vec![
+            let decoded = Arc::new(crate::markdown::DecodedImage::from_rgba(
+                2,
+                2,
+                vec![
                     0x20, 0x90, 0xf0, 0xff, 0x20, 0x90, 0xf0, 0xff, 0x20, 0x90, 0xf0, 0xff, 0x20, 0x90, 0xf0, 0xff,
                 ],
-            });
+            ));
             app.media
                 .write()
                 .unwrap()
@@ -1636,5 +1638,274 @@ fn color_picker_preview_survives_apply_and_github_heading_uses_github_section() 
         assert!(ps.get_inspect_changed_only());
         assert_eq!(ps.get_inspect_selected(), 1);
         assert!(ps.get_inspect_show_diff());
+    });
+}
+
+#[test]
+fn ram_optimizations_lazy_wheel_modal_cleanup_readme_slice_and_in_place_icon_patch() {
+    run_on_ui_thread(|| {
+        let source_url = "https://guild.example".to_string();
+        let addon_icon_url = "https://guild.example/api/addons/alpha/icon".to_string();
+        let server_icon_url = "https://guild.example/api/icon?v=1234567890ab".to_string();
+        let h = HeadlessHarness::new(|app| {
+            app.settings.sources.clear();
+            app.settings.allow_unsigned = true;
+            app.settings.sources.push(Source {
+                name: "Guild".into(),
+                url: source_url.clone(),
+                key: None,
+                kind: SourceKind::Signed,
+                auto_update: false,
+            });
+            app.source_auth.insert(
+                source_url.clone(),
+                addon_shared::AuthInfo {
+                    server_icon: Some("/api/icon?v=1234567890ab".into()),
+                    ..Default::default()
+                },
+            );
+            let mut remote = sample_remote("alpha", "Alpha", "1.0.0", 1, "sha1");
+            remote.info.icon = Some("/api/addons/alpha/icon".into());
+            remote.info.long_description = (1..=12)
+                .map(|i| format!("## Section {i}\n\nParagraph {i}\n"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            app.remote.insert(source_url.clone(), Ok(vec![remote]));
+            app.expanded_sections.insert(source_url.clone());
+        });
+
+        h.pump_and_render();
+
+        // 1. Color wheel is NOT eagerly generated on window open; opens lazily and clears on cancel.
+        let ss = h.ui.global::<SettingsState>();
+        assert_eq!(
+            ss.get_color_picker_wheel().size(),
+            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(0, 0).size()
+        );
+        ss.invoke_open_color_picker("accent".into());
+        assert_eq!(ss.get_color_picker_wheel().size().width, 220);
+        ss.invoke_picker_cancel();
+        assert_eq!(ss.get_color_picker_wheel().size().width, 0);
+
+        // 2. Expanded card slices inline readme_blocks to <= 8 while ReadmeDialog loads all blocks & clears on close.
+        let card_key = format!("{source_url}|alpha");
+        h.ui.set_expanded_key(card_key.clone().into());
+        h.ui.invoke_expanded_changed(card_key.into());
+        h.pump_and_render();
+        let items = h.ui.get_items();
+        let row = (0..items.row_count())
+            .filter_map(|i| items.row_data(i))
+            .find(|it| it.kind == "addon" && it.addon.id == "alpha")
+            .expect("alpha addon row present");
+        let expanded = h.ui.get_expanded_details();
+        assert_eq!(expanded.readme_blocks.row_count(), 8);
+        assert!(expanded.readme_total_blocks > 8);
+        assert!(!row.addon.has_icon);
+
+        h.ui.invoke_open_readme_dialog(source_url.clone().into(), "alpha".into());
+        h.pump_and_render();
+        assert!(h.ui.get_show_readme());
+        assert_eq!(
+            h.ui.get_readme_dialog_blocks().row_count(),
+            expanded.readme_total_blocks as usize
+        );
+        h.ui.set_show_readme(false);
+        h.pump_and_render();
+        assert_eq!(h.ui.get_readme_dialog_blocks().row_count(), 0);
+
+        // 3. In-place icon patching updates List addon, List heading, Sidebar, and Settings without apply().
+        let decoded = Arc::new(crate::markdown::DecodedImage::from_rgba(2, 2, vec![0xff; 16]));
+        let addon_icon_src = crate::markdown::ImageSource::SourceIcon {
+            source_url: source_url.clone(),
+            url: addon_icon_url,
+        };
+        let server_icon_src = crate::markdown::ImageSource::Remote(server_icon_url);
+        crate::view_model::patch_icons(
+            &h.ui,
+            vec![(addon_icon_src, decoded.clone()), (server_icon_src, decoded)],
+        );
+        let items = h.ui.get_items();
+        let patched_addon = (0..items.row_count())
+            .filter_map(|i| items.row_data(i))
+            .find(|it| it.kind == "addon" && it.addon.id == "alpha")
+            .unwrap();
+        assert!(patched_addon.addon.has_icon);
+        let patched_heading = (0..items.row_count())
+            .filter_map(|i| items.row_data(i))
+            .find(|it| it.kind == "source" && it.key == source_url)
+            .unwrap();
+        assert!(patched_heading.has_source_icon);
+        let sidebar = h.ui.get_sidebar_sources();
+        let patched_sidebar = (0..sidebar.row_count())
+            .filter_map(|i| sidebar.row_data(i))
+            .find(|s| s.key == source_url)
+            .unwrap();
+        assert!(patched_sidebar.has_icon);
+        let sources = h.ui.get_sources();
+        assert!(sources.row_data(0).unwrap().has_icon);
+
+        // 4. Closing Settings and Publish clears heavy models (changelog_items, inspect_files).
+        h.ui.set_show_settings(true);
+        h.pump_and_render();
+        crate::view_model::apply_changelog(
+            &h.ui,
+            "https://github.com/plushie-aa/add-on-me",
+            &[crate::api::ChangelogRelease {
+                tag: "v0.5.0".into(),
+                title: "v0.5.0".into(),
+                date: "2026-12-09".into(),
+                body: "- Test".into(),
+                url: "https://github.com/plushie-aa/add-on-me/releases/tag/v0.5.0".into(),
+                prerelease: false,
+            }],
+            "0.5.0",
+        );
+        assert_eq!(ss.get_changelog_items().row_count(), 1);
+        h.ui.set_show_settings(false);
+        h.pump_and_render();
+        assert_eq!(ss.get_changelog_items().row_count(), 0);
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_rss_mb() -> (f64, f64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let parse_kb = |prefix: &str| -> f64 {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            / 1024.0
+    };
+    (parse_kb("VmRSS:"), parse_kb("VmHWM:"))
+}
+
+/// Measures actual RSS across large addon catalogs (List, Grid, icons, and tray-idle trim).
+/// Run manually with: `cargo test -p add-on-me bench_large_addon_list_ram -- --ignored --nocapture`
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore]
+fn bench_large_addon_list_ram() {
+    run_on_ui_thread(|| {
+        let trim = || unsafe {
+            libc::malloc_trim(0);
+        };
+        let report = |label: &str| {
+            trim();
+            let (rss, hwm) = read_linux_rss_mb();
+            eprintln!("[ram-bench] {label:<42} RSS = {rss:6.1} MiB   Peak(HWM) = {hwm:6.1} MiB");
+        };
+
+        report("0. baseline (before AppWindow)");
+
+        let source_url = "https://bench.example".to_string();
+        let make_remotes = |n: usize, with_icon: bool| -> Vec<RemoteAddon> {
+            (0..n)
+                .map(|i| {
+                    let mut r = sample_remote(
+                        &format!("addon_{i:04}"),
+                        &format!("Benchmark Addon #{i:04}"),
+                        "1.2.3",
+                        (i as u64) + 1,
+                        &format!("{i:064x}"),
+                    );
+                    r.info.author = format!("Author{}", i % 37);
+                    r.info.description =
+                        "Compact description for benchmarking realistic Slint AddonCard widget memory usage.".into();
+                    r.info.tags = vec!["ui".into(), "hud".into(), format!("cat{}", i % 8)];
+                    r.info.downloads = Some((i as u64 + 1) * 42);
+                    r.info.like_percentage = Some(92);
+                    if with_icon {
+                        r.info.icon = Some(format!("/api/addons/addon_{i:04}/icon"));
+                    }
+                    r
+                })
+                .collect()
+        };
+
+        let h = HeadlessHarness::new(|app| {
+            app.settings.sources.clear();
+            app.settings.allow_unsigned = true;
+            app.settings.sources.push(Source {
+                name: "Benchmark Catalog".into(),
+                url: source_url.clone(),
+                key: None,
+                kind: SourceKind::Signed,
+                auto_update: false,
+            });
+            app.settings.view_mode = crate::settings::ViewMode::List;
+            app.remote.insert(source_url.clone(), Ok(Vec::new()));
+        });
+        h.pump_and_render();
+        report("1. empty AppWindow (0 addons)");
+
+        for &count in &[100usize, 300, 500, 1000] {
+            let remotes = make_remotes(count, false);
+            {
+                let mut app = h.ctx.shared.write_or_recover();
+                app.settings.view_mode = crate::settings::ViewMode::List;
+                app.expanded_sections.remove(&source_url);
+                app.remote.insert(source_url.clone(), Ok(remotes));
+            }
+            let snap = h.ctx.shared.read_or_recover().snapshot();
+            apply(&h.ui, snap, 2, &Default::default());
+            h.pump_and_render();
+            report(&format!("2.{count} addons (collapsed section)"));
+
+            {
+                let mut app = h.ctx.shared.write_or_recover();
+                app.expanded_sections.insert(source_url.clone());
+                app.settings.view_mode = crate::settings::ViewMode::List;
+            }
+            let snap = h.ctx.shared.read_or_recover().snapshot();
+            apply(&h.ui, snap, 2, &Default::default());
+            h.pump_and_render();
+            report(&format!("3.{count} addons (expanded List)"));
+
+            {
+                let mut app = h.ctx.shared.write_or_recover();
+                app.settings.view_mode = crate::settings::ViewMode::Grid;
+            }
+            let snap = h.ctx.shared.read_or_recover().snapshot();
+            apply(&h.ui, snap, 2, &Default::default());
+            h.pump_and_render();
+            report(&format!("4.{count} addons (expanded Grid 2-col)"));
+        }
+
+        // 200 addons with 72x72 decoded RGBA8 icons populated in MediaCache + IMAGE_CACHE.
+        {
+            let remotes = make_remotes(200, true);
+            let mut app = h.ctx.shared.write_or_recover();
+            app.settings.view_mode = crate::settings::ViewMode::List;
+            app.expanded_sections.insert(source_url.clone());
+            app.remote.insert(source_url.clone(), Ok(remotes));
+            let mut media = app.media.write_or_recover();
+            for i in 0..200 {
+                let src = crate::markdown::ImageSource::SourceIcon {
+                    source_url: source_url.clone(),
+                    url: format!("{source_url}/api/addons/addon_{i:04}/icon"),
+                };
+                let dim = crate::markdown::MAX_ICON_DIM;
+                let img = Arc::new(crate::markdown::DecodedImage::from_rgba(
+                    dim,
+                    dim,
+                    vec![(i & 0xff) as u8; (dim * dim * 4) as usize],
+                ));
+                media.images.insert(src, crate::app::ImageState::Loaded(Some(img)));
+            }
+        }
+        let snap = h.ctx.shared.read_or_recover().snapshot();
+        apply(&h.ui, snap, 2, &Default::default());
+        h.pump_and_render();
+        report("5. 200 addons + 200 decoded 72x72 icons");
+
+        // Simulate close_to_tray(): clear caches, trim_for_idle, drop AppWindow.
+        h.ctx.shared.write_or_recover().trim_for_idle();
+        h.ctx.api.trim_cache_for_idle();
+        crate::view_model::clear_image_cache();
+        drop(h);
+        report("6. after tray close + trim_for_idle()");
     });
 }

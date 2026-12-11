@@ -202,10 +202,7 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
     let results = fetch_all_sources(shared, api, std::slice::from_ref(&source)).await?;
     let mut app = shared.write_or_recover();
     app.last_refreshed = Some(std::time::Instant::now());
-    app.media
-        .write_or_recover()
-        .images
-        .retain(|_, v| !matches!(v, ImageState::Loaded(None)));
+    app.media.write_or_recover().clear_failed_images();
     let mut found = 0usize;
     let mut rejected = 0usize;
     for (src, auth_info, result) in results {

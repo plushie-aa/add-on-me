@@ -1,6 +1,9 @@
 //! Installing and refreshing addons loaded from local .zip files.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use addon_shared::{clean_rel_path, AddonInfo};
 use anyhow::{anyhow, bail, Context, Result};
@@ -9,7 +12,8 @@ use crate::{
     api::{Api, RemoteAddon},
     installer,
     settings::{ManagedAddon, Source},
-    RwLockExt,
+    spool::Spool,
+    MutexExt, RwLockExt,
 };
 
 use super::ops::{apply_from, rescan_detected_async};
@@ -18,14 +22,60 @@ use super::{local_change, Shared};
 /// Maximum size accepted for a sibling `<zip>.kdl` config file (256 KiB).
 const MAX_LOCAL_KDL_BYTES: u64 = 256 * 1024;
 
-/// Reads a local zip (and optional sibling `<zip>.kdl`; `sync` ignored) into an [`AddonInfo`].
-pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
-    let (info, bytes, _) = read_local_zip_scanned(zip_path)?;
-    Ok((info, bytes))
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalZipStamp {
+    zip_len: u64,
+    zip_modified: Option<SystemTime>,
+    kdl_stamp: Option<(u64, Option<SystemTime>)>,
 }
 
-fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>, installer::ScannedArchive)> {
+fn stat_local_zip_stamp(zip_path: &Path) -> Option<LocalZipStamp> {
+    let zip_meta = std::fs::symlink_metadata(zip_path).ok()?;
+    if zip_meta.file_type().is_symlink() || !zip_meta.is_file() {
+        return None;
+    }
+    let kdl_path = zip_path.with_extension("kdl");
+    let kdl_stamp = match std::fs::symlink_metadata(&kdl_path) {
+        Ok(m) if !m.file_type().is_symlink() && m.is_file() => Some((m.len(), m.modified().ok())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => return None,
+    };
+    Some(LocalZipStamp {
+        zip_len: zip_meta.len(),
+        zip_modified: zip_meta.modified().ok(),
+        kdl_stamp,
+    })
+}
+
+fn sha256_reader<R: std::io::Read + std::io::Seek>(reader: &mut R, limit: u64) -> Result<(String, u64)> {
     use sha2::{Digest, Sha256};
+    reader.rewind().context("rewinding archive stream")?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            bail!("archive is larger than the {} allowed for an addon", human_size(limit));
+        }
+        hasher.update(&buf[..n]);
+    }
+    reader.rewind().context("rewinding archive stream")?;
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+/// Reads a local zip (and optional sibling `<zip>.kdl`; `sync` ignored) into an [`AddonInfo`].
+#[cfg(test)]
+pub fn read_local_zip(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>)> {
+    let (info, spool, _) = read_local_zip_scanned(zip_path)?;
+    Ok((info, spool.into_vec()?))
+}
+
+fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Spool, installer::ScannedArchive)> {
     use std::io::Read;
     let zip_meta =
         std::fs::symlink_metadata(zip_path).with_context(|| format!("could not read {}", zip_path.display()))?;
@@ -35,19 +85,22 @@ fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>, instal
     if !zip_meta.is_file() {
         bail!("{} is not a regular file", zip_path.display());
     }
-    let file = std::fs::File::open(zip_path).with_context(|| format!("could not read {}", zip_path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(crate::api::MAX_ZIP_BYTES + 1)
-        .read_to_end(&mut bytes)
+    let mut file = std::fs::File::open(zip_path).with_context(|| format!("could not read {}", zip_path.display()))?;
+    let fmeta = file
+        .metadata()
         .with_context(|| format!("could not read {}", zip_path.display()))?;
-    let size = bytes.len() as u64;
-    if size > crate::api::MAX_ZIP_BYTES {
+    if !fmeta.is_file() {
+        bail!("{} is not a regular file", zip_path.display());
+    }
+    if fmeta.len() > crate::api::MAX_ZIP_BYTES {
         bail!(
             "{} is larger than the {} allowed for an addon",
             zip_path.display(),
             human_size(crate::api::MAX_ZIP_BYTES)
         );
     }
+    let (sha256, size) = sha256_reader(&mut file, crate::api::MAX_ZIP_BYTES)
+        .with_context(|| format!("could not read {}", zip_path.display()))?;
     let file_name = zip_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -125,9 +178,9 @@ fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>, instal
         }
         stem.to_string()
     };
-    let scanned = installer::inspect_zip(&bytes).with_context(|| format!("in {}", zip_path.display()))?;
+    let scanned = installer::inspect_zip_reader(&mut file).with_context(|| format!("in {}", zip_path.display()))?;
     let lua_meta = scanned.main_lua().clone();
-    let sha256 = hex::encode(Sha256::digest(&bytes));
+    let spool = Spool::from_disk_file(file, size)?;
     let info = AddonInfo {
         id,
         name: config.name.or(lua_meta.name).unwrap_or_else(|| stem.to_string()),
@@ -169,7 +222,7 @@ fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Vec<u8>, instal
         restricted: false,
         signature: None,
     };
-    Ok((info, bytes, scanned))
+    Ok((info, spool, scanned))
 }
 
 /// Expands a leading `~`, `~/`, or `~\` to the user's home directory.
@@ -226,7 +279,7 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
         );
     }
     let read_path = path.clone();
-    let (info, bytes, scanned) = tokio::task::spawn_blocking(move || read_local_zip_scanned(&read_path))
+    let (info, spool, scanned) = tokio::task::spawn_blocking(move || read_local_zip_scanned(&read_path))
         .await
         .context("reading the zip failed")??;
     let source = Source::local(&path);
@@ -246,7 +299,7 @@ pub async fn install_local(shared: &Shared, api: &Api, zip_path: &str) -> Result
         app.local.insert(info.id.clone(), Ok(info.clone()));
     }
     let remote = RemoteAddon::from_signed(info.clone());
-    let outcome = apply_from(shared, api, &source, &remote, true, Some(bytes), Some(scanned)).await?;
+    let outcome = apply_from(shared, api, &source, &remote, true, Some(spool), Some(scanned)).await?;
     rescan_detected_async(shared).await;
     let dest = shared
         .read_or_recover()
@@ -280,8 +333,6 @@ pub async fn install_github(
     branch_override: &str,
     folder_override: &str,
 ) -> Result<String> {
-    use sha2::{Digest, Sha256};
-
     let target = crate::api::parse_github_url(raw_url, branch_override)?;
     let folder = {
         let custom = folder_override.trim();
@@ -327,18 +378,18 @@ pub async fn install_github(
         app.github_web_url.clone()
     };
 
-    let bytes = api.download_github_archive(&github_web_url, &target).await?;
+    let mut spool = api.download_github_archive_spool(&github_web_url, &target).await?;
     let repo_label = target.repo.clone();
-    let (bytes, scanned) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let scanned = installer::inspect_zip(&bytes).with_context(|| format!("in GitHub archive for {repo_label}"))?;
-        Ok((bytes, scanned))
+    let (spool, scanned, sha256, size) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (sha256, size) = sha256_reader(&mut spool, crate::api::MAX_ZIP_BYTES)
+            .with_context(|| format!("hashing GitHub archive for {repo_label}"))?;
+        let scanned =
+            installer::inspect_zip_reader(&mut spool).with_context(|| format!("in GitHub archive for {repo_label}"))?;
+        Ok((spool, scanned, sha256, size))
     })
     .await
     .context("validating downloaded GitHub archive failed")??;
     let lua_meta = scanned.main_lua().clone();
-
-    let sha256 = hex::encode(Sha256::digest(&bytes));
-    let size = bytes.len() as u64;
     let version = lua_meta
         .version
         .or_else(|| target.version_hint().map(str::to_string))
@@ -381,7 +432,7 @@ pub async fn install_github(
         signature: None,
     };
     let remote = RemoteAddon::from_signed(info.clone());
-    let outcome = apply_from(shared, api, &source, &remote, true, Some(bytes), Some(scanned)).await?;
+    let outcome = apply_from(shared, api, &source, &remote, true, Some(spool), Some(scanned)).await?;
     rescan_detected_async(shared).await;
     let dest = shared
         .read_or_recover()
@@ -392,10 +443,8 @@ pub async fn install_github(
     Ok(outcome.describe(&info, &dest))
 }
 
-/// Re-reads local addon zips, keeping zip bytes in memory only when a reinstall is needed.
-pub(crate) async fn refresh_local(
-    shared: &Shared,
-) -> Vec<(ManagedAddon, Result<(AddonInfo, Option<Vec<u8>>), String>)> {
+/// Re-reads local addon zips, skipping unchanged files via `(mtime, size)` and keeping file handles only when a reinstall is needed.
+pub(crate) async fn refresh_local(shared: &Shared) -> Vec<(ManagedAddon, Result<(AddonInfo, Option<Spool>), String>)> {
     let locals: Vec<ManagedAddon> = shared
         .read_or_recover()
         .settings
@@ -407,15 +456,47 @@ pub(crate) async fn refresh_local(
     let mut results = Vec::new();
     for record in locals {
         let zip = record.source.local_path().expect("filtered above");
-        let read = tokio::task::spawn_blocking(move || read_local_zip(&zip))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r.map_err(|e| format!("{e:#}")));
+        let cached_info = {
+            let app = shared.read_or_recover();
+            let cache = app.local_zip_cache.lock_or_recover();
+            cache.get(&zip).cloned()
+        };
+        let zip_for_task = zip.clone();
+        let record_for_task = record.clone();
+        let read = tokio::task::spawn_blocking(move || -> Result<(AddonInfo, Option<Spool>, Option<LocalZipStamp>)> {
+            let stamp = stat_local_zip_stamp(&zip_for_task);
+            if let (Some(ref cur), Some((ref prev, ref info))) = (&stamp, &cached_info) {
+                if cur == prev && info.id == record_for_task.id && local_change(&record_for_task, info).is_none() {
+                    return Ok((info.clone(), None, stamp));
+                }
+            }
+            let (info, spool, _) = read_local_zip_scanned(&zip_for_task)?;
+            Ok((info, Some(spool), stamp))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+
+        if let Ok((ref info, _, Some(ref stamp))) = read {
+            let app = shared.read_or_recover();
+            let mut cache = app.local_zip_cache.lock_or_recover();
+            if cache.len() >= 128 && !cache.contains_key(&zip) {
+                cache.clear();
+            }
+            cache.insert(zip.clone(), (stamp.clone(), info.clone()));
+        } else {
+            shared.read_or_recover().local_zip_cache.lock_or_recover().remove(&zip);
+        }
+
         // The zip must still be the same addon.
-        let read = read.and_then(|(info, bytes)| {
+        let read = read.and_then(|(info, spool, _)| {
             if info.id == record.id {
-                let bytes = local_change(&record, &info).map(|_| bytes);
-                Ok((info, bytes))
+                let needed_spool = if local_change(&record, &info).is_some() {
+                    spool
+                } else {
+                    None
+                };
+                Ok((info, needed_spool))
             } else {
                 Err(format!("the zip now holds a different addon ({})", info.id))
             }

@@ -17,6 +17,7 @@ mod integration_tests;
 pub mod markdown;
 pub mod self_update;
 pub mod settings;
+pub mod spool;
 
 pub use reqwest::Url;
 

@@ -1,5 +1,7 @@
 use super::*;
 
+static DECODE_SEM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 /// Normalizes a GitHub `(repo, branch)` cache key (empty branch defaults to `"main"`).
 pub(crate) fn readme_cache_key(repo: &str, branch: &str) -> (String, String) {
     let repo = repo.trim().trim_matches('/').to_string();
@@ -24,7 +26,7 @@ pub fn begin_readme_fetch(shared: &Shared, repo: &str, branch: &str) -> Option<(
     if cache.readmes.contains_key(&key) {
         return None;
     }
-    cache.readmes.insert(key.clone(), ReadmeState::Loading);
+    cache.insert_readme(key.clone(), ReadmeState::Loading);
     Some((raw_url, key.0, key.1))
 }
 
@@ -34,8 +36,7 @@ pub async fn finish_readme_fetch(shared: &Shared, api: &Api, raw_base: &str, rep
     let fetched = api.github_readme_from(raw_base, &key.0, &key.1).await.ok().flatten();
     media
         .write_or_recover()
-        .readmes
-        .insert(key, ReadmeState::Loaded(fetched));
+        .insert_readme(key, ReadmeState::Loaded(fetched));
 }
 
 pub fn readme_targets_for(
@@ -69,54 +70,50 @@ pub fn begin_image_fetches(shared: &Shared, sources: Vec<ImageSource>) -> Vec<Im
     let mut cache = media.write_or_recover();
     let mut to_fetch = Vec::new();
     for src in sources {
-        if cache.images.contains_key(&src) {
-            continue;
+        if cache.begin_image_slot(src.clone()) {
+            to_fetch.push(src);
         }
-        if cache.images.len() >= MAX_CACHED_IMAGES {
-            // Evict failed fetches first, then at most 25% of loaded entries so active icons stay cached.
-            cache.images.retain(|_, v| !matches!(v, ImageState::Loaded(None)));
-            if cache.images.len() >= MAX_CACHED_IMAGES {
-                let target_drop = (MAX_CACHED_IMAGES / 4).max(1);
-                let to_drop: Vec<ImageSource> = cache
-                    .images
-                    .iter()
-                    .filter(|(_, v)| matches!(v, ImageState::Loaded(_)))
-                    .map(|(k, _)| k.clone())
-                    .take(target_drop)
-                    .collect();
-                for k in to_drop {
-                    cache.images.remove(&k);
-                }
-            }
-        }
-        if cache.images.len() >= MAX_CACHED_IMAGES {
-            break;
-        }
-        cache.images.insert(src.clone(), ImageState::Loading);
-        to_fetch.push(src);
     }
     to_fetch
 }
 
+/// Releases reserved `Loading` slots when a fetch batch is cancelled before those entries finish.
+pub fn cancel_image_fetches(shared: &Shared, sources: &[ImageSource]) {
+    if sources.is_empty() {
+        return;
+    }
+    let media = Arc::clone(&shared.read_or_recover().media);
+    let mut cache = media.write_or_recover();
+    for src in sources {
+        cache.cancel_loading_image(src);
+    }
+}
+
 pub async fn finish_image_fetch(shared: &Shared, api: &Api, source: ImageSource) {
-    finish_image_fetch_inner(shared, api, source, false).await;
+    let _ = finish_image_fetch_inner(shared, api, source, false).await;
 }
 
-pub async fn finish_icon_fetch(shared: &Shared, api: &Api, source: ImageSource) {
-    finish_image_fetch_inner(shared, api, source, true).await;
+pub async fn finish_icon_fetch(shared: &Shared, api: &Api, source: ImageSource) -> Option<Arc<DecodedImage>> {
+    finish_image_fetch_inner(shared, api, source, true).await
 }
 
-async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSource, is_icon: bool) {
+async fn finish_image_fetch_inner(
+    shared: &Shared,
+    api: &Api,
+    source: ImageSource,
+    is_icon: bool,
+) -> Option<Arc<DecodedImage>> {
     let media = Arc::clone(&shared.read_or_recover().media);
     let decoded = match &source {
         ImageSource::Local { base_dir, rel } => {
             let base = base_dir.clone();
             let rel = rel.clone();
+            let _decode_permit = DECODE_SEM.acquire().await.ok();
             tokio::task::spawn_blocking(move || {
                 if is_icon {
                     markdown::load_local_icon(&base, &rel)
                 } else {
-                    markdown::load_local_image(&base, &rel)
+                    markdown::load_local_readme_image(&base, &rel)
                 }
             })
             .await
@@ -161,16 +158,19 @@ async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSourc
                 .fetch_image(url, &allowed_origins, allow_http, auth_token.as_deref())
                 .await
             {
-                Ok(bytes) => tokio::task::spawn_blocking(move || {
-                    if is_icon {
-                        markdown::decode_icon(&bytes)
-                    } else {
-                        markdown::decode_image(&bytes)
-                    }
-                })
-                .await
-                .ok()
-                .flatten(),
+                Ok(bytes) => {
+                    let _decode_permit = DECODE_SEM.acquire().await.ok();
+                    tokio::task::spawn_blocking(move || {
+                        if is_icon {
+                            markdown::decode_icon(&bytes)
+                        } else {
+                            markdown::cache_readme_image(&bytes)
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
                 Err(_) => None,
             }
         }
@@ -180,22 +180,26 @@ async fn finish_image_fetch_inner(shared: &Shared, api: &Api, source: ImageSourc
                 (app.allowed_image_origins(), app.allow_http_images())
             };
             match api.fetch_image(url, &allowed_origins, allow_http, None).await {
-                Ok(bytes) => tokio::task::spawn_blocking(move || {
-                    if is_icon {
-                        markdown::decode_icon(&bytes)
-                    } else {
-                        markdown::decode_image(&bytes)
-                    }
-                })
-                .await
-                .ok()
-                .flatten(),
+                Ok(bytes) => {
+                    let _decode_permit = DECODE_SEM.acquire().await.ok();
+                    tokio::task::spawn_blocking(move || {
+                        if is_icon {
+                            markdown::decode_icon(&bytes)
+                        } else {
+                            markdown::cache_readme_image(&bytes)
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
                 Err(_) => None,
             }
         }
     };
+    let decoded = decoded.map(Arc::new);
     media
         .write_or_recover()
-        .images
-        .insert(source, ImageState::Loaded(decoded.map(Arc::new)));
+        .insert_image(source, ImageState::Loaded(decoded.clone()), is_icon);
+    decoded
 }

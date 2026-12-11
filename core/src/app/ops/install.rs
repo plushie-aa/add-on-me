@@ -49,7 +49,7 @@ pub(crate) async fn apply_from(
     source: &Source,
     remote: &RemoteAddon,
     force_zip: bool,
-    local_zip: Option<Vec<u8>>,
+    local_zip: Option<crate::spool::Spool>,
     pre_scanned: Option<installer::ScannedArchive>,
 ) -> Result<Outcome> {
     let info = &remote.info;
@@ -207,8 +207,8 @@ pub(crate) async fn apply_from(
         }
         let owned_paths = other_paths.clone();
         let reserved: std::collections::HashSet<String> = targets.iter().cloned().collect();
-        let bytes = match local_zip {
-            Some(bytes) => bytes,
+        let mut spool = match local_zip {
+            Some(spool) => spool,
             None if source.kind == SourceKind::Classic => {
                 // Pin the resolved tag before downloading so "latest" can't shift mid-download.
                 let rel = api.classic_release(&source.url, &info.id, "latest").await?;
@@ -218,10 +218,11 @@ pub(crate) async fn apply_from(
                 if rel.commit.is_some() {
                     effective_commit = rel.commit.clone();
                 }
-                api.download_classic(&source.url, &info.id, &rel, allow_http).await?
+                api.download_classic_spool(&source.url, &info.id, &rel, allow_http)
+                    .await?
             }
             None => {
-                api.download_authed(&source.url, info, auth_token.as_deref(), allow_http)
+                api.download_authed_spool(&source.url, info, auth_token.as_deref(), allow_http)
                     .await?
             }
         };
@@ -249,7 +250,7 @@ pub(crate) async fn apply_from(
         let (files, lua_meta) = tokio::task::spawn_blocking(move || -> Result<_> {
             let scanned = match pre_scanned {
                 Some(s) => s,
-                None => installer::inspect_zip(&bytes)?,
+                None => installer::inspect_zip_reader(&mut spool)?,
             };
             let lua_meta = scanned.main_lua().clone();
             apply_lua_fallbacks(
@@ -284,8 +285,8 @@ pub(crate) async fn apply_from(
                 }
                 Ok(())
             };
-            let files = installer::install_scanned(
-                &bytes,
+            let files = installer::install_scanned_reader(
+                &mut spool,
                 scanned,
                 installer::InstallOptions {
                     dest: &dest_for_task,
@@ -395,15 +396,20 @@ pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> 
             .source_by_url(source_url)
             .cloned()
             .ok_or_else(|| anyhow!("{source_url} is no longer a source."))?;
-        let catalog = match app.remote.get(source_url) {
-            Some(Ok(list)) => list.clone(),
-            _ => Vec::new(),
+        let list = match app.remote.get(source_url) {
+            Some(Ok(list)) => list.as_slice(),
+            _ => &[],
         };
-        let remote = catalog
+        let remote = list
             .iter()
             .find(|a| a.info.id == id)
             .cloned()
             .ok_or_else(|| anyhow!("{} does not offer {id}; press Refresh.", source.name))?;
+        let catalog = if remote.info.dependencies.is_empty() {
+            Vec::new()
+        } else {
+            list.to_vec()
+        };
         // Validate the root addon's transport, signature trust, and anti-rollback BEFORE installing dependencies.
         preflight_remote_trust_and_rollback(&app, &source, &remote)?;
         // Pressing the button on an up-to-date addon means "Reinstall".
@@ -450,7 +456,7 @@ pub async fn install(shared: &Shared, api: &Api, source_url: &str, id: &str) -> 
 pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingUpdate>, Vec<String>)> {
     let (sources, addons) = {
         let app = shared.read_or_recover();
-        app.media.write_or_recover().readmes.clear();
+        app.media.write_or_recover().clear_readmes();
         (collect_sources(&app, true), app.settings.addons.clone())
     };
     let fetched = fetch_all_sources(shared, api, &sources).await?;
@@ -1151,6 +1157,7 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
         {
             let mut app = shared.write_or_recover();
             app.settings.remove_addon(id);
+            app.local.remove(id);
             app.save()?;
         }
         sort_addons_txt_for(shared, &dir).await;
@@ -1166,6 +1173,7 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
         {
             let mut app = shared.write_or_recover();
             app.settings.remove_addon(id);
+            app.local.remove(id);
             app.save()?;
         }
         rescan_detected_async(shared).await;

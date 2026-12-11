@@ -865,7 +865,10 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 app::import_reviewed_profile(&c.shared, &c.api, preview).await
             });
             if started {
-                ctx.with_ui(|ui| ui.set_show_profile_import(false));
+                ctx.with_ui(|ui| {
+                    ui.set_show_profile_import(false);
+                    ui.set_profile_import_items(ModelRc::default());
+                });
             } else {
                 *ctx.pending_profile_import.lock_or_recover() = Some(preview_backup);
             }
@@ -874,8 +877,12 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
 
     ui.on_cancel_import_profile({
         let ctx = ctx.clone();
+        let weak = ui.as_weak();
         move || {
             *ctx.pending_profile_import.lock_or_recover() = None;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_profile_import_items(ModelRc::default());
+            }
         }
     });
 
@@ -1182,6 +1189,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             ss.set_color_picker_title(title.into());
             ss.set_color_picker_original(current);
             ss.set_color_picker_error("".into());
+            ss.set_color_picker_wheel(view_model::color_wheel_image());
             view_model::apply_color_picker_hsv(&ui, h, s, v, true);
             ss.set_color_picker_open(true);
         }
@@ -1290,6 +1298,8 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             let ss = ui.global::<SettingsState>();
             ss.set_color_picker_error("".into());
             ss.set_color_picker_open(false);
+            ss.set_color_picker_wheel(slint::Image::default());
+            view_model::clear_color_wheel_cache();
             let (preset, custom, accent) = {
                 let app = ctx.shared.read_or_recover();
                 (
@@ -1332,6 +1342,8 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 Ok(msg) => {
                     ss.set_color_picker_error("".into());
                     ss.set_color_picker_open(false);
+                    ss.set_color_picker_wheel(slint::Image::default());
+                    view_model::clear_color_wheel_cache();
                     refresh_view(&ctx);
                     show_result(&ctx, Ok(msg));
                 }
@@ -1505,9 +1517,14 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
 
     ui.on_expanded_changed({
         let ctx = ctx.clone();
+        let weak = ui.as_weak();
         move |key| {
             ctx.shared.write_or_recover().set_expanded_key(key.to_string());
-            refresh_view(&ctx);
+            if let Some(ui) = weak.upgrade() {
+                crate::refresh_view_sync(&ctx, &ui);
+            } else {
+                refresh_view(&ctx);
+            }
         }
     });
 
@@ -1620,10 +1637,21 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 return;
             }
             refresh_view(&ctx);
+            let mut gen_rx = ctx.window_gen.subscribe();
+            let my_gen = *gen_rx.borrow();
             let ctx = ctx.clone();
             ctx.runtime.clone().spawn(async move {
                 let image_jobs = if let Some((raw_base, r, b)) = readme_job {
-                    app::finish_readme_fetch(&ctx.shared, &ctx.api, &raw_base, &r, &b).await;
+                    let done = tokio::select! {
+                        _ = gen_rx.changed() => false,
+                        _ = app::finish_readme_fetch(&ctx.shared, &ctx.api, &raw_base, &r, &b) => true,
+                    };
+                    if !done || *gen_rx.borrow() != my_gen || ctx.ui.lock_or_recover().is_none() {
+                        if let Some(ic) = icon_job {
+                            app::cancel_image_fetches(&ctx.shared, &[ic]);
+                        }
+                        return;
+                    }
                     let (_, _, _, images) = app::readme_targets_for(&ctx.shared, &source_url, &id);
                     let jobs = app::begin_image_fetches(&ctx.shared, images);
                     refresh_view_coalesced(&ctx);
@@ -1634,30 +1662,113 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 if icon_job.is_none() && image_jobs.is_empty() {
                     return;
                 }
-                let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                const MAX_CONCURRENT_MEDIA: usize = 4;
                 let mut tasks = tokio::task::JoinSet::new();
+                let mut in_flight: std::collections::HashSet<markdown::ImageSource> = std::collections::HashSet::new();
                 if let Some(icon_src) = icon_job {
-                    let permit = sem.clone().acquire_owned().await.ok();
+                    in_flight.insert(icon_src.clone());
                     let shared = ctx.shared.clone();
                     let api = ctx.api.clone();
                     tasks.spawn(async move {
-                        let _permit = permit;
-                        app::finish_icon_fetch(&shared, &api, icon_src).await;
+                        app::finish_icon_fetch(&shared, &api, icon_src.clone()).await;
+                        icon_src
                     });
                 }
-                for src in image_jobs {
-                    let permit = sem.clone().acquire_owned().await.ok();
-                    let shared = ctx.shared.clone();
-                    let api = ctx.api.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        app::finish_image_fetch(&shared, &api, src).await;
-                    });
-                }
-                while tasks.join_next().await.is_some() {
+                let mut pending = image_jobs.into_iter();
+                loop {
+                    if *gen_rx.borrow() != my_gen || ctx.ui.lock_or_recover().is_none() {
+                        tasks.abort_all();
+                        let mut cancelled: Vec<markdown::ImageSource> = in_flight.drain().collect();
+                        cancelled.extend(pending);
+                        app::cancel_image_fetches(&ctx.shared, &cancelled);
+                        return;
+                    }
+                    while tasks.len() < MAX_CONCURRENT_MEDIA {
+                        let Some(src) = pending.next() else {
+                            break;
+                        };
+                        in_flight.insert(src.clone());
+                        let shared = ctx.shared.clone();
+                        let api = ctx.api.clone();
+                        tasks.spawn(async move {
+                            app::finish_image_fetch(&shared, &api, src.clone()).await;
+                            src
+                        });
+                    }
+                    if tasks.is_empty() {
+                        break;
+                    }
+                    let next_res = tokio::select! {
+                        _ = gen_rx.changed() => {
+                            tasks.abort_all();
+                            let mut cancelled: Vec<markdown::ImageSource> = in_flight.drain().collect();
+                            cancelled.extend(pending);
+                            app::cancel_image_fetches(&ctx.shared, &cancelled);
+                            return;
+                        }
+                        res = tasks.join_next() => res,
+                    };
+                    let Some(res) = next_res else {
+                        break;
+                    };
+                    if let Ok(done_src) = res {
+                        in_flight.remove(&done_src);
+                    }
                     refresh_view_coalesced(&ctx);
                 }
             });
+        }
+    });
+
+    ui.on_open_readme_dialog({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move |source_url, id| {
+            let Some(ui) = weak.upgrade() else { return };
+            let target_key = format!("{source_url}|{id}");
+            let found = {
+                let app = ctx.shared.read_or_recover();
+                app.snapshot().items.into_iter().find_map(|it| match it {
+                    app::Item::Addon(r) if r.source_url == source_url.as_str() && r.id == id.as_str() => {
+                        Some((r.name, r.details.readme_source, r.details.readme_blocks))
+                    }
+                    _ => None,
+                })
+            };
+            if let Some((name, readme_source, blocks)) = found {
+                let subtitle = if readme_source.is_empty() {
+                    "README.md".to_string()
+                } else {
+                    readme_source
+                };
+                ui.set_readme_dialog_key(target_key.into());
+                ui.set_readme_dialog_title(name.into());
+                ui.set_readme_dialog_subtitle(subtitle.into());
+                ui.set_readme_dialog_blocks(view_model::readme_blocks_model(&blocks, usize::MAX));
+                ui.set_show_readme(true);
+            }
+        }
+    });
+
+    ui.on_update_preview_closed({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move || {
+            let mut pending = ctx.pending_updates.lock_or_recover();
+            pending.clear();
+            pending.shrink_to_fit();
+            if let Some(ui) = weak.upgrade() {
+                ui.set_update_preview_items(ModelRc::default());
+            }
+        }
+    });
+
+    ui.on_settings_closed({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.global::<SettingsState>().set_changelog_items(ModelRc::default());
+            }
         }
     });
 }

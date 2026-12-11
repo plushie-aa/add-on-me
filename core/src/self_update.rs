@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Ordering,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -289,17 +289,67 @@ pub fn verify_on_disk_sha256(path: &Path, expected_sha256: &str) -> Result<()> {
     Ok(())
 }
 
+/// Verifies a [`crate::spool::Spool`] payload has a valid PE/ELF/Mach-O header matching `target`.
+pub fn verify_executable_format_spool(spool: &mut crate::spool::Spool, target: &str) -> Result<()> {
+    use std::io::Seek;
+    if spool.is_empty() {
+        bail!("refusing to replace the executable with an empty file");
+    }
+    if target.starts_with("windows-") {
+        let dos = spool.read_prefix(64).context("reading executable DOS header")?;
+        if dos.len() < 64 || &dos[0..2] != b"MZ" {
+            bail!("the downloaded Windows update is not a valid PE executable (missing MZ header)");
+        }
+        let pe_offset = u32::from_le_bytes([dos[0x3c], dos[0x3d], dos[0x3e], dos[0x3f]]) as u64;
+        if pe_offset.checked_add(6).is_none_or(|end| end > spool.len()) {
+            bail!("the downloaded Windows update is not a valid PE executable (missing PE signature)");
+        }
+        spool.seek(std::io::SeekFrom::Start(pe_offset))?;
+        let mut sig = [0u8; 6];
+        spool.read_exact(&mut sig).context("reading executable PE header")?;
+        spool.rewind_to_start()?;
+        if &sig[0..4] != b"PE\0\0" {
+            bail!("the downloaded Windows update is not a valid PE executable (missing PE signature)");
+        }
+        let machine = u16::from_le_bytes([sig[4], sig[5]]);
+        let expected = match target {
+            "windows-x86_64" => Some(0x8664),
+            "windows-aarch64" => Some(0xAA64),
+            "windows-x86" => Some(0x014C),
+            _ => None,
+        };
+        if let Some(exp) = expected {
+            if machine != exp {
+                bail!("the downloaded Windows update targets CPU 0x{machine:04x}, expected 0x{exp:04x} for {target}");
+            }
+        }
+        return Ok(());
+    }
+    let head = spool.read_prefix(64).context("reading executable header")?;
+    verify_executable_format(&head, target)
+}
+
 /// Atomically replaces `exe_path` after format and symlink checks (direct rename on Unix, `.old` swap on Windows).
 #[cfg(test)]
 pub fn replace_executable(exe_path: &Path, new_bytes: &[u8]) -> Result<PathBuf> {
     replace_executable_for_target(exe_path, new_bytes, &addon_shared::current_target())
 }
 
+#[cfg(test)]
 pub fn replace_executable_for_target(exe_path: &Path, new_bytes: &[u8], target: &str) -> Result<PathBuf> {
-    if new_bytes.is_empty() {
+    let mut spool = crate::spool::Spool::from_vec(new_bytes.to_vec());
+    replace_executable_spool_for_target(exe_path, &mut spool, target)
+}
+
+pub fn replace_executable_spool_for_target(
+    exe_path: &Path,
+    spool: &mut crate::spool::Spool,
+    target: &str,
+) -> Result<PathBuf> {
+    if spool.is_empty() {
         bail!("refusing to replace the executable with an empty file");
     }
-    verify_executable_format(new_bytes, target)?;
+    verify_executable_format_spool(spool, target)?;
 
     // Refuse symlinks on the target executable path to prevent redirect attacks.
     let target_meta = std::fs::symlink_metadata(exe_path)
@@ -338,12 +388,12 @@ pub fn replace_executable_for_target(exe_path: &Path, new_bytes: &[u8], target: 
     let resolved = strip_windows_verbatim(exe_path.to_path_buf());
     #[cfg(unix)]
     {
-        replace_unix(&resolved, new_bytes)?;
+        replace_unix_spool(&resolved, spool)?;
         Ok(resolved)
     }
     #[cfg(windows)]
     {
-        replace_via_backup(&resolved, new_bytes)?;
+        replace_via_backup_spool(&resolved, spool)?;
         Ok(resolved)
     }
 }
@@ -363,7 +413,7 @@ fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn replace_unix(target_exe: &Path, new_bytes: &[u8]) -> Result<()> {
+fn replace_unix_spool(target_exe: &Path, spool: &mut crate::spool::Spool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = target_exe
         .parent()
@@ -373,7 +423,7 @@ fn replace_unix(target_exe: &Path, new_bytes: &[u8]) -> Result<()> {
         .prefix(".addon-manager-update-")
         .tempfile_in(dir)
         .with_context(|| format!("creating update file in {}", dir.display()))?;
-    tmp.write_all(new_bytes).context("writing the new add on me binary")?;
+    spool.copy_to(&mut tmp).context("writing the new add on me binary")?;
     tmp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o755))
         .context("marking the new add on me binary executable")?;
@@ -385,8 +435,14 @@ fn replace_unix(target_exe: &Path, new_bytes: &[u8]) -> Result<()> {
 }
 
 /// Two-step `.old` swap for Windows (cannot overwrite a running exe), rolling back on failure.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 fn replace_via_backup(target_exe: &Path, new_bytes: &[u8]) -> Result<PathBuf> {
+    let mut spool = crate::spool::Spool::from_vec(new_bytes.to_vec());
+    replace_via_backup_spool(target_exe, &mut spool)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn replace_via_backup_spool(target_exe: &Path, spool: &mut crate::spool::Spool) -> Result<PathBuf> {
     let dir = target_exe
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -395,7 +451,7 @@ fn replace_via_backup(target_exe: &Path, new_bytes: &[u8]) -> Result<PathBuf> {
         .prefix(".addon-manager-update-")
         .tempfile_in(dir)
         .with_context(|| format!("creating update file in {}", dir.display()))?;
-    tmp.write_all(new_bytes).context("writing the new add on me binary")?;
+    spool.copy_to(&mut tmp).context("writing the new add on me binary")?;
     tmp.as_file().sync_all().ok();
     // Close the file handle before renaming so Windows does not reject the move.
     let staged = tmp.into_temp_path();

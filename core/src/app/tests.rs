@@ -4092,3 +4092,82 @@ fn security_and_bug_regressions() {
     assert_eq!(crate::detected::local_icon_rel(&files, "ab"), Some("icon.png"));
     assert_eq!(crate::detected::local_icon_rel(&["🎨🎨🎨🎨".to_string()], "a"), None);
 }
+
+#[test]
+fn media_cache_enforces_lru_byte_budgets_and_trim_for_idle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut app, _) = App::open(tmp.path().join("settings.kdl"));
+
+    // Exceed the 16 MiB decoded-image byte budget with 2 MiB README images; oldest entries must evict.
+    for i in 0..12 {
+        let src = ImageSource::Remote(format!("https://img.example/{i}.png"));
+        let img = Arc::new(DecodedImage::from_rgba(1024, 512, vec![0u8; 2 * 1024 * 1024]));
+        app.media
+            .write_or_recover()
+            .insert_image(src, ImageState::Loaded(Some(img)), false);
+    }
+    {
+        let media = app.media.read_or_recover();
+        assert!(media.image_bytes() <= MAX_CACHED_IMAGE_BYTES);
+        assert!(media.images.len() <= 8);
+        assert!(!media
+            .images
+            .contains_key(&ImageSource::Remote("https://img.example/0.png".into())));
+        assert!(media
+            .images
+            .contains_key(&ImageSource::Remote("https://img.example/11.png".into())));
+    }
+
+    // Regression: reaching MAX_CACHED_IMAGES with small icons must still allow begin_image_slot to evict and proceed.
+    {
+        let mut media = app.media.write_or_recover();
+        media.clear_for_idle();
+        let tiny = Arc::new(DecodedImage::from_rgba(2, 2, vec![0xff; 16]));
+        for i in 0..MAX_CACHED_IMAGES {
+            let src = ImageSource::Remote(format!("https://icon.example/{i}.png"));
+            media.insert_image(src, ImageState::Loaded(Some(tiny.clone())), true);
+        }
+        assert_eq!(media.images.len(), MAX_CACHED_IMAGES);
+        let extra = ImageSource::Remote("https://icon.example/extra.png".into());
+        assert!(
+            media.begin_image_slot(extra.clone()),
+            "begin_image_slot must evict an older entry instead of deadlocking at MAX_CACHED_IMAGES"
+        );
+        assert_eq!(media.images.len(), MAX_CACHED_IMAGES);
+        assert!(matches!(media.images.get(&extra), Some(ImageState::Loading)));
+        media.cancel_loading_image(&extra);
+        assert!(!media.images.contains_key(&extra));
+
+        let failed = ImageSource::Remote("https://icon.example/failed.png".into());
+        media.insert_image(failed.clone(), ImageState::Loaded(None), true);
+        media.clear_failed_images();
+        assert!(!media.images.contains_key(&failed));
+    }
+
+    // Exceed the 16-entry README cap; oldest entries must evict.
+    for i in 0..20 {
+        app.media.write_or_recover().insert_readme(
+            (format!("owner/repo-{i}"), "main".into()),
+            ReadmeState::Loaded(Some(format!("# Readme {i}\nBody text"))),
+        );
+    }
+    assert!(app.media.read_or_recover().readmes.len() <= MAX_CACHED_READMES);
+    assert!(app.media.read_or_recover().readme_bytes() <= MAX_CACHED_README_BYTES);
+
+    // Populate parsed_readmes + publish_status, then trim_for_idle must release them all.
+    let _ = app.cached_markdown_blocks("# Heading\n\nParagraph");
+    app.publish_status.insert(
+        "https://guild.example".into(),
+        addon_shared::publish::PublishStatus::default(),
+    );
+    app.trim_for_idle();
+
+    let media = app.media.read_or_recover();
+    assert!(media.images.is_empty());
+    assert!(media.readmes.is_empty());
+    assert_eq!(media.image_bytes(), 0);
+    assert_eq!(media.readme_bytes(), 0);
+    drop(media);
+    assert!(app.parsed_readmes.lock_or_recover().is_empty());
+    assert!(app.publish_status.is_empty());
+}

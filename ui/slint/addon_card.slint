@@ -1,7 +1,7 @@
 // Addon list section headings, Discord sign-in card, and addon card components.
 
 import { ListView, Spinner } from "std-widgets.slint";
-import { Theme, Colors, AddonRow, ListItem } from "theme.slint";
+import { Theme, Colors, AddonRow, AddonDetails, ListItem } from "theme.slint";
 import { SettingsState } from "state.slint";
 import { AccentButton, SoftButton, IconButton, Badge, Tag, Chevron, StarIcon, MarkdownView } from "components.slint";
 
@@ -512,6 +512,7 @@ component AddonActions inherits HorizontalLayout {
 // Expanded addon details panel shared between List inline view and Grid full-width drawer.
 export component AddonDetailsPanel inherits Rectangle {
     in property <AddonRow> addon;
+    in property <AddonDetails> details;
     in property <bool> busy;
     in property <bool> show-header: false;
     callback open-url(string);
@@ -575,7 +576,7 @@ export component AddonDetailsPanel inherits Rectangle {
                 }
             }
         }
-        if addon.release-notes-blocks.length > 0: Rectangle {
+        if details.release-notes-blocks.length > 0: Rectangle {
             background: Colors.window;
             border-radius: 6px;
             border-width: 1px;
@@ -596,25 +597,25 @@ export component AddonDetailsPanel inherits Rectangle {
                         font-weight: 700;
                     }
                     MarkdownView {
-                        blocks: addon.release-notes-blocks;
+                        blocks: details.release-notes-blocks;
                         compact: true;
                         max-blocks: 16;
                     }
                 }
             }
         }
-        if addon.readme-loading: HorizontalLayout {
+        if details.readme-loading: HorizontalLayout {
             spacing: 8px;
             alignment: start;
             Spinner { indeterminate: true; width: 14px; height: 14px; }
             Text { text: "Loading README.md…"; color: Colors.muted; font-size: 12px; vertical-alignment: center; }
         }
-        if !addon.readme-loading && addon.readme-blocks.length > 0: VerticalLayout {
+        if !details.readme-loading && details.readme-blocks.length > 0: VerticalLayout {
             spacing: 8px;
-            if addon.readme-source != "" || addon.readme-blocks.length > 8: HorizontalLayout {
+            if details.readme-source != "" || details.readme-total-blocks > 8: HorizontalLayout {
                 spacing: 8px;
                 Text {
-                    text: addon.readme-source != "" ? addon.readme-source : "Description";
+                    text: details.readme-source != "" ? details.readme-source : "Description";
                     color: Colors.muted;
                     font-size: 11px;
                     font-weight: 600;
@@ -622,33 +623,33 @@ export component AddonDetailsPanel inherits Rectangle {
                     horizontal-stretch: 1;
                 }
                 SoftButton {
-                    text: addon.readme-blocks.length > 8 ? "Read full README…" : "Open README";
+                    text: details.readme-total-blocks > 8 ? "Read full README…" : "Open README";
                     height: 26px;
                     clicked => { root.open-readme(); }
                 }
             }
             MarkdownView {
-                blocks: addon.readme-blocks;
-                max-blocks: 8;
+                blocks: details.readme-blocks;
+                max-blocks: 0;
                 max-image-height: 200px;
             }
-            if addon.readme-blocks.length > 8: HorizontalLayout {
+            if details.readme-total-blocks > 8: HorizontalLayout {
                 alignment: start;
                 SoftButton {
-                    text: "Show all " + addon.readme-blocks.length + " sections…";
+                    text: "Show all " + details.readme-total-blocks + " sections…";
                     height: 26px;
                     clicked => { root.open-readme(); }
                 }
             }
         }
-        if !addon.readme-loading && addon.readme-blocks.length == 0 && addon.long-description != "" && addon.long-description != addon.release-notes: Text {
-            text: addon.long-description;
+        if !details.readme-loading && details.readme-blocks.length == 0 && details.long-description != "" && details.long-description != details.release-notes: Text {
+            text: details.long-description;
             color: Colors.text-soft;
             wrap: word-wrap;
         }
         VerticalLayout {
             spacing: 3px;
-            for fact in addon.facts: HorizontalLayout {
+            for fact in details.facts: HorizontalLayout {
                 spacing: 8px;
                 Text { text: fact.label; color: Colors.muted; font-size: 12px; width: 92px; }
                 if fact.link == "": Text { text: fact.value; color: Colors.text-soft; font-size: 12px; wrap: word-wrap; horizontal-stretch: 1; }
@@ -670,22 +671,22 @@ export component AddonDetailsPanel inherits Rectangle {
                 }
             }
         }
-        if (addon.installed && addon.folder-path != "") || addon.id != "": HorizontalLayout {
+        if (addon.installed && details.folder-path != "") || addon.id != "": HorizontalLayout {
             alignment: start;
             spacing: 7px;
-            if addon.installed && addon.folder-path != "": SoftButton {
+            if addon.installed && details.folder-path != "": SoftButton {
                 text: "Open folder";
                 height: 26px;
                 text-size: 12px;
                 pad-x: 10px;
-                clicked => { root.open-folder(addon.folder-path); }
+                clicked => { root.open-folder(details.folder-path); }
             }
-            if addon.installed && addon.folder-path != "": SoftButton {
+            if addon.installed && details.folder-path != "": SoftButton {
                 text: SettingsState.copied-tag == "addon-path:" + addon.source-url + "|" + addon.id ? "Copied" : "Copy path";
                 height: 26px;
                 text-size: 12px;
                 pad-x: 10px;
-                clicked => { root.copy-text(addon.folder-path, "addon-path:" + addon.source-url + "|" + addon.id); }
+                clicked => { root.copy-text(details.folder-path, "addon-path:" + addon.source-url + "|" + addon.id); }
             }
             if addon.id != "": SoftButton {
                 text: SettingsState.copied-tag == "addon-id:" + addon.source-url + "|" + addon.id ? "Copied" : "Copy ID";
@@ -695,24 +696,24 @@ export component AddonDetailsPanel inherits Rectangle {
                 clicked => { root.copy-text(addon.id, "addon-id:" + addon.source-url + "|" + addon.id); }
             }
         }
-        if addon.files.length > 0: VerticalLayout {
+        if details.files.length > 0: VerticalLayout {
             spacing: 4px;
             Text {
                 text: addon.installed
-                    ? (addon.files.length == 1 ? "1 file installed" : addon.files.length + " files installed")
-                    : (addon.files.length == 1 ? "Keeps 1 file in sync with the server" : "Keeps " + addon.files.length + " files in sync with the server");
+                    ? (details.files.length == 1 ? "1 file installed" : details.files.length + " files installed")
+                    : (details.files.length == 1 ? "Keeps 1 file in sync with the server" : "Keeps " + details.files.length + " files in sync with the server");
                 color: Colors.muted;
                 font-size: 12px;
                 font-weight: 600;
             }
             Rectangle {
-                height: min(170px, addon.files.length * 24px + 8px);
+                height: min(170px, details.files.length * 24px + 8px);
                 border-radius: 6px;
                 border-width: 1px;
                 border-color: Colors.border;
                 clip: true;
                 ListView {
-                    for f in addon.files: HorizontalLayout {
+                    for f in details.files: HorizontalLayout {
                         height: 24px;
                         padding-left: 8px;
                         padding-right: 8px;
@@ -764,7 +765,7 @@ export component AddonDetailsPanel inherits Rectangle {
                 }
             }
         }
-        if addon.installed && addon.files.length == 0: Text {
+        if addon.installed && details.files.length == 0: Text {
             text: "No files recorded.";
             color: Colors.muted;
             font-size: 12px;
@@ -973,7 +974,7 @@ export component AddonCard inherits Rectangle {
                     alignment: start;
                     for tag[ti] in addon.tags: VerticalLayout {
                         alignment: center;
-                        if root.expanded || ti < 2 || addon.tag-active[ti]: Tag {
+                        Tag {
                             text: tag;
                             active: addon.tag-active[ti];
                             clicked => { root.tag-clicked(tag); }

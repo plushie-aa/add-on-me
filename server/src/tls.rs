@@ -23,7 +23,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
-use crate::{auth::DiscordAuth, metrics::ServerMetrics, publish::PublishService, routes::router_with_server_icon};
+use crate::{auth::DiscordAuth, metrics::ServerMetrics, publish::PublishService, routes::router_with_freshness};
 pub enum Transport {
     Https(RustlsConfig),
     /// Plain HTTP for development or local reverse-proxy use only.
@@ -46,6 +46,9 @@ pub struct Limits {
     /// (PNG/WebP/JPEG; falls back to `<dir>/icon.<ext>`). Served without auth even when
     /// `--require-auth` is enabled, alongside `/api/auth/info`.
     pub server_icon: Option<PathBuf>,
+    /// Minimum interval between disk-timestamp re-verifications for cached `/api/addons` listings
+    /// (`Duration::ZERO` verifies every cache check via single-flight; production `serve` uses 500ms).
+    pub listing_verify_freshness: Duration,
 }
 
 impl std::fmt::Debug for Limits {
@@ -59,6 +62,7 @@ impl std::fmt::Debug for Limits {
             .field("http2_keep_alive", &self.http2_keep_alive)
             .field("metrics_token", &self.metrics_token.as_ref().map(|_| "<redacted>"))
             .field("server_icon", &self.server_icon)
+            .field("listing_verify_freshness", &self.listing_verify_freshness)
             .finish()
     }
 }
@@ -71,9 +75,10 @@ impl Default for Limits {
             tls_handshake_timeout: Duration::from_secs(10),
             header_read_timeout: Duration::from_secs(15),
             write_timeout: Duration::from_secs(30),
-            http2_keep_alive: (Duration::from_secs(30), Duration::from_secs(10)),
+            http2_keep_alive: (Duration::from_secs(20), Duration::from_secs(10)),
             metrics_token: None,
             server_icon: None,
+            listing_verify_freshness: Duration::ZERO,
         }
     }
 }
@@ -122,7 +127,8 @@ pub async fn serve_with_options(
     server
         .http_builder()
         .http1()
-        .header_read_timeout(limits.header_read_timeout);
+        .header_read_timeout(limits.header_read_timeout)
+        .max_buf_size(16 * 1024);
     server
         .http_builder()
         .http2()
@@ -137,38 +143,51 @@ pub async fn serve_with_options(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| Arc::new(s.to_string()));
-    // Periodically sweep expired pending submissions when publishing is enabled.
-    let _ttl_sweeper = publish.as_ref().map(|pub_svc| {
-        let svc = Arc::clone(pub_svc);
+    // Periodically sweep expired pending submissions and trim idle auth/publish caches & SQLite WAL.
+    let _ttl_sweeper = (publish.is_some() || auth.is_some()).then(|| {
+        let pub_svc = publish.as_ref().map(Arc::clone);
+        let auth_svc = auth.as_ref().map(Arc::clone);
         AbortOnDrop(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticker.tick().await;
-                let expired = svc.sweep_expired_submissions().await;
-                if expired > 0 {
-                    println!("publish TTL sweeper: expired {expired} abandoned pending submission(s)");
+                if let Some(ref svc) = pub_svc {
+                    let expired = svc.sweep_expired_submissions().await;
+                    if expired > 0 {
+                        println!("publish TTL sweeper: expired {expired} abandoned pending submission(s)");
+                    }
+                    svc.sweep_idle_memory().await;
+                }
+                if let Some(ref a) = auth_svc {
+                    a.sweep_idle_memory().await;
                 }
             }
         }))
     });
-    let mut app_router = router_with_server_icon(
+    let mut app_router = router_with_freshness(
         dir,
         auth,
         publish,
         Arc::clone(&metrics),
         metrics_token,
         limits.server_icon.clone(),
+        limits.listing_verify_freshness,
     );
     if is_https {
         app_router = app_router.layer(axum::middleware::from_fn(hsts_header));
     }
     let app = app_router.into_make_service_with_connect_info::<SocketAddr>();
+    let h2_min_idle = limits
+        .http2_keep_alive
+        .0
+        .saturating_add(limits.http2_keep_alive.1)
+        .saturating_add(Duration::from_secs(5));
     let limit = ConnectionLimit {
         permits: Arc::new(Semaphore::new(limits.max_connections)),
         per_ip: Arc::default(),
         max_per_ip: limits.max_connections_per_ip,
-        idle_read_timeout: limits.write_timeout.max(Duration::from_secs(60)),
+        idle_read_timeout: limits.write_timeout.max(h2_min_idle).max(Duration::from_secs(60)),
         write_timeout: limits.write_timeout,
         metrics,
     };
@@ -331,6 +350,9 @@ impl Drop for IpSlot {
             *count -= 1;
             if *count == 0 {
                 counts.remove(&self.ip);
+                if counts.capacity() > 64 && counts.len() * 4 < counts.capacity() {
+                    counts.shrink_to(64);
+                }
             }
         }
     }

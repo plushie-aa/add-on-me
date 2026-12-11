@@ -1,9 +1,10 @@
 //! HTTP routes and Axum handlers for `addon-server`.
 
 use std::{
+    io::Write,
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{atomic::AtomicU64, Arc},
     time::{Duration, Instant},
 };
 
@@ -45,9 +46,10 @@ use crate::{
         addon_requires_auth, check_client_signature, check_no_symlinks_under_meta, check_signatures,
         collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy, open_verified_icon_file,
         open_verified_regular_file, policy_of, read_bounded_text, read_config, resolve_addon_icon, resolve_server_icon,
-        scan_with_policies, server_icon_url_path, try_cached_listing, AppState, CachedListing, FileStamp,
+        scan_with_policies, server_icon_url_path, try_cached_listing, AppState, CachedListing, CachedPublicListing,
+        FileStamp,
     },
-    publish::{PublishError, PublishService},
+    publish::{PublishError, PublishService, UploadPermit},
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
     PUBLISHER_KEY_FILE,
 };
@@ -89,6 +91,18 @@ pub fn router_with_server_icon(
     metrics: Arc<crate::metrics::ServerMetrics>,
     metrics_token: Option<Arc<String>>,
     server_icon: Option<PathBuf>,
+) -> Router {
+    router_with_freshness(dir, auth, publish, metrics, metrics_token, server_icon, Duration::ZERO)
+}
+
+pub(crate) fn router_with_freshness(
+    dir: PathBuf,
+    auth: Option<Arc<DiscordAuth>>,
+    publish: Option<Arc<PublishService>>,
+    metrics: Arc<crate::metrics::ServerMetrics>,
+    metrics_token: Option<Arc<String>>,
+    server_icon: Option<PathBuf>,
+    listing_verify_freshness: Duration,
 ) -> Router {
     const MAX_AUTH_POST_BYTES: usize = 4 * 1024;
     const MAX_PUBLISH_JSON_BYTES: usize = 32 * 1024;
@@ -191,7 +205,8 @@ pub fn router_with_server_icon(
     let compress_predicate = DefaultPredicate::new()
         .and(NotForContentType::new("application/zip"))
         .and(NotForContentType::new("application/octet-stream"));
-    let state = AppState::with_server_icon(dir, auth, publish, metrics, metrics_token, server_icon);
+    let state = AppState::with_server_icon(dir, auth, publish, metrics, metrics_token, server_icon)
+        .with_listing_freshness(listing_verify_freshness);
     app.layer(CompressionLayer::new().compress_when(compress_predicate))
         .layer(middleware::from_fn_with_state(state.clone(), security_headers))
         .with_state(state)
@@ -200,29 +215,31 @@ pub fn router_with_server_icon(
 async fn security_headers(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let start = Instant::now();
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let mut res = next.run(req).await;
-    let status = res.status().as_u16();
-    let latency_ms = start.elapsed().as_millis() as u64;
-    state.metrics.record_status(status);
-    if status >= 500 {
-        tracing::error!(method = %method, path = %path, status, latency_ms, "http request failed");
-    } else if status >= 400 && status != 404 {
-        tracing::warn!(method = %method, path = %path, status, latency_ms, "http request rejected");
-    } else if path == "/healthz" || status == 304 || status == 404 {
-        tracing::debug!(method = %method, path = %path, status, latency_ms, "http request");
-    } else {
-        tracing::info!(method = %method, path = %path, status, latency_ms, "http request");
-    }
-    let headers = res.headers_mut();
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-    // Prevent caching mutable manifests/keys and all publish endpoints so rollouts never serve stale state.
+    let uri = req.uri().clone();
+    let path = uri.path();
     let is_download = !path.starts_with("/api/publish/")
         && (path.ends_with("/download")
             || path.ends_with("/icon")
             || path.contains("/files/")
             || path.starts_with("/api/client/download/"));
+    let is_high_freq_read = path == "/healthz" || (method == axum::http::Method::GET && path == "/api/addons");
+    let mut res = next.run(req).await;
+    let status = res.status().as_u16();
+    let latency_ms = start.elapsed().as_millis() as u64;
+    state.metrics.record_status(status);
+    if status >= 500 {
+        tracing::error!(method = %method, path = %uri.path(), status, latency_ms, "http request failed");
+    } else if status >= 400 && status != 404 {
+        tracing::warn!(method = %method, path = %uri.path(), status, latency_ms, "http request rejected");
+    } else if is_high_freq_read || status == 304 || status == 404 {
+        tracing::debug!(method = %method, path = %uri.path(), status, latency_ms, "http request");
+    } else {
+        tracing::info!(method = %method, path = %uri.path(), status, latency_ms, "http request");
+    }
+    let headers = res.headers_mut();
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // Prevent caching mutable manifests/keys and all publish endpoints so rollouts never serve stale state.
     if !is_download || status >= 400 {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -446,7 +463,7 @@ async fn upload_timeout(req: Request, next: Next) -> Response {
 
 /// Pre-body guard for `POST /api/publish/submit`: enforces auth, publish role, rate limit, linked key,
 /// and acquires a concurrency semaphore permit BEFORE Axum buffers up to 48 MiB of JSON body.
-struct PublishSubmitGuard(Arc<PublishService>, VerifiedMember, tokio::sync::OwnedSemaphorePermit);
+struct PublishSubmitGuard(Arc<PublishService>, VerifiedMember, UploadPermit);
 
 impl FromRequestParts<AppState> for PublishSubmitGuard {
     type Rejection = ApiError;
@@ -460,7 +477,7 @@ impl FromRequestParts<AppState> for PublishSubmitGuard {
 
 /// Pre-body guard for `POST /api/publish/addon/sync/upsert`: enforces auth, publish role, rate limit,
 /// and acquires a concurrency semaphore permit BEFORE Axum buffers up to 12 MiB of JSON body.
-struct PublishSyncUpsertGuard(Arc<PublishService>, VerifiedMember, tokio::sync::OwnedSemaphorePermit);
+struct PublishSyncUpsertGuard(Arc<PublishService>, VerifiedMember, UploadPermit);
 
 impl FromRequestParts<AppState> for PublishSyncUpsertGuard {
     type Rejection = ApiError;
@@ -519,7 +536,7 @@ async fn publish_review_download(
     PublishFreshMember(publish, member): PublishFreshMember,
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
-    let (filename, bytes) = publish.staged_submission_zip(&member, &id).await?;
+    let (filename, file, len) = publish.staged_submission_zip_file(&member, &id).await?;
     let safe_name: String = filename
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
@@ -532,14 +549,14 @@ async fn publish_review_download(
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip".to_string()),
-            (header::CONTENT_LENGTH, bytes.len().to_string()),
+            (header::CONTENT_LENGTH, len.to_string()),
             (
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{disp_name}\""),
             ),
             (header::CACHE_CONTROL, "private, no-store".to_string()),
         ],
-        bytes,
+        Body::from_stream(ReaderStream::new(file.take(len))),
     )
         .into_response())
 }
@@ -744,35 +761,49 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
                     }
                 }
             }
-            let infos: Vec<AddonInfo> = entries.iter().map(|(i, _)| i.clone()).collect();
-            check_signatures(&state, &infos).await;
+            let info_refs: Vec<&AddonInfo> = entries.iter().map(|(i, _)| i).collect();
+            check_signatures(&state, &info_refs).await;
             let public_json = if state.auth.is_none() {
-                Some(serialize_json_with_etag(&infos)?)
+                Some(serialize_public_listing(&info_refs)?)
             } else {
                 None
             };
             if !skipped_any {
                 if let Some(dir_stamp) = dir_stamp {
-                    let file_stamps = Arc::new(collect_listing_stamps(&state, &infos).await);
+                    let file_stamps = Arc::new(collect_listing_stamps(&state, &info_refs).await);
+                    let cached_addons = if public_json.is_some() { Vec::new() } else { entries };
                     let built = Arc::new(CachedListing {
                         built_at: Instant::now(),
+                        verified_elapsed_ms: AtomicU64::new(0),
                         dir_stamp,
                         file_stamps,
-                        addons: entries,
+                        addons: cached_addons,
                         public_json,
                     });
-                    *state.listing_cache.lock().unwrap() = Some(built.clone());
+                    state.store_listing_cache(built.clone());
                     Some(built)
                 } else {
-                    if let Some((body, etag)) = public_json {
-                        return Ok(cached_json_response(&headers, &body, &etag, false));
+                    if let Some(ref pub_listing) = public_json {
+                        return Ok(cached_json_response(
+                            &headers,
+                            &pub_listing.json,
+                            pub_listing.gzip.as_ref(),
+                            &pub_listing.etag,
+                            false,
+                        ));
                     }
                     return filter_and_respond(&state, &headers, member.as_ref(), &entries);
                 }
             } else {
-                *state.listing_cache.lock().unwrap() = None;
-                if let Some((body, etag)) = public_json {
-                    return Ok(cached_json_response(&headers, &body, &etag, false));
+                state.clear_listing_cache();
+                if let Some(ref pub_listing) = public_json {
+                    return Ok(cached_json_response(
+                        &headers,
+                        &pub_listing.json,
+                        pub_listing.gzip.as_ref(),
+                        &pub_listing.etag,
+                        false,
+                    ));
                 }
                 return filter_and_respond(&state, &headers, member.as_ref(), &entries);
             }
@@ -781,8 +812,14 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
 
     let listing = cached_hit.expect("cached listing built above");
     if state.auth.is_none() {
-        if let Some((ref body, ref etag)) = listing.public_json {
-            return Ok(cached_json_response(&headers, body, etag, false));
+        if let Some(ref pub_listing) = listing.public_json {
+            return Ok(cached_json_response(
+                &headers,
+                &pub_listing.json,
+                pub_listing.gzip.as_ref(),
+                &pub_listing.etag,
+                false,
+            ));
         }
     }
 
@@ -795,14 +832,10 @@ fn filter_and_respond(
     member: Option<&VerifiedMember>,
     addons: &[(AddonInfo, AccessPolicy)],
 ) -> Result<Response, ApiError> {
-    let visible: Vec<AddonInfo> = addons
+    let visible: Vec<&AddonInfo> = addons
         .iter()
         .filter(|(_, policy)| check_addon_policy(state, member, policy).is_ok())
-        .map(|(info, policy)| {
-            let mut info = info.clone();
-            info.restricted = addon_requires_auth(state, policy);
-            info
-        })
+        .map(|(info, _)| info)
         .collect();
     json_with_etag(headers, &visible, state.auth.is_some())
 }
@@ -822,6 +855,51 @@ async fn get_client_release(State(state): State<AppState>, headers: HeaderMap) -
     json_with_etag(&headers, &release, vary_auth)
 }
 
+fn serialize_public_listing<T: serde::Serialize>(value: &T) -> Result<CachedPublicListing, ApiError> {
+    let (json, etag) = serialize_json_with_etag(value)?;
+    let gzip = if json.len() >= 256 {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        if enc.write_all(&json).is_ok() {
+            enc.finish()
+                .ok()
+                .filter(|gz| gz.len() < json.len())
+                .map(axum::body::Bytes::from)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(CachedPublicListing { json, gzip, etag })
+}
+
+fn client_accepts_gzip(req_headers: &HeaderMap) -> bool {
+    req_headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|part| {
+            let mut segs = part.split(';');
+            let encoding = segs.next().map(str::trim).unwrap_or("");
+            if !encoding.eq_ignore_ascii_case("gzip") && !encoding.eq_ignore_ascii_case("x-gzip") {
+                return false;
+            }
+            for param in segs {
+                if let Some(q) = param
+                    .trim()
+                    .strip_prefix("q=")
+                    .or_else(|| param.trim().strip_prefix("Q="))
+                {
+                    if q.trim().parse::<f32>().is_ok_and(|v| v <= 0.0) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+}
+
 fn serialize_json_with_etag<T: serde::Serialize>(value: &T) -> Result<(axum::body::Bytes, HeaderValue), ApiError> {
     let body = serde_json::to_vec(value).context("serializing JSON response")?;
     let digest = Sha256::digest(&body);
@@ -833,6 +911,7 @@ fn serialize_json_with_etag<T: serde::Serialize>(value: &T) -> Result<(axum::bod
 fn cached_json_response(
     req_headers: &HeaderMap,
     body: &axum::body::Bytes,
+    gzip: Option<&axum::body::Bytes>,
     etag_val: &HeaderValue,
     vary_auth: bool,
 ) -> Response {
@@ -847,6 +926,15 @@ fn cached_json_response(
 
     let mut res = if matched {
         StatusCode::NOT_MODIFIED.into_response()
+    } else if let Some(gz) = gzip.filter(|_| client_accepts_gzip(req_headers)) {
+        (
+            [
+                (header::CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                (header::CONTENT_ENCODING, HeaderValue::from_static("gzip")),
+            ],
+            gz.clone(),
+        )
+            .into_response()
     } else {
         (
             [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
@@ -855,9 +943,20 @@ fn cached_json_response(
             .into_response()
     };
     res.headers_mut().insert(header::ETAG, etag_val.clone());
-    if vary_auth {
-        res.headers_mut()
-            .insert(header::VARY, HeaderValue::from_static("Authorization"));
+    match (vary_auth, gzip.is_some()) {
+        (true, true) => {
+            res.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Authorization, Accept-Encoding"));
+        }
+        (true, false) => {
+            res.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Authorization"));
+        }
+        (false, true) => {
+            res.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        (false, false) => {}
     }
     res
 }
@@ -868,7 +967,7 @@ fn json_with_etag<T: serde::Serialize>(
     vary_auth: bool,
 ) -> Result<Response, ApiError> {
     let (body, etag_val) = serialize_json_with_etag(value)?;
-    Ok(cached_json_response(req_headers, &body, &etag_val, vary_auth))
+    Ok(cached_json_response(req_headers, &body, None, &etag_val, vary_auth))
 }
 
 async fn download_client_binary(
@@ -966,9 +1065,8 @@ async fn get_addon(
             check_addon_policy(&state, member.as_ref(), &policy)?;
         }
     }
-    let (mut info, policy) = load_info_with_policy(&state, &id, &path, &meta).await?;
-    info.restricted = addon_requires_auth(&state, &policy);
-    check_signatures(&state, std::slice::from_ref(&info)).await;
+    let (info, _) = load_info_with_policy(&state, &id, &path, &meta).await?;
+    check_signatures(&state, &[&info]).await;
     Ok(Json(info))
 }
 

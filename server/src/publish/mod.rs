@@ -70,7 +70,8 @@ const MAX_ZIP_ENTRIES: usize = 20_000;
 const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TOTAL_LUA_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_LUA_SCRIPTS: usize = 512;
-const MAX_CONCURRENT_SUBMITS: usize = 4;
+const MAX_CONCURRENT_SUBMITS: usize = 3;
+const MAX_CONCURRENT_INSPECTS: usize = 2;
 const MAX_SUBMISSIONS_HISTORY: usize = 500;
 const MAX_COLLAB_HISTORY: usize = 500;
 const MAX_PENDING_SUBMISSIONS_PER_USER: usize = 5;
@@ -337,6 +338,12 @@ pub(crate) struct StoredSubmission {
 }
 
 impl StoredSubmission {
+    pub(crate) fn mark_terminal(&mut self, status: &str) {
+        self.status = status.into();
+        self.long_description.clear();
+        self.long_description.shrink_to_fit();
+    }
+
     fn to_summary(&self) -> SubmissionSummary {
         SubmissionSummary {
             submission_id: self.submission_id.clone(),
@@ -496,6 +503,23 @@ fn webhook_embed_for(entry: &AuditEntry) -> Option<serde_json::Value> {
     }))
 }
 
+/// Owned upload concurrency guard combining a global semaphore permit and a per-user active-upload slot.
+pub(crate) struct UploadPermit {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    active_uploaders: Arc<Mutex<std::collections::HashSet<String>>>,
+    user_id: String,
+}
+
+impl Drop for UploadPermit {
+    fn drop(&mut self) {
+        let mut active = self.active_uploaders.lock().unwrap();
+        active.remove(&self.user_id);
+        if active.capacity() > 64 && active.len() * 4 < active.capacity() {
+            active.shrink_to(64);
+        }
+    }
+}
+
 pub struct PublishService {
     config: PublishConfig,
     quotas: PublishQuotas,
@@ -508,6 +532,10 @@ pub struct PublishService {
     state: RwLock<PersistedState>,
     /// Caps concurrent CPU/memory-heavy base64 + zip + Lua validation work.
     submit_semaphore: Arc<Semaphore>,
+    /// Caps each Discord user to at most 1 in-flight upload so one user cannot starve `submit_semaphore`.
+    active_uploaders: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// Caps concurrent reviewer zip diff / file inspection jobs.
+    inspect_semaphore: Arc<Semaphore>,
     challenges: Mutex<HashMap<String, PendingChallenge>>,
     /// Maps `action:user_id` to expiration instants (`now + window`) so heterogeneous windows prune cleanly.
     rate_limits: Mutex<HashMap<String, Vec<Instant>>>,
@@ -522,7 +550,13 @@ impl PublishService {
         std::fs::create_dir_all(config.state_dir.join("history"))
             .with_context(|| format!("creating publish history dir {}", config.state_dir.display()))?;
         let db = Arc::new(PublishDb::open(&config.state_dir)?);
-        let initial = db.load_all()?;
+        let mut initial = db.load_all()?;
+        for sub in &mut initial.submissions {
+            if sub.status != "pending" && !sub.long_description.is_empty() {
+                sub.long_description.clear();
+                sub.long_description.shrink_to_fit();
+            }
+        }
         sweep_orphaned_staged_files(&config.state_dir.join("staged"), &initial.submissions);
         Ok(PublishService {
             config,
@@ -532,6 +566,8 @@ impl PublishService {
             write_lock: tokio::sync::Mutex::new(()),
             state: RwLock::new(initial),
             submit_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBMITS)),
+            active_uploaders: Arc::default(),
+            inspect_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_INSPECTS)),
             challenges: Mutex::default(),
             rate_limits: Mutex::default(),
             expired_submissions_total: AtomicU64::new(0),
@@ -550,6 +586,8 @@ impl PublishService {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
             .user_agent(concat!("addon-server/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("building publish webhook HTTP client")?;
@@ -685,12 +723,33 @@ impl PublishService {
         self.config.state_dir.join("unpublished")
     }
 
+    fn acquire_upload_permit(&self, user_id: &str) -> Result<UploadPermit, PublishError> {
+        {
+            let mut active = self.active_uploaders.lock().unwrap();
+            if !active.insert(user_id.to_string()) {
+                return Err(PublishError::too_many_requests(
+                    "You already have an upload in progress; wait for it to finish before starting another.",
+                ));
+            }
+        }
+        match self.submit_semaphore.clone().try_acquire_owned() {
+            Ok(permit) => Ok(UploadPermit {
+                _permit: permit,
+                active_uploaders: Arc::clone(&self.active_uploaders),
+                user_id: user_id.to_string(),
+            }),
+            Err(_) => {
+                self.active_uploaders.lock().unwrap().remove(user_id);
+                Err(PublishError::too_many_requests(
+                    "Server is busy validating other addon uploads; please retry in a moment.",
+                ))
+            }
+        }
+    }
+
     /// Pre-body guard for `POST /api/publish/submit`: checks publish role, per-user rate limit,
     /// linked author key, and acquires an owned validation semaphore permit BEFORE buffering 48 MiB.
-    pub(crate) async fn acquire_submit_precheck(
-        &self,
-        member: &VerifiedMember,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, PublishError> {
+    pub(crate) async fn acquire_submit_precheck(&self, member: &VerifiedMember) -> Result<UploadPermit, PublishError> {
         self.check_can_submit(member)?;
         self.check_user_rate_limit("submit", &member.user.id, 20, Duration::from_secs(600))?;
         {
@@ -701,9 +760,7 @@ impl PublishService {
                 ));
             }
         }
-        self.submit_semaphore.clone().try_acquire_owned().map_err(|_| {
-            PublishError::too_many_requests("Server is busy validating other addon uploads; please retry in a moment.")
-        })
+        self.acquire_upload_permit(&member.user.id)
     }
 
     /// Pre-body guard for `POST /api/publish/addon/sync/upsert`: checks publish role, per-user rate limit,
@@ -712,7 +769,7 @@ impl PublishService {
     pub(crate) async fn acquire_sync_upsert_precheck(
         &self,
         member: &VerifiedMember,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, PublishError> {
+    ) -> Result<UploadPermit, PublishError> {
         self.check_user_rate_limit("sync_file", &member.user.id, 30, Duration::from_secs(60))?;
         self.check_can_submit(member)?;
         let is_reviewer = self.is_reviewer(member);
@@ -733,9 +790,7 @@ impl PublishService {
                 ));
             }
         }
-        self.submit_semaphore.clone().try_acquire_owned().map_err(|_| {
-            PublishError::too_many_requests("Server is busy validating other addon uploads; please retry in a moment.")
-        })
+        self.acquire_upload_permit(&member.user.id)
     }
 
     async fn snapshot_state(&self) -> PersistedState {
@@ -862,13 +917,37 @@ impl PublishService {
             }
             let created = addon_shared::parse_utc_timestamp_secs(&sub.created_at).unwrap_or(0);
             if created > 0 && created <= cutoff {
-                sub.status = "expired".into();
+                sub.mark_terminal("expired");
                 sub.review_note = "Expired: pending submission exceeded review TTL.".into();
                 self.collect_staged_cleanup_paths(sub, &mut paths);
                 expired.push(sub.clone());
             }
         }
         (expired, paths)
+    }
+
+    /// Periodically prunes expired challenges/rate limits, shrinks map slack, and trims SQLite WAL/cache.
+    pub async fn sweep_idle_memory(&self) {
+        let now = Instant::now();
+        {
+            let mut ch = self.challenges.lock().unwrap();
+            ch.retain(|_, c| now.duration_since(c.created_at) < CHALLENGE_TTL);
+            if ch.capacity() > 64 && ch.len() * 4 < ch.capacity() {
+                ch.shrink_to(64);
+            }
+        }
+        {
+            let mut rl = self.rate_limits.lock().unwrap();
+            rl.retain(|_, expiries| {
+                expiries.retain(|exp| now < *exp);
+                !expiries.is_empty()
+            });
+            if rl.capacity() > 64 && rl.len() * 4 < rl.capacity() {
+                rl.shrink_to(64);
+            }
+        }
+        let db = Arc::clone(&self.db);
+        let _ = tokio::task::spawn_blocking(move || db.trim_memory()).await;
     }
 
     /// Collects live Prometheus metrics for publishing state and disk usage.

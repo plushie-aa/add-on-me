@@ -289,10 +289,18 @@ impl App {
         struct SectionEntry {
             heading: SourceHeading,
             rows: Vec<Row>,
+            /// Total addons in this section (equals `rows.len()`, or full count when `rows` only built installed items).
+            total_count: usize,
             sidebar_kind: &'static str,
             status_tone: &'static str,
         }
         let mut sections: Vec<SectionEntry> = Vec::new();
+        let selected_hint = if expand_all {
+            None
+        } else {
+            self.settings.selected_source.as_deref()
+        };
+        let is_narrow_selection = matches!(selected_hint, Some(k) if k != ALL_SOURCES_KEY);
 
         // Addon sources come first (with ArcheAge Classic catalogs ahead of custom servers).
         let ordered_sources = self
@@ -340,7 +348,8 @@ impl App {
                 icon_source,
                 ..SourceHeading::new(&source.url, &source.name)
             };
-            let rows = match self.remote.get(&source.url) {
+            let installed_only = is_narrow_selection && selected_hint != Some(source.url.as_str());
+            let (rows, total_count) = match self.remote.get(&source.url) {
                 Some(Ok(list)) => {
                     if source.kind == SourceKind::Signed && source.key.is_some() {
                         heading.key_mismatch_count = list
@@ -362,7 +371,7 @@ impl App {
                             "Your Discord account is missing a required role on this server.".into()
                         };
                     }
-                    self.source_rows(source, list, &idx)
+                    self.source_rows(source, list, &idx, installed_only)
                 }
                 Some(Err(why)) => {
                     if auth_enabled && auth_required && auth_user.is_empty() && why.contains("Sign in with Discord") {
@@ -372,11 +381,15 @@ impl App {
                         heading.note = why.clone();
                         heading.error = true;
                     }
-                    self.record_rows(|m| m.source.url == source.url, "Installed", &idx)
+                    let rows = self.record_rows(|m| m.source.url == source.url, "Installed", &idx);
+                    let len = rows.len();
+                    (rows, len)
                 }
                 None => {
                     heading.note = "Not checked yet".into();
-                    self.record_rows(|m| m.source.url == source.url, "Installed", &idx)
+                    let rows = self.record_rows(|m| m.source.url == source.url, "Installed", &idx);
+                    let len = rows.len();
+                    (rows, len)
                 }
             };
             let status_tone = if heading.error || heading.auth_status == "forbidden" || heading.key_mismatch_count > 0 {
@@ -392,6 +405,7 @@ impl App {
             };
             sections.push(SectionEntry {
                 heading,
+                total_count,
                 rows,
                 sidebar_kind: "server",
                 status_tone,
@@ -416,6 +430,7 @@ impl App {
                     note: "Installed directly from GitHub URLs. Press Reinstall to pull the latest archive.".into(),
                     ..SourceHeading::new(GITHUB_SECTION, "GitHub")
                 },
+                total_count: github_direct.len(),
                 rows: github_direct,
                 sidebar_kind: "github",
                 status_tone: "",
@@ -436,6 +451,7 @@ impl App {
                     note: "Their source was removed from Settings.".into(),
                     ..SourceHeading::new(OTHER_SECTION, "Other installed addons")
                 },
+                total_count: others.len(),
                 rows: others,
                 sidebar_kind: "other",
                 status_tone: "",
@@ -449,6 +465,7 @@ impl App {
                     note: "Installed from zip files. When a zip changes, it shows up as an update.".into(),
                     ..SourceHeading::new(LOCAL_SECTION, "This computer")
                 },
+                total_count: locals.len(),
                 rows: locals,
                 sidebar_kind: "local",
                 status_tone: "",
@@ -461,6 +478,7 @@ impl App {
                     note: "Detected in your addon folder (manual installs or Classic Addon Manager).".into(),
                     ..SourceHeading::new(DETECTED_SECTION, "Installed in addon folder")
                 },
+                total_count: detected_rows.len(),
                 rows: detected_rows,
                 sidebar_kind: "local",
                 status_tone: "",
@@ -469,8 +487,29 @@ impl App {
 
         // Compute global totals, deduplicated installed rows for Dashboard, and sidebar entries
         // (ordered: Dashboard -> All -> Servers -> GitHub -> Other -> Local).
+        let effective_selected = match self.settings.selected_source.as_deref() {
+            Some(DASHBOARD_KEY) => DASHBOARD_KEY.to_string(),
+            Some(ALL_SOURCES_KEY) => ALL_SOURCES_KEY.to_string(),
+            Some(k) if sections.iter().any(|s| s.heading.key == k) => k.to_string(),
+            _ => ALL_SOURCES_KEY.to_string(),
+        };
+        // If `selected_hint` pointed to a removed source, fall back and rebuild full rows for All sources.
+        if is_narrow_selection && effective_selected == ALL_SOURCES_KEY {
+            for s in &mut sections {
+                if s.sidebar_kind == "server" && s.rows.len() != s.total_count {
+                    if let Some(source) = self.source_by_url(&s.heading.key) {
+                        if let Some(Ok(list)) = self.remote.get(&source.url) {
+                            let (rows, total_count) = self.source_rows(source, list, &idx, false);
+                            s.rows = rows;
+                            s.total_count = total_count;
+                        }
+                    }
+                }
+            }
+        }
         let mut dashboard_by_id: HashMap<String, (u8, usize)> = HashMap::new();
-        let mut dashboard_candidates: Vec<Row> = Vec::new();
+        let mut dashboard_count_updates: HashSet<String> = HashSet::new();
+        let mut all_total_count = 0usize;
         let dashboard_rank = |r: &Row| -> u8 {
             if FilterBy::Updates.matches(r) {
                 3
@@ -481,6 +520,7 @@ impl App {
             }
         };
         for s in &sections {
+            all_total_count += s.total_count;
             for r in &s.rows {
                 seen_total_addons.insert((r.source_url.clone(), r.id.clone()));
                 if FilterBy::Updates.matches(r) && seen_total_updates.insert((r.source_url.clone(), r.id.clone())) {
@@ -491,23 +531,27 @@ impl App {
                     let rank = dashboard_rank(r);
                     match dashboard_by_id.get(&key).copied() {
                         Some((prev_rank, slot)) if rank > prev_rank => {
-                            dashboard_candidates[slot] = r.clone();
-                            dashboard_by_id.insert(key, (rank, slot));
+                            dashboard_by_id.insert(key.clone(), (rank, slot));
                         }
                         Some(_) => {}
                         None => {
-                            let slot = dashboard_candidates.len();
-                            dashboard_candidates.push(r.clone());
-                            dashboard_by_id.insert(key, (rank, slot));
+                            let slot = dashboard_by_id.len();
+                            dashboard_by_id.insert(key.clone(), (rank, slot));
                         }
+                    }
+                    if FilterBy::Updates.matches(r) {
+                        dashboard_count_updates.insert(key);
                     }
                 }
             }
         }
-        let dashboard_updates = dashboard_candidates
-            .iter()
-            .filter(|r| FilterBy::Updates.matches(r))
-            .count();
+        let dashboard_total = dashboard_by_id.len();
+        let dashboard_updates = dashboard_count_updates.len();
+        let all_sources_count = if is_narrow_selection && effective_selected != ALL_SOURCES_KEY {
+            all_total_count
+        } else {
+            seen_total_addons.len()
+        };
 
         let mut sidebar_sources: Vec<SidebarSource> = Vec::with_capacity(sections.len() + 2);
         sidebar_sources.push(SidebarSource {
@@ -515,7 +559,7 @@ impl App {
             name: "Dashboard".into(),
             kind: "dashboard",
             initial: "D".into(),
-            count: dashboard_candidates.len(),
+            count: dashboard_total,
             updates: dashboard_updates,
             status_tone: "",
             selected: false,
@@ -528,7 +572,7 @@ impl App {
             name: "All sources".into(),
             kind: "all",
             initial: "*".into(),
-            count: seen_total_addons.len(),
+            count: all_sources_count,
             updates: total_updates,
             status_tone: "",
             selected: false,
@@ -558,7 +602,7 @@ impl App {
                 name: display_name,
                 kind: s.sidebar_kind,
                 initial,
-                count: s.rows.len(),
+                count: s.total_count,
                 updates,
                 status_tone: s.status_tone,
                 selected: false,
@@ -573,17 +617,13 @@ impl App {
             }
         }
 
-        let effective_selected = match self.settings.selected_source.as_deref() {
-            Some(k) if sidebar_sources.iter().any(|s| s.key == k) => k.to_string(),
-            _ => ALL_SOURCES_KEY.to_string(),
-        };
         for s in &mut sidebar_sources {
             s.selected = s.key == effective_selected;
         }
         let total_addon_count = sidebar_sources
             .iter()
             .find(|s| s.selected)
-            .map_or(seen_total_addons.len(), |s| s.count);
+            .map_or(all_sources_count, |s| s.count);
         let single_source = effective_selected != ALL_SOURCES_KEY;
 
         let mut state = SectionBuildState {
@@ -598,6 +638,30 @@ impl App {
             seen_shown: &mut seen_shown,
         };
         if effective_selected == DASHBOARD_KEY {
+            // Move winning installed rows directly without cloning.
+            let mut winners: HashMap<String, (u8, usize)> = HashMap::with_capacity(dashboard_total);
+            let mut dashboard_candidates: Vec<Row> = Vec::with_capacity(dashboard_total);
+            for s in sections {
+                for r in s.rows {
+                    if !r.installed {
+                        continue;
+                    }
+                    let key = r.id.to_ascii_lowercase();
+                    let rank = dashboard_rank(&r);
+                    match winners.get(&key).copied() {
+                        Some((prev_rank, slot)) if rank > prev_rank => {
+                            dashboard_candidates[slot] = r;
+                            winners.insert(key, (rank, slot));
+                        }
+                        Some(_) => {}
+                        None => {
+                            let slot = dashboard_candidates.len();
+                            dashboard_candidates.push(r);
+                            winners.insert(key, (rank, slot));
+                        }
+                    }
+                }
+            }
             if !dashboard_candidates.is_empty() {
                 let heading = SourceHeading {
                     note: "Installed addons across all configured servers and your addon folder.".into(),
@@ -732,7 +796,7 @@ impl App {
                         .icon
                         .as_deref()
                         .or_else(|| installed.and_then(|m| crate::detected::local_icon_rel(&m.files, &m.path)))
-                        .or_else(|| on_disk.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
+                        .or_else(|| on_disk.and_then(|d| d.icon_file.as_deref()));
                     let (repo, branch, long_desc) = match (installed, detected) {
                         (Some(m), _) if m.source.url == source.url => {
                             let (r, b) = if !info.repo.is_empty() {
@@ -767,6 +831,7 @@ impl App {
                         }
                         (None, None) => (info.repo.as_str(), info.branch.as_str(), info.long_description.as_str()),
                     };
+                    let local_readme = on_disk.and_then(|d| d.read_readme());
                     return self.collect_card_readme_targets(
                         long_desc,
                         &IconLookup {
@@ -781,7 +846,7 @@ impl App {
                         &ReadmeLookup {
                             repo,
                             branch,
-                            local_readme: on_disk.and_then(|d| d.readme.as_deref()),
+                            local_readme: local_readme.as_deref(),
                             local_dir: local_dir.as_deref(),
                             card_key: None,
                             allowed_hosts: &allowed_hosts,
@@ -800,7 +865,8 @@ impl App {
                 .icon
                 .as_deref()
                 .or_else(|| crate::detected::local_icon_rel(&m.files, &m.path))
-                .or_else(|| detected.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
+                .or_else(|| detected.and_then(|d| d.icon_file.as_deref()));
+            let local_readme = detected.and_then(|d| d.read_readme());
             return self.collect_card_readme_targets(
                 &m.long_description,
                 &IconLookup {
@@ -815,7 +881,7 @@ impl App {
                 &ReadmeLookup {
                     repo: &m.repo,
                     branch: &m.branch,
-                    local_readme: detected.and_then(|d| d.readme.as_deref()),
+                    local_readme: local_readme.as_deref(),
                     local_dir: local_dir.as_deref(),
                     card_key: None,
                     allowed_hosts: &allowed_hosts,
@@ -834,7 +900,8 @@ impl App {
                     }
                     DetectedOrigin::Manual => (None, "", ""),
                 };
-                let icon_ref = cam_icon.or_else(|| crate::detected::local_icon_rel(&d.files, &d.folder));
+                let icon_ref = cam_icon.or(d.icon_file.as_deref());
+                let local_readme = d.read_readme();
                 return self.collect_card_readme_targets(
                     "",
                     &IconLookup {
@@ -849,7 +916,7 @@ impl App {
                     &ReadmeLookup {
                         repo: cam_repo,
                         branch: cam_branch,
-                        local_readme: d.readme.as_deref(),
+                        local_readme: local_readme.as_deref(),
                         local_dir: Some(&local_dir),
                         card_key: None,
                         allowed_hosts: &allowed_hosts,
@@ -1268,16 +1335,16 @@ impl App {
             .map(|r| r.info.sync.iter().map(|s| (s.target.as_str(), s.live)).collect())
             .unwrap_or_default();
         let remote_id = remote.map(|r| r.info.id.as_str()).unwrap_or("");
-        for f in &d.files {
+        for f in d.list_files() {
             if seen.insert(f.clone()) {
                 if let Some(&live) = remote_sync.get(f.as_str()) {
                     files.push(DetailFile::syncable(
                         f.clone(),
-                        !self.is_pre_sync_disabled(remote_id, f),
+                        !self.is_pre_sync_disabled(remote_id, &f),
                         live,
                     ));
                 } else {
-                    files.push(DetailFile::plain(f.clone()));
+                    files.push(DetailFile::plain(f));
                 }
             }
         }
@@ -1310,12 +1377,13 @@ impl App {
         };
         let local_dir = d.install_dir.join(&d.folder);
         let card_key = format!("{card_source_url}|{card_id}");
+        let local_readme = d.read_readme();
         self.populate_readme_with(
             &mut details,
             &ReadmeLookup {
                 repo,
                 branch,
-                local_readme: d.readme.as_deref(),
+                local_readme: local_readme.as_deref(),
                 local_dir: Some(&local_dir),
                 card_key: Some(&card_key),
                 allowed_hosts: &idx.allowed_hosts,
@@ -1452,7 +1520,7 @@ impl App {
                             lua.and_then(|l| l.version.clone()).unwrap_or_default()
                         };
                         let note = join_note([
-                            Some(format!("{} files", d.files.len())),
+                            Some(format!("{} files", d.file_count)),
                             (!d.in_addons_txt).then(|| "not in addons.txt".into()),
                         ]);
                         (
@@ -1488,7 +1556,7 @@ impl App {
                             version,
                             status,
                             tone,
-                            format!("{} file{}", d.files.len(), if d.files.len() == 1 { "" } else { "s" }),
+                            format!("{} file{}", d.file_count, if d.file_count == 1 { "" } else { "s" }),
                         )
                     }
                 };
@@ -1509,7 +1577,7 @@ impl App {
                     }
                     DetectedOrigin::Manual => (None, "", ""),
                 };
-                let icon_ref = cam_icon.or_else(|| crate::detected::local_icon_rel(&d.files, &d.folder));
+                let icon_ref = cam_icon.or(d.icon_file.as_deref());
                 let (icon, icon_source) = self.resolve_icon_with(&IconLookup {
                     icon: icon_ref,
                     source_base: None,
@@ -1610,9 +1678,9 @@ impl App {
         }
         // Also surface any additional files currently present on disk (e.g. `.data/`).
         if let Some(d) = detected {
-            for f in &d.files {
+            for f in d.list_files() {
                 if seen.insert(f.clone()) {
-                    files.push(make_file(f.clone()));
+                    files.push(make_file(f));
                 }
             }
         }
@@ -1680,12 +1748,13 @@ impl App {
         };
         let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
         let card_key = format!("{card_source_url}|{}", m.id);
+        let local_readme = detected.and_then(|d| d.read_readme());
         self.populate_readme_with(
             &mut details,
             &ReadmeLookup {
                 repo,
                 branch,
-                local_readme: detected.and_then(|d| d.readme.as_deref()),
+                local_readme: local_readme.as_deref(),
                 local_dir: local_dir.as_deref(),
                 card_key: Some(&card_key),
                 allowed_hosts: &idx.allowed_hosts,
@@ -1702,7 +1771,7 @@ impl App {
             .icon
             .as_deref()
             .or_else(|| crate::detected::local_icon_rel(&m.files, &m.path))
-            .or_else(|| detected.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
+            .or_else(|| detected.and_then(|d| d.icon_file.as_deref()));
         let (icon, icon_source) = self.resolve_icon_with(&IconLookup {
             icon: icon_ref,
             source_base: Some(m.source.url.as_str()),
@@ -1780,26 +1849,39 @@ impl App {
     }
 
     /// Rows for what `source` lists, plus its installed addons it no longer lists.
-    fn source_rows(&self, source: &Source, list: &[RemoteAddon], idx: &RowIndex<'_>) -> Vec<Row> {
+    /// When `installed_only` is true, non-installed remote rows are skipped while returning the full section count.
+    fn source_rows(
+        &self,
+        source: &Source,
+        list: &[RemoteAddon],
+        idx: &RowIndex<'_>,
+        installed_only: bool,
+    ) -> (Vec<Row>, usize) {
         let place = |m: &ManagedAddon| self.place(m);
-        let mut rows = Vec::with_capacity(list.len());
+        let mut rows = Vec::with_capacity(if installed_only { 16 } else { list.len() });
         let mut listed_ids: HashSet<&str> = HashSet::with_capacity(list.len());
+        let mut total_count = 0usize;
         for remote in list {
             let info = &remote.info;
-            listed_ids.insert(info.id.as_str());
+            if listed_ids.insert(info.id.as_str()) {
+                total_count += 1;
+            }
             let installed = idx.managed_by_id.get(info.id.as_str()).copied();
-            let sync = sync_note(info, |t| match installed {
-                Some(m) => !m.is_sync_disabled(t),
-                None => !self.is_pre_sync_disabled(&info.id, t),
-            });
-            let trust = self.trust(source, info);
-            let unsigned = trust == Trust::Unsigned;
             let detected = if installed.is_none() {
                 idx.find_detected_unmanaged(&info.path)
                     .or_else(|| idx.find_detected_unmanaged(&info.id))
             } else {
                 None
             };
+            if installed_only && installed.is_none() && detected.is_none() {
+                continue;
+            }
+            let sync = sync_note(info, |t| match installed {
+                Some(m) => !m.is_sync_disabled(t),
+                None => !self.is_pre_sync_disabled(&info.id, t),
+            });
+            let trust = self.trust(source, info);
+            let unsigned = trust == Trust::Unsigned;
             let on_disk = installed.and_then(|m| idx.detected_for_managed(self, m)).or(detected);
             let local_dir = installed
                 .and_then(|m| (!m.path.is_empty()).then(|| m.install_dir.join(&m.path)))
@@ -1808,7 +1890,7 @@ impl App {
                 .icon
                 .as_deref()
                 .or_else(|| installed.and_then(|m| crate::detected::local_icon_rel(&m.files, &m.path)))
-                .or_else(|| on_disk.and_then(|d| crate::detected::local_icon_rel(&d.files, &d.folder)));
+                .or_else(|| on_disk.and_then(|d| d.icon_file.as_deref()));
             let (icon, icon_source) = self.resolve_icon_with(&IconLookup {
                 icon: icon_ref,
                 source_base: Some(source.url.as_str()),
@@ -1888,7 +1970,7 @@ impl App {
                             details.readme_blocks.clear();
                             details.readme_images.clear();
                             details.readme_source.clear();
-                            let local_md = on_disk.and_then(|d| d.readme.as_deref());
+                            let local_md = on_disk.and_then(|d| d.read_readme());
                             let local_dir = (!m.path.is_empty()).then(|| m.install_dir.join(&m.path));
                             let card_key = format!("{}|{}", source.url, info.id);
                             self.populate_readme_with(
@@ -1896,7 +1978,7 @@ impl App {
                                 &ReadmeLookup {
                                     repo: &info.repo,
                                     branch: &info.branch,
-                                    local_readme: local_md,
+                                    local_readme: local_md.as_deref(),
                                     local_dir: local_dir.as_deref(),
                                     card_key: Some(&card_key),
                                     allowed_hosts: &idx.allowed_hosts,
@@ -2187,13 +2269,14 @@ impl App {
         // Installed from this source but no longer listed by it.
         for m in &self.settings.addons {
             if m.source.url == source.url && !listed_ids.contains(m.id.as_str()) {
+                total_count += 1;
                 rows.push(Row {
                     status: "No longer offered".into(),
                     ..self.record_row(m, idx)
                 });
             }
         }
-        rows
+        (rows, total_count)
     }
 
     pub fn last_refreshed_label(&self) -> String {

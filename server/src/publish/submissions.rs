@@ -18,7 +18,7 @@ impl PublishService {
         app_state: &AppState,
         member: &VerifiedMember,
         mut req: PublishSubmitRequest,
-        _submit_permit: tokio::sync::OwnedSemaphorePermit,
+        _submit_permit: UploadPermit,
     ) -> Result<PublishSubmitResponse, PublishError> {
         let id = req.id.trim().to_string();
         if !is_valid_id(&id) || is_reserved_addon_id(&id) {
@@ -785,7 +785,7 @@ impl PublishService {
                 && prev.submitter_id == member.user.id
                 && prev.status == "pending"
             {
-                prev.status = "superseded".into();
+                prev.mark_terminal("superseded");
                 superseded_subs.push(prev.clone());
                 self.collect_staged_cleanup_paths(prev, &mut superseded_paths);
             }
@@ -1151,7 +1151,7 @@ impl PublishService {
         if removed_active {
             for s in &mut st.submissions {
                 if s.addon_id == addon_id && s.is_update && s.submitter_id == collab_id && s.status == "pending" {
-                    s.status = "cancelled".into();
+                    s.mark_terminal("cancelled");
                     s.review_note = "Cancelled: collaborator access was revoked by the addon owner.".into();
                     updated_subs.push(s.clone());
                     self.collect_staged_cleanup_paths(s, &mut cleanup_paths);
@@ -1228,7 +1228,7 @@ impl PublishService {
         self.collect_staged_cleanup_paths(&sub, &mut cleanup_paths);
 
         if !req.approve {
-            st.submissions[idx].status = "rejected".into();
+            st.submissions[idx].mark_terminal("rejected");
             st.submissions[idx].review_note = note.clone();
             let sub_for_db = st.submissions[idx].clone();
             self.commit_tx(st, move |tx| tx.upsert_submission(&sub_for_db))
@@ -1395,7 +1395,7 @@ impl PublishService {
 
         let record_for_db = record.clone();
         st.addons.insert(sub.addon_id.clone(), record);
-        st.submissions[idx].status = "approved".into();
+        st.submissions[idx].mark_terminal("approved");
         st.submissions[idx].review_note = note.clone();
         let sub_for_db = st.submissions[idx].clone();
         // Clear recovery-mode forced review only if this submission was signed by the author's
@@ -1586,6 +1586,12 @@ impl PublishService {
             let existing = st.addons.get(&sub.addon_id).cloned();
             (sub, existing)
         };
+        let _inspect_permit = self
+            .inspect_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| PublishError::internal(anyhow::anyhow!("inspect semaphore closed: {e}")))?;
         let zip_path = self.staged_zip_path(&sub.submission_id);
         let expected_sha = sub.zip_sha256.clone();
         let is_update = sub.is_update || existing_addon.is_some();
@@ -1632,12 +1638,14 @@ impl PublishService {
         })
     }
 
-    /// Reviewer-only download of a pending submission's verified staged zip.
-    pub async fn staged_submission_zip(
+    /// Reviewer-only streaming download of a pending submission's verified staged zip.
+    pub async fn staged_submission_zip_file(
         &self,
         member: &VerifiedMember,
         submission_id: &str,
-    ) -> Result<(String, Vec<u8>), PublishError> {
+    ) -> Result<(String, tokio::fs::File, u64), PublishError> {
+        use std::io::{Seek, SeekFrom};
+
         if !self.is_reviewer(member) {
             return Err(PublishError::forbidden(
                 "Only server moderators with a reviewer role can download pending submissions.",
@@ -1658,14 +1666,39 @@ impl PublishService {
         };
         let zip_path = self.staged_zip_path(&sub.submission_id);
         let expected_sha = sub.zip_sha256.clone();
-        let bytes = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
-            let bytes = read_no_symlink(&zip_path)?
+        let expected_size = sub.zip_size;
+        let (file, len) = tokio::task::spawn_blocking(move || -> anyhow::Result<(std::fs::File, u64)> {
+            let (mut file, len) = open_regular_no_symlink(&zip_path)?
                 .ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
-            let actual = hex::encode(Sha256::digest(&bytes));
+            if len != expected_size || len > MAX_PUBLISH_READ_BYTES {
+                bail!("staged zip size mismatch or exceeds limit");
+            }
+            let mut hasher = Sha256::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut hashed: u64 = 0;
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .with_context(|| format!("hashing {}", zip_path.display()))?;
+                if n == 0 {
+                    break;
+                }
+                hashed = hashed.saturating_add(n as u64);
+                if hashed > len {
+                    bail!("staged zip size changed during hash verification");
+                }
+                hasher.update(&buf[..n]);
+            }
+            if hashed != len {
+                bail!("staged zip size changed during hash verification");
+            }
+            let actual = hex::encode(hasher.finalize());
             if !actual.eq_ignore_ascii_case(&expected_sha) {
                 bail!("staged zip hash mismatch");
             }
-            Ok(bytes)
+            file.seek(SeekFrom::Start(0))
+                .with_context(|| format!("rewinding {}", zip_path.display()))?;
+            Ok((file, len))
         })
         .await
         .map_err(|e| PublishError::internal(e.into()))?
@@ -1679,12 +1712,12 @@ impl PublishService {
             addon_id: Some(sub.addon_id.clone()),
             target_id: Some(sub.submission_id.clone()),
             outcome: "ok",
-            detail: format!("bytes={}", bytes.len()),
+            detail: format!("bytes={len}"),
         })
         .await;
 
         let filename = format!("{}-{}.zip", sub.addon_id, sub.submission_id);
-        Ok((filename, bytes))
+        Ok((filename, tokio::fs::File::from_std(file), len))
     }
 
     /// Unpublishes (yanks) a live addon from the catalog. Allowed for the addon owner (signed) or a reviewer.
@@ -1811,7 +1844,7 @@ impl PublishService {
         let mut updated_subs = Vec::new();
         for s in &mut st.submissions {
             if s.addon_id.eq_ignore_ascii_case(&addon_id) && s.status == "pending" {
-                s.status = "cancelled".into();
+                s.mark_terminal("cancelled");
                 s.review_note = "Cancelled: addon was unpublished.".into();
                 updated_subs.push(s.clone());
                 self.collect_staged_cleanup_paths(s, &mut cleanup_paths);
@@ -2029,9 +2062,12 @@ impl PublishService {
                         )));
                     }
                     let zip_path = dir.join(format!("{id_io}.zip"));
-                    let zip_bytes = read_no_symlink(&zip_path)
+                    let zip_exists = open_regular_no_symlink(&zip_path)
                         .map_err(PublishError::internal)?
-                        .ok_or_else(|| PublishError::not_found(format!("Catalog addon {id_io:?} not found.")))?;
+                        .is_some();
+                    if !zip_exists {
+                        return Err(PublishError::not_found(format!("Catalog addon {id_io:?} not found.")));
+                    }
                     let kdl_path = dir.join(format!("{id_io}.kdl"));
                     let kdl_text = match read_no_symlink(&kdl_path).map_err(PublishError::internal)? {
                         Some(b) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b).unwrap_or_default(),
@@ -2040,6 +2076,9 @@ impl PublishService {
                     let cfg = addon_shared::config::parse_config(&kdl_text, &id_io)
                         .map_err(|e| PublishError::not_found(format!("{e:#}")))?;
                     let root = if cfg.path.is_empty() {
+                        let zip_bytes = read_no_symlink(&zip_path)
+                            .map_err(PublishError::internal)?
+                            .ok_or_else(|| PublishError::not_found(format!("Catalog addon {id_io:?} not found.")))?;
                         validate_publish_zip(&zip_bytes)
                             .map(|v| v.root_name)
                             .unwrap_or_else(|_| id_io.clone())

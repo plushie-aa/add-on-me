@@ -27,6 +27,8 @@ RUN mkdir -p core/src client/src ui/src \
 RUN cargo build --release --locked --bin addon-server
 
 FROM gcr.io/distroless/cc-debian12:nonroot
+ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_MMAP_THRESHOLD_=131072
 COPY --from=builder /src/target/release/addon-server /usr/local/bin/addon-server
 
 EXPOSE 3000 3443

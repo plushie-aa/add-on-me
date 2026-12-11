@@ -79,6 +79,7 @@ impl Api {
         self.download_authed(base_url, addon, None, false).await
     }
 
+    #[cfg(test)]
     pub async fn download_authed(
         &self,
         base_url: &str,
@@ -86,6 +87,19 @@ impl Api {
         token: Option<&str>,
         allow_http: bool,
     ) -> Result<Vec<u8>> {
+        self.download_authed_spool(base_url, addon, token, allow_http)
+            .await?
+            .into_vec()
+            .map_err(Into::into)
+    }
+
+    pub async fn download_authed_spool(
+        &self,
+        base_url: &str,
+        addon: &AddonInfo,
+        token: Option<&str>,
+        allow_http: bool,
+    ) -> Result<crate::spool::Spool> {
         if addon.size > MAX_ZIP_BYTES {
             bail!(
                 "{} is larger than the {} allowed for an addon",
@@ -96,22 +110,20 @@ impl Api {
         let url = parse_base(base_url)?
             .join(download_path(&addon.id).trim_start_matches('/'))
             .context("building the download address")?;
-        let bytes = self
-            .fetch_authed(
-                url,
-                &FetchOpts {
-                    base_url,
-                    what: &addon.name,
-                    limit: addon.size,
-                    deadline: Duration::from_secs(30 * 60),
-                    token,
-                    allow_http,
-                    report_progress: true,
-                    expected_sha256: Some(&addon.sha256),
-                },
-            )
-            .await?;
-        Ok(bytes)
+        self.fetch_authed_spool(
+            url,
+            &FetchOpts {
+                base_url,
+                what: &addon.name,
+                limit: addon.size,
+                deadline: Duration::from_secs(30 * 60),
+                token,
+                allow_http,
+                report_progress: true,
+                expected_sha256: Some(&addon.sha256),
+            },
+        )
+        .await
     }
 
     /// Downloads one of an addon's synced files and checks its size and SHA-256.
@@ -170,13 +182,13 @@ impl Api {
         if let Some(tok) = token {
             req = apply_bearer(req, &url, tok, allow_http)?;
         }
-        req = self.apply_conditional_headers(req, &cache_key);
+        let (req, cached_body) = self.apply_conditional_headers(req, &cache_key);
         let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-            if let Some(body) = self.cached_body(&cache_key) {
+            if let Some(body) = cached_body {
                 let release: ClientRelease = serde_json::from_slice(&body)
                     .with_context(|| format!("{base_url} did not send a valid app release manifest"))?;
                 return Ok(Some(release));
@@ -199,6 +211,7 @@ impl Api {
             );
         }
         if response.status() == reqwest::StatusCode::NOT_FOUND {
+            self.evict_cached_response(&cache_key);
             return Ok(None);
         }
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -218,14 +231,14 @@ impl Api {
         Ok(Some(release))
     }
 
-    /// Downloads a client self-update binary and checks its exact size and SHA-256.
-    pub async fn download_client_binary_authed(
+    /// Downloads a client self-update binary into a [`crate::spool::Spool`] and checks its exact size and SHA-256.
+    pub async fn download_client_binary_authed_spool(
         &self,
         base_url: &str,
         target: &ClientTarget,
         token: Option<&str>,
         allow_http: bool,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<crate::spool::Spool> {
         if !is_valid_target(&target.target) {
             bail!("invalid client update target {:?}", target.target);
         }
@@ -239,8 +252,8 @@ impl Api {
             .join(client_download_path(&target.target).trim_start_matches('/'))
             .context("building the app-update download address")?;
         let what = format!("add on me ({})", target.target);
-        let bytes = self
-            .fetch_authed(
+        let spool = self
+            .fetch_authed_spool(
                 url,
                 &FetchOpts {
                     base_url,
@@ -254,13 +267,13 @@ impl Api {
                 },
             )
             .await?;
-        if bytes.len() as u64 != target.size {
+        if spool.len() != target.size {
             bail!(
                 "{what} had {} bytes instead of the {} listed in the signed release",
-                bytes.len(),
+                spool.len(),
                 target.size
             );
         }
-        Ok(bytes)
+        Ok(spool)
     }
 }

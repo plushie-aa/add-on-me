@@ -15,6 +15,7 @@ axum-server = { version = "0.9", features = ["tls-rustls"] }
 base64.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek.workspace = true
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.4"
 hex = "0.4"
 kdl.workspace = true
@@ -29,7 +30,7 @@ subtle = "2"
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "fs", "io-util", "signal"] }
 tokio-util = { version = "0.7", features = ["io"] }
-tower-http = { version = "0.6", features = ["compression-gzip", "compression-br"] }
+tower-http = { version = "0.6", features = ["compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 zeroize.workspace = true

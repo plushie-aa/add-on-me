@@ -3,7 +3,7 @@
 import { ScrollView, Spinner } from "std-widgets.slint";
 import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
-    AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
+    AddonRow, AddonDetails, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
     PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem, PublishGuildRoleItem,
     PublishDraftSyncItem
@@ -24,7 +24,7 @@ import {
 
 export {
     Theme, Colors, SettingsState, PublishState, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
-    AddonRow, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
+    AddonRow, AddonDetails, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
     PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem, PublishGuildRoleItem,
     PublishDraftSyncItem
@@ -46,6 +46,7 @@ export component AppWindow inherits Window {
     in property <[SourceItem]> sources;
     in property <bool> has-sources;
     in property <[ListItem]> items;
+    in property <AddonDetails> expanded-details;
     in property <int> addon-count;
     in property <int> total-addon-count;
     in property <bool> busy;
@@ -89,9 +90,8 @@ export component AppWindow inherits Window {
     in-out property <bool> show-autostart-prompt: false;
     in-out property <bool> show-update-preview: false;
     changed show-update-preview => {
-        if root.show-update-preview {
-            update-preview-dialog.focus-dialog();
-        } else {
+        if !root.show-update-preview {
+            root.update-preview-closed();
             main-focus.focus();
         }
     }
@@ -104,9 +104,7 @@ export component AppWindow inherits Window {
     in property <[string]> bundled-prompt-items;
     in-out property <bool> show-profile-import: false;
     changed show-profile-import => {
-        if root.show-profile-import {
-            profile-import-dialog.focus-dialog();
-        } else {
+        if !root.show-profile-import {
             main-focus.focus();
         }
     }
@@ -131,6 +129,8 @@ export component AppWindow inherits Window {
     in-out property <bool> show-readme: false;
     changed show-readme => {
         if !root.show-readme {
+            root.readme-dialog-key = "";
+            root.readme-dialog-blocks = [];
             main-focus.focus();
         }
     }
@@ -139,14 +139,30 @@ export component AppWindow inherits Window {
     in-out property <string> readme-dialog-subtitle;
     in-out property <[MarkdownBlock]> readme-dialog-blocks;
     in-out property <bool> show-settings: false;
-    changed show-settings => { root.hover-tip = ""; }
+    changed show-settings => {
+        root.hover-tip = "";
+        if !root.show-settings {
+            root.settings-closed();
+        }
+    }
     in-out property <bool> show-publish: false;
-    changed show-publish => { root.hover-tip = ""; }
+    changed show-publish => {
+        root.hover-tip = "";
+        if !root.show-publish {
+            PublishState.inspect-submission-id = "";
+            PublishState.inspect-files = [];
+            PublishState.inspect-modal-open = false;
+        }
+    }
+    property <bool> picker-open: SettingsState.color-picker-open;
+    changed picker-open => {
+        if !root.picker-open {
+            main-focus.focus();
+        }
+    }
     in-out property <bool> show-shortcuts: false;
     changed show-shortcuts => {
-        if root.show-shortcuts {
-            shortcuts-dialog.focus-dialog();
-        } else {
+        if !root.show-shortcuts {
             main-focus.focus();
         }
     }
@@ -172,6 +188,9 @@ export component AppWindow inherits Window {
     callback remove(string);
     callback open-url(string);
     callback open-folder(string);
+    callback open-readme-dialog(string, string);
+    callback update-preview-closed();
+    callback settings-closed();
     callback respond-autostart-prompt(bool);
     callback confirm-import-profile();
     callback cancel-import-profile();
@@ -260,12 +279,7 @@ export component AppWindow inherits Window {
     }
 
     function open-card-readme(addon: AddonRow) {
-        root.readme-dialog-key = addon.source-url + "|" + addon.id;
-        root.readme-dialog-title = addon.name;
-        root.readme-dialog-subtitle = addon.readme-source != "" ? addon.readme-source : "README.md";
-        root.readme-dialog-blocks = addon.readme-blocks;
-        root.show-readme = true;
-        readme-dialog.focus-dialog();
+        root.open-readme-dialog(addon.source-url, addon.id);
     }
 
     // Shortcuts: Ctrl+F search, Ctrl+B sidebar, Ctrl+1..9 source, F5/Ctrl+R refresh, ?/F1 shortcuts, Esc close.
@@ -735,7 +749,6 @@ export component AppWindow inherits Window {
                             root.confirm-remove-key = "";
                             root.local-error = "";
                             root.show-local = true;
-                            install-local-dialog.focus-path();
                         }
                     }
 
@@ -957,7 +970,6 @@ export component AppWindow inherits Window {
                                         clicked => {
                                             root.local-error = "";
                                             root.show-local = true;
-                                            install-local-dialog.focus-path();
                                         }
                                     }
                                 }
@@ -988,7 +1000,6 @@ export component AppWindow inherits Window {
                                         clicked => {
                                             root.local-error = "";
                                             root.show-local = true;
-                                            install-local-dialog.focus-path();
                                         }
                                     }
                                 }
@@ -1078,6 +1089,7 @@ export component AppWindow inherits Window {
                                                 padding-bottom: 12px;
                                                 AddonDetailsPanel {
                                                     addon: item.addon;
+                                                    details: root.expanded-details;
                                                     busy: root.busy;
                                                     show-header: false;
                                                     open-url(u) => { root.open-url(u); }
@@ -1125,6 +1137,7 @@ export component AppWindow inherits Window {
                                                     padding-bottom: item.section-last ? 10px : 8px;
                                                     AddonDetailsPanel {
                                                         addon: card;
+                                                        details: root.expanded-details;
                                                         busy: root.busy;
                                                         show-header: true;
                                                         open-url(u) => { root.open-url(u); }
@@ -1144,8 +1157,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                SettingsPage {
-                    visible: root.show-settings;
+                if root.show-settings: SettingsPage {
                     busy: root.busy;
                     sources: root.sources;
                     can-browse: root.can-browse;
@@ -1158,8 +1170,7 @@ export component AppWindow inherits Window {
                 }
 
                 // Publish Studio & Moderator Review Queue page.
-                PublishPage {
-                    visible: root.show-publish;
+                if root.show-publish: PublishPage {
                     busy: root.busy;
                     can-browse: root.can-browse;
                     dragging-file: root.dragging-file;
@@ -1468,9 +1479,9 @@ export component AppWindow inherits Window {
         }
     }
 
-    // ---- Modal overlay dialogs
-    install-local-dialog := InstallLocalDialog {
-        open: root.show-local;
+    // ---- Modal overlay dialogs (conditionally mounted so closed dialogs use zero widget RAM)
+    if root.show-local: InstallLocalDialog {
+        open: true;
         busy: root.busy;
         can-browse: root.can-browse;
         dragging-file: root.dragging-file;
@@ -1486,16 +1497,16 @@ export component AppWindow inherits Window {
         close-requested => { root.show-local = false; }
     }
 
-    readme-dialog := ReadmeDialog {
-        open: root.show-readme;
+    if root.show-readme: ReadmeDialog {
+        open: true;
         title: root.readme-dialog-title;
         subtitle: root.readme-dialog-subtitle;
         blocks: root.readme-dialog-blocks;
         close-requested => { root.show-readme = false; }
     }
 
-    update-preview-dialog := UpdatePreviewDialog {
-        open: root.show-update-preview;
+    if root.show-update-preview: UpdatePreviewDialog {
+        open: true;
         busy: root.busy;
         items: root.update-preview-items;
         note: root.update-preview-note;
@@ -1507,16 +1518,16 @@ export component AppWindow inherits Window {
         close-requested => { root.show-update-preview = false; }
     }
 
-    BundledConfigDialog {
-        open: root.show-bundled-prompt;
+    if root.show-bundled-prompt: BundledConfigDialog {
+        open: true;
         config-path: root.bundled-prompt-path;
         items: root.bundled-prompt-items;
         apply => { root.apply-bundled-config(); }
         ignore => { root.ignore-bundled-config(); }
     }
 
-    profile-import-dialog := ProfileImportDialog {
-        open: root.show-profile-import;
+    if root.show-profile-import: ProfileImportDialog {
+        open: true;
         profile-path: root.profile-import-path;
         items: root.profile-import-items;
         has-unpinned-sources: root.profile-import-unpinned;
@@ -1528,18 +1539,18 @@ export component AppWindow inherits Window {
         }
     }
 
-    AutostartDialog {
-        open: !root.show-bundled-prompt && root.show-autostart-prompt;
+    if !root.show-bundled-prompt && root.show-autostart-prompt: AutostartDialog {
+        open: true;
         respond(enable) => { root.respond-autostart-prompt(enable); }
     }
 
-    shortcuts-dialog := ShortcutsDialog {
-        open: root.show-shortcuts;
+    if root.show-shortcuts: ShortcutsDialog {
+        open: true;
         close-requested => { root.show-shortcuts = false; }
     }
 
-    inspect-diff-dialog := InspectDiffDialog {
-        open: PublishState.inspect-modal-open;
+    if PublishState.inspect-modal-open: InspectDiffDialog {
+        open: true;
         copy-text(val, tag) => { root.copy-to-clipboard(val, tag); }
         close-requested => {
             PublishState.inspect-modal-open = false;
@@ -1547,8 +1558,8 @@ export component AppWindow inherits Window {
         }
     }
 
-    ColorPickerDialog {
-        open: SettingsState.color-picker-open;
+    if SettingsState.color-picker-open: ColorPickerDialog {
+        open: true;
         close-requested => {
             SettingsState.picker-cancel();
         }

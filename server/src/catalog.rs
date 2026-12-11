@@ -5,7 +5,10 @@ use std::{
     fs::Metadata,
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -27,17 +30,34 @@ use crate::{
     MAX_SIG_BYTES, PUBLISHER_KEY_FILE,
 };
 
-pub(crate) const LIST_CACHE_TTL: Duration = Duration::from_secs(2);
+pub(crate) const LIST_CACHE_TTL: Duration = Duration::from_secs(10);
 const MAX_HASH_CACHE_ENTRIES: usize = 4_096;
 pub(crate) const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const ICON_EXTENSIONS: &[&str] = &["png", "webp", "jpg", "jpeg"];
+
+#[derive(Clone)]
+enum VerifyFlight {
+    Pending,
+    Done(Option<Arc<CachedListing>>),
+}
+
+type ListingVerifySlot = Arc<Mutex<Option<(u64, tokio::sync::watch::Receiver<VerifyFlight>)>>>;
+
+pub(crate) struct CachedPublicListing {
+    pub(crate) json: axum::body::Bytes,
+    pub(crate) gzip: Option<axum::body::Bytes>,
+    pub(crate) etag: axum::http::HeaderValue,
+}
+
 pub(crate) struct CachedListing {
     pub(crate) built_at: Instant,
+    /// Milliseconds elapsed since `built_at` when disk timestamps were last verified.
+    pub(crate) verified_elapsed_ms: AtomicU64,
     pub(crate) dir_stamp: FileStamp,
     pub(crate) file_stamps: Arc<Vec<(PathBuf, FileStamp)>>,
     pub(crate) addons: Vec<(AddonInfo, AccessPolicy)>,
-    /// Pre-serialized JSON + ETag when auth is disabled.
-    pub(crate) public_json: Option<(axum::body::Bytes, axum::http::HeaderValue)>,
+    /// Pre-serialized JSON (+ optional pre-compressed gzip) and ETag when auth is disabled.
+    pub(crate) public_json: Option<CachedPublicListing>,
 }
 
 #[derive(Clone)]
@@ -53,6 +73,9 @@ pub(crate) struct AppState {
     warned: Arc<Mutex<HashSet<String>>>,
     pub(crate) listing_cache: Arc<Mutex<Option<Arc<CachedListing>>>>,
     pub(crate) listing_build: Arc<tokio::sync::Mutex<()>>,
+    listing_gen: Arc<AtomicU64>,
+    listing_verify: ListingVerifySlot,
+    listing_verify_freshness: Duration,
 }
 
 impl AppState {
@@ -98,7 +121,15 @@ impl AppState {
             warned: Arc::default(),
             listing_cache: Arc::default(),
             listing_build: Arc::default(),
+            listing_gen: Arc::new(AtomicU64::new(0)),
+            listing_verify: Arc::default(),
+            listing_verify_freshness: Duration::ZERO,
         }
+    }
+
+    pub(crate) fn with_listing_freshness(mut self, freshness: Duration) -> Self {
+        self.listing_verify_freshness = freshness;
+        self
     }
 
     fn warn_once(&self, key: String, message: impl FnOnce() -> String) {
@@ -111,6 +142,24 @@ impl AppState {
         }
     }
 
+    /// Atomically clears the cached catalog listing and invalidates any in-flight stat verification.
+    pub(crate) fn clear_listing_cache(&self) {
+        let mut verify = self.listing_verify.lock().unwrap();
+        let mut cache = self.listing_cache.lock().unwrap();
+        *cache = None;
+        *verify = None;
+        self.listing_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Atomically installs a freshly built catalog listing and retires any older verification flight.
+    pub(crate) fn store_listing_cache(&self, built: Arc<CachedListing>) {
+        let mut verify = self.listing_verify.lock().unwrap();
+        let mut cache = self.listing_cache.lock().unwrap();
+        *cache = Some(built);
+        *verify = None;
+        self.listing_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Clears the cached catalog listing and evicts any mutated file paths from the SHA-256 cache.
     pub(crate) fn invalidate_catalog_cache(&self, mutated_paths: &[PathBuf]) {
         if !mutated_paths.is_empty() {
@@ -119,7 +168,7 @@ impl AppState {
                 hashes.remove(path);
             }
         }
-        *self.listing_cache.lock().unwrap() = None;
+        self.clear_listing_cache();
     }
 
     /// Clears both the catalog listing cache and all cached hashes under `prefix` (e.g. an addon's sync dir).
@@ -133,7 +182,7 @@ impl AppState {
                 hashes.retain(|p, _| !p.starts_with(prefix));
             }
         }
-        *self.listing_cache.lock().unwrap() = None;
+        self.clear_listing_cache();
     }
 }
 
@@ -172,37 +221,148 @@ pub(crate) fn policy_of(config: &Config) -> AccessPolicy {
     }
 }
 
-pub(crate) async fn try_cached_listing(state: &AppState) -> Option<Arc<CachedListing>> {
-    let entry = state.listing_cache.lock().unwrap().clone()?;
-    if entry.built_at.elapsed() >= LIST_CACHE_TTL {
-        return None;
-    }
-    let dir = state.dir.clone();
-    let expected_dir = entry.dir_stamp.clone();
-    let stamps = entry.file_stamps.clone();
-    let valid = tokio::task::spawn_blocking(move || {
-        let Ok(dir_meta) = std::fs::metadata(&*dir) else {
-            return false;
-        };
-        if FileStamp::of(&dir_meta) != expected_dir {
-            return false;
-        }
-        for (path, expected) in stamps.iter() {
-            let Ok(meta) = std::fs::metadata(path) else {
-                return false;
-            };
-            if FileStamp::of(&meta) != *expected {
-                return false;
-            }
-        }
-        true
-    })
-    .await
-    .unwrap_or(false);
-    valid.then_some(entry)
+struct VerifyFlightGuard {
+    slot: ListingVerifySlot,
+    flight_gen: u64,
+    tx: Option<tokio::sync::watch::Sender<VerifyFlight>>,
 }
 
-pub(crate) async fn collect_listing_stamps(state: &AppState, addons: &[AddonInfo]) -> Vec<(PathBuf, FileStamp)> {
+impl VerifyFlightGuard {
+    fn finish(mut self, result: Option<Arc<CachedListing>>) {
+        {
+            let mut slot = self.slot.lock().unwrap();
+            if slot.as_ref().is_some_and(|(g, _)| *g == self.flight_gen) {
+                *slot = None;
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(VerifyFlight::Done(result));
+        }
+    }
+}
+
+impl Drop for VerifyFlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut slot = self.slot.lock().unwrap();
+                if slot.as_ref().is_some_and(|(g, _)| *g == self.flight_gen) {
+                    *slot = None;
+                }
+            }
+            let _ = tx.send(VerifyFlight::Done(None));
+        }
+    }
+}
+
+/// Validates the cached listing against disk timestamps, coalescing concurrent callers
+/// into a single in-flight `spawn_blocking` stat pass and honoring `listing_verify_freshness`
+/// so high-concurrency bursts (e.g. C10K) serve directly from RAM without flooding the blocking pool.
+pub(crate) async fn try_cached_listing(state: &AppState) -> Option<Arc<CachedListing>> {
+    // Fast path: if recently verified within `listing_verify_freshness`, skip disk statting altogether.
+    if !state.listing_verify_freshness.is_zero() {
+        let cached = state.listing_cache.lock().unwrap().clone();
+        if let Some(entry) = cached {
+            let age = entry.built_at.elapsed();
+            if age < LIST_CACHE_TTL {
+                let verified_ms = entry.verified_elapsed_ms.load(Ordering::Acquire);
+                let age_ms = age.as_millis().min(u64::MAX as u128) as u64;
+                if age_ms.saturating_sub(verified_ms) < state.listing_verify_freshness.as_millis() as u64 {
+                    return Some(entry);
+                }
+            }
+        }
+    }
+
+    enum FlightRole {
+        Follower(u64, tokio::sync::watch::Receiver<VerifyFlight>),
+        Leader(u64, Arc<CachedListing>, tokio::sync::watch::Sender<VerifyFlight>),
+        Miss,
+    }
+
+    let role = {
+        let mut slot = state.listing_verify.lock().unwrap();
+        if let Some((flight_gen, ref rx)) = *slot {
+            FlightRole::Follower(flight_gen, rx.clone())
+        } else {
+            let gen_before = state.listing_gen.load(Ordering::Acquire);
+            match state.listing_cache.lock().unwrap().clone() {
+                Some(entry) if entry.built_at.elapsed() < LIST_CACHE_TTL => {
+                    let (tx, rx) = tokio::sync::watch::channel(VerifyFlight::Pending);
+                    *slot = Some((gen_before, rx));
+                    FlightRole::Leader(gen_before, entry, tx)
+                }
+                _ => FlightRole::Miss,
+            }
+        }
+    };
+
+    match role {
+        FlightRole::Miss => None,
+        FlightRole::Leader(gen_before, entry, tx) => {
+            let guard = VerifyFlightGuard {
+                slot: Arc::clone(&state.listing_verify),
+                flight_gen: gen_before,
+                tx: Some(tx),
+            };
+            let dir = state.dir.clone();
+            let expected_dir = entry.dir_stamp.clone();
+            let stamps = entry.file_stamps.clone();
+            let valid = tokio::task::spawn_blocking(move || {
+                let Ok(dir_meta) = std::fs::metadata(&*dir) else {
+                    return false;
+                };
+                if FileStamp::of(&dir_meta) != expected_dir {
+                    return false;
+                }
+                for (path, expected) in stamps.iter() {
+                    let Ok(meta) = std::fs::metadata(path) else {
+                        return false;
+                    };
+                    if FileStamp::of(&meta) != *expected {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await
+            .unwrap_or(false);
+            let still_current = state.listing_gen.load(Ordering::Acquire) == gen_before;
+            let result = if valid && still_current {
+                let elapsed_ms = entry.built_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                entry.verified_elapsed_ms.store(elapsed_ms, Ordering::Release);
+                Some(entry)
+            } else {
+                if !valid && still_current {
+                    let mut verify = state.listing_verify.lock().unwrap();
+                    let mut cache = state.listing_cache.lock().unwrap();
+                    if state.listing_gen.load(Ordering::Acquire) == gen_before {
+                        *cache = None;
+                        if verify.as_ref().is_some_and(|(g, _)| *g == gen_before) {
+                            *verify = None;
+                        }
+                        state.listing_gen.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+                None
+            };
+            guard.finish(result.clone());
+            result
+        }
+        FlightRole::Follower(flight_gen, mut rx) => {
+            if let Ok(state_ref) = rx.wait_for(|v| !matches!(v, VerifyFlight::Pending)).await {
+                if state.listing_gen.load(Ordering::Acquire) == flight_gen {
+                    if let VerifyFlight::Done(res) = &*state_ref {
+                        return res.clone();
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+pub(crate) async fn collect_listing_stamps(state: &AppState, addons: &[&AddonInfo]) -> Vec<(PathBuf, FileStamp)> {
     let mut watched = Vec::with_capacity(1 + addons.len() * 16);
     watched.push(state.dir.join(DATA_KEY_FILE));
     for info in addons {
@@ -225,12 +385,13 @@ pub(crate) async fn collect_listing_stamps(state: &AppState, addons: &[AddonInfo
         }
     }
     tokio::task::spawn_blocking(move || {
-        let mut out = Vec::with_capacity(watched.len());
+        let mut out = Vec::new();
         for path in watched {
             if let Ok(meta) = std::fs::metadata(&path) {
                 out.push((path, FileStamp::of(&meta)));
             }
         }
+        out.shrink_to_fit();
         out
     })
     .await
@@ -518,7 +679,7 @@ pub(crate) async fn check_client_signature(state: &AppState, release: &ClientRel
     }
 }
 
-pub(crate) async fn check_signatures(state: &AppState, addons: &[AddonInfo]) {
+pub(crate) async fn check_signatures(state: &AppState, addons: &[&AddonInfo]) {
     let key_path = state.dir.join(PUBLISHER_KEY_FILE);
     let text = match read_bounded_text(&key_path, MAX_SIG_BYTES, "publisher key").await {
         Ok(Some(text)) => text,
@@ -743,7 +904,7 @@ pub(crate) async fn load_info_with_policy(
             data_release,
             data_expires_at,
             data_signature,
-            restricted: false,
+            restricted: addon_requires_auth(state, &policy),
             signature: read_signature(path).await?,
         },
         policy,
@@ -940,8 +1101,11 @@ async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow
     // Coalesce concurrent cache misses so large files are hashed once.
     let path_lock = {
         let mut locks = state.hash_locks.lock().await;
-        if locks.len() > MAX_HASH_CACHE_ENTRIES {
+        if locks.len() >= 64 {
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            if locks.capacity() > 128 && locks.len() * 4 < locks.capacity() {
+                locks.shrink_to(64);
+            }
         }
         locks
             .entry(path.to_path_buf())

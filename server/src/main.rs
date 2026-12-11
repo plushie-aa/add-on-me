@@ -178,9 +178,8 @@ fn build_discord_auth(args: &mut ServeArgs) -> anyhow::Result<Option<Arc<Discord
     )))
 }
 
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    match run().await {
+fn main() -> std::process::ExitCode {
+    match run_sync() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");
@@ -189,12 +188,33 @@ async fn main() -> std::process::ExitCode {
     }
 }
 
-async fn run() -> anyhow::Result<()> {
+fn run_sync() -> anyhow::Result<()> {
     match parse_args_with_options(std::env::args().skip(1), true)? {
-        Command::Help(text) | Command::Version(text) => print!("{text}"),
+        Command::Help(text) | Command::Version(text) => {
+            print!("{text}");
+            Ok(())
+        }
+        Command::Healthcheck { addr, tcp_only } => healthcheck(addr, tcp_only),
+        Command::Keygen { out } => keygen(&out),
+        other => {
+            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .max_blocking_threads(16)
+                .enable_all()
+                .build()
+                .context("starting async runtime")?;
+            rt.block_on(run_async(other))
+        }
+    }
+}
+
+async fn run_async(cmd: Command) -> anyhow::Result<()> {
+    match cmd {
+        Command::Help(_) | Command::Version(_) | Command::Healthcheck { .. } | Command::Keygen { .. } => {
+            unreachable!("handled synchronously before starting Tokio")
+        }
         Command::Serve(args) => serve(*args).await?,
-        Command::Healthcheck { addr, tcp_only } => healthcheck(addr, tcp_only).await?,
-        Command::Keygen { out } => keygen(&out)?,
         Command::Pack { options, key } => {
             let secret = match key {
                 Some(p) => Some(read_secret_key_file(&p, "signing key")?),
@@ -614,6 +634,7 @@ async fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         max_connections_per_ip: args.max_connections_per_ip,
         metrics_token,
         server_icon: args.icon.take(),
+        listing_verify_freshness: Duration::from_millis(500),
         ..Limits::default()
     };
     let dir = std::mem::take(&mut args.dir);
@@ -645,36 +666,52 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn healthcheck(addr: SocketAddr, tcp_only: bool) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+fn healthcheck(addr: SocketAddr, tcp_only: bool) -> anyhow::Result<()> {
+    use std::io::{ErrorKind, Read, Write};
     let timeout = Duration::from_secs(3);
-    let mut stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
-        .await
-        .with_context(|| format!("timed out connecting to {addr}"))?
-        .with_context(|| format!("connecting to {addr}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&addr, timeout).with_context(|| format!("connecting to {addr}"))?;
     if tcp_only {
         return Ok(());
     }
-    tokio::time::timeout(
-        timeout,
-        stream.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
-    )
-    .await
-    .context("timed out writing /healthz request")?
-    .context("writing /healthz request")?;
+    let write_remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if write_remaining.is_zero() {
+        bail!("timed out before writing /healthz request to {addr}");
+    }
+    let _ = stream.set_write_timeout(Some(write_remaining));
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .context("writing /healthz request")?;
     let mut buf = [0u8; 64];
-    let n = tokio::time::timeout(timeout, stream.read(&mut buf))
-        .await
-        .context("timed out reading /healthz response")?
-        .context("reading /healthz response")?;
-    let head = std::str::from_utf8(&buf[..n]).unwrap_or("");
-    if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out reading /healthz response from {addr}");
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if buf[..total].contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e).context("reading /healthz response"),
+        }
+    }
+    let head = std::str::from_utf8(&buf[..total]).unwrap_or("");
+    let first_line = head.lines().next().unwrap_or("");
+    let mut parts = first_line.split_whitespace();
+    let proto_ok = matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0"));
+    let code_ok = parts.next() == Some("200");
+    if proto_ok && code_ok {
         Ok(())
     } else {
-        bail!(
-            "unexpected healthcheck response from {addr}: {:?}",
-            head.lines().next().unwrap_or("")
-        )
+        bail!("unexpected healthcheck response from {addr}: {first_line:?}")
     }
 }
 

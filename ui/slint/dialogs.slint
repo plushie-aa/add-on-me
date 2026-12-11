@@ -1,6 +1,6 @@
 // Modal overlay dialogs built on the shared ModalDialog shell.
 
-import { ScrollView, Spinner } from "std-widgets.slint";
+import { ListView, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, MarkdownBlock, UpdatePreviewItem } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
 import { AccentButton, SoftButton, LineEdit, CheckBox, Badge, ModalDialog, MarkdownView } from "components.slint";
@@ -16,7 +16,15 @@ component LocalZipForm inherits VerticalLayout {
     callback install-local(string);
 
     spacing: 12px;
-    changed focus-seq => { zip-path.focus(); }
+    focus-timer := Timer {
+        interval: 1ms;
+        running: true;
+        triggered => {
+            self.running = false;
+            zip-path.focus();
+        }
+    }
+    changed focus-seq => { focus-timer.running = true; }
 
     Text {
         text: "Drop an addon .zip here or choose one on this computer. It is unpacked into your addon folder and listed under This computer, where it can be updated and removed like the others.";
@@ -91,7 +99,15 @@ component GithubUrlForm inherits VerticalLayout {
     callback install-github(string, string, string);
 
     spacing: 10px;
-    changed focus-seq => { github-url-input.focus(); }
+    focus-timer := Timer {
+        interval: 1ms;
+        running: true;
+        triggered => {
+            self.running = false;
+            github-url-input.focus();
+        }
+    }
+    changed focus-seq => { focus-timer.running = true; }
 
     Text {
         text: "Paste a GitHub repository URL (or owner/repo). The archive is downloaded over HTTPS from GitHub, validated for main.lua, and installed into your addon folder while preserving any existing .data/.";
@@ -164,6 +180,10 @@ export component InstallLocalDialog inherits ModalDialog {
     public function focus-path() {
         dialog-focus.focus();
         root.focus-seq += 1;
+    }
+
+    init => {
+        root.focus-path();
     }
 
     dialog-focus := FocusScope {
@@ -296,6 +316,10 @@ export component ReadmeDialog inherits ModalDialog {
         readme-focus.focus();
     }
 
+    init => {
+        readme-focus.focus();
+    }
+
     readme-focus := FocusScope {
         vertical-stretch: 1;
         key-pressed(event) => {
@@ -351,6 +375,10 @@ export component UpdatePreviewDialog inherits ModalDialog {
     closable: !root.busy;
 
     public function focus-dialog() {
+        preview-focus.focus();
+    }
+
+    init => {
         preview-focus.focus();
     }
 
@@ -633,6 +661,10 @@ export component ProfileImportDialog inherits ModalDialog {
         profile-focus.focus();
     }
 
+    init => {
+        profile-focus.focus();
+    }
+
     profile-focus := FocusScope {
         vertical-stretch: 1;
         key-pressed(event) => {
@@ -780,6 +812,10 @@ export component ShortcutsDialog inherits ModalDialog {
         sc-focus.focus();
     }
 
+    init => {
+        sc-focus.focus();
+    }
+
     sc-focus := FocusScope {
         key-pressed(event) => {
             if event.text == Key.Escape || event.text == "?" || event.text == Key.F1 {
@@ -842,10 +878,8 @@ export component InspectDiffDialog inherits ModalDialog {
         diff-focus.focus();
     }
 
-    changed open => {
-        if root.open {
-            diff-focus.focus();
-        }
+    init => {
+        diff-focus.focus();
     }
 
     diff-focus := FocusScope {
@@ -1019,30 +1053,24 @@ export component InspectDiffDialog inherits ModalDialog {
                             }
                         }
                         Rectangle { height: 1px; background: Colors.border; }
-                        if PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff: ScrollView {
+                        if PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-show-diff: ListView {
                             vertical-stretch: 1;
-                            viewport-width: self.visible-width;
-                            VerticalLayout {
-                                padding-top: 6px;
-                                padding-bottom: 6px;
-                                spacing: 0px;
-                                for dl in PublishState.inspect-files[PublishState.inspect-selected].diff: Rectangle {
-                                    background: dl.kind == "add"
-                                        ? #2ea04328
-                                        : (dl.kind == "del"
-                                            ? #f8514928
-                                            : (dl.kind == "hunk" ? Theme.accent.with-alpha(0.14) : transparent));
-                                    HorizontalLayout {
-                                        padding-left: 6px;
-                                        padding-right: 8px;
-                                        padding-top: 1px;
-                                        padding-bottom: 1px;
-                                        spacing: 6px;
-                                        Text { width: 34px; text: dl.old-line; color: Colors.muted; font-family: "monospace"; font-size: 11px; horizontal-alignment: right; }
-                                        Text { width: 34px; text: dl.new-line; color: Colors.muted; font-family: "monospace"; font-size: 11px; horizontal-alignment: right; }
-                                        Text { width: 12px; text: dl.kind == "add" ? "+" : (dl.kind == "del" ? "-" : " "); color: dl.kind == "add" ? Colors.ok : (dl.kind == "del" ? Colors.error : Colors.muted); font-family: "monospace"; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
-                                        Text { horizontal-stretch: 1; text: dl.text; color: dl.kind == "hunk" ? Theme.accent : Colors.text; font-family: "monospace"; font-size: 12px; wrap: word-wrap; }
-                                    }
+                            for dl in PublishState.inspect-files[PublishState.inspect-selected].diff: Rectangle {
+                                background: dl.kind == "add"
+                                    ? #2ea04328
+                                    : (dl.kind == "del"
+                                        ? #f8514928
+                                        : (dl.kind == "hunk" ? Theme.accent.with-alpha(0.14) : transparent));
+                                HorizontalLayout {
+                                    padding-left: 6px;
+                                    padding-right: 8px;
+                                    padding-top: 1px;
+                                    padding-bottom: 1px;
+                                    spacing: 6px;
+                                    Text { width: 34px; text: dl.old-line; color: Colors.muted; font-family: "monospace"; font-size: 11px; horizontal-alignment: right; }
+                                    Text { width: 34px; text: dl.new-line; color: Colors.muted; font-family: "monospace"; font-size: 11px; horizontal-alignment: right; }
+                                    Text { width: 12px; text: dl.kind == "add" ? "+" : (dl.kind == "del" ? "-" : " "); color: dl.kind == "add" ? Colors.ok : (dl.kind == "del" ? Colors.error : Colors.muted); font-family: "monospace"; font-size: 12px; font-weight: 700; horizontal-alignment: center; }
+                                    Text { horizontal-stretch: 1; text: dl.text; color: dl.kind == "hunk" ? Theme.accent : Colors.text; font-family: "monospace"; font-size: 12px; wrap: word-wrap; }
                                 }
                             }
                         }
@@ -1089,12 +1117,8 @@ export component ColorPickerDialog inherits ModalDialog {
         : "Pick colour";
     max-dialog-width: 390px;
 
-    changed open => {
-        if root.open {
-            picker-focus.focus();
-        } else {
-            root.closed();
-        }
+    init => {
+        picker-focus.focus();
     }
 
     picker-focus := FocusScope {

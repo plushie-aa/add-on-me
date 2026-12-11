@@ -194,21 +194,21 @@ pub async fn apply_app_update(shared: &Shared, api: &Api, exe_path: PathBuf) -> 
         }
     };
 
-    let bytes = match &github_repo {
+    let mut spool = match &github_repo {
         Some(repo) => {
-            api.github_download_client_binary(&github_web_url, repo, &update.version, &update.target)
+            api.github_download_client_binary_spool(&github_web_url, repo, &update.version, &update.target)
                 .await?
         }
         None => {
-            api.download_client_binary_authed(&url, &update.target, token.as_deref(), allow_http)
+            api.download_client_binary_authed_spool(&url, &update.target, token.as_deref(), allow_http)
                 .await?
         }
     };
-    self_update::verify_executable_format(&bytes, &update.target.target)?;
     let expected_sha = update.target.sha256.clone();
     let expected_target = update.target.target.clone();
     let replaced = tokio::task::spawn_blocking(move || {
-        self_update::replace_executable_for_target(&exe_path, &bytes, &expected_target)
+        self_update::verify_executable_format_spool(&mut spool, &expected_target)?;
+        self_update::replace_executable_spool_for_target(&exe_path, &mut spool, &expected_target)
     })
     .await
     .context("the app update task failed")??;

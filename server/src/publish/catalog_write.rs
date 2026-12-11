@@ -167,14 +167,16 @@ pub(super) fn remove_dir_no_symlink(dir: &Path) -> anyhow::Result<()> {
 
 pub(super) fn archive_live_release(dir: &Path, history_dir: &Path, id: &str, release: u64) -> anyhow::Result<()> {
     let live_zip = dir.join(format!("{id}.zip"));
-    let Some(zip_bytes) = read_no_symlink(&live_zip)? else {
-        return Ok(());
-    };
     let live_kdl = dir.join(format!("{id}.kdl"));
-    let kdl_bytes = read_no_symlink(&live_kdl)?;
-    std::fs::create_dir_all(history_dir)?;
-    write_atomic_file(&history_dir.join(format!("r{release}.zip")), &zip_bytes, true)?;
-    if let Some(kb) = kdl_bytes {
+    if !copy_atomic_no_symlink(
+        &live_zip,
+        &history_dir.join(format!("r{release}.zip")),
+        true,
+        MAX_PUBLISH_READ_BYTES,
+    )? {
+        return Ok(());
+    }
+    if let Some(kb) = read_no_symlink(&live_kdl)? {
         write_atomic_file(&history_dir.join(format!("r{release}.kdl")), &kb, true)?;
     }
     // Prune older snapshots beyond MAX_HISTORY_PER_ADDON.
@@ -514,7 +516,7 @@ pub(super) fn append_private_line(path: &Path, line: &[u8]) -> anyhow::Result<()
     Ok(())
 }
 
-const MAX_PUBLISH_READ_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_PUBLISH_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(crate) fn read_no_symlink(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
     read_no_symlink_bounded(path, MAX_PUBLISH_READ_BYTES)
@@ -571,12 +573,16 @@ pub(super) fn is_safe_hex_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-pub(super) fn stream_sha256_no_symlink(path: &Path) -> anyhow::Result<(u64, String)> {
-    let meta = std::fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+pub(super) fn open_regular_no_symlink(path: &Path) -> anyhow::Result<Option<(std::fs::File, u64)>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
+    };
     if meta.file_type().is_symlink() || !meta.is_file() {
         bail!("{} is a symlink or not a regular file", path.display());
     }
-    let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let opened_meta = file.metadata().with_context(|| format!("stating {}", path.display()))?;
     if !opened_meta.is_file() {
         bail!("{} is not a regular file", path.display());
@@ -588,6 +594,65 @@ pub(super) fn stream_sha256_no_symlink(path: &Path) -> anyhow::Result<(u64, Stri
             bail!("{} changed while opening", path.display());
         }
     }
+    Ok(Some((file, opened_meta.len())))
+}
+
+pub(super) fn copy_atomic_no_symlink(
+    src: &Path,
+    dst: &Path,
+    private_mode: bool,
+    max_bytes: u64,
+) -> anyhow::Result<bool> {
+    let Some((file, len)) = open_regular_no_symlink(src)? else {
+        return Ok(false);
+    };
+    if len > max_bytes {
+        bail!(
+            "{} exceeds maximum allowed copy size ({max_bytes} bytes)",
+            src.display()
+        );
+    }
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    if let Ok(meta) = std::fs::symlink_metadata(dst) {
+        if meta.file_type().is_symlink() {
+            bail!("refusing to overwrite symlink {}", dst.display());
+        }
+    }
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".publish-tmp-")
+        .tempfile_in(parent)
+        .with_context(|| format!("creating temp file in {}", parent.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if private_mode { 0o600 } else { 0o644 };
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = private_mode;
+    let mut bounded = file.take(max_bytes.saturating_add(1));
+    let copied = std::io::copy(&mut bounded, tmp.as_file_mut())
+        .with_context(|| format!("copying {} to {}", src.display(), dst.display()))?;
+    if copied > max_bytes {
+        bail!(
+            "{} grew beyond maximum allowed copy size ({max_bytes} bytes)",
+            src.display()
+        );
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(dst)
+        .map_err(|e| e.error)
+        .with_context(|| format!("saving {}", dst.display()))?;
+    Ok(true)
+}
+
+pub(super) fn stream_sha256_no_symlink(path: &Path) -> anyhow::Result<(u64, String)> {
+    let (mut file, _) =
+        open_regular_no_symlink(path)?.ok_or_else(|| anyhow::anyhow!("{} not found", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut total: u64 = 0;

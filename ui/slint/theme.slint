@@ -72,6 +72,19 @@ export struct UpdatePreviewItem {
     selected: bool,
 }
 
+export struct AddonDetails {
+    long-description: string,
+    release-notes: string,
+    release-notes-blocks: [MarkdownBlock],
+    readme-blocks: [MarkdownBlock],
+    readme-total-blocks: int,
+    readme-loading: bool,
+    readme-source: string,
+    folder-path: string,
+    facts: [Fact],
+    files: [FileEntry],
+}
+
 export struct AddonRow {
     // The server whose section the row is in ("file://…" for a local zip).
     source-url: string,
@@ -80,14 +93,6 @@ export struct AddonRow {
     alias: string,
     author: string,
     description: string,
-    long-description: string,
-    release-notes: string,
-    release-notes-blocks: [MarkdownBlock],
-    readme-blocks: [MarkdownBlock],
-    readme-loading: bool,
-    readme-source: string,
-    readme-repo: string,
-    readme-branch: string,
     tags: [string],
     tag-active: [bool],
     warning: string,
@@ -111,9 +116,6 @@ export struct AddonRow {
     // Main button label; empty when there is nothing to install.
     action: string,
     installed: bool,
-    folder-path: string,
-    facts: [Fact],
-    files: [FileEntry],
 }
 
 // One line of the list: a server heading, a Discord sign-in card, a tag heading,

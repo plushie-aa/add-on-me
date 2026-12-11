@@ -42,6 +42,9 @@ impl PublishDb {
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -256;
+             PRAGMA journal_size_limit = 1048576;
+             PRAGMA mmap_size = 0;
              PRAGMA busy_timeout = 5000;",
         )
         .context("configuring SQLite WAL pragmas")?;
@@ -76,6 +79,15 @@ impl PublishDb {
             path: db_path,
             conn: Mutex::new(conn),
         }))
+    }
+
+    /// Truncates the WAL and releases unused SQLite page cache memory.
+    pub(crate) fn trim_memory(&self) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA shrink_memory;",
+        );
     }
 
     /// Runs SQLite's `PRAGMA integrity_check` and fails if any corruption is reported.

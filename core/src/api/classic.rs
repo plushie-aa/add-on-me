@@ -41,13 +41,13 @@ impl Api {
             .header("X-Client", classic_client_header())
             .header("X-Client-OS", std::env::consts::OS)
             .timeout(Duration::from_secs(30));
-        let response = self
-            .apply_conditional_headers(req, &cache_key)
+        let (req, cached_body) = self.apply_conditional_headers(req, &cache_key);
+        let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {base_url}"))?;
         let body = if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-            self.cached_body(&cache_key)
+            cached_body
                 .ok_or_else(|| anyhow::anyhow!("{base_url} returned 304 Not Modified without a cached catalog"))?
         } else {
             if response.status().is_redirection() {
@@ -63,7 +63,7 @@ impl Api {
             let resp_headers = response.headers().clone();
             let body = read_bounded(response, base_url, "the addon catalog", MAX_LIST_BYTES).await?;
             self.store_cached_response(cache_key, &resp_headers, &body);
-            body
+            Arc::from(body)
         };
         let manifests: Vec<ClassicManifest> = serde_json::from_slice::<Option<Vec<ClassicManifest>>>(&body)
             .with_context(|| format!("{base_url} did not answer like a Classic catalog server"))?
@@ -160,6 +160,7 @@ impl Api {
     }
 
     /// Downloads a Classic release tag, checking redirect schemes/headers and exact size + SHA-256.
+    #[cfg(test)]
     pub async fn download_classic(
         &self,
         base_url: &str,
@@ -167,6 +168,19 @@ impl Api {
         release: &ClassicReleaseInfo,
         allow_http: bool,
     ) -> Result<Vec<u8>> {
+        self.download_classic_spool(base_url, name, release, allow_http)
+            .await?
+            .into_vec()
+            .map_err(Into::into)
+    }
+
+    pub async fn download_classic_spool(
+        &self,
+        base_url: &str,
+        name: &str,
+        release: &ClassicReleaseInfo,
+        allow_http: bool,
+    ) -> Result<crate::spool::Spool> {
         if release.size_bytes == 0 || release.sha256.is_empty() {
             bail!("{name} {} has no published checksum", release.tag_name);
         }
@@ -237,7 +251,7 @@ impl Api {
                 url = next;
                 continue;
             }
-            let bytes = read_bounded_with_progress(
+            let spool = read_bounded_spool_with_progress(
                 response,
                 base_url,
                 name,
@@ -246,14 +260,14 @@ impl Api {
                 Some(&release.sha256),
             )
             .await?;
-            if bytes.len() as u64 != release.size_bytes {
+            if spool.len() != release.size_bytes {
                 bail!(
                     "the download of {name} was {} bytes, expected {}",
-                    bytes.len(),
+                    spool.len(),
                     release.size_bytes
                 );
             }
-            return Ok(bytes);
+            return Ok(spool);
         }
         bail!("too many redirects while downloading {name}")
     }

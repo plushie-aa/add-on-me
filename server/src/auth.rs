@@ -361,6 +361,8 @@ impl DiscordAuth {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
             .user_agent(concat!("addon-server/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("initializing Discord HTTP client")?;
@@ -417,6 +419,8 @@ impl DiscordAuth {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .context("initializing HTTP client")?;
         Ok(DiscordAuth {
@@ -437,6 +441,40 @@ impl DiscordAuth {
             cache_misses: AtomicU64::new(0),
             discord_429_total: AtomicU64::new(0),
         })
+    }
+
+    /// Periodically prunes expired member/login/rate-limit caches and shrinks oversized hash maps.
+    pub async fn sweep_idle_memory(&self) {
+        let now = Instant::now();
+        let member_max_age = self.config.role_cache_ttl.saturating_add(self.config.outage_grace_ttl);
+        {
+            let mut members = self.members.lock().unwrap();
+            members.retain(|_, m| now.duration_since(m.fetched_at) < member_max_age);
+            if members.capacity() > 64 && members.len() * 4 < members.capacity() {
+                members.shrink_to(64);
+            }
+        }
+        {
+            let mut locks = self.member_locks.lock().await;
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            if locks.capacity() > 64 && locks.len() * 4 < locks.capacity() {
+                locks.shrink_to(64);
+            }
+        }
+        {
+            let mut pending = self.pending.lock().unwrap();
+            pending.retain(|_, p| now.duration_since(p.created_at) < PENDING_LOGIN_TTL);
+            if pending.capacity() > 64 && pending.len() * 4 < pending.capacity() {
+                pending.shrink_to(64);
+            }
+        }
+        {
+            let mut rl = self.rate_limits.lock().unwrap();
+            rl.retain(|_, (started, _)| now.duration_since(*started) < AUTH_RATE_WINDOW);
+            if rl.capacity() > 64 && rl.len() * 4 < rl.capacity() {
+                rl.shrink_to(64);
+            }
+        }
     }
 
     pub fn dev_member(&self) -> Option<&VerifiedMember> {

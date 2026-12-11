@@ -259,6 +259,7 @@ pub type ProgressFn = dyn Fn(&str, u64, Option<u64>) + Send + Sync;
 pub type ProgressCallback = Arc<ProgressFn>;
 
 const MAX_HTTP_CACHE_ENTRIES: usize = 64;
+const MAX_HTTP_CACHE_BYTES: usize = 4 * 1024 * 1024;
 const MIN_RETRY_AFTER: Duration = Duration::from_secs(15);
 const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(15 * 60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
@@ -266,13 +267,16 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 struct CachedHttpResponse {
     etag: Option<String>,
     last_modified: Option<String>,
-    body: Vec<u8>,
+    body: Arc<[u8]>,
+    seq: u64,
 }
 
 #[derive(Default)]
 struct HttpCache {
     entries: HashMap<String, CachedHttpResponse>,
     backoff_until: HashMap<String, Instant>,
+    body_bytes: usize,
+    seq: u64,
 }
 
 #[derive(Clone)]
@@ -311,29 +315,47 @@ impl Api {
         }
     }
 
-    fn apply_conditional_headers(&self, mut req: reqwest::RequestBuilder, cache_key: &str) -> reqwest::RequestBuilder {
-        let cache = self.cache.lock_or_recover();
-        if let Some(entry) = cache.entries.get(cache_key) {
+    /// Drops cached HTTP response bodies when idling in the tray (preserving rate-limit backoffs).
+    pub fn trim_cache_for_idle(&self) {
+        let mut cache = self.cache.lock_or_recover();
+        cache.entries.clear();
+        cache.entries.shrink_to_fit();
+        cache.body_bytes = 0;
+    }
+
+    fn apply_conditional_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        cache_key: &str,
+    ) -> (reqwest::RequestBuilder, Option<Arc<[u8]>>) {
+        let mut cache = self.cache.lock_or_recover();
+        let next_seq = cache.seq.wrapping_add(1);
+        cache.seq = next_seq;
+        let cached = if let Some(entry) = cache.entries.get_mut(cache_key) {
+            entry.seq = next_seq;
             if let Some(ref etag) = entry.etag {
                 req = req.header(reqwest::header::IF_NONE_MATCH, etag);
             }
             if let Some(ref lm) = entry.last_modified {
                 req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
             }
-        }
-        req
+            Some(Arc::clone(&entry.body))
+        } else {
+            None
+        };
+        (req, cached)
     }
 
-    fn cached_body(&self, cache_key: &str) -> Option<Vec<u8>> {
-        self.cache
-            .lock_or_recover()
-            .entries
-            .get(cache_key)
-            .map(|e| e.body.clone())
+    fn evict_cached_response(&self, cache_key: &str) {
+        let mut cache = self.cache.lock_or_recover();
+        if let Some(prev) = cache.entries.remove(cache_key) {
+            cache.body_bytes = cache.body_bytes.saturating_sub(prev.body.len());
+        }
     }
 
     fn store_cached_response(&self, cache_key: String, headers: &reqwest::header::HeaderMap, body: &[u8]) {
-        if body.len() as u64 > MAX_LIST_BYTES {
+        if body.len() > MAX_HTTP_CACHE_BYTES || body.len() as u64 > MAX_LIST_BYTES {
+            self.evict_cached_response(&cache_key);
             return;
         }
         let etag = headers
@@ -349,20 +371,41 @@ impl Api {
             .filter(|s| !s.is_empty() && s.len() <= 128)
             .map(str::to_string);
         if etag.is_none() && last_modified.is_none() {
+            self.evict_cached_response(&cache_key);
             return;
         }
         let mut cache = self.cache.lock_or_recover();
-        if cache.entries.len() >= MAX_HTTP_CACHE_ENTRIES && !cache.entries.contains_key(&cache_key) {
-            cache.entries.clear();
+        if let Some(prev) = cache.entries.remove(&cache_key) {
+            cache.body_bytes = cache.body_bytes.saturating_sub(prev.body.len());
         }
+        let next_seq = cache.seq.wrapping_add(1);
+        cache.seq = next_seq;
+        let body_arc: Arc<[u8]> = Arc::from(body);
+        let new_len = body_arc.len();
+        cache.body_bytes = cache.body_bytes.saturating_add(new_len);
         cache.entries.insert(
-            cache_key,
+            cache_key.clone(),
             CachedHttpResponse {
                 etag,
                 last_modified,
-                body: body.to_vec(),
+                body: body_arc,
+                seq: next_seq,
             },
         );
+        while cache.entries.len() > MAX_HTTP_CACHE_ENTRIES || cache.body_bytes > MAX_HTTP_CACHE_BYTES {
+            let victim = cache
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != &cache_key)
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(removed) = cache.entries.remove(&victim) {
+                cache.body_bytes = cache.body_bytes.saturating_sub(removed.body.len());
+            }
+        }
     }
 
     /// Records per-origin backoff on HTTP 429/503 with `Retry-After`.
@@ -398,6 +441,8 @@ impl Api {
         let http = builder
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(2)
+            .pool_idle_timeout(Duration::from_secs(30))
             // Disable automatic redirects so Classic/GitHub hops can be validated manually.
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("add-on-me/", env!("CARGO_PKG_VERSION")))
@@ -418,16 +463,20 @@ impl Api {
         if let Some(tok) = opts.token {
             req = apply_bearer(req, &url, tok, opts.allow_http)?;
         }
-        if let Some(ref key) = cache_key {
-            req = self.apply_conditional_headers(req, key);
-        }
+        let cached_body = if let Some(ref key) = cache_key {
+            let (r, body) = self.apply_conditional_headers(req, key);
+            req = r;
+            body
+        } else {
+            None
+        };
         let response = req
             .send()
             .await
             .with_context(|| format!("could not reach {}", opts.base_url))?;
         if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-            if let Some(body) = cache_key.as_deref().and_then(|k| self.cached_body(k)) {
-                return Ok(body);
+            if let Some(body) = cached_body {
+                return Ok(body.to_vec());
             }
             bail!(
                 "{} returned 304 Not Modified without a cached {}",
@@ -479,6 +528,56 @@ impl Api {
             self.store_cached_response(key, &headers, &body);
         }
         Ok(body)
+    }
+
+    /// Streaming variant of [`Self::fetch_authed`] for large payloads (spills to disk past 60 MiB).
+    async fn fetch_authed_spool(&self, url: reqwest::Url, opts: &FetchOpts<'_>) -> Result<crate::spool::Spool> {
+        let mut req = self.http.get(url.clone()).timeout(opts.deadline);
+        if let Some(tok) = opts.token {
+            req = apply_bearer(req, &url, tok, opts.allow_http)?;
+        }
+        let response = req
+            .send()
+            .await
+            .with_context(|| format!("could not reach {}", opts.base_url))?;
+        if response.status().is_redirection() {
+            let to = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("another address");
+            bail!("{} redirected to {to}; addon servers must not redirect (if the server moved, use its new address as the source)", opts.base_url);
+        }
+        if let Some(delay) = self.record_backoff_if_rate_limited(&url, &response) {
+            bail!(
+                "{} asked us to slow down (HTTP {}); waiting {} before polling again",
+                opts.base_url,
+                response.status().as_u16(),
+                format_backoff(delay)
+            );
+        }
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            bail!("Sign in with Discord to access {}.", opts.base_url);
+        }
+        if response.status() == reqwest::StatusCode::FORBIDDEN {
+            bail!(
+                "Your Discord account does not have permission to access {} on {}.",
+                opts.what,
+                opts.base_url
+            );
+        }
+        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            bail!(
+                "{} is temporarily unable to verify Discord membership; try again shortly.",
+                opts.base_url
+            );
+        }
+        let cb = if opts.report_progress {
+            self.progress.as_deref()
+        } else {
+            None
+        };
+        read_bounded_spool_with_progress(response, opts.base_url, opts.what, opts.limit, cb, opts.expected_sha256).await
     }
 
     async fn fetch(
@@ -655,6 +754,83 @@ async fn read_bounded_with_progress(
         }
     }
     Ok(body)
+}
+
+/// Streams an HTTP response into a [`crate::spool::Spool`] (stays in RAM up to 60 MiB, spills to disk above).
+pub(super) async fn read_bounded_spool_with_progress(
+    response: reqwest::Response,
+    base_url: &str,
+    what: &str,
+    limit: u64,
+    progress: Option<&ProgressFn>,
+    expected_sha256: Option<&str>,
+) -> Result<crate::spool::Spool> {
+    let mut response = response
+        .error_for_status()
+        .with_context(|| format!("{base_url} refused to send {what}"))?;
+    let total = response.content_length();
+    if total.is_some_and(|len| len > limit) {
+        bail!(
+            "{what} from {base_url} is larger than the {} allowed",
+            human_limit(limit)
+        );
+    }
+    let initial_cap = total.unwrap_or(0).min(16 * 1024 * 1024) as usize;
+    let mut writer = crate::spool::SpoolWriter::with_default_threshold(initial_cap);
+    let mut hasher = expected_sha256.map(|_| Sha256::new());
+    let started = Instant::now();
+    let mut last_report: Option<Instant> = None;
+    let report_threshold = total.is_some_and(|t| t >= 64 * 1024);
+    if let Some(cb) = progress {
+        if report_threshold {
+            cb(what, 0, total);
+            last_report = Some(started);
+        }
+    }
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("downloading {what} from {base_url}"))?
+    {
+        if writer.written().saturating_add(chunk.len() as u64) > limit {
+            bail!(
+                "{what} from {base_url} is larger than the {} allowed",
+                human_limit(limit)
+            );
+        }
+        if let Some(h) = hasher.as_mut() {
+            h.update(&chunk);
+        }
+        writer.write_chunk(&chunk)?;
+        if let Some(cb) = progress {
+            let now = Instant::now();
+            let written = writer.written();
+            let should_report = match last_report {
+                Some(prev) => now.duration_since(prev) >= Duration::from_millis(90),
+                None => written >= 64 * 1024 || now.duration_since(started) >= Duration::from_millis(150),
+            };
+            if should_report {
+                cb(what, written, total);
+                last_report = Some(now);
+            }
+        }
+    }
+    let written = writer.written();
+    if let Some(cb) = progress {
+        if last_report.is_some() {
+            cb(what, written, total.or(Some(written)));
+        }
+    }
+    if let (Some(expected), Some(h)) = (expected_sha256, hasher) {
+        let actual = hex::encode(h.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            bail!(
+                "the download of {what} does not match the checksum the server listed \
+                 (it may have changed on the server; try again)"
+            );
+        }
+    }
+    writer.finish()
 }
 
 fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
@@ -920,10 +1096,7 @@ fn classic_to_remote(m: ClassicManifest, release: Option<&ClassicRelease>) -> Re
         }
     }
 
-    let long_description = release
-        .map(|r| r.body.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_default();
+    let release_notes = release.map(|r| r.body.trim().to_string()).filter(|s| !s.is_empty());
 
     let (version, size, sha256, published_at, commit, has_release) = match release {
         Some(r) if !r.tag_name.is_empty() && !r.sha256.trim().is_empty() && r.size_bytes > 0 => (
@@ -945,8 +1118,8 @@ fn classic_to_remote(m: ClassicManifest, release: Option<&ClassicRelease>) -> Re
             version,
             release: None,
             description: m.description,
-            long_description: long_description.clone(),
-            release_notes: (!long_description.is_empty()).then_some(long_description),
+            long_description: String::new(),
+            release_notes,
             path: m.name,
             tags,
             author: m.author.trim().to_string(),

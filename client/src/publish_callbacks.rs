@@ -1274,9 +1274,10 @@ pub(crate) fn step_inspect_file(ui: &AppWindow, delta: i32) {
 }
 
 fn set_publish_icon_preview(ui: &AppWindow, bytes: Option<&[u8]>) {
-    if let Some(img) = bytes.and_then(markdown::decode_icon).map(|img| {
-        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.width, img.height);
-        slint::Image::from_rgba8(buf)
+    if let Some(img) = bytes.and_then(markdown::decode_icon).and_then(|img| {
+        let rgba = img.to_rgba_cow()?;
+        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, img.width, img.height);
+        Some(slint::Image::from_rgba8(buf))
     }) {
         ui.global::<PublishState>().set_draft_icon_preview(img);
         ui.global::<PublishState>().set_draft_has_icon_preview(true);

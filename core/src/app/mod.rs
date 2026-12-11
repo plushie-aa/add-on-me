@@ -23,10 +23,10 @@ pub use ops::update_all;
 use ops::Outcome;
 pub use ops::{
     add_classic_source, add_source, background_update_check, begin_discord_login, begin_image_fetches,
-    begin_readme_fetch, commit_discord_login, finish_icon_fetch, finish_image_fetch, finish_readme_fetch, install,
-    poll_discord_login_once, poll_discord_login_raw, preview_updates, probe_source, readme_targets_for, refresh,
-    refresh_source, remove, rescan_detected_async, set_all_enabled, set_enabled, set_file_sync, sync_all_changed_files,
-    update_selected, SourceProbeResult,
+    begin_readme_fetch, cancel_image_fetches, commit_discord_login, finish_icon_fetch, finish_image_fetch,
+    finish_readme_fetch, install, poll_discord_login_once, poll_discord_login_raw, preview_updates, probe_source,
+    readme_targets_for, refresh, refresh_source, remove, rescan_detected_async, set_all_enabled, set_enabled,
+    set_file_sync, sync_all_changed_files, update_selected, SourceProbeResult,
 };
 #[cfg(test)]
 pub use profile::import_profile;
@@ -57,21 +57,176 @@ use crate::{
 };
 
 use local::expand_tilde;
+const MAX_CACHED_IMAGES: usize = 256;
+const MAX_CACHED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_READMES: usize = 16;
+const MAX_CACHED_README_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PARSED_READMES: usize = 32;
+
 /// Separate cache for fetched READMEs and decoded icons/images so background
 /// media completions never need a write lock on [`App`].
 #[derive(Default)]
 pub struct MediaCache {
     pub readmes: HashMap<(String, String), ReadmeState>,
     pub images: HashMap<ImageSource, ImageState>,
+    readme_meta: HashMap<(String, String), (u64, usize)>,
+    image_meta: HashMap<ImageSource, (u64, usize, bool)>,
+    readme_bytes: usize,
+    image_bytes: usize,
+    access_seq: u64,
 }
 
 impl MediaCache {
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1);
+        self.access_seq
+    }
+
+    pub fn clear_readmes(&mut self) {
+        self.readmes.clear();
+        self.readme_meta.clear();
+        self.readme_bytes = 0;
+    }
+
     /// Clears cached READMEs and evicts failed image entries so a refresh retries them,
     /// while preserving in-flight and successfully decoded icons/images.
     pub fn clear_on_refresh(&mut self) {
-        self.readmes.clear();
+        self.clear_readmes();
         self.images
             .retain(|_, state| matches!(state, ImageState::Loading | ImageState::Loaded(Some(_))));
+        self.image_meta.retain(|k, _| self.images.contains_key(k));
+        self.image_bytes = self.image_meta.values().map(|(_, b, _)| *b).sum();
+    }
+
+    /// Evicts failed (`Loaded(None)`) image entries from both `images` and `image_meta` so a refresh retries them.
+    pub fn clear_failed_images(&mut self) {
+        self.images
+            .retain(|_, state| !matches!(state, ImageState::Loaded(None)));
+        self.image_meta.retain(|k, _| self.images.contains_key(k));
+        self.image_bytes = self.image_meta.values().map(|(_, b, _)| *b).sum();
+    }
+
+    /// Removes a pending `Loading` slot (e.g. if an icon fetch is cancelled before completion).
+    pub(crate) fn cancel_loading_image(&mut self, key: &ImageSource) {
+        if matches!(self.images.get(key), Some(ImageState::Loading)) {
+            self.images.remove(key);
+            if let Some((_, bytes, _)) = self.image_meta.remove(key) {
+                self.image_bytes = self.image_bytes.saturating_sub(bytes);
+            }
+        }
+    }
+
+    /// Releases all cached READMEs and decoded bitmaps when the window hides to the tray.
+    pub fn clear_for_idle(&mut self) {
+        self.readmes.clear();
+        self.readmes.shrink_to_fit();
+        self.images.clear();
+        self.images.shrink_to_fit();
+        self.readme_meta.clear();
+        self.readme_meta.shrink_to_fit();
+        self.image_meta.clear();
+        self.image_meta.shrink_to_fit();
+        self.readme_bytes = 0;
+        self.image_bytes = 0;
+    }
+
+    pub(crate) fn insert_readme(&mut self, key: (String, String), state: ReadmeState) {
+        let new_bytes = match &state {
+            ReadmeState::Loaded(Some(s)) => s.len(),
+            _ => 0,
+        };
+        if let Some((_, old_bytes)) = self.readme_meta.remove(&key) {
+            self.readme_bytes = self.readme_bytes.saturating_sub(old_bytes);
+        }
+        let seq = self.next_seq();
+        self.readme_bytes = self.readme_bytes.saturating_add(new_bytes);
+        self.readme_meta.insert(key.clone(), (seq, new_bytes));
+        self.readmes.insert(key.clone(), state);
+        self.evict_readmes(&key);
+    }
+
+    fn evict_readmes(&mut self, keep: &(String, String)) {
+        while self.readmes.len() > MAX_CACHED_READMES || self.readme_bytes > MAX_CACHED_README_BYTES {
+            let victim = self
+                .readme_meta
+                .iter()
+                .filter(|(k, _)| *k != keep && !matches!(self.readmes.get(*k), Some(ReadmeState::Loading)))
+                .min_by_key(|(k, (seq, _))| {
+                    let is_miss = matches!(self.readmes.get(*k), Some(ReadmeState::Loaded(None)));
+                    (!is_miss, *seq)
+                })
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.readmes.remove(&victim);
+            if let Some((_, bytes)) = self.readme_meta.remove(&victim) {
+                self.readme_bytes = self.readme_bytes.saturating_sub(bytes);
+            }
+        }
+    }
+
+    pub(crate) fn insert_image(&mut self, key: ImageSource, state: ImageState, is_icon: bool) {
+        let new_bytes = match &state {
+            ImageState::Loaded(Some(img)) => img.byte_len(),
+            _ => 0,
+        };
+        if let Some((_, old_bytes, _)) = self.image_meta.remove(&key) {
+            self.image_bytes = self.image_bytes.saturating_sub(old_bytes);
+        }
+        let seq = self.next_seq();
+        self.image_bytes = self.image_bytes.saturating_add(new_bytes);
+        self.image_meta.insert(key.clone(), (seq, new_bytes, is_icon));
+        self.images.insert(key.clone(), state);
+        self.evict_images(Some(&key), is_icon, MAX_CACHED_IMAGES);
+    }
+
+    pub(crate) fn evict_images(&mut self, keep: Option<&ImageSource>, prefer_drop_non_icon: bool, max_entries: usize) {
+        while self.images.len() > max_entries || self.image_bytes > MAX_CACHED_IMAGE_BYTES {
+            let victim = self
+                .image_meta
+                .iter()
+                .filter(|(k, _)| keep != Some(*k) && !matches!(self.images.get(*k), Some(ImageState::Loading)))
+                .min_by_key(|(k, (seq, _, is_icon))| {
+                    let is_miss = matches!(self.images.get(*k), Some(ImageState::Loaded(None)));
+                    let protect_icon = prefer_drop_non_icon && *is_icon;
+                    (!is_miss, protect_icon, *seq)
+                })
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            self.images.remove(&victim);
+            if let Some((_, bytes, _)) = self.image_meta.remove(&victim) {
+                self.image_bytes = self.image_bytes.saturating_sub(bytes);
+            }
+        }
+    }
+
+    pub(crate) fn begin_image_slot(&mut self, key: ImageSource) -> bool {
+        if self.images.contains_key(&key) {
+            return false;
+        }
+        if self.images.len() >= MAX_CACHED_IMAGES {
+            self.evict_images(None, true, MAX_CACHED_IMAGES.saturating_sub(1));
+        }
+        if self.images.len() >= MAX_CACHED_IMAGES {
+            return false;
+        }
+        let seq = self.next_seq();
+        self.image_meta.insert(key.clone(), (seq, 0, true));
+        self.images.insert(key, ImageState::Loading);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn image_bytes(&self) -> usize {
+        self.image_bytes
+    }
+
+    #[cfg(test)]
+    pub fn readme_bytes(&self) -> usize {
+        self.readme_bytes
     }
 }
 
@@ -121,14 +276,32 @@ pub struct ReadmeBlock {
 }
 
 /// Exact-match cached result of [`App::trust_uncached`] for one signed source addon.
+/// Stores a 32-byte SHA-256 fingerprint instead of cloning the full [`AddonInfo`].
 struct CachedTrust {
-    source_name: String,
-    source_key: String,
-    info: AddonInfo,
+    fingerprint: [u8; 32],
     trust: Trust,
 }
 
-const MAX_CACHED_IMAGES: usize = 512;
+fn trust_cache_fingerprint(source_name: &str, source_key: &str, info: &AddonInfo) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    struct HashWriter(Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = HashWriter(Sha256::new());
+    w.0.update((source_name.len() as u64).to_le_bytes());
+    w.0.update(source_name.as_bytes());
+    w.0.update((source_key.len() as u64).to_le_bytes());
+    w.0.update(source_key.as_bytes());
+    let _ = serde_json::to_writer(&mut w, info);
+    w.0.finalize().into()
+}
 
 /// Quick filter pill selection on the Addons page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -227,6 +400,7 @@ pub struct App {
     /// Exact-match Ed25519 cache (`source_url -> addon_id -> CachedTrust`) for UI snapshots.
     trust_cache: Mutex<HashMap<String, HashMap<String, CachedTrust>>>,
     pub(crate) detected_cache: Arc<Mutex<detected::ScanCache>>,
+    pub(crate) local_zip_cache: Mutex<HashMap<PathBuf, (local::LocalZipStamp, AddonInfo)>>,
 }
 
 /// A validated bundled `add-on-me.kdl` held until the user clicks Apply or Ignore.
@@ -677,6 +851,7 @@ impl App {
             canonical_dirs: Mutex::default(),
             trust_cache: Mutex::default(),
             detected_cache: Arc::default(),
+            local_zip_cache: Mutex::default(),
         }
     }
 
@@ -808,6 +983,7 @@ impl App {
             canonical_dirs: Mutex::default(),
             trust_cache: Mutex::default(),
             detected_cache: Arc::default(),
+            local_zip_cache: Mutex::default(),
         };
         // Auto-detect ArcheAge Classic's addon folder when enabled, or preselect a default.
         if app.settings.auto_detect_install_dir {
@@ -1046,6 +1222,7 @@ impl App {
                 ))
             };
         };
+        let fingerprint = trust_cache_fingerprint(&source.name, key_text, info);
         {
             let cache = self.trust_cache.lock_or_recover();
             if let Some(hit) = cache.get(&source.url).and_then(|m| m.get(&info.id)) {
@@ -1059,7 +1236,7 @@ impl App {
                             .map_or(0, |d| d.as_secs() as i64)
                             >= exp
                     });
-                if !expired && hit.source_key == key_text && hit.source_name == source.name && hit.info == *info {
+                if !expired && hit.fingerprint == fingerprint {
                     return hit.trust.clone();
                 }
             }
@@ -1073,9 +1250,7 @@ impl App {
         entry.insert(
             info.id.clone(),
             CachedTrust {
-                source_name: source.name.clone(),
-                source_key: key_text.to_string(),
-                info: info.clone(),
+                fingerprint,
                 trust: computed.clone(),
             },
         );
@@ -1784,11 +1959,39 @@ impl App {
         }
         let parsed = Arc::new(markdown::parse(md));
         let mut cache = self.parsed_readmes.lock_or_recover();
-        if cache.len() > 256 {
+        if cache.len() >= MAX_PARSED_READMES {
             cache.clear();
         }
         cache.insert(key, parsed.clone());
         parsed
+    }
+
+    /// Drops UI/browsing caches when the window is closed to the system tray.
+    pub fn trim_for_idle(&mut self) {
+        self.expanded_key = Some(String::new());
+        self.media.write_or_recover().clear_for_idle();
+        {
+            let mut pr = self.parsed_readmes.lock_or_recover();
+            pr.clear();
+            pr.shrink_to_fit();
+        }
+        {
+            let mut tc = self.trust_cache.lock_or_recover();
+            tc.clear();
+            tc.shrink_to_fit();
+        }
+        {
+            let mut cd = self.canonical_dirs.lock_or_recover();
+            cd.clear();
+            cd.shrink_to_fit();
+        }
+        {
+            let mut lc = self.local_zip_cache.lock_or_recover();
+            lc.clear();
+            lc.shrink_to_fit();
+        }
+        self.publish_status.clear();
+        self.publish_status.shrink_to_fit();
     }
 
     /// Keeps a source's addon list (or why it couldn't be had) for display.

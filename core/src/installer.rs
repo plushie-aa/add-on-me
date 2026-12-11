@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
-    io::{self, Cursor, Read, Write},
+    io::{self, Cursor, Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -19,7 +19,13 @@ pub type CommitFn<'a> = &'a dyn Fn(&[String]) -> Result<()>;
 
 /// Validates a zip archive (safety rules + single top-level folder with valid `main.lua`) for [`install_scanned`].
 pub fn inspect_zip(zip_bytes: &[u8]) -> Result<ScannedArchive> {
-    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("not a valid zip file")?;
+    inspect_zip_reader(Cursor::new(zip_bytes))
+}
+
+/// Validates a zip archive from any `Read + Seek` stream (e.g. [`crate::spool::Spool`] or `File`).
+pub fn inspect_zip_reader<R: Read + Seek>(mut reader: R) -> Result<ScannedArchive> {
+    reader.rewind().context("rewinding the zip stream")?;
+    let mut archive = ZipArchive::new(reader).context("not a valid zip file")?;
     scan_archive(&mut archive)
 }
 
@@ -40,7 +46,7 @@ impl ScannedArchive {
     }
 }
 
-fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchive> {
+fn scan_archive<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<ScannedArchive> {
     if archive.len() > MAX_ENTRIES {
         bail!(
             "the zip holds {} entries, more than the {MAX_ENTRIES} allowed",
@@ -112,7 +118,7 @@ fn scan_archive(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<ScannedArchiv
     const MAX_TOTAL_LUA_BYTES: u64 = 32 * 1024 * 1024;
     const MAX_LUA_SCRIPTS: usize = 512;
 
-    let read_zip_lua = |archive: &mut ZipArchive<Cursor<&[u8]>>, idx: usize, label: &str| -> Result<Vec<u8>> {
+    let read_zip_lua = |archive: &mut ZipArchive<R>, idx: usize, label: &str| -> Result<Vec<u8>> {
         let mut entry = archive
             .by_index(idx)
             .with_context(|| format!("reading {label} from the zip"))?;
@@ -194,6 +200,15 @@ pub struct InstallOptions<'a> {
 
 /// Extracts a pre-validated [`ScannedArchive`] into `opts.dest/opts.addon_path`, preserving `.data/` and swapping atomically.
 pub fn install_scanned(zip_bytes: &[u8], scanned: ScannedArchive, opts: InstallOptions<'_>) -> Result<Vec<String>> {
+    install_scanned_reader(Cursor::new(zip_bytes), scanned, opts)
+}
+
+/// Extracts a pre-validated [`ScannedArchive`] from any `Read + Seek` stream into `opts.dest/opts.addon_path`.
+pub fn install_scanned_reader<R: Read + Seek>(
+    mut reader: R,
+    scanned: ScannedArchive,
+    opts: InstallOptions<'_>,
+) -> Result<Vec<String>> {
     if opts.addon_path.is_empty() {
         bail!("the addon has no folder (path)");
     }
@@ -206,12 +221,13 @@ pub fn install_scanned(zip_bytes: &[u8], scanned: ScannedArchive, opts: InstallO
             dest_addon.display()
         );
     }
-    let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("the download is not a valid zip file")?;
+    reader.rewind().context("rewinding the zip stream")?;
+    let mut archive = ZipArchive::new(reader).context("the download is not a valid zip file")?;
     install_scanned_archive(&mut archive, scanned, opts)
 }
 
-fn install_scanned_archive(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
+fn install_scanned_archive<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
     scanned: ScannedArchive,
     opts: InstallOptions<'_>,
 ) -> Result<Vec<String>> {
@@ -532,8 +548,8 @@ fn entry_kind<R: io::Read>(entry: &zip::read::ZipFile<'_, R>) -> EntryKind {
     }
 }
 
-fn extract_into_stage(
-    archive: &mut ZipArchive<Cursor<&[u8]>>,
+fn extract_into_stage<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
     index: usize,
     stage_root: &Path,
     sub: &str,
