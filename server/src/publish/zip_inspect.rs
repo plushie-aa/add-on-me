@@ -38,7 +38,7 @@ pub(crate) fn is_disallowed_native_executable(rel: &str) -> bool {
 fn collect_zip_entry_paths<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> anyhow::Result<Vec<String>> {
     let mut paths = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
-        let entry = archive.by_index(i).context("reading zip entry")?;
+        let entry = archive.by_index_raw(i).context("reading zip entry")?;
         if let Some(enclosed) = entry.enclosed_name() {
             let rel = enclosed
                 .components()
@@ -58,7 +58,8 @@ fn collect_zip_entry_paths<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>)
 
 pub(super) fn zip_file_conflicts_with_path(zip_path: &Path, target: &str) -> anyhow::Result<Option<String>> {
     let file = std::fs::File::open(zip_path).with_context(|| format!("opening {}", zip_path.display()))?;
-    let mut archive = ZipArchive::new(file).with_context(|| format!("reading {}", zip_path.display()))?;
+    let mut archive = ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, file))
+        .with_context(|| format!("reading {}", zip_path.display()))?;
     for rel in collect_zip_entry_paths(&mut archive)? {
         if paths_overlap_ci(&rel, target) {
             return Ok(Some(rel));

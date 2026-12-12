@@ -1,10 +1,9 @@
 // Publish Studio Tab 1: Published & Server Addons, Collaborators, Sync Files, History & Policy.
 
-import { ScrollView } from "std-widgets.slint";
 import { Theme, Colors } from "theme.slint";
 import { PublishState } from "state.slint";
 import {
-    AccentButton, SoftButton, LineEdit, Badge, Card, Switch, Checkmark,
+    ScrollView, AccentButton, SoftButton, LineEdit, Badge, Card, Switch, Checkmark,
     FieldLabel, FieldHint
 } from "components.slint";
 
@@ -324,8 +323,6 @@ export component PublishAddonsTab inherits VerticalLayout {
                             FieldLabel { text: "Restrict to Discord roles (click to toggle)"; }
                             ScrollView {
                                 height: min(124px, PublishState.guild-roles.length * 28px + 4px);
-                                horizontal-scrollbar-policy: always-off;
-                                viewport-width: self.visible-width;
                                 VerticalLayout {
                                     spacing: 2px;
                                     for role in PublishState.guild-roles: Rectangle {
@@ -340,7 +337,8 @@ export component PublishAddonsTab inherits VerticalLayout {
                                             spacing: 8px;
                                             Rectangle {
                                                 width: 14px;
-                                                if role.selected: Checkmark {
+                                                Checkmark {
+                                                    visible: role.selected;
                                                     x: 1px;
                                                     y: (parent.height - 12px) / 2;
                                                     width: 12px;

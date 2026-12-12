@@ -30,7 +30,7 @@ pub(super) struct SectionBuildState<'a> {
     pub(super) filtering: bool,
     pub(super) force_expanded: bool,
     pub(super) counts: &'a mut FilterCounts,
-    pub(super) seen_for_counts: &'a mut HashSet<(String, String)>,
+    pub(super) seen_for_counts: &'a mut HashSet<(u64, u64)>,
     pub(super) seen_installed_ids: &'a mut HashSet<String>,
     pub(super) seen_disabled_ids: &'a mut HashSet<String>,
     pub(super) shown_count: &'a mut usize,
@@ -137,13 +137,13 @@ impl<'a> RowIndex<'a> {
         if !unmanaged_detected.is_empty() {
             for s in &app.settings.sources {
                 if let Some(Ok(list)) = app.remote.get(&s.url) {
-                    offered_folders_lower.reserve(list.len());
                     for r in list {
-                        if !r.info.path.is_empty() {
-                            offered_folders_lower.insert(r.info.path.to_ascii_lowercase());
-                        }
-                        if !r.info.id.is_empty() && !r.info.id.eq_ignore_ascii_case(&r.info.path) {
-                            offered_folders_lower.insert(r.info.id.to_ascii_lowercase());
+                        for d in &unmanaged_detected {
+                            if (!r.info.path.is_empty() && r.info.path.eq_ignore_ascii_case(&d.folder))
+                                || (!r.info.id.is_empty() && r.info.id.eq_ignore_ascii_case(&d.folder))
+                            {
+                                offered_folders_lower.insert(d.folder.to_ascii_lowercase());
+                            }
                         }
                     }
                 }
@@ -188,7 +188,7 @@ impl<'a> RowIndex<'a> {
     }
 
     pub(super) fn find_detected_unmanaged(&self, id_or_path: &str) -> Option<&'a DetectedAddon> {
-        if id_or_path.is_empty() {
+        if self.unmanaged_by_folder_lower.is_empty() || id_or_path.is_empty() {
             return None;
         }
         self.unmanaged_by_folder_lower

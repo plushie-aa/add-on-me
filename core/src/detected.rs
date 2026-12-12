@@ -244,21 +244,31 @@ pub fn local_icon_rel<'a>(files: &'a [String], folder: &str) -> Option<&'a str> 
     if folder.is_empty() {
         return None;
     }
-    let prefix = format!("{folder}/");
-    const CANDIDATES: &[&str] = &["icon.png", "icon.webp", "icon.jpg", "icon.jpeg"];
-    for wanted in CANDIDATES {
-        for f in files {
-            if f.len() == prefix.len() + wanted.len()
-                && f.get(..prefix.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-                && f.get(prefix.len()..)
-                    .is_some_and(|tail| tail.eq_ignore_ascii_case(wanted))
-            {
-                return f.get(prefix.len()..);
+    let folder_len = folder.len();
+    let mut best: Option<(usize, &'a str)> = None;
+    for f in files {
+        if f.len() <= folder_len + 1 || f.as_bytes().get(folder_len) != Some(&b'/') {
+            continue;
+        }
+        let Some(head) = f.get(..folder_len) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(folder) {
+            continue;
+        }
+        let Some(tail) = f.get(folder_len + 1..) else {
+            continue;
+        };
+        if let Some(rank) = icon_candidate_rank(tail) {
+            if best.is_none_or(|(best_rank, _)| rank < best_rank) {
+                best = Some((rank, tail));
+                if rank == 0 {
+                    break;
+                }
             }
         }
     }
-    None
+    best.map(|(_, rel)| rel)
 }
 
 #[cfg(test)]
@@ -448,7 +458,7 @@ fn walk_addon_dir(install_dir: &Path, folder: &str, main_lua_meta: Option<&Metad
                         }
                     }
                     if name.eq_ignore_ascii_case("readme.md") && readme_file.is_none() {
-                        if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                        if let Ok(meta) = entry.metadata() {
                             if meta.is_file()
                                 && meta.len() > 0
                                 && meta.len() as usize <= crate::markdown::MAX_README_BYTES
@@ -460,13 +470,14 @@ fn walk_addon_dir(install_dir: &Path, folder: &str, main_lua_meta: Option<&Metad
                 }
                 if !child_skipped {
                     if main_lua::is_lua_rel_path(&sub_rel) {
-                        if let Ok(meta) = fs::symlink_metadata(entry.path()) {
-                            let stamp_key = if sub_rel.eq_ignore_ascii_case("main.lua") {
-                                "main.lua".to_string()
-                            } else {
-                                sub_rel.clone()
-                            };
-                            if !lua_stamps.iter().any(|(k, _)| k == &stamp_key) {
+                        if let Ok(meta) = entry.metadata() {
+                            let is_main = sub_rel.eq_ignore_ascii_case("main.lua");
+                            if !is_main || !lua_stamps.iter().any(|(k, _)| k == "main.lua") {
+                                let stamp_key = if is_main {
+                                    "main.lua".to_string()
+                                } else {
+                                    sub_rel.clone()
+                                };
                                 lua_stamps.push((stamp_key, FileStamp::of(&meta)));
                             }
                         }

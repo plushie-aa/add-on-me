@@ -507,7 +507,10 @@ fn open_window(ctx: &Ctx) {
                     }
                     let sidebar_now = ui.get_sidebar_open();
                     let content_w = logical_w - if sidebar_now { 224.0 } else { 0.0 };
-                    ui.set_compact_window(content_w < 560.0);
+                    let compact_now = content_w < 560.0;
+                    if ui.get_compact_window() != compact_now {
+                        ui.set_compact_window(compact_now);
+                    }
                     let cols = grid_columns_for_width(logical_w, sidebar_now);
                     let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
                     if prev != cols && ctx.shared.read_or_recover().settings.view_mode == settings::ViewMode::Grid {
@@ -669,7 +672,10 @@ fn sync_grid_columns(ctx: &Ctx, ui: &AppWindow, sidebar_override: Option<bool>) 
     let phys_w = ui.window().size().width;
     let logical_w = if phys_w > 0 { phys_w as f32 / scale } else { 1120.0 };
     let sidebar = sidebar_override.unwrap_or_else(|| ui.get_sidebar_open());
-    ui.set_compact_window((logical_w - if sidebar { 224.0 } else { 0.0 }) < 560.0);
+    let compact_now = (logical_w - if sidebar { 224.0 } else { 0.0 }) < 560.0;
+    if ui.get_compact_window() != compact_now {
+        ui.set_compact_window(compact_now);
+    }
     let cols = grid_columns_for_width(logical_w, sidebar);
     let prev = ctx.grid_columns.swap(cols, Ordering::Relaxed);
     if prev != cols && ctx.shared.read_or_recover().settings.view_mode == settings::ViewMode::Grid {
@@ -890,7 +896,20 @@ where
     let mut op_ctx = ctx.clone();
     op_ctx.api = ctx.api.with_progress({
         let progress_ctx = ctx.clone();
+        let last_dispatch = Arc::new(Mutex::new(None::<std::time::Instant>));
         Arc::new(move |what, done, total| {
+            let is_terminal = total.is_some_and(|t| t > 0 && done >= t);
+            {
+                let mut last = last_dispatch.lock_or_recover();
+                let now = std::time::Instant::now();
+                if !is_terminal
+                    && done > 0
+                    && last.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(75))
+                {
+                    return;
+                }
+                *last = Some(now);
+            }
             let (msg, frac) = match total {
                 Some(t) if t > 0 => {
                     let clamped = done.min(t);
@@ -958,17 +977,12 @@ fn spawn_icon_fetches_for(ctx: &Ctx, targets: Vec<markdown::ImageSource>) {
     if targets.is_empty() || ctx.ui.lock_or_recover().is_none() {
         return;
     }
-    let mut seen = HashSet::with_capacity(targets.len());
-    let deduped: Vec<markdown::ImageSource> = targets.into_iter().filter(|s| seen.insert(s.clone())).collect();
-    if deduped.is_empty() {
-        return;
-    }
     let mut gen_rx = ctx.window_gen.subscribe();
     let my_gen = *gen_rx.borrow();
     let ctx = ctx.clone();
     ctx.runtime.clone().spawn(async move {
         const MAX_CONCURRENT_ICONS: usize = 8;
-        let mut pending = deduped.into_iter();
+        let mut pending = targets.into_iter();
         let mut in_flight: HashSet<markdown::ImageSource> = HashSet::new();
         let mut tasks = tokio::task::JoinSet::new();
         let mut batch = Vec::new();

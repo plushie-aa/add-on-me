@@ -8,6 +8,7 @@ mod tests;
 mod theme;
 
 pub use images::{cached_slint_image, clear_image_cache, patch_icons};
+pub use list::{load_more_list_items, load_prev_list_items, reset_list_pagination};
 pub use publish::{apply_publish, PublishViewData};
 #[cfg(test)]
 pub use theme::hsv_to_rgb;
@@ -145,6 +146,82 @@ pub fn sync_update_preview_ui(ui: &AppWindow, entries: &[(app::PendingUpdate, bo
     });
 }
 
+#[inline]
+fn set_str_if_changed(current: SharedString, next: &str, set: impl FnOnce(SharedString)) {
+    if current.as_str() != next {
+        set(next.into());
+    }
+}
+
+#[inline]
+fn set_bool_if_changed(current: bool, next: bool, set: impl FnOnce(bool)) {
+    if current != next {
+        set(next);
+    }
+}
+
+#[inline]
+fn set_i32_if_changed(current: i32, next: i32, set: impl FnOnce(i32)) {
+    if current != next {
+        set(next);
+    }
+}
+
+fn update_preview_totals(ui: &AppWindow, entries: &[(app::PendingUpdate, bool)]) {
+    let mut selected_count = 0usize;
+    let mut selected_bytes = 0u64;
+    for (u, selected) in entries {
+        if *selected {
+            selected_count += 1;
+            selected_bytes = selected_bytes.saturating_add(u.size);
+        }
+    }
+    ui.set_update_preview_selected_count(selected_count as i32);
+    ui.set_update_preview_total_size(if selected_bytes > 0 {
+        app::human_size(selected_bytes).into()
+    } else {
+        "".into()
+    });
+}
+
+/// Flips `selected` on one row of the Update Preview `VecModel` in place without re-parsing Markdown.
+pub fn toggle_update_preview_row(ui: &AppWindow, index: usize, selected: bool, entries: &[(app::PendingUpdate, bool)]) {
+    use slint::Model;
+    let model = ui.get_update_preview_items();
+    if let Some(vm) = model.as_any().downcast_ref::<VecModel<UpdatePreviewItem>>() {
+        if let Some(mut row) = vm.row_data(index) {
+            if row.selected != selected {
+                row.selected = selected;
+                vm.set_row_data(index, row);
+            }
+            update_preview_totals(ui, entries);
+            return;
+        }
+    }
+    sync_update_preview_ui(ui, entries);
+}
+
+/// Updates `selected` on all rows of the Update Preview `VecModel` in place without re-parsing Markdown.
+pub fn select_all_update_preview_rows(ui: &AppWindow, selected: bool, entries: &[(app::PendingUpdate, bool)]) {
+    use slint::Model;
+    let model = ui.get_update_preview_items();
+    if let Some(vm) = model.as_any().downcast_ref::<VecModel<UpdatePreviewItem>>() {
+        if vm.row_count() == entries.len() {
+            for i in 0..vm.row_count() {
+                if let Some(mut row) = vm.row_data(i) {
+                    if row.selected != selected {
+                        row.selected = selected;
+                        vm.set_row_data(i, row);
+                    }
+                }
+            }
+            update_preview_totals(ui, entries);
+            return;
+        }
+    }
+    sync_update_preview_ui(ui, entries);
+}
+
 pub fn set_status(ui: &AppWindow, text: &str, is_error: bool) {
     ui.set_status(text.into());
     ui.set_status_is_error(is_error);
@@ -192,32 +269,57 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     if !ss.get_color_picker_open() {
         apply_theme(ui, s.theme, &s.custom_theme, &s.accent);
     }
-    ss.set_theme_preset(s.theme.key().into());
-    ss.set_theme_export_code(s.theme_export_code.into());
-    ss.set_saved_install_dir(s.install_dir.clone().into());
-    ss.set_saved_accent(s.accent.clone().into());
-    ss.set_saved_self_update_url(s.self_update_url.clone().into());
-    ss.set_saved_self_update_key(s.self_update_key.clone().into());
-    ss.set_allow_http(s.allow_http);
-    ss.set_allow_unsigned(s.allow_unsigned);
-    ss.set_check_aac_api(s.check_aac_api);
-    ss.set_aac_api_spec_path(s.aac_api_spec_path.into());
-    ss.set_aac_api_spec_status(s.aac_api_spec_status.into());
-    ss.set_use_gpu(s.renderer == settings::Renderer::OpenGl);
-    ss.set_installed_first(s.installed_first);
-    ui.set_sort_index(settings::SortBy::ALL.iter().position(|x| *x == s.sort).unwrap_or(0) as i32);
-    ui.set_sort_descending(s.descending);
-    ui.set_installed_first(s.installed_first);
-    ui.set_grid_view(s.view_mode == settings::ViewMode::Grid);
-    ui.set_sidebar_open(s.sidebar_open);
-    ui.set_selected_source(s.selected_source.into());
+    set_str_if_changed(ss.get_theme_preset(), s.theme.key(), |v| ss.set_theme_preset(v));
+    set_str_if_changed(ss.get_theme_export_code(), &s.theme_export_code, |v| {
+        ss.set_theme_export_code(v)
+    });
+    set_str_if_changed(ss.get_saved_install_dir(), &s.install_dir, |v| {
+        ss.set_saved_install_dir(v)
+    });
+    set_str_if_changed(ss.get_saved_accent(), &s.accent, |v| ss.set_saved_accent(v));
+    set_str_if_changed(ss.get_saved_self_update_url(), &s.self_update_url, |v| {
+        ss.set_saved_self_update_url(v)
+    });
+    set_str_if_changed(ss.get_saved_self_update_key(), &s.self_update_key, |v| {
+        ss.set_saved_self_update_key(v)
+    });
+    set_bool_if_changed(ss.get_allow_http(), s.allow_http, |v| ss.set_allow_http(v));
+    set_bool_if_changed(ss.get_allow_unsigned(), s.allow_unsigned, |v| ss.set_allow_unsigned(v));
+    set_bool_if_changed(ss.get_check_aac_api(), s.check_aac_api, |v| ss.set_check_aac_api(v));
+    set_str_if_changed(ss.get_aac_api_spec_path(), &s.aac_api_spec_path, |v| {
+        ss.set_aac_api_spec_path(v)
+    });
+    set_str_if_changed(ss.get_aac_api_spec_status(), &s.aac_api_spec_status, |v| {
+        ss.set_aac_api_spec_status(v)
+    });
+    set_bool_if_changed(ss.get_use_gpu(), s.renderer == settings::Renderer::OpenGl, |v| {
+        ss.set_use_gpu(v)
+    });
+    set_bool_if_changed(ss.get_installed_first(), s.installed_first, |v| {
+        ss.set_installed_first(v)
+    });
+    let sort_idx = settings::SortBy::ALL.iter().position(|x| *x == s.sort).unwrap_or(0) as i32;
+    set_i32_if_changed(ui.get_sort_index(), sort_idx, |v| ui.set_sort_index(v));
+    set_bool_if_changed(ui.get_sort_descending(), s.descending, |v| ui.set_sort_descending(v));
+    set_bool_if_changed(ui.get_installed_first(), s.installed_first, |v| {
+        ui.set_installed_first(v)
+    });
+    set_bool_if_changed(ui.get_grid_view(), s.view_mode == settings::ViewMode::Grid, |v| {
+        ui.set_grid_view(v)
+    });
+    set_bool_if_changed(ui.get_sidebar_open(), s.sidebar_open, |v| ui.set_sidebar_open(v));
+    set_str_if_changed(ui.get_selected_source(), &s.selected_source, |v| {
+        ui.set_selected_source(v)
+    });
     let selected_source_name = s
         .sidebar_sources
         .iter()
         .find(|it| it.selected)
-        .map(|it| it.name.clone())
-        .unwrap_or_default();
-    ui.set_selected_source_name(selected_source_name.into());
+        .map(|it| it.name.as_str())
+        .unwrap_or("");
+    set_str_if_changed(ui.get_selected_source_name(), selected_source_name, |v| {
+        ui.set_selected_source_name(v)
+    });
     let mut icon_slots: HashMap<markdown::ImageSource, Vec<IconSlot>> = HashMap::new();
     let mut source_url_to_icon_src: HashMap<String, markdown::ImageSource> = HashMap::new();
     let mut seen_server_header = false;
@@ -266,21 +368,47 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         |a, b| a == b,
         |m| ui.set_sidebar_sources(m),
     );
-    ui.set_filter_index(s.filter.index());
-    ui.set_count_all(s.filter_counts.all as i32);
-    ui.set_count_installed(s.filter_counts.installed as i32);
-    ui.set_count_updates(s.filter_counts.updates as i32);
-    ui.set_count_disabled(s.filter_counts.disabled as i32);
-    ui.set_count_warnings(s.filter_counts.warnings as i32);
-    ui.set_pending_update_count(s.pending_update_count as i32);
-    ss.set_autostart_supported(s.autostart_supported);
-    ss.set_autostart_enabled(s.autostart_enabled);
-    ui.set_show_autostart_prompt(s.show_autostart_prompt);
-    ui.set_last_refreshed_label(s.last_refreshed_label.into());
-    ui.set_has_sources(!s.sources.is_empty());
-    ss.set_has_classic_catalog(s.sources.iter().any(|src| src.url == api::CLASSIC_CATALOG_URL));
-    ui.set_addon_count(s.shown_addon_count as i32);
-    ui.set_total_addon_count(s.total_addon_count as i32);
+    set_i32_if_changed(ui.get_filter_index(), s.filter.index(), |v| ui.set_filter_index(v));
+    set_i32_if_changed(ui.get_count_all(), s.filter_counts.all as i32, |v| ui.set_count_all(v));
+    set_i32_if_changed(ui.get_count_installed(), s.filter_counts.installed as i32, |v| {
+        ui.set_count_installed(v)
+    });
+    set_i32_if_changed(ui.get_count_updates(), s.filter_counts.updates as i32, |v| {
+        ui.set_count_updates(v)
+    });
+    set_i32_if_changed(ui.get_count_disabled(), s.filter_counts.disabled as i32, |v| {
+        ui.set_count_disabled(v)
+    });
+    set_i32_if_changed(ui.get_count_warnings(), s.filter_counts.warnings as i32, |v| {
+        ui.set_count_warnings(v)
+    });
+    set_i32_if_changed(ui.get_pending_update_count(), s.pending_update_count as i32, |v| {
+        ui.set_pending_update_count(v)
+    });
+    set_bool_if_changed(ss.get_autostart_supported(), s.autostart_supported, |v| {
+        ss.set_autostart_supported(v)
+    });
+    set_bool_if_changed(ss.get_autostart_enabled(), s.autostart_enabled, |v| {
+        ss.set_autostart_enabled(v)
+    });
+    set_bool_if_changed(ui.get_show_autostart_prompt(), s.show_autostart_prompt, |v| {
+        ui.set_show_autostart_prompt(v)
+    });
+    set_str_if_changed(ui.get_last_refreshed_label(), &s.last_refreshed_label, |v| {
+        ui.set_last_refreshed_label(v)
+    });
+    set_bool_if_changed(ui.get_has_sources(), !s.sources.is_empty(), |v| ui.set_has_sources(v));
+    set_bool_if_changed(
+        ss.get_has_classic_catalog(),
+        s.sources.iter().any(|src| src.url == api::CLASSIC_CATALOG_URL),
+        |v| ss.set_has_classic_catalog(v),
+    );
+    set_i32_if_changed(ui.get_addon_count(), s.shown_addon_count as i32, |v| {
+        ui.set_addon_count(v)
+    });
+    set_i32_if_changed(ui.get_total_addon_count(), s.total_addon_count as i32, |v| {
+        ui.set_total_addon_count(v)
+    });
     let active_tags: HashSet<String> = s
         .query
         .split_whitespace()
@@ -292,7 +420,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     let full_readme_dialog_blocks = if ui.get_show_readme() {
         let open_key = ui.get_readme_dialog_key().to_string();
         s.items.iter().find_map(|it| match it {
-            app::Item::Addon(r) if format!("{}|{}", r.source_url, r.id) == open_key => {
+            app::Item::Addon(r) if list::matches_card_key(&open_key, &r.source_url, &r.id) => {
                 Some(readme_blocks_model(&r.details.readme_blocks, usize::MAX))
             }
             _ => None,
@@ -385,22 +513,46 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         .collect();
     sync_vec_model(ui.get_sources(), sources, |a, b| a == b, |m| ui.set_sources(m));
     set_icon_slots(icon_slots);
-    ui.set_total_pending_reviews(total_pending_reviews.min(i32::MAX as usize) as i32);
-    ui.set_busy(s.busy);
-    ss.set_settings_path(s.settings_path.into());
-    ss.set_auto_detect_install_dir(s.auto_detect_install_dir);
-    ss.set_auto_update(s.auto_update);
-    ss.set_update_interval(s.update_interval_minutes as i32);
-    ss.set_tray_notifications(s.tray_notifications);
-    ss.set_app_version(s.app_version.into());
-    ss.set_self_update_enabled(s.self_update_enabled);
-    ss.set_app_update_pinned_key(s.self_update_key.into());
-    ss.set_app_update_key_locked(s.app_update_key_locked);
-    ss.set_app_update_status(s.app_update_status.into());
-    ss.set_app_update_version(s.app_update_version.into());
-    ss.set_app_update_notes_blocks(cached_app_update_notes_blocks(&s.app_update_notes));
-    ss.set_app_update_notes(s.app_update_notes.into());
-    ss.set_app_update_banner(s.app_update_banner);
+    set_i32_if_changed(
+        ui.get_total_pending_reviews(),
+        total_pending_reviews.min(i32::MAX as usize) as i32,
+        |v| ui.set_total_pending_reviews(v),
+    );
+    set_bool_if_changed(ui.get_busy(), s.busy, |v| ui.set_busy(v));
+    set_str_if_changed(ss.get_settings_path(), &s.settings_path, |v| ss.set_settings_path(v));
+    set_bool_if_changed(ss.get_auto_detect_install_dir(), s.auto_detect_install_dir, |v| {
+        ss.set_auto_detect_install_dir(v)
+    });
+    set_bool_if_changed(ss.get_auto_update(), s.auto_update, |v| ss.set_auto_update(v));
+    set_i32_if_changed(ss.get_update_interval(), s.update_interval_minutes as i32, |v| {
+        ss.set_update_interval(v)
+    });
+    set_bool_if_changed(ss.get_tray_notifications(), s.tray_notifications, |v| {
+        ss.set_tray_notifications(v)
+    });
+    set_str_if_changed(ss.get_app_version(), &s.app_version, |v| ss.set_app_version(v));
+    set_bool_if_changed(ss.get_self_update_enabled(), s.self_update_enabled, |v| {
+        ss.set_self_update_enabled(v)
+    });
+    set_str_if_changed(ss.get_app_update_pinned_key(), &s.self_update_key, |v| {
+        ss.set_app_update_pinned_key(v)
+    });
+    set_bool_if_changed(ss.get_app_update_key_locked(), s.app_update_key_locked, |v| {
+        ss.set_app_update_key_locked(v)
+    });
+    set_str_if_changed(ss.get_app_update_status(), &s.app_update_status, |v| {
+        ss.set_app_update_status(v)
+    });
+    set_str_if_changed(ss.get_app_update_version(), &s.app_update_version, |v| {
+        ss.set_app_update_version(v)
+    });
+    if ss.get_app_update_notes().as_str() != s.app_update_notes.as_str() {
+        ss.set_app_update_notes_blocks(cached_app_update_notes_blocks(&s.app_update_notes));
+        ss.set_app_update_notes(s.app_update_notes.into());
+    }
+    set_bool_if_changed(ss.get_app_update_banner(), s.app_update_banner, |v| {
+        ss.set_app_update_banner(v)
+    });
     if let Some(prompt) = s.bundled_prompt {
         ui.set_bundled_prompt_path(prompt.path.into());
         ui.set_bundled_prompt_items(ModelRc::from(Rc::new(VecModel::from(

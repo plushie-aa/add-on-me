@@ -5,8 +5,7 @@ fn main() {
         .name("slint-build".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
-            let config = slint_build::CompilerConfiguration::new().with_style("fluent-dark".into());
-            slint_build::compile_with_config("slint/app.slint", config).expect("compiling slint/app.slint");
+            slint_build::compile("slint/app.slint").expect("compiling slint/app.slint");
         })
         .expect("spawning slint-build thread");
     if let Err(payload) = handle.join() {

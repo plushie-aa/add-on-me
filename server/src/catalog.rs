@@ -30,7 +30,7 @@ use crate::{
     MAX_SIG_BYTES, PUBLISHER_KEY_FILE,
 };
 
-pub(crate) const LIST_CACHE_TTL: Duration = Duration::from_secs(10);
+pub(crate) const LIST_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_HASH_CACHE_ENTRIES: usize = 4_096;
 pub(crate) const MAX_ICON_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_CACHED_ICON_ITEM_BYTES: u64 = 256 * 1024;
@@ -61,8 +61,32 @@ pub(crate) struct CachedListing {
     pub(crate) addons: Vec<(AddonInfo, AccessPolicy)>,
     /// Pre-serialized single-addon JSON + policy keyed by addon ID for fast `GET /api/addons/{id}`.
     pub(crate) by_id: HashMap<String, (axum::body::Bytes, AccessPolicy)>,
-    /// Pre-serialized JSON (+ optional pre-compressed gzip) and ETag when auth is disabled.
+    /// Pre-serialized JSON (+ optional pre-compressed gzip) and ETag for the full catalog.
     pub(crate) public_json: Option<CachedPublicListing>,
+    /// Per-visibility-bitmask cached `(json, gzip, etag)` for authenticated `GET /api/addons`
+    /// responses so auth-enabled servers avoid re-serializing and dynamically gzipping every request.
+    pub(crate) filtered_cache: std::sync::RwLock<HashMap<Vec<u64>, Arc<CachedPublicListing>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedServerIconEntry {
+    pub(crate) bytes: Option<axum::body::Bytes>,
+    pub(crate) content_type: &'static str,
+    pub(crate) url_path: String,
+    path: PathBuf,
+    stamp: FileStamp,
+}
+
+#[derive(Clone)]
+struct CachedServerIconSlot {
+    entry: Option<CachedServerIconEntry>,
+    verified_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedSmallFileSlot {
+    content: Option<(axum::body::Bytes, FileStamp)>,
+    verified_at: Instant,
 }
 
 #[derive(Clone)]
@@ -129,8 +153,19 @@ impl IconCache {
     }
 }
 
+/// Single-`Arc` shared server state so Axum's per-request `State` cloning performs 1 atomic
+/// increment instead of cloning 14 separate `Arc` fields across 14 cache lines.
 #[derive(Clone)]
-pub(crate) struct AppState {
+pub(crate) struct AppState(Arc<AppStateInner>);
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub(crate) struct AppStateInner {
     pub(crate) dir: Arc<PathBuf>,
     pub(crate) auth: Option<Arc<DiscordAuth>>,
     pub(crate) publish: Option<Arc<PublishService>>,
@@ -140,12 +175,14 @@ pub(crate) struct AppState {
     hashes: Arc<Mutex<HashMap<PathBuf, CachedHash>>>,
     hash_locks: Arc<tokio::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>>,
     warned: Arc<Mutex<HashSet<String>>>,
-    pub(crate) listing_cache: Arc<Mutex<Option<Arc<CachedListing>>>>,
+    pub(crate) listing_cache: std::sync::RwLock<Option<Arc<CachedListing>>>,
     pub(crate) listing_build: Arc<tokio::sync::Mutex<()>>,
     listing_gen: Arc<AtomicU64>,
     listing_verify: ListingVerifySlot,
     listing_verify_freshness: Duration,
-    icon_cache: Arc<Mutex<IconCache>>,
+    icon_cache: Mutex<IconCache>,
+    server_icon_cache: std::sync::RwLock<Option<CachedServerIconSlot>>,
+    small_file_cache: std::sync::RwLock<HashMap<PathBuf, CachedSmallFileSlot>>,
 }
 
 impl AppState {
@@ -179,7 +216,7 @@ impl AppState {
         metrics_token: Option<Arc<String>>,
         server_icon: Option<PathBuf>,
     ) -> Self {
-        AppState {
+        AppState(Arc::new(AppStateInner {
             dir: Arc::new(dir),
             auth,
             publish,
@@ -189,17 +226,21 @@ impl AppState {
             hashes: Arc::default(),
             hash_locks: Arc::default(),
             warned: Arc::default(),
-            listing_cache: Arc::default(),
+            listing_cache: std::sync::RwLock::default(),
             listing_build: Arc::default(),
             listing_gen: Arc::new(AtomicU64::new(0)),
             listing_verify: Arc::default(),
             listing_verify_freshness: Duration::ZERO,
-            icon_cache: Arc::default(),
-        }
+            icon_cache: Mutex::default(),
+            server_icon_cache: std::sync::RwLock::default(),
+            small_file_cache: std::sync::RwLock::default(),
+        }))
     }
 
     pub(crate) fn with_listing_freshness(mut self, freshness: Duration) -> Self {
-        self.listing_verify_freshness = freshness;
+        Arc::get_mut(&mut self.0)
+            .expect("with_listing_freshness called before cloning AppState")
+            .listing_verify_freshness = freshness;
         self
     }
 
@@ -216,10 +257,12 @@ impl AppState {
     /// Atomically clears the cached catalog listing and invalidates any in-flight stat verification.
     pub(crate) fn clear_listing_cache(&self) {
         let mut verify = self.listing_verify.lock().unwrap();
-        let mut cache = self.listing_cache.lock().unwrap();
+        let mut cache = self.listing_cache.write().unwrap();
         *cache = None;
         *verify = None;
         self.icon_cache.lock().unwrap().clear();
+        *self.server_icon_cache.write().unwrap() = None;
+        self.small_file_cache.write().unwrap().clear();
         self.listing_gen.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -309,7 +352,7 @@ impl AppState {
     /// Atomically installs a freshly built catalog listing and retires any older verification flight.
     pub(crate) fn store_listing_cache(&self, built: Arc<CachedListing>) {
         let mut verify = self.listing_verify.lock().unwrap();
-        let mut cache = self.listing_cache.lock().unwrap();
+        let mut cache = self.listing_cache.write().unwrap();
         *cache = Some(built);
         *verify = None;
         self.listing_gen.fetch_add(1, Ordering::AcqRel);
@@ -416,7 +459,7 @@ impl Drop for VerifyFlightGuard {
 pub(crate) async fn try_cached_listing(state: &AppState) -> Option<Arc<CachedListing>> {
     // Fast path: if recently verified within `listing_verify_freshness`, skip disk statting altogether.
     if !state.listing_verify_freshness.is_zero() {
-        let cached = state.listing_cache.lock().unwrap().clone();
+        let cached = state.listing_cache.read().unwrap().clone();
         if let Some(entry) = cached {
             let age = entry.built_at.elapsed();
             if age < LIST_CACHE_TTL {
@@ -441,7 +484,7 @@ pub(crate) async fn try_cached_listing(state: &AppState) -> Option<Arc<CachedLis
             FlightRole::Follower(flight_gen, rx.clone())
         } else {
             let gen_before = state.listing_gen.load(Ordering::Acquire);
-            match state.listing_cache.lock().unwrap().clone() {
+            match state.listing_cache.read().unwrap().clone() {
                 Some(entry) if entry.built_at.elapsed() < LIST_CACHE_TTL => {
                     let (tx, rx) = tokio::sync::watch::channel(VerifyFlight::Pending);
                     *slot = Some((gen_before, rx));
@@ -490,7 +533,7 @@ pub(crate) async fn try_cached_listing(state: &AppState) -> Option<Arc<CachedLis
             } else {
                 if !valid && still_current {
                     let mut verify = state.listing_verify.lock().unwrap();
-                    let mut cache = state.listing_cache.lock().unwrap();
+                    let mut cache = state.listing_cache.write().unwrap();
                     if state.listing_gen.load(Ordering::Acquire) == gen_before {
                         *cache = None;
                         if verify.as_ref().is_some_and(|(g, _)| *g == gen_before) {
@@ -865,43 +908,52 @@ pub(crate) async fn check_signatures(state: &AppState, addons: &[&AddonInfo]) {
         state.warn_once(message.clone(), || message);
         return;
     };
-    for info in addons {
-        if let Err(problem) = verify(info, &key) {
-            // Keyed by payload hash + sig so new breakages warn again.
-            let release = hex::encode(Sha256::digest(addon_shared::signing_payload(info)));
-            state.warn_once(format!("{release} {:?} {problem:?}", info.signature), || {
-                format!(
-                    "warning: addon {} is listed, but {problem} (checked against {}); clients \
-                     that require signed addons will refuse it. Sign it with: addon-server sign \
-                     --key <secret key> --dir {} {}",
-                    info.id,
-                    key_path.display(),
-                    state.dir.display(),
-                    info.id
-                )
-            });
-        }
-        if has_live_sync(info) {
-            let now_unix = SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs() as i64);
-            let data_err = match info.data_key.as_deref().and_then(parse_public_key) {
-                None => Some("missing data-key for live synced files".to_string()),
-                Some(dk) => verify_data_at(info, &dk, now_unix).err().map(|p| p.to_string()),
-            };
-            if let Some(problem) = data_err {
-                let digest = hex::encode(Sha256::digest(addon_shared::data_signing_payload(info)));
-                state.warn_once(format!("data:{digest} {:?} {problem}", info.data_signature), || {
+    // Run Ed25519 verification on the blocking pool so catalog rebuilds never stall async workers.
+    let owned_addons: Vec<AddonInfo> = addons.iter().map(|a| (*a).clone()).collect();
+    let dir_display = state.dir.display().to_string();
+    let key_path_display = key_path.display().to_string();
+    let warnings = tokio::task::spawn_blocking(move || {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let now_unix = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        for info in &owned_addons {
+            if let Err(problem) = verify(info, &key) {
+                let release = hex::encode(Sha256::digest(addon_shared::signing_payload(info)));
+                out.push((
+                    format!("{release} {:?} {problem:?}", info.signature),
                     format!(
-                        "warning: addon {} live data is not validly signed ({problem}); \
-                         sign it with: addon-server sign-data --key <data key> --dir {} {}",
-                        info.id,
-                        state.dir.display(),
-                        info.id
-                    )
-                });
+                        "warning: addon {} is listed, but {problem} (checked against {key_path_display}); clients \
+                         that require signed addons will refuse it. Sign it with: addon-server sign \
+                         --key <secret key> --dir {dir_display} {}",
+                        info.id, info.id
+                    ),
+                ));
+            }
+            if has_live_sync(info) {
+                let data_err = match info.data_key.as_deref().and_then(parse_public_key) {
+                    None => Some("missing data-key for live synced files".to_string()),
+                    Some(dk) => verify_data_at(info, &dk, now_unix).err().map(|p| p.to_string()),
+                };
+                if let Some(problem) = data_err {
+                    let digest = hex::encode(Sha256::digest(addon_shared::data_signing_payload(info)));
+                    out.push((
+                        format!("data:{digest} {:?} {problem}", info.data_signature),
+                        format!(
+                            "warning: addon {} live data is not validly signed ({problem}); \
+                             sign it with: addon-server sign-data --key <data key> --dir {dir_display} {}",
+                            info.id, info.id
+                        ),
+                    ));
+                }
             }
         }
+        out
+    })
+    .await
+    .unwrap_or_default();
+    for (warn_key, message) in warnings {
+        state.warn_once(warn_key, || message);
     }
 }
 
@@ -1352,12 +1404,132 @@ pub(crate) async fn resolve_server_icon(state: &AppState) -> Option<(PathBuf, Me
     .ok()?
 }
 
+/// Returns a cached server emblem entry (zero disk I/O within `listing_verify_freshness`,
+/// and single-stat stamp validation when stale).
+pub(crate) async fn cached_server_icon(state: &AppState) -> Option<CachedServerIconEntry> {
+    let slot_snapshot = state.server_icon_cache.read().unwrap().clone();
+    if let Some(slot) = slot_snapshot {
+        if !state.listing_verify_freshness.is_zero() && slot.verified_at.elapsed() < state.listing_verify_freshness {
+            return slot.entry;
+        }
+        if let Some(ref existing) = slot.entry {
+            let check_path = existing.path.clone();
+            let expected_stamp = existing.stamp.clone();
+            let still_valid = tokio::task::spawn_blocking(move || {
+                std::fs::symlink_metadata(&check_path)
+                    .ok()
+                    .is_some_and(|m| !m.file_type().is_symlink() && m.is_file() && FileStamp::of(&m) == expected_stamp)
+            })
+            .await
+            .unwrap_or(false);
+            if still_valid {
+                if let Some(ref mut s) = *state.server_icon_cache.write().unwrap() {
+                    s.verified_at = Instant::now();
+                }
+                return slot.entry;
+            }
+        }
+    }
+    let resolved = resolve_server_icon(state).await;
+    let entry = match resolved {
+        Some((path, meta, content_type)) => {
+            let stamp = FileStamp::of(&meta);
+            let bytes = if meta.len() <= MAX_CACHED_ICON_ITEM_BYTES {
+                let p = path.clone();
+                tokio::task::spawn_blocking(move || std::fs::read(&p).ok().map(axum::body::Bytes::from))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let hash = if let Some(ref b) = bytes {
+                hex::encode(Sha256::digest(b))
+            } else {
+                sha256_cached(state, &path, &meta).await.ok()?
+            };
+            let short = hash.get(..12).unwrap_or(&hash);
+            let url_path = format!("{}?v={short}", addon_shared::SERVER_ICON_PATH);
+            Some(CachedServerIconEntry {
+                bytes,
+                content_type,
+                url_path,
+                path,
+                stamp,
+            })
+        }
+        None => None,
+    };
+    *state.server_icon_cache.write().unwrap() = Some(CachedServerIconSlot {
+        entry: entry.clone(),
+        verified_at: Instant::now(),
+    });
+    entry
+}
+
 /// Returns `Some("/api/icon?v=<12-hex>")` when a valid server icon is available for serving.
 pub(crate) async fn server_icon_url_path(state: &AppState) -> Option<String> {
-    let (path, meta, _) = resolve_server_icon(state).await?;
-    let hash = sha256_cached(state, &path, &meta).await.ok()?;
-    let short = hash.get(..12).unwrap_or(&hash);
-    Some(format!("{}?v={short}", addon_shared::SERVER_ICON_PATH))
+    cached_server_icon(state).await.map(|e| e.url_path)
+}
+
+/// Cached reader for tiny static text files (e.g. `publisher.pub`, `data.pub`).
+pub(crate) async fn read_cached_small_file(
+    state: &AppState,
+    path: PathBuf,
+    max_bytes: u64,
+    label: &'static str,
+) -> Result<Option<axum::body::Bytes>, ApiError> {
+    let slot_snapshot = state.small_file_cache.read().unwrap().get(&path).cloned();
+    if let Some(slot) = slot_snapshot {
+        if !state.listing_verify_freshness.is_zero() && slot.verified_at.elapsed() < state.listing_verify_freshness {
+            return Ok(slot.content.map(|(b, _)| b));
+        }
+        let check_path = path.clone();
+        let expected_stamp = slot.content.as_ref().map(|(_, s)| s.clone());
+        let still_valid = tokio::task::spawn_blocking(move || match expected_stamp {
+            Some(expected) => std::fs::symlink_metadata(&check_path)
+                .ok()
+                .is_some_and(|m| !m.file_type().is_symlink() && m.is_file() && FileStamp::of(&m) == expected),
+            None => std::fs::symlink_metadata(&check_path)
+                .err()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        })
+        .await
+        .unwrap_or(false);
+        if still_valid {
+            if let Some(s) = state.small_file_cache.write().unwrap().get_mut(&path) {
+                s.verified_at = Instant::now();
+            }
+            return Ok(slot.content.map(|(b, _)| b));
+        }
+    }
+    let text = read_bounded_text(&path, max_bytes, label).await?;
+    let content = match text {
+        Some(t) => {
+            let p = path.clone();
+            let stamp =
+                tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&p).ok().map(|m| FileStamp::of(&m)))
+                    .await
+                    .ok()
+                    .flatten();
+            let bytes = axum::body::Bytes::from(t);
+            stamp.map(|s| (bytes, s))
+        }
+        None => None,
+    };
+    let result = content.as_ref().map(|(b, _)| b.clone());
+    let mut cache = state.small_file_cache.write().unwrap();
+    if cache.len() >= 16 && !cache.contains_key(&path) {
+        cache.clear();
+    }
+    cache.insert(
+        path,
+        CachedSmallFileSlot {
+            content,
+            verified_at: Instant::now(),
+        },
+    );
+    Ok(result)
 }
 
 async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow::Result<String> {

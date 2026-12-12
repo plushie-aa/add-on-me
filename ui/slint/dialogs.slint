@@ -1,10 +1,9 @@
 // Modal overlay dialogs built on the shared ModalDialog shell.
 
-import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, MarkdownBlock, UpdatePreviewItem } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
 import {
-    AccentButton, SoftButton, LineEdit, CheckBox, Badge, ModalDialog, MarkdownView,
+    ScrollView, Spinner, AccentButton, SoftButton, LineEdit, CheckBox, Badge, ModalDialog, MarkdownView,
     DropZone, SubmissionFileList, SubmissionDiffBody
 } from "components.slint";
 
@@ -306,8 +305,6 @@ export component ReadmeDialog inherits ModalDialog {
             Rectangle { height: 1px; background: Colors.border; }
             ScrollView {
                 vertical-stretch: 1;
-                horizontal-scrollbar-policy: always-off;
-                viewport-width: self.visible-width;
                 VerticalLayout {
                     padding: 4px;
                     padding-right: 12px;
@@ -407,8 +404,6 @@ export component UpdatePreviewDialog inherits ModalDialog {
             Rectangle { height: 1px; background: Colors.border; }
             ScrollView {
                 vertical-stretch: 1;
-                horizontal-scrollbar-policy: always-off;
-                viewport-width: self.visible-width;
                 VerticalLayout {
                     spacing: 8px;
                     padding-right: 8px;
@@ -571,8 +566,6 @@ component ReviewChangesBody inherits VerticalLayout {
     }
     ScrollView {
         vertical-stretch: 1;
-        horizontal-scrollbar-policy: always-off;
-        viewport-width: self.visible-width;
         VerticalLayout {
             spacing: 6px;
             padding-right: 8px;

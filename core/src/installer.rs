@@ -25,7 +25,8 @@ pub fn inspect_zip(zip_bytes: &[u8]) -> Result<ScannedArchive> {
 /// Validates a zip archive from any `Read + Seek` stream (e.g. [`crate::spool::Spool`] or `File`).
 pub fn inspect_zip_reader<R: Read + Seek>(mut reader: R) -> Result<ScannedArchive> {
     reader.rewind().context("rewinding the zip stream")?;
-    let mut archive = ZipArchive::new(reader).context("not a valid zip file")?;
+    let mut archive =
+        ZipArchive::new(io::BufReader::with_capacity(64 * 1024, reader)).context("not a valid zip file")?;
     scan_archive(&mut archive)
 }
 
@@ -60,7 +61,7 @@ fn scan_archive<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<ScannedAr
     let mut roots: HashMap<String, usize> = HashMap::new();
 
     for i in 0..archive.len() {
-        let entry = archive.by_index(i).context("reading the zip")?;
+        let entry = archive.by_index_raw(i).context("reading the zip")?;
         unpacked = unpacked.saturating_add(entry.size());
         if unpacked > MAX_UNPACKED_BYTES {
             bail!(
@@ -569,7 +570,14 @@ fn extract_into_stage<R: Read + Seek>(
     }
     let mut out = opts.open(&target)?;
     let declared = entry.size();
-    let written = io::copy(&mut io::Read::take(&mut entry, declared + 1), &mut out)?;
+    let written = if declared >= 16 * 1024 {
+        let mut buf_out = io::BufWriter::with_capacity(64 * 1024, &mut out);
+        let n = io::copy(&mut io::Read::take(&mut entry, declared + 1), &mut buf_out)?;
+        buf_out.flush()?;
+        n
+    } else {
+        io::copy(&mut io::Read::take(&mut entry, declared + 1), &mut out)?
+    };
     if written > declared {
         bail!("a file in the zip is larger than the zip says");
     }
@@ -776,6 +784,11 @@ fn copy_file(src: &Path, dest: &Path) -> Result<()> {
     let mut dest_file = opts.open(dest).with_context(|| format!("opening {}", dest.display()))?;
     let copy_res = io::copy(&mut src_file, &mut dest_file);
     let flush_res = dest_file.flush();
+    if copy_res.is_ok() && flush_res.is_ok() {
+        if let Ok(mtime) = src_info.modified() {
+            let _ = dest_file.set_modified(mtime);
+        }
+    }
     drop(dest_file);
     if let Err(e) = copy_res {
         let _ = fs::remove_file(dest);
@@ -784,11 +797,6 @@ fn copy_file(src: &Path, dest: &Path) -> Result<()> {
     if let Err(e) = flush_res {
         let _ = fs::remove_file(dest);
         return Err(anyhow::Error::new(e).context("flushing copied file"));
-    }
-    if let Ok(mtime) = src_info.modified() {
-        if let Ok(f) = fs::OpenOptions::new().write(true).open(dest) {
-            let _ = f.set_modified(mtime);
-        }
     }
     #[cfg(unix)]
     {

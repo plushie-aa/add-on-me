@@ -43,11 +43,12 @@ use tower_http::compression::{
 use crate::{
     auth::{AccessPolicy, AuthFailure, DiscordAuth, VerifiedMember},
     catalog::{
-        addon_requires_auth, check_client_signature, check_no_symlinks_under_meta, check_signatures,
-        collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy, open_verified_addon_zip,
-        open_verified_icon_file, open_verified_regular_file, policy_of, read_bounded_text, read_config,
-        resolve_addon_icon, resolve_server_icon, scan_with_policies, server_icon_url_path, try_cached_listing,
-        AppState, CachedListing, CachedPublicListing, FileStamp, MAX_CACHED_ICON_ITEM_BYTES,
+        addon_requires_auth, cached_server_icon, check_client_signature, check_no_symlinks_under_meta,
+        check_signatures, collect_listing_stamps, files_dir, find, load_client_release, load_info_with_policy,
+        open_verified_addon_zip, open_verified_icon_file, open_verified_regular_file, policy_of, read_bounded_text,
+        read_cached_small_file, read_config, resolve_addon_icon, resolve_server_icon, scan_with_policies,
+        server_icon_url_path, try_cached_listing, AppState, CachedListing, CachedPublicListing, FileStamp,
+        MAX_CACHED_ICON_ITEM_BYTES,
     },
     publish::{PublishError, PublishService, UploadPermit},
     CLIENT_DIR, CLIENT_PUBLISHER_KEY_FILE, CLIENT_RELEASE_FILE, DATA_KEY_FILE, MAX_KDL_BYTES, MAX_SIG_BYTES,
@@ -230,7 +231,8 @@ async fn security_headers(State(state): State<AppState>, req: Request, next: Nex
             || path.ends_with("/icon")
             || path.contains("/files/")
             || path.starts_with("/api/client/download/"));
-    let is_high_freq_read = path == "/healthz" || (method == axum::http::Method::GET && path == "/api/addons");
+    let is_high_freq_read = path == "/healthz"
+        || (method == axum::http::Method::GET && !path.starts_with("/api/publish/") && path != "/metrics");
     let mut res = next.run(req).await;
     let status = res.status().as_u16();
     let latency_ms = start.elapsed().as_millis() as u64;
@@ -771,11 +773,7 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
             }
             let info_refs: Vec<&AddonInfo> = entries.iter().map(|(i, _)| i).collect();
             check_signatures(&state, &info_refs).await;
-            let public_json = if state.auth.is_none() {
-                Some(serialize_public_listing(&info_refs)?)
-            } else {
-                None
-            };
+            let public_json = Some(serialize_public_listing(&info_refs)?);
             if !skipped_any {
                 if let Some(dir_stamp) = dir_stamp {
                     let file_stamps = Arc::new(collect_listing_stamps(&state, &info_refs).await);
@@ -785,7 +783,7 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
                             by_id.insert(info.id.clone(), (axum::body::Bytes::from(raw), policy.clone()));
                         }
                     }
-                    let cached_addons = if public_json.is_some() { Vec::new() } else { entries };
+                    let cached_addons = if state.auth.is_none() { Vec::new() } else { entries };
                     let built = Arc::new(CachedListing {
                         built_at: Instant::now(),
                         verified_elapsed_ms: AtomicU64::new(0),
@@ -794,10 +792,27 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
                         addons: cached_addons,
                         by_id,
                         public_json,
+                        filtered_cache: std::sync::RwLock::default(),
                     });
                     state.store_listing_cache(built.clone());
                     Some(built)
                 } else {
+                    if state.auth.is_none() {
+                        if let Some(ref pub_listing) = public_json {
+                            return Ok(cached_json_response(
+                                &headers,
+                                &pub_listing.json,
+                                pub_listing.gzip.as_ref(),
+                                &pub_listing.etag,
+                                false,
+                            ));
+                        }
+                    }
+                    return filter_and_respond(&state, &headers, member.as_ref(), &entries);
+                }
+            } else {
+                state.clear_listing_cache();
+                if state.auth.is_none() {
                     if let Some(ref pub_listing) = public_json {
                         return Ok(cached_json_response(
                             &headers,
@@ -807,18 +822,6 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
                             false,
                         ));
                     }
-                    return filter_and_respond(&state, &headers, member.as_ref(), &entries);
-                }
-            } else {
-                state.clear_listing_cache();
-                if let Some(ref pub_listing) = public_json {
-                    return Ok(cached_json_response(
-                        &headers,
-                        &pub_listing.json,
-                        pub_listing.gzip.as_ref(),
-                        &pub_listing.etag,
-                        false,
-                    ));
                 }
                 return filter_and_respond(&state, &headers, member.as_ref(), &entries);
             }
@@ -838,7 +841,68 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
         }
     }
 
-    filter_and_respond(&state, &headers, member.as_ref(), &listing.addons)
+    filter_and_respond_cached(&state, &headers, member.as_ref(), &listing)
+}
+
+fn filter_and_respond_cached(
+    state: &AppState,
+    headers: &HeaderMap,
+    member: Option<&VerifiedMember>,
+    listing: &CachedListing,
+) -> Result<Response, ApiError> {
+    let n = listing.addons.len();
+    let words = n.div_ceil(64);
+    let mut mask = vec![0u64; words];
+    let mut all_visible = true;
+    for (idx, (_, policy)) in listing.addons.iter().enumerate() {
+        if check_addon_policy(state, member, policy).is_ok() {
+            mask[idx >> 6] |= 1u64 << (idx & 63);
+        } else {
+            all_visible = false;
+        }
+    }
+    if all_visible {
+        if let Some(ref full) = listing.public_json {
+            return Ok(cached_json_response(
+                headers,
+                &full.json,
+                full.gzip.as_ref(),
+                &full.etag,
+                true,
+            ));
+        }
+    }
+    if let Some(hit) = listing.filtered_cache.read().unwrap().get(&mask).cloned() {
+        return Ok(cached_json_response(
+            headers,
+            &hit.json,
+            hit.gzip.as_ref(),
+            &hit.etag,
+            true,
+        ));
+    }
+    let visible: Vec<&AddonInfo> = listing
+        .addons
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| (mask[idx >> 6] & (1u64 << (idx & 63))) != 0)
+        .map(|(_, (info, _))| info)
+        .collect();
+    let built = Arc::new(serialize_public_listing(&visible)?);
+    {
+        let mut fc = listing.filtered_cache.write().unwrap();
+        if fc.len() >= 64 && !fc.contains_key(&mask) {
+            fc.clear();
+        }
+        fc.insert(mask, Arc::clone(&built));
+    }
+    Ok(cached_json_response(
+        headers,
+        &built.json,
+        built.gzip.as_ref(),
+        &built.etag,
+        true,
+    ))
 }
 
 fn filter_and_respond(
@@ -1107,24 +1171,45 @@ async fn get_addon(
 
 async fn publisher_key(State(state): State<AppState>) -> Result<Response, ApiError> {
     let key_path = state.dir.join(PUBLISHER_KEY_FILE);
-    match read_bounded_text(&key_path, MAX_SIG_BYTES, "publisher key").await? {
-        Some(text) => Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()),
+    match read_cached_small_file(&state, key_path, MAX_SIG_BYTES, "publisher key").await? {
+        Some(bytes) => Ok((
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            bytes,
+        )
+            .into_response()),
         None => Err(ApiError::NotFound("no publisher key")),
     }
 }
 
 async fn data_key(State(state): State<AppState>) -> Result<Response, ApiError> {
     let key_path = state.dir.join(DATA_KEY_FILE);
-    match read_bounded_text(&key_path, MAX_SIG_BYTES, "data key").await? {
-        Some(text) => Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response()),
+    match read_cached_small_file(&state, key_path, MAX_SIG_BYTES, "data key").await? {
+        Some(bytes) => Ok((
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            bytes,
+        )
+            .into_response()),
         None => Err(ApiError::NotFound("no data key")),
     }
 }
 
 async fn client_publisher_key(State(state): State<AppState>) -> Result<Response, ApiError> {
     let dedicated = state.dir.join(CLIENT_DIR).join(CLIENT_PUBLISHER_KEY_FILE);
-    if let Some(text) = read_bounded_text(&dedicated, MAX_SIG_BYTES, "client publisher key").await? {
-        return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response());
+    if let Some(bytes) = read_cached_small_file(&state, dedicated, MAX_SIG_BYTES, "client publisher key").await? {
+        return Ok((
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            )],
+            bytes,
+        )
+            .into_response());
     }
     publisher_key(State(state)).await
 }
@@ -1137,24 +1222,45 @@ async fn download_addon(
     let pre_member = precheck_require_auth_all(&state, &headers).await?;
     let mut restricted = false;
     let (file, opened_meta) = if state.auth.is_some() {
-        let (path, expected_meta) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
-        let config = read_config(&path, &id).await?;
-        let policy = policy_of(&config);
-        if addon_requires_auth(&state, &policy) {
-            restricted = true;
-            let member = match pre_member {
-                Some(m) => Some(m),
-                None => authenticate_request(&state, &headers).await?,
-            };
-            check_addon_policy(&state, member.as_ref(), &policy)?;
-        }
-        let Some(pair) = open_verified_regular_file(&path, &expected_meta)
+        let cached_policy = try_cached_listing(&state)
             .await
-            .with_context(|| format!("opening {}", path.display()))?
-        else {
-            return Err(ADDON_NOT_FOUND);
-        };
-        pair
+            .and_then(|c| c.by_id.get(&id).map(|(_, p)| p.clone()));
+        if let Some(policy) = cached_policy {
+            if addon_requires_auth(&state, &policy) {
+                restricted = true;
+                let member = match pre_member {
+                    Some(m) => Some(m),
+                    None => authenticate_request(&state, &headers).await?,
+                };
+                check_addon_policy(&state, member.as_ref(), &policy)?;
+            }
+            let Some(pair) = open_verified_addon_zip(&state, &id)
+                .await
+                .with_context(|| format!("opening {id}.zip"))?
+            else {
+                return Err(ADDON_NOT_FOUND);
+            };
+            pair
+        } else {
+            let (path, expected_meta) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
+            let config = read_config(&path, &id).await?;
+            let policy = policy_of(&config);
+            if addon_requires_auth(&state, &policy) {
+                restricted = true;
+                let member = match pre_member {
+                    Some(m) => Some(m),
+                    None => authenticate_request(&state, &headers).await?,
+                };
+                check_addon_policy(&state, member.as_ref(), &policy)?;
+            }
+            let Some(pair) = open_verified_regular_file(&path, &expected_meta)
+                .await
+                .with_context(|| format!("opening {}", path.display()))?
+            else {
+                return Err(ADDON_NOT_FOUND);
+            };
+            pair
+        }
     } else {
         let Some(pair) = open_verified_addon_zip(&state, &id)
             .await
@@ -1166,14 +1272,18 @@ async fn download_addon(
     };
     // Take the length from the open file and cap the stream to that exact length.
     let len = opened_meta.len();
-    tracing::info!(addon = %id, bytes = len, "download addon");
+    tracing::debug!(addon = %id, bytes = len, "download addon");
     let mut res = (
         [
-            (header::CONTENT_TYPE, "application/zip".to_string()),
-            (header::CONTENT_LENGTH, len.to_string()),
+            (header::CONTENT_TYPE, HeaderValue::from_static("application/zip")),
+            (
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(&len.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0")),
+            ),
             (
                 header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{id}.zip\""),
+                HeaderValue::from_str(&format!("attachment; filename=\"{id}.zip\""))
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
             ),
         ],
         stream_file_body(file, len),
@@ -1187,6 +1297,12 @@ async fn download_addon(
 }
 
 async fn download_server_icon(State(state): State<AppState>) -> Result<Response, ApiError> {
+    if let Some(cached) = cached_server_icon(&state).await {
+        if let Some(bytes) = cached.bytes {
+            let len = bytes.len() as u64;
+            return Ok(icon_response(Body::from(bytes), len, cached.content_type, false));
+        }
+    }
     let Some((icon_file, expected_meta, content_type)) = resolve_server_icon(&state).await else {
         return Err(ApiError::NotFound("server icon not found"));
     };
@@ -1197,15 +1313,7 @@ async fn download_server_icon(State(state): State<AppState>) -> Result<Response,
         return Err(ApiError::NotFound("server icon not found"));
     };
     let len = opened_meta.len();
-    Ok((
-        [
-            (header::CONTENT_TYPE, content_type.to_string()),
-            (header::CONTENT_LENGTH, len.to_string()),
-            (header::CACHE_CONTROL, "public, max-age=300".to_string()),
-        ],
-        stream_file_body(file, len),
-    )
-        .into_response())
+    Ok(icon_response(stream_file_body(file, len), len, content_type, false))
 }
 
 fn icon_response(body: Body, len: u64, content_type: &'static str, restricted: bool) -> Response {
@@ -1349,7 +1457,7 @@ async fn download_synced_file(
         return Err(ApiError::NotFound("file not found"));
     };
     let len = opened_meta.len();
-    tracing::info!(addon = %id, path = %wanted, bytes = len, "download synced file");
+    tracing::debug!(addon = %id, path = %wanted, bytes = len, "download synced file");
     let cache_control = if restricted { "private, no-store" } else { "no-store" };
     let res = (
         [

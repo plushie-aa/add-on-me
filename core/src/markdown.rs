@@ -74,8 +74,7 @@ pub fn is_safe_image_url(url: &reqwest::Url, extra_origins: &[AllowedOrigin], al
     let Some(port) = url.port_or_known_default() else {
         return false;
     };
-    let host_lower = host.to_ascii_lowercase();
-    if url.scheme() == "https" && port == 443 && SAFE_IMAGE_HOSTS.iter().any(|&h| h == host_lower) {
+    if url.scheme() == "https" && port == 443 && SAFE_IMAGE_HOSTS.iter().any(|&h| h.eq_ignore_ascii_case(host)) {
         return true;
     }
     extra_origins
@@ -635,11 +634,24 @@ pub fn parse(input: &str) -> Vec<Block> {
 }
 
 fn normalize_whitespace(s: &str) -> String {
-    s.split('\n')
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = String::with_capacity(s.len());
+    let mut first_line = true;
+    for line in s.split('\n') {
+        let mut words = line.split_whitespace();
+        let Some(first_word) = words.next() else {
+            continue;
+        };
+        if !first_line {
+            out.push('\n');
+        }
+        first_line = false;
+        out.push_str(first_word);
+        for w in words {
+            out.push(' ');
+            out.push_str(w);
+        }
+    }
+    out
 }
 
 fn html_heading_open(lower_inner: &str) -> Option<&'static str> {
@@ -757,6 +769,9 @@ fn format_table(rows: &[Vec<String>]) -> String {
 
 /// Decodes basic HTML entities in attribute values (replaces `&amp;` last to prevent double-unescaping).
 fn decode_basic_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
     input
         .replace("&lt;", "<")
         .replace("&gt;", ">")

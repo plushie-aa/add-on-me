@@ -1,19 +1,18 @@
 // Main window for add on me.
 
-import { ScrollView } from "std-widgets.slint";
 import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
-    AddonRow, AddonDetails, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
+    AddonBadge, AddonRow, AddonDetails, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
     PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem, PublishGuildRoleItem,
     PublishDraftSyncItem
 } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
-import { AccentButton, SoftButton, SourcesSidebar, MarkdownView } from "components.slint";
+import { ScrollView, AccentButton, SoftButton, SourcesSidebar, MarkdownView } from "components.slint";
 import { AppTitleBar, WindowResizeHandles } from "title_bar.slint";
 import { AppStatusFooter, StatusPopover, ToastBanner, ZipDropOverlay } from "status_bar.slint";
 import { AddonsToolbar, AddonsEmptyState } from "addons_toolbar.slint";
-import { SourceHeading, DiscordSignInCard, TagHeading, AddonCard, AddonDetailsPanel, SectionPanelRow } from "addon_card.slint";
+import { SourceHeading, DiscordSignInCard, TagHeading, AddonCard, AddonGridCard, AddonDetailsPanel, SectionPanelRow } from "addon_card.slint";
 import { SettingsPage } from "settings.slint";
 import { PublishPage } from "publish.slint";
 import {
@@ -24,7 +23,7 @@ import {
 
 export {
     Theme, Colors, SettingsState, PublishState, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
-    AddonRow, AddonDetails, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
+    AddonBadge, AddonRow, AddonDetails, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
     PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem, PublishGuildRoleItem,
     PublishDraftSyncItem
@@ -211,7 +210,9 @@ export component AppWindow inherits Window {
     callback browse();
     callback open-details(string, string); // source-url, addon id
     callback expanded-changed(string);
-    callback copied-to-clipboard(string); // button tag for inline "Copied ✓" feedback
+    callback load-more-items();
+    callback load-prev-items();
+    callback copied-to-clipboard(string); // button tag for inline "Copied" feedback
     callback dismiss-status();
     callback open-publish();
     callback window-drag();
@@ -481,7 +482,7 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         horizontal-stretch: 1;
-                        text: "Update available — a new version of add on me is ready to install.";
+                        text: "Update available: a new version of add on me is ready to install.";
                         color: Colors.text;
                         font-weight: 500;
                         font-size: 13px;
@@ -610,11 +611,37 @@ export component AppWindow inherits Window {
 
                             addon-list := ScrollView {
                                 visible: root.items.length > 0;
-                                horizontal-scrollbar-policy: always-off;
-                                viewport-width: self.visible-width;
+                                property <length> grid-base-w: (self.visible-width > 0px ? self.visible-width : root.content-width) - 64px;
+                                scrolled => {
+                                    if self.viewport-height > self.visible-height
+                                        && (-self.viewport-y + self.visible-height) >= self.viewport-height - 260px
+                                    {
+                                        root.load-more-items();
+                                    }
+                                }
                                 VerticalLayout {
                                     alignment: start;
                                     for item in root.items: row-box := VerticalLayout {
+                                        if item.kind == "load-prev" || item.kind == "load-more": HorizontalLayout {
+                                            padding-left: 20px;
+                                            padding-right: 20px;
+                                            padding-top: item.kind == "load-prev" ? 10px : 6px;
+                                            padding-bottom: item.kind == "load-prev" ? 4px : 14px;
+                                            alignment: center;
+                                            SoftButton {
+                                                text: item.title;
+                                                height: 28px;
+                                                text-size: 12px;
+                                                pad-x: 14px;
+                                                clicked => {
+                                                    if item.kind == "load-prev" {
+                                                        root.load-prev-items();
+                                                    } else {
+                                                        root.load-more-items();
+                                                    }
+                                                }
+                                            }
+                                        }
                                         if item.kind == "source": SourceHeading {
                                             item: item;
                                             busy: root.busy;
@@ -652,18 +679,17 @@ export component AppWindow inherits Window {
                                         if item.kind == "tag": TagHeading { item: item; }
                                         if item.kind == "addon": SectionPanelRow {
                                             section-last: item.section-last;
-                                            show-divider: root.expanded-key != item.addon.source-url + "|" + item.addon.id;
-                                            fill: root.expanded-key == item.addon.source-url + "|" + item.addon.id ? Colors.card-expanded : Colors.card;
+                                            show-divider: root.expanded-key != item.addon.card-key;
+                                            fill: root.expanded-key == item.addon.card-key ? Colors.card-expanded : Colors.card;
                                             AddonCard {
-                                                flat: true;
                                                 addon: item.addon;
                                                 busy: root.busy;
-                                                card-busy: root.busy && (root.busy-addon-key == item.addon.source-url + "|" + item.addon.id || root.busy-addon-key == item.addon.id);
-                                                confirming: root.confirm-remove-key == item.addon.source-url + "|" + item.addon.id;
-                                                expanded: root.expanded-key == item.addon.source-url + "|" + item.addon.id;
+                                                card-busy: root.busy && (root.busy-addon-key == item.addon.card-key || root.busy-addon-key == item.addon.id);
+                                                confirming: root.confirm-remove-key == item.addon.card-key;
+                                                expanded: root.expanded-key == item.addon.card-key;
                                                 install => { root.confirm-remove-key = ""; root.install(item.addon.source-url, item.addon.id); }
                                                 set-enabled(on) => { root.confirm-remove-key = ""; root.set-enabled(item.addon.id, on); }
-                                                ask-remove => { root.confirm-remove-key = item.addon.source-url + "|" + item.addon.id; }
+                                                ask-remove => { root.confirm-remove-key = item.addon.card-key; }
                                                 cancel-remove => { root.confirm-remove-key = ""; }
                                                 remove => { root.confirm-remove-key = ""; root.remove(item.addon.id); }
                                                 tag-clicked(tag) => { root.toggle-search-tag(tag); }
@@ -675,25 +701,24 @@ export component AppWindow inherits Window {
                                             show-divider: false;
                                             fill: Colors.surface-alt;
                                             HorizontalLayout {
+                                                property <length> card-w: max(180px, (addon-list.grid-base-w - (max(1, item.grid-cols) - 1) * 8px) / max(1, item.grid-cols));
                                                 padding-left: 10px;
                                                 padding-right: 10px;
                                                 padding-top: item.section-first ? 10px : 0px;
                                                 padding-bottom: item.section-last ? 10px : 8px;
                                                 spacing: 8px;
                                                 alignment: start;
-                                                for card in item.grid-cards: AddonCard {
-                                                    width: max(180px, ((addon-list.visible-width > 0px ? addon-list.visible-width : root.content-width) - 64px - (max(1, item.grid-cols) - 1) * 8px) / max(1, item.grid-cols));
+                                                for card in item.grid-cards: AddonGridCard {
+                                                    width: card-w;
                                                     min-height: 126px;
-                                                    compact: true;
-                                                    flat: false;
                                                     addon: card;
                                                     busy: root.busy;
-                                                    card-busy: root.busy && (root.busy-addon-key == card.source-url + "|" + card.id || root.busy-addon-key == card.id);
-                                                    confirming: root.confirm-remove-key == card.source-url + "|" + card.id;
-                                                    expanded: root.expanded-key == card.source-url + "|" + card.id;
+                                                    card-busy: root.busy && (root.busy-addon-key == card.card-key || root.busy-addon-key == card.id);
+                                                    confirming: root.confirm-remove-key == card.card-key;
+                                                    expanded: root.expanded-key == card.card-key;
                                                     install => { root.confirm-remove-key = ""; root.install(card.source-url, card.id); }
                                                     set-enabled(on) => { root.confirm-remove-key = ""; root.set-enabled(card.id, on); }
-                                                    ask-remove => { root.confirm-remove-key = card.source-url + "|" + card.id; }
+                                                    ask-remove => { root.confirm-remove-key = card.card-key; }
                                                     cancel-remove => { root.confirm-remove-key = ""; }
                                                     remove => { root.confirm-remove-key = ""; root.remove(card.id); }
                                                     tag-clicked(tag) => { root.toggle-search-tag(tag); }

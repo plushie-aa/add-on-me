@@ -173,9 +173,11 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
             let found = {
                 let app = ctx.shared.read_or_recover();
                 app.snapshot().items.into_iter().find_map(|it| match it {
-                    app::Item::Addon(r) if r.source_url == source_url.as_str() && r.id == id.as_str() => {
-                        Some((r.name, r.details.readme_source, r.details.readme_blocks))
-                    }
+                    app::Item::Addon(r) if r.source_url == source_url.as_str() && r.id == id.as_str() => Some((
+                        r.name.clone(),
+                        r.details.readme_source.clone(),
+                        r.details.readme_blocks.clone(),
+                    )),
                     _ => None,
                 })
             };

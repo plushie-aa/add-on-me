@@ -10,8 +10,8 @@ use std::{
 
 use full_moon::{
     ast::{
-        Ast, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall, Index, LastStmt, Parameter,
-        Prefix, Stmt, Suffix, TableConstructor, Var,
+        Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall, Index, LastStmt, Parameter, Prefix,
+        Stmt, Suffix, TableConstructor, Var,
     },
     tokenizer::{Symbol, TokenReference, TokenType},
 };
@@ -291,40 +291,49 @@ impl fmt::Display for ApiFinding {
 
 /// Checks one or more `(relative_path, lua_bytes)` files against `spec`.
 /// Strictly non-blocking: files with syntax errors are skipped (already reported by `main_lua`).
+/// Processes one AST at a time to keep peak memory small and avoids a separate pre-pass for `api:Emit`.
 pub fn check_lua_scripts(scripts: &[(&str, &[u8])], spec: &ApiSpec) -> Vec<ApiFinding> {
-    let parsed: Vec<(&str, Ast)> = scripts
-        .iter()
-        .filter_map(|(rel, bytes)| parse_lua_ast(bytes).ok().map(|ast| (*rel, ast)))
-        .collect();
-    if parsed.is_empty() {
-        return Vec::new();
-    }
-
-    // Pass 1: collect custom events emitted via `api:Emit("NAME", ...)` so `api.On("NAME", ...)` stays quiet.
     let mut emitted_events: HashSet<String> = HashSet::new();
-    for (_, ast) in &parsed {
-        let mut collector = EmitCollector {
-            scopes: vec![HashMap::new()],
-            emitted: &mut emitted_events,
-        };
-        collector.visit_block(ast.nodes(), 0);
-    }
-
-    // Pass 2: validate calls and global/API accesses against `spec`.
-    // Deduplicate unlisted-symbol notes across the whole addon so valid calls from other AAC API
-    // files are mentioned at most once instead of repeating on every line.
+    let mut pending_events: Vec<(String, String, usize)> = Vec::new();
     let mut dedup: BTreeSet<ApiFinding> = BTreeSet::new();
     let mut seen_unlisted: HashSet<String> = HashSet::new();
-    for (rel, ast) in &parsed {
+
+    for (rel, bytes) in scripts {
+        let Ok(ast) = parse_lua_ast(bytes) else {
+            continue;
+        };
         let mut checker = ApiChecker {
             file: rel,
             spec,
-            emitted_events: &emitted_events,
+            emitted_events: &mut emitted_events,
+            pending_events: &mut pending_events,
             scopes: vec![HashMap::new()],
             findings: &mut dedup,
             seen_unlisted: &mut seen_unlisted,
         };
         checker.visit_block(ast.nodes(), 0);
+    }
+
+    // Resolve buffered `api.On("EVENT", ...)` checks now that all files' `api:Emit(...)` calls are known.
+    for (event, file, line) in pending_events {
+        if emitted_events.contains(&event) {
+            continue;
+        }
+        if !seen_unlisted.insert(format!("event:{event}")) {
+            continue;
+        }
+        let hint = match closest_match(&event, spec.ui_events.iter().map(String::as_str)) {
+            Some(best) => {
+                format!("event `{event}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)")
+            }
+            None => format!("event `{event}` is not listed in api.lua (may be a custom or undocumented AAC event)"),
+        };
+        dedup.insert(ApiFinding {
+            file,
+            line,
+            severity: ApiSeverity::Hint,
+            message: hint,
+        });
     }
 
     let total = dedup.len();
@@ -403,8 +412,9 @@ fn infer_binding(scopes: &[HashMap<String, Binding>], expr: &Expression) -> Bind
             if let Prefix::Name(tok) = var_expr.prefix() {
                 if let Some(root) = ident_name(tok) {
                     if matches!(lookup_binding(scopes, root), Some(Binding::ApiRoot)) {
-                        let suffixes: Vec<&Suffix> = var_expr.suffixes().collect();
-                        if let [Suffix::Index(Index::Dot { name, .. })] = suffixes.as_slice() {
+                        let mut suffixes = var_expr.suffixes();
+                        if let (Some(Suffix::Index(Index::Dot { name, .. })), None) = (suffixes.next(), suffixes.next())
+                        {
                             if let Some(mod_name) = ident_name(name) {
                                 return Binding::ApiModule(mod_name.to_string());
                             }
@@ -457,220 +467,11 @@ fn count_call_args(args: &FunctionArgs) -> (usize, bool) {
     }
 }
 
-struct EmitCollector<'a> {
-    scopes: Vec<HashMap<String, Binding>>,
-    emitted: &'a mut HashSet<String>,
-}
-
-impl EmitCollector<'_> {
-    fn bind(&mut self, name: String, binding: Binding) {
-        if let Some(scope) = self.scopes.last_mut() {
-            scope.insert(name, binding);
-        }
-    }
-
-    fn visit_block(&mut self, block: &Block, depth: usize) {
-        if depth >= MAX_WALK_DEPTH {
-            return;
-        }
-        self.scopes.push(HashMap::new());
-        for stmt in block.stmts() {
-            match stmt {
-                Stmt::LocalAssignment(la) => {
-                    for expr in la.expressions() {
-                        self.visit_expr(expr, depth + 1);
-                    }
-                    let names: Vec<Option<&str>> = la.names().iter().map(ident_name).collect();
-                    let exprs: Vec<&Expression> = la.expressions().iter().collect();
-                    for (idx, name) in names.into_iter().enumerate() {
-                        if let Some(n) = name {
-                            let b = exprs
-                                .get(idx)
-                                .map_or(Binding::Shadowed, |e| infer_binding(&self.scopes, e));
-                            self.bind(n.to_string(), b);
-                        }
-                    }
-                }
-                Stmt::Assignment(assign) => {
-                    for expr in assign.expressions() {
-                        self.visit_expr(expr, depth + 1);
-                    }
-                    for (var, expr) in assign.variables().iter().zip(assign.expressions().iter()) {
-                        if let Var::Name(tok) = var {
-                            if let Some(n) = ident_name(tok) {
-                                let b = infer_binding(&self.scopes, expr);
-                                if b != Binding::Shadowed {
-                                    self.bind(n.to_string(), b);
-                                }
-                            }
-                        }
-                    }
-                }
-                Stmt::FunctionCall(call) => self.visit_call(call, depth + 1),
-                Stmt::FunctionDeclaration(fd) => self.visit_fn_body(fd.body(), depth + 1),
-                Stmt::LocalFunction(lf) => {
-                    if let Some(n) = ident_name(lf.name()) {
-                        self.bind(n.to_string(), Binding::Shadowed);
-                    }
-                    self.visit_fn_body(lf.body(), depth + 1);
-                }
-                Stmt::Do(d) => self.visit_block(d.block(), depth + 1),
-                Stmt::If(i) => {
-                    self.visit_expr(i.condition(), depth + 1);
-                    self.visit_block(i.block(), depth + 1);
-                    if let Some(eifs) = i.else_if() {
-                        for b in eifs {
-                            self.visit_expr(b.condition(), depth + 1);
-                            self.visit_block(b.block(), depth + 1);
-                        }
-                    }
-                    if let Some(eb) = i.else_block() {
-                        self.visit_block(eb, depth + 1);
-                    }
-                }
-                Stmt::While(w) => {
-                    self.visit_expr(w.condition(), depth + 1);
-                    self.visit_block(w.block(), depth + 1);
-                }
-                Stmt::Repeat(r) => {
-                    self.visit_block(r.block(), depth + 1);
-                    self.visit_expr(r.until(), depth + 1);
-                }
-                Stmt::NumericFor(nf) => {
-                    self.visit_block(nf.block(), depth + 1);
-                }
-                Stmt::GenericFor(gf) => {
-                    for e in gf.expressions() {
-                        self.visit_expr(e, depth + 1);
-                    }
-                    self.visit_block(gf.block(), depth + 1);
-                }
-                _ => {}
-            }
-        }
-        if let Some(LastStmt::Return(ret)) = block.last_stmt() {
-            for e in ret.returns() {
-                self.visit_expr(e, depth + 1);
-            }
-        }
-        self.scopes.pop();
-    }
-
-    fn visit_fn_body(&mut self, body: &FunctionBody, depth: usize) {
-        if depth >= MAX_WALK_DEPTH {
-            return;
-        }
-        self.scopes.push(HashMap::new());
-        for p in body.parameters() {
-            if let Parameter::Name(tok) = p {
-                if let Some(n) = ident_name(tok) {
-                    self.bind(n.to_string(), Binding::Shadowed);
-                }
-            }
-        }
-        self.visit_block(body.block(), depth + 1);
-        self.scopes.pop();
-    }
-
-    fn visit_expr(&mut self, expr: &Expression, depth: usize) {
-        if depth >= MAX_WALK_DEPTH {
-            return;
-        }
-        match expr {
-            Expression::FunctionCall(call) => self.visit_call(call, depth + 1),
-            Expression::Function(f) => self.visit_fn_body(f.body(), depth + 1),
-            Expression::TableConstructor(t) => {
-                for field in t.fields() {
-                    match field {
-                        Field::ExpressionKey { key, value, .. } => {
-                            self.visit_expr(key, depth + 1);
-                            self.visit_expr(value, depth + 1);
-                        }
-                        Field::NameKey { value, .. } => self.visit_expr(value, depth + 1),
-                        Field::NoKey(value) => self.visit_expr(value, depth + 1),
-                        _ => {}
-                    }
-                }
-            }
-            Expression::BinaryOperator { lhs, rhs, .. } => {
-                self.visit_expr(lhs, depth + 1);
-                self.visit_expr(rhs, depth + 1);
-            }
-            Expression::UnaryOperator { expression, .. } | Expression::Parentheses { expression, .. } => {
-                self.visit_expr(expression, depth + 1);
-            }
-            _ => {}
-        }
-    }
-
-    fn visit_call(&mut self, call: &FunctionCall, depth: usize) {
-        if depth >= MAX_WALK_DEPTH {
-            return;
-        }
-        if let Prefix::Name(tok) = call.prefix() {
-            if let Some(root) = ident_name(tok) {
-                if matches!(lookup_binding(&self.scopes, root), Some(Binding::ApiRoot)) {
-                    let suffixes: Vec<&Suffix> = call.suffixes().collect();
-                    match suffixes.as_slice() {
-                        [Suffix::Call(Call::MethodCall(mc)), ..] if ident_name(mc.name()) == Some("Emit") => {
-                            if let Some(ev) = first_string_arg(mc.args()) {
-                                self.emitted.insert(ev);
-                            }
-                        }
-                        [Suffix::Index(Index::Dot { name, .. }), Suffix::Call(Call::AnonymousCall(args)), ..]
-                            if ident_name(name) == Some("Emit") =>
-                        {
-                            if let Some(ev) = first_string_arg(args) {
-                                self.emitted.insert(ev);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if let Prefix::Expression(e) = call.prefix() {
-            self.visit_expr(e, depth + 1);
-        }
-        for s in call.suffixes() {
-            match s {
-                Suffix::Call(Call::AnonymousCall(args)) => self.visit_args(args, depth + 1),
-                Suffix::Call(Call::MethodCall(mc)) => self.visit_args(mc.args(), depth + 1),
-                Suffix::Index(Index::Brackets { expression, .. }) => self.visit_expr(expression, depth + 1),
-                _ => {}
-            }
-        }
-    }
-
-    fn visit_args(&mut self, args: &FunctionArgs, depth: usize) {
-        match args {
-            FunctionArgs::Parentheses { arguments, .. } => {
-                for a in arguments {
-                    self.visit_expr(a, depth + 1);
-                }
-            }
-            FunctionArgs::TableConstructor(t) => {
-                for field in t.fields() {
-                    match field {
-                        Field::ExpressionKey { key, value, .. } => {
-                            self.visit_expr(key, depth + 1);
-                            self.visit_expr(value, depth + 1);
-                        }
-                        Field::NameKey { value, .. } => self.visit_expr(value, depth + 1),
-                        Field::NoKey(value) => self.visit_expr(value, depth + 1),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 struct ApiChecker<'a> {
     file: &'a str,
     spec: &'a ApiSpec,
-    emitted_events: &'a HashSet<String>,
+    emitted_events: &'a mut HashSet<String>,
+    pending_events: &'a mut Vec<(String, String, usize)>,
     scopes: Vec<HashMap<String, Binding>>,
     findings: &'a mut BTreeSet<ApiFinding>,
     seen_unlisted: &'a mut HashSet<String>,
@@ -744,13 +545,7 @@ impl ApiChecker<'_> {
         if self.spec.ui_events.contains(&event) || self.emitted_events.contains(&event) {
             return;
         }
-        let hint = match closest_match(&event, self.spec.ui_events.iter().map(String::as_str)) {
-            Some(best) => {
-                format!("event `{event}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)")
-            }
-            None => format!("event `{event}` is not listed in api.lua (may be a custom or undocumented AAC event)"),
-        };
-        self.emit_unlisted(line, format!("event:{event}"), hint);
+        self.pending_events.push((event, self.file.to_string(), line));
     }
 
     fn check_api_module_call(
@@ -814,7 +609,7 @@ impl ApiChecker<'_> {
         }
     }
 
-    fn check_global_access(&mut self, line: usize, global: &str, suffixes: &[&Suffix]) {
+    fn check_global_access(&mut self, line: usize, global: &str, s0: Option<&Suffix>, s1: Option<&Suffix>) {
         // Respect local shadowing (`local UIC = ...`).
         if lookup_binding(&self.scopes, global).is_some() {
             return;
@@ -822,7 +617,7 @@ impl ApiChecker<'_> {
         let Some(keys) = self.spec.globals.get(global) else {
             return;
         };
-        let Some(first_key) = dot_key(suffixes.first().copied()) else {
+        let Some(first_key) = dot_key(s0) else {
             return;
         };
         if !keys.contains(first_key) {
@@ -837,7 +632,7 @@ impl ApiChecker<'_> {
             self.emit_unlisted(line, format!("global:{global}.{first_key}"), hint);
             return;
         }
-        if let Some(second_key) = dot_key(suffixes.get(1).copied()) {
+        if let Some(second_key) = dot_key(s1) {
             if let Some(nested_keys) = self
                 .spec
                 .nested_globals
@@ -988,11 +783,13 @@ impl ApiChecker<'_> {
         let Var::Expression(ve) = var else { return };
         if let Prefix::Name(tok) = ve.prefix() {
             if let Some(root) = ident_name(tok) {
-                let suffixes: Vec<&Suffix> = ve.suffixes().collect();
+                let mut sit = ve.suffixes();
+                let s0 = sit.next();
+                let s1 = sit.next();
                 let line = token_line(tok);
                 match lookup_binding(&self.scopes, root).cloned() {
                     Some(Binding::ApiRoot) => {
-                        if let Some(field) = dot_key(suffixes.first().copied()) {
+                        if let Some(field) = dot_key(s0) {
                             if !self.spec.root_fields.contains(field) {
                                 let hint = match closest_match(field, self.spec.root_fields.iter().map(String::as_str))
                                 {
@@ -1004,7 +801,7 @@ impl ApiChecker<'_> {
                                     ),
                                 };
                                 self.emit_unlisted(line, format!("api.root:{field}"), hint);
-                            } else if let Some(member) = dot_key(suffixes.get(1).copied()) {
+                            } else if let Some(member) = dot_key(s1) {
                                 if let Some(methods) = self.spec.modules.get(field) {
                                     if !methods.is_empty() && !methods.contains_key(member) {
                                         let hint = match closest_match(member, methods.keys().map(String::as_str)) {
@@ -1022,7 +819,7 @@ impl ApiChecker<'_> {
                         }
                     }
                     Some(Binding::ApiModule(module)) => {
-                        if let Some(member) = dot_key(suffixes.first().copied()) {
+                        if let Some(member) = dot_key(s0) {
                             if let Some(methods) = self.spec.modules.get(&module) {
                                 if !methods.is_empty() && !methods.contains_key(member) {
                                     let hint = match closest_match(member, methods.keys().map(String::as_str)) {
@@ -1038,7 +835,7 @@ impl ApiChecker<'_> {
                             }
                         }
                     }
-                    _ => self.check_global_access(line, root, &suffixes),
+                    _ => self.check_global_access(line, root, s0, s1),
                 }
             }
         } else if let Prefix::Expression(e) = ve.prefix() {
@@ -1092,25 +889,41 @@ impl ApiChecker<'_> {
         }
         if let Prefix::Name(tok) = call.prefix() {
             if let Some(root) = ident_name(tok) {
-                let suffixes: Vec<&Suffix> = call.suffixes().collect();
+                let mut sit = call.suffixes();
+                let s0 = sit.next();
+                let s1 = sit.next();
+                let s2 = sit.next();
                 let line = token_line(tok);
                 match lookup_binding(&self.scopes, root).cloned() {
-                    Some(Binding::ApiRoot) => match suffixes.as_slice() {
+                    Some(Binding::ApiRoot) => match (s0, s1, s2) {
                         // `api.Module:Method(...)`
-                        [Suffix::Index(Index::Dot { name: mod_tok, .. }), Suffix::Call(Call::MethodCall(mc)), ..] => {
+                        (
+                            Some(Suffix::Index(Index::Dot { name: mod_tok, .. })),
+                            Some(Suffix::Call(Call::MethodCall(mc))),
+                            _,
+                        ) => {
                             if let (Some(module), Some(method)) = (ident_name(mod_tok), ident_name(mc.name())) {
                                 self.check_api_module_call(line, module, method, true, mc.args());
                             }
                         }
                         // `api.Module.Method(...)`
-                        [Suffix::Index(Index::Dot { name: mod_tok, .. }), Suffix::Index(Index::Dot { name: fn_tok, .. }), Suffix::Call(Call::AnonymousCall(args)), ..] => {
+                        (
+                            Some(Suffix::Index(Index::Dot { name: mod_tok, .. })),
+                            Some(Suffix::Index(Index::Dot { name: fn_tok, .. })),
+                            Some(Suffix::Call(Call::AnonymousCall(args))),
+                        ) => {
                             if let (Some(module), Some(method)) = (ident_name(mod_tok), ident_name(fn_tok)) {
                                 self.check_api_module_call(line, module, method, false, args);
                             }
                         }
                         // `api:Method(...)`
-                        [Suffix::Call(Call::MethodCall(mc)), ..] => {
+                        (Some(Suffix::Call(Call::MethodCall(mc))), _, _) => {
                             if let Some(fn_name) = ident_name(mc.name()) {
+                                if fn_name == "Emit" {
+                                    if let Some(ev) = first_string_arg(mc.args()) {
+                                        self.emitted_events.insert(ev);
+                                    }
+                                }
                                 if let Some(sig) = self.spec.root_fns.get(fn_name).cloned() {
                                     self.check_sig(line, &format!("api:{fn_name}"), true, mc.args(), &sig);
                                     if fn_name == "On" {
@@ -1131,8 +944,17 @@ impl ApiChecker<'_> {
                             }
                         }
                         // `api.Method(...)`
-                        [Suffix::Index(Index::Dot { name: fn_tok, .. }), Suffix::Call(Call::AnonymousCall(args)), ..] => {
+                        (
+                            Some(Suffix::Index(Index::Dot { name: fn_tok, .. })),
+                            Some(Suffix::Call(Call::AnonymousCall(args))),
+                            _,
+                        ) => {
                             if let Some(fn_name) = ident_name(fn_tok) {
+                                if fn_name == "Emit" {
+                                    if let Some(ev) = first_string_arg(args) {
+                                        self.emitted_events.insert(ev);
+                                    }
+                                }
                                 if let Some(sig) = self.spec.root_fns.get(fn_name).cloned() {
                                     self.check_sig(line, &format!("api.{fn_name}"), false, args, &sig);
                                     if fn_name == "On" {
@@ -1156,13 +978,16 @@ impl ApiChecker<'_> {
                         }
                         _ => {}
                     },
-                    Some(Binding::ApiModule(module)) => match suffixes.as_slice() {
-                        [Suffix::Call(Call::MethodCall(mc)), ..] => {
+                    Some(Binding::ApiModule(module)) => match (s0, s1) {
+                        (Some(Suffix::Call(Call::MethodCall(mc))), _) => {
                             if let Some(method) = ident_name(mc.name()) {
                                 self.check_api_module_call(line, &module, method, true, mc.args());
                             }
                         }
-                        [Suffix::Index(Index::Dot { name: fn_tok, .. }), Suffix::Call(Call::AnonymousCall(args)), ..] => {
+                        (
+                            Some(Suffix::Index(Index::Dot { name: fn_tok, .. })),
+                            Some(Suffix::Call(Call::AnonymousCall(args))),
+                        ) => {
                             if let Some(method) = ident_name(fn_tok) {
                                 self.check_api_module_call(line, &module, method, false, args);
                             }
@@ -1171,8 +996,8 @@ impl ApiChecker<'_> {
                     },
                     _ => {
                         // Also check global table method calls (`ADDON:GetContent(...)`, `W_CTRL.CreateLabel(...)`, etc.)
-                        match suffixes.as_slice() {
-                            [Suffix::Call(Call::MethodCall(mc)), ..] => {
+                        match s0 {
+                            Some(Suffix::Call(Call::MethodCall(mc))) => {
                                 if let Some(method) = ident_name(mc.name()) {
                                     if lookup_binding(&self.scopes, root).is_none() {
                                         if let Some(keys) = self.spec.globals.get(root) {
@@ -1192,7 +1017,7 @@ impl ApiChecker<'_> {
                                     }
                                 }
                             }
-                            _ => self.check_global_access(line, root, &suffixes),
+                            _ => self.check_global_access(line, root, s0, s1),
                         }
                     }
                 }

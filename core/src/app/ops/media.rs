@@ -55,9 +55,9 @@ pub fn icon_targets(shared: &Shared) -> Vec<ImageSource> {
     let mut out = Vec::new();
     for item in app.items() {
         if let Item::Addon(r) = item {
-            if let Some(src) = r.icon_source {
-                if !media.images.contains_key(&src) && seen.insert(src.clone()) {
-                    out.push(src);
+            if let Some(ref src) = r.icon_source {
+                if !media.images.contains_key(src) && seen.insert(src.clone()) {
+                    out.push(src.clone());
                 }
             }
         }

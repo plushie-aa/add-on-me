@@ -8,8 +8,9 @@ use std::{
 
 use slint::VecModel;
 
+use super::list::{clear_list_paginator, patch_paginated_icon};
 use super::{clear_app_update_notes_cache, clear_color_wheel_cache};
-use crate::{markdown, AddonRow, AppWindow, ListItem, SidebarSourceItem, SourceItem};
+use crate::{markdown, AppWindow, ListItem, SidebarSourceItem, SourceItem};
 
 const MAX_SLINT_IMAGE_CACHE_ENTRIES: usize = 256;
 // Sized to hold up to MAX_IMAGES_PER_README (24 × ~1.25 MiB) without re-decode thrashing; cleared on tray hide.
@@ -126,6 +127,7 @@ pub fn clear_image_cache() {
         map.clear();
         map.shrink_to_fit();
     });
+    clear_list_paginator();
     clear_color_wheel_cache();
     clear_app_update_notes_cache();
 }
@@ -152,44 +154,8 @@ pub fn patch_icons(ui: &AppWindow, batch: Vec<(markdown::ImageSource, Arc<markdo
             let slint_img = cached_slint_image(&decoded);
             for &slot in slots {
                 match slot {
-                    IconSlot::ListAddon(idx) => {
-                        if let Some(vm) = items_vm {
-                            if let Some(mut item) = vm.row_data(idx) {
-                                if item.kind == "addon" {
-                                    item.addon.icon = slint_img.clone();
-                                    item.addon.has_icon = true;
-                                    vm.set_row_data(idx, item);
-                                }
-                            }
-                        }
-                    }
-                    IconSlot::GridCard(row_idx, col_idx) => {
-                        if let Some(vm) = items_vm {
-                            if let Some(item) = vm.row_data(row_idx) {
-                                if item.kind == "addon-grid-row" {
-                                    if let Some(cards_vm) =
-                                        item.grid_cards.as_any().downcast_ref::<VecModel<AddonRow>>()
-                                    {
-                                        if let Some(mut card) = cards_vm.row_data(col_idx) {
-                                            card.icon = slint_img.clone();
-                                            card.has_icon = true;
-                                            cards_vm.set_row_data(col_idx, card);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    IconSlot::ListSource(idx) => {
-                        if let Some(vm) = items_vm {
-                            if let Some(mut item) = vm.row_data(idx) {
-                                if item.kind == "source" {
-                                    item.source_icon = slint_img.clone();
-                                    item.has_source_icon = true;
-                                    vm.set_row_data(idx, item);
-                                }
-                            }
-                        }
+                    IconSlot::ListAddon(_) | IconSlot::GridCard(_, _) | IconSlot::ListSource(_) => {
+                        patch_paginated_icon(items_vm, slot, &slint_img);
                     }
                     IconSlot::SidebarSource(idx) => {
                         if let Some(vm) = sidebar_vm {

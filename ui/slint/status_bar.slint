@@ -1,9 +1,8 @@
 // Footer status bar, expandable status detail popover, toast notification, and zip drop overlay.
 
-import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors } from "theme.slint";
 import { SettingsState } from "state.slint";
-import { SoftButton } from "controls.slint";
+import { ScrollView, Spinner, SoftButton } from "controls.slint";
 
 export component AppStatusFooter inherits Rectangle {
     in property <bool> busy;
@@ -206,8 +205,6 @@ export component StatusPopover inherits Rectangle {
         }
         ScrollView {
             vertical-stretch: 1;
-            horizontal-scrollbar-policy: always-off;
-            viewport-width: self.visible-width;
             VerticalLayout {
                 Text {
                     text: root.status;

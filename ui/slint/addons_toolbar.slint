@@ -152,7 +152,7 @@ export component AddonsToolbar inherits Rectangle {
                     label: root.sort-descending ? "Sort descending" : "Sort ascending";
                     changed hovered => {
                         root.hover-tip = self.hovered
-                            ? (root.sort-descending ? "Descending order — click for ascending" : "Ascending order — click for descending")
+                            ? (root.sort-descending ? "Descending order (click for ascending)" : "Ascending order (click for descending)")
                             : "";
                     }
                     clicked => { root.set-sort(root.sort-index, !root.sort-descending); }

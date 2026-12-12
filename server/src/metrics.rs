@@ -8,16 +8,28 @@ use std::{
 
 use subtle::ConstantTimeEq;
 
+/// Cache-line padded wrapper to prevent false sharing between hot atomics on multi-core servers.
+#[derive(Debug, Default)]
+#[repr(align(64))]
+pub struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Process-wide HTTP & connection counters shared across the router and TCP acceptor.
 #[derive(Debug, Default)]
 pub struct ServerMetrics {
-    pub http_2xx: AtomicU64,
-    pub http_3xx: AtomicU64,
-    pub http_4xx: AtomicU64,
-    pub http_5xx: AtomicU64,
-    pub active_connections: AtomicU64,
-    pub total_connections: AtomicU64,
-    pub rejected_connections: AtomicU64,
+    pub http_2xx: CachePadded<AtomicU64>,
+    pub http_3xx: CachePadded<AtomicU64>,
+    pub http_4xx: CachePadded<AtomicU64>,
+    pub http_5xx: CachePadded<AtomicU64>,
+    pub active_connections: CachePadded<AtomicU64>,
+    pub total_connections: CachePadded<AtomicU64>,
+    pub rejected_connections: CachePadded<AtomicU64>,
 }
 
 impl ServerMetrics {

@@ -1,8 +1,132 @@
 // Core interactive UI controls: inputs, buttons, switches, badges, pills, and shared callouts.
 
-import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors } from "theme.slint";
 import { Chevron, Checkmark } from "icons.slint";
+
+// Lightweight themed loading spinner replacing std-widgets' Fluent Spinner.
+export component Spinner inherits Rectangle {
+    in property <bool> indeterminate: true;
+    width: 16px;
+    height: 16px;
+
+    property <angle> phase: root.indeterminate ? 360deg * mod(animation-tick(), 900ms) / 900ms : 0deg;
+    property <length> dot-size: max(2px, round(min(root.width, root.height) / 5px) * 1px);
+    property <length> orbit-r: max(2px, (min(root.width, root.height) - root.dot-size) / 2 - 1px);
+    property <length> cx: (root.width - root.dot-size) / 2;
+    property <length> cy: (root.height - root.dot-size) / 2;
+
+    Rectangle {
+        x: root.cx + root.orbit-r * cos(root.phase);
+        y: root.cy + root.orbit-r * sin(root.phase);
+        width: root.dot-size;
+        height: root.dot-size;
+        border-radius: root.dot-size / 2;
+        background: Theme.accent;
+    }
+    Rectangle {
+        x: root.cx + root.orbit-r * cos(root.phase - 72deg);
+        y: root.cy + root.orbit-r * sin(root.phase - 72deg);
+        width: root.dot-size;
+        height: root.dot-size;
+        border-radius: root.dot-size / 2;
+        background: Theme.accent.with-alpha(0.68);
+    }
+    Rectangle {
+        x: root.cx + root.orbit-r * cos(root.phase - 144deg);
+        y: root.cy + root.orbit-r * sin(root.phase - 144deg);
+        width: root.dot-size;
+        height: root.dot-size;
+        border-radius: root.dot-size / 2;
+        background: Theme.accent.with-alpha(0.38);
+    }
+    Rectangle {
+        x: root.cx + root.orbit-r * cos(root.phase - 216deg);
+        y: root.cy + root.orbit-r * sin(root.phase - 216deg);
+        width: root.dot-size;
+        height: root.dot-size;
+        border-radius: root.dot-size / 2;
+        background: Theme.accent.with-alpha(0.18);
+    }
+}
+
+// Lightweight themed vertical ScrollView replacing std-widgets' heavy Fluent ScrollView.
+export component ScrollView inherits Rectangle {
+    in-out property <length> viewport-x <=> fl.viewport-x;
+    in-out property <length> viewport-y <=> fl.viewport-y;
+    in-out property <length> viewport-width <=> fl.viewport-width;
+    in-out property <length> viewport-height <=> fl.viewport-height;
+    out property <length> visible-width: fl.width;
+    out property <length> visible-height: fl.height;
+    callback scrolled();
+
+    property <length> max-scroll: max(0px, fl.viewport-height - fl.height);
+    property <bool> show-bar: root.max-scroll > 1px;
+    property <length> track-h: max(1px, root.height - 8px);
+    property <length> thumb-h: root.show-bar
+        ? clamp(root.track-h * (fl.height / max(1px, fl.viewport-height)), 28px, root.track-h)
+        : 0px;
+    property <length> thumb-travel: max(1px, root.track-h - root.thumb-h);
+    property <length> thumb-y: 4px + (root.show-bar ? clamp(-fl.viewport-y / root.max-scroll, 0.0, 1.0) * root.thumb-travel : 0px);
+
+    clip: true;
+
+    fl := Flickable {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        viewport-width: self.width;
+        flicked => { root.scrolled(); }
+        @children
+    }
+
+    // Floating slim themed scrollbar thumb (zero layout shift when appearing/disappearing).
+    Rectangle {
+        visible: root.show-bar;
+        x: root.width - 10px;
+        y: 0px;
+        width: 10px;
+        height: root.height;
+
+        Rectangle {
+            x: bar-ta.has-hover || bar-ta.pressed ? 2px : 3px;
+            y: root.thumb-y;
+            width: bar-ta.has-hover || bar-ta.pressed ? 6px : 4px;
+            height: root.thumb-h;
+            border-radius: 3px;
+            background: bar-ta.pressed ? Theme.accent.with-alpha(0.75)
+                : bar-ta.has-hover ? Colors.muted.with-alpha(0.75)
+                : Colors.muted.with-alpha(0.38);
+        }
+
+        bar-ta := TouchArea {
+            enabled: root.show-bar;
+            mouse-cursor: pointer;
+            property <length> drag-start-y;
+            property <length> drag-start-vp;
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                    if self.mouse-y < root.thumb-y || self.mouse-y > root.thumb-y + root.thumb-h {
+                        fl.viewport-y = -clamp((self.mouse-y - 4px - root.thumb-h / 2) / root.thumb-travel, 0.0, 1.0) * root.max-scroll;
+                        root.scrolled();
+                    }
+                    self.drag-start-y = self.mouse-y;
+                    self.drag-start-vp = fl.viewport-y;
+                }
+            }
+            moved => {
+                if self.pressed && root.show-bar {
+                    fl.viewport-y = clamp(
+                        self.drag-start-vp - (self.mouse-y - self.drag-start-y) * (root.max-scroll / root.thumb-travel),
+                        -root.max-scroll,
+                        0px
+                    );
+                    root.scrolled();
+                }
+            }
+        }
+    }
+}
 
 // Fully themed single-line text input replacing std-widgets' hardcoded Fluent LineEdit.
 export component LineEdit inherits Rectangle {
@@ -403,8 +527,6 @@ export component SelectBox inherits Rectangle {
             ScrollView {
                 width: 100%;
                 height: 100%;
-                horizontal-scrollbar-policy: always-off;
-                viewport-width: self.visible-width;
                 VerticalLayout {
                     padding: 5px;
                     spacing: 2px;

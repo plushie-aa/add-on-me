@@ -65,7 +65,7 @@ fn builds_two_letter_monogram_with_short_name_fallbacks() {
 #[test]
 fn app_window_renders_list_grid_and_expanded_without_recursion() {
     crate::ui_tests::run_on_ui_thread(|| {
-        use slint::platform::software_renderer::Rgb565Pixel;
+        use slint::{platform::software_renderer::Rgb565Pixel, Model};
 
         let (ui, win) = crate::ui_tests::create_headless_window();
         win.set_size(slint::PhysicalSize::new(900, 640));
@@ -85,6 +85,7 @@ fn app_window_renders_list_grid_and_expanded_without_recursion() {
         let sample_addon = |id: &str| AddonRow {
             source_url: "https://example.test".into(),
             id: id.into(),
+            card_key: format!("https://example.test|{id}").into(),
             name: format!("Addon {id}").into(),
             description: "Sample addon".into(),
             ..AddonRow::default()
@@ -147,5 +148,33 @@ fn app_window_renders_list_grid_and_expanded_without_recursion() {
         ui.set_grid_view(true);
         sync_list_items(&ui, grid_items);
         render();
+
+        // 4. Sliding-window pagination (3-page cap, load-more, load-prev, and reset).
+        reset_list_pagination();
+        let big_list: Vec<ListItem> = (0..250)
+            .map(|i| ListItem {
+                kind: "addon".into(),
+                addon: sample_addon(&format!("a{i}")),
+                ..empty_list_item()
+            })
+            .collect();
+        sync_list_items(&ui, big_list);
+        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE + 1);
+        assert_eq!(ui.get_items().row_data(list::LIST_PAGE_SIZE).unwrap().kind, "load-more");
+
+        assert!(load_more_list_items(&ui)); // 0..120 + load-more
+        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE * 2 + 1);
+        assert!(load_more_list_items(&ui)); // 0..180 + load-more
+        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE * 3 + 1);
+        assert!(load_more_list_items(&ui)); // slides to 60..240 -> load-prev + 180 + load-more
+        assert_eq!(ui.get_items().row_data(0).unwrap().kind, "load-prev");
+        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE * 3 + 2);
+        assert!(load_more_list_items(&ui)); // slides to 70..250 -> load-prev + 180
+        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE * 3 + 1);
+        assert!(!load_more_list_items(&ui)); // reached end
+        assert!(load_prev_list_items(&ui)); // slides back
+        assert_eq!(ui.get_items().row_data(0).unwrap().kind, "load-prev");
+        render();
+        reset_list_pagination();
     });
 }

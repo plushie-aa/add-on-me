@@ -372,9 +372,15 @@ pub async fn sign_addons_with_options(
                 new_version.as_deref(),
                 new_min_data_release,
             )?;
-            info = read_addon(dir, &info.id)
-                .await?
-                .with_context(|| format!("re-reading {} after updating {}", info.id, kdl_path.display()))?;
+            if let Some(rel) = new_release {
+                info.release = Some(rel);
+            }
+            if let Some(ver) = new_version {
+                info.version = ver;
+            }
+            if let Some(min_dr) = new_min_data_release {
+                info.min_data_release = Some(min_dr);
+            }
         }
         info.signature = None;
         let signature = addon_shared::sign(&info, key);

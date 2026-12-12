@@ -291,6 +291,21 @@ struct AacApiCache {
 
 const MAX_TRUST_CACHE_PER_SOURCE: usize = 16_384;
 
+/// Whole-source cached trust slice so warm `App::snapshot()` calls resolve all addons in O(1)
+/// without re-hashing every `AddonInfo` or allocating a `Vec<Trust>`.
+struct CachedSourceTrusts {
+    list_ptr: usize,
+    list_len: usize,
+    first_fp: (u64, u64),
+    last_fp: (u64, u64),
+    source_name: String,
+    source_key: Option<String>,
+    source_kind: SourceKind,
+    allow_unsigned: bool,
+    earliest_expiry: Option<i64>,
+    trusts: Arc<[Trust]>,
+}
+
 /// Exact-match cached result of [`App::trust_uncached`] for one signed source addon.
 /// Stores a 128-bit per-process randomly keyed SipHash fingerprint instead of cloning `AddonInfo`.
 /// (Install and update paths always bypass this cache and call [`App::trust_uncached`] directly.)
@@ -416,6 +431,8 @@ pub struct App {
     canonical_dirs: Mutex<HashMap<PathBuf, PathBuf>>,
     /// Exact-match Ed25519 cache (`source_url -> addon_id -> CachedTrust`) for UI snapshots.
     trust_cache: Mutex<HashMap<String, HashMap<String, CachedTrust>>>,
+    /// Whole-source `Arc<[Trust]>` cache so warm snapshots skip per-addon SipHash checks.
+    source_trust_cache: Mutex<HashMap<String, CachedSourceTrusts>>,
     aac_api_cache: Mutex<AacApiCache>,
     pub(crate) detected_cache: Arc<Mutex<detected::ScanCache>>,
     pub(crate) local_zip_cache: Mutex<HashMap<PathBuf, (local::LocalZipStamp, AddonInfo)>>,
@@ -560,7 +577,7 @@ pub struct Details {
 pub enum Item {
     Source(Box<SourceHeading>),
     Tag { name: String, count: usize },
-    Addon(Box<Row>),
+    Addon(Arc<Row>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -871,6 +888,7 @@ impl App {
             parsed_readmes: Mutex::default(),
             canonical_dirs: Mutex::default(),
             trust_cache: Mutex::default(),
+            source_trust_cache: Mutex::default(),
             aac_api_cache: Mutex::default(),
             detected_cache: Arc::default(),
             local_zip_cache: Mutex::default(),
@@ -1004,6 +1022,7 @@ impl App {
             parsed_readmes: Mutex::default(),
             canonical_dirs: Mutex::default(),
             trust_cache: Mutex::default(),
+            source_trust_cache: Mutex::default(),
             aac_api_cache: Mutex::default(),
             detected_cache: Arc::default(),
             local_zip_cache: Mutex::default(),
@@ -1281,12 +1300,44 @@ impl App {
         computed
     }
 
-    /// Batched cached trust check for a whole source catalog (acquires `trust_cache` at most twice
-    /// instead of once per addon, and checks wall-clock expiry once).
-    pub(in crate::app) fn trust_for_list(&self, source: &Source, list: &[RemoteAddon]) -> Vec<Trust> {
-        if source.kind == SourceKind::Classic {
-            return list
-                .iter()
+    /// Batched cached trust check for a whole source catalog.
+    /// Warm calls return a shared `Arc<[Trust]>` in O(1) without hashing every `AddonInfo`.
+    pub(in crate::app) fn trust_for_list(&self, source: &Source, list: &[RemoteAddon]) -> Arc<[Trust]> {
+        if list.is_empty() {
+            return Arc::from([]);
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let key_str = source.key.as_deref().unwrap_or("");
+        let list_ptr = list.as_ptr() as usize;
+        let list_len = list.len();
+        let first_fp = trust_cache_fingerprint(&source.name, key_str, &list[0].info);
+        let last_fp = if list_len > 1 {
+            trust_cache_fingerprint(&source.name, key_str, &list[list_len - 1].info)
+        } else {
+            first_fp
+        };
+        {
+            let sc = self.source_trust_cache.lock_or_recover();
+            if let Some(hit) = sc.get(&source.url) {
+                if hit.list_ptr == list_ptr
+                    && hit.list_len == list_len
+                    && hit.first_fp == first_fp
+                    && hit.last_fp == last_fp
+                    && hit.source_kind == source.kind
+                    && hit.allow_unsigned == self.settings.allow_unsigned
+                    && hit.source_name == source.name
+                    && hit.source_key == source.key
+                    && hit.earliest_expiry.is_none_or(|exp| now_unix < exp)
+                {
+                    return Arc::clone(&hit.trusts);
+                }
+            }
+        }
+
+        let trusts: Arc<[Trust]> = if source.kind == SourceKind::Classic {
+            list.iter()
                 .map(|r| {
                     if r.info.path.is_empty() {
                         Trust::Rejected("not trusted: it has no folder (path)".into())
@@ -1294,9 +1345,62 @@ impl App {
                         Trust::Catalog
                     }
                 })
-                .collect();
-        }
-        let Some(key_text) = source.key.as_deref() else {
+                .collect::<Vec<_>>()
+                .into()
+        } else if let Some(key_text) = source.key.as_deref() {
+            let mut results: Vec<Option<Trust>> = Vec::with_capacity(list.len());
+            let mut misses: Vec<(usize, (u64, u64))> = Vec::new();
+            {
+                let cache = self.trust_cache.lock_or_recover();
+                let source_map = cache.get(&source.url);
+                for (idx, remote) in list.iter().enumerate() {
+                    let info = &remote.info;
+                    let fp = trust_cache_fingerprint(&source.name, key_text, info);
+                    let hit = source_map.and_then(|m| m.get(&info.id)).filter(|h| {
+                        let expired = info
+                            .data_expires_at
+                            .as_deref()
+                            .and_then(addon_shared::parse_utc_timestamp_secs)
+                            .is_some_and(|exp| now_unix >= exp);
+                        !expired && h.fingerprint == fp
+                    });
+                    if let Some(h) = hit {
+                        results.push(Some(h.trust.clone()));
+                    } else {
+                        results.push(None);
+                        misses.push((idx, fp));
+                    }
+                }
+            }
+            if !misses.is_empty() {
+                let computed: Vec<(usize, (u64, u64), Trust)> = misses
+                    .into_iter()
+                    .map(|(idx, fp)| (idx, fp, self.trust_uncached(source, &list[idx].info)))
+                    .collect();
+                let mut cache = self.trust_cache.lock_or_recover();
+                let entry = cache.entry(source.url.clone()).or_default();
+                if entry.len().saturating_add(computed.len()) > MAX_TRUST_CACHE_PER_SOURCE {
+                    entry.clear();
+                }
+                for (idx, fp, trust) in computed {
+                    if entry.len() < MAX_TRUST_CACHE_PER_SOURCE {
+                        entry.insert(
+                            list[idx].info.id.clone(),
+                            CachedTrust {
+                                fingerprint: fp,
+                                trust: trust.clone(),
+                            },
+                        );
+                    }
+                    results[idx] = Some(trust);
+                }
+            }
+            results
+                .into_iter()
+                .map(|t| t.unwrap_or(Trust::Unsigned))
+                .collect::<Vec<_>>()
+                .into()
+        } else {
             let t = if self.settings.allow_unsigned {
                 Trust::Unsigned
             } else {
@@ -1305,60 +1409,34 @@ impl App {
                     source.name
                 ))
             };
-            return vec![t; list.len()];
+            vec![t; list.len()].into()
         };
 
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let mut results: Vec<Option<Trust>> = Vec::with_capacity(list.len());
-        let mut misses: Vec<(usize, (u64, u64))> = Vec::new();
-        {
-            let cache = self.trust_cache.lock_or_recover();
-            let source_map = cache.get(&source.url);
-            for (idx, remote) in list.iter().enumerate() {
-                let info = &remote.info;
-                let fp = trust_cache_fingerprint(&source.name, key_text, info);
-                let hit = source_map.and_then(|m| m.get(&info.id)).filter(|h| {
-                    let expired = info
-                        .data_expires_at
-                        .as_deref()
-                        .and_then(addon_shared::parse_utc_timestamp_secs)
-                        .is_some_and(|exp| now_unix >= exp);
-                    !expired && h.fingerprint == fp
-                });
-                if let Some(h) = hit {
-                    results.push(Some(h.trust.clone()));
-                } else {
-                    results.push(None);
-                    misses.push((idx, fp));
-                }
-            }
-        }
-        if !misses.is_empty() {
-            let computed: Vec<(usize, (u64, u64), Trust)> = misses
-                .into_iter()
-                .map(|(idx, fp)| (idx, fp, self.trust_uncached(source, &list[idx].info)))
-                .collect();
-            let mut cache = self.trust_cache.lock_or_recover();
-            let entry = cache.entry(source.url.clone()).or_default();
-            if entry.len().saturating_add(computed.len()) > MAX_TRUST_CACHE_PER_SOURCE {
-                entry.clear();
-            }
-            for (idx, fp, trust) in computed {
-                if entry.len() < MAX_TRUST_CACHE_PER_SOURCE {
-                    entry.insert(
-                        list[idx].info.id.clone(),
-                        CachedTrust {
-                            fingerprint: fp,
-                            trust: trust.clone(),
-                        },
-                    );
-                }
-                results[idx] = Some(trust);
-            }
-        }
-        results.into_iter().map(|t| t.unwrap_or(Trust::Unsigned)).collect()
+        let earliest_expiry = list
+            .iter()
+            .filter_map(|r| {
+                r.info
+                    .data_expires_at
+                    .as_deref()
+                    .and_then(addon_shared::parse_utc_timestamp_secs)
+            })
+            .min();
+        self.source_trust_cache.lock_or_recover().insert(
+            source.url.clone(),
+            CachedSourceTrusts {
+                list_ptr,
+                list_len,
+                first_fp,
+                last_fp,
+                source_name: source.name.clone(),
+                source_key: source.key.clone(),
+                source_kind: source.kind,
+                allow_unsigned: self.settings.allow_unsigned,
+                earliest_expiry,
+                trusts: Arc::clone(&trusts),
+            },
+        );
+        trusts
     }
 
     /// Live, uncached Ed25519 trust verification used at install/update time.
@@ -1488,6 +1566,7 @@ impl App {
         let removed = self.settings.sources.remove(index);
         self.remote.remove(&removed.url);
         self.trust_cache.lock_or_recover().remove(&removed.url);
+        self.source_trust_cache.lock_or_recover().remove(&removed.url);
         self.source_auth.remove(&removed.url);
         self.publish_status.remove(&removed.url);
         let _ = self.credentials.delete(&removed.url);
@@ -1827,6 +1906,7 @@ impl App {
             }
         }
         self.trust_cache.lock_or_recover().remove(url);
+        self.source_trust_cache.lock_or_recover().remove(url);
         self.save()?;
         Ok(format!("Updated pinned publisher key for {name}."))
     }
@@ -1844,6 +1924,7 @@ impl App {
     pub fn set_development(&mut self, allow_http: bool, allow_unsigned: bool) -> Result<String> {
         self.settings.allow_http = allow_http;
         self.settings.allow_unsigned = allow_unsigned;
+        self.source_trust_cache.lock_or_recover().clear();
         self.save()?;
         Ok(match (allow_http, allow_unsigned) {
             (false, false) => "Development mode is off: https and signed addons are required.".into(),
@@ -1897,13 +1978,12 @@ impl App {
     }
 
     /// Resolves the active `ApiSpec` (custom path if configured, otherwise bundled default).
-    pub fn resolve_aac_api_spec(
-        &self,
-    ) -> std::result::Result<std::borrow::Cow<'static, addon_shared::api_check::ApiSpec>, String> {
+    pub fn resolve_aac_api_spec(&self) -> std::result::Result<Arc<addon_shared::api_check::ApiSpec>, String> {
         let Some(ref path) = self.settings.aac_api_spec_path else {
-            return Ok(std::borrow::Cow::Borrowed(
-                addon_shared::api_check::ApiSpec::default_bundled(),
-            ));
+            static BUNDLED_ARC: std::sync::OnceLock<Arc<addon_shared::api_check::ApiSpec>> = std::sync::OnceLock::new();
+            return Ok(Arc::clone(BUNDLED_ARC.get_or_init(|| {
+                Arc::new(addon_shared::api_check::ApiSpec::default_bundled().clone())
+            })));
         };
         let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mtime = meta.modified().ok();
@@ -1912,7 +1992,7 @@ impl App {
             let cache = self.aac_api_cache.lock_or_recover();
             if let Some(ref cached) = cache.custom_spec {
                 if cached.path == *path && cached.modified == mtime && cached.len == len {
-                    return cached.result.clone().map(|arc| std::borrow::Cow::Owned((*arc).clone()));
+                    return cached.result.clone();
                 }
             }
         }
@@ -1927,7 +2007,7 @@ impl App {
             });
             cache.dir_results.clear();
         }
-        loaded.map(|arc| std::borrow::Cow::Owned((*arc).clone()))
+        loaded
     }
 
     /// Short human-readable status of the active `api.lua` specification for Settings / Publish Studio.
@@ -2214,6 +2294,11 @@ impl App {
             tc.shrink_to_fit();
         }
         {
+            let mut stc = self.source_trust_cache.lock_or_recover();
+            stc.clear();
+            stc.shrink_to_fit();
+        }
+        {
             let mut cd = self.canonical_dirs.lock_or_recover();
             cd.clear();
             cd.shrink_to_fit();
@@ -2232,6 +2317,7 @@ impl App {
         self.source_last_fetched
             .insert(url.to_string(), std::time::Instant::now());
         self.trust_cache.lock_or_recover().remove(url);
+        self.source_trust_cache.lock_or_recover().remove(url);
         if self.source_by_url(url).is_some() {
             self.remote.insert(url.to_string(), result);
         }

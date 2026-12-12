@@ -127,7 +127,7 @@ pub async fn pack_addon(
             .with_context(|| format!("setting permissions for {}", zip_path.display()))?;
     }
     {
-        let mut writer = zip::ZipWriter::new(tmp.as_file());
+        let mut writer = zip::ZipWriter::new(std::io::BufWriter::with_capacity(64 * 1024, tmp.as_file()));
         let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         for (rel, full) in &files {
             let entry_name = format!("{addon_path}/{rel}");
@@ -139,7 +139,7 @@ pub async fn pack_addon(
         }
         let mut finished = writer.finish().context("finishing addon zip")?;
         finished.flush().context("flushing addon zip")?;
-        finished.sync_all().context("syncing addon zip")?;
+        finished.get_ref().sync_all().context("syncing addon zip")?;
     }
     tmp.persist(&zip_path)
         .map_err(|e| e.error)

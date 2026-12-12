@@ -253,10 +253,19 @@ impl Drop for AbortOnDrop {
     }
 }
 
+const PER_IP_SHARDS: usize = 16;
+
+fn ip_shard_index(ip: IpAddr) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ip.hash(&mut h);
+    (h.finish() as usize) & (PER_IP_SHARDS - 1)
+}
+
 #[derive(Clone)]
 struct ConnectionLimit {
     permits: Arc<Semaphore>,
-    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    per_ip: Arc<[Mutex<HashMap<IpAddr, usize>>; PER_IP_SHARDS]>,
     max_per_ip: usize,
     idle_read_timeout: Duration,
     write_timeout: Duration,
@@ -286,7 +295,8 @@ impl ConnectionLimit {
             ));
         }
         let ip = stream.peer_addr()?.ip().to_canonical();
-        let mut counts = self.per_ip.lock().unwrap();
+        let shard = ip_shard_index(ip);
+        let mut counts = self.per_ip[shard].lock().unwrap();
         let count = counts.entry(ip).or_insert(0);
         if *count >= self.max_per_ip {
             self.metrics.inc_rejected_connection();
@@ -297,7 +307,8 @@ impl ConnectionLimit {
         Ok((
             permit,
             Some(IpSlot {
-                counts: self.per_ip.clone(),
+                counts: Arc::clone(&self.per_ip),
+                shard,
                 ip,
             }),
             ConnMetricGuard {
@@ -322,8 +333,12 @@ impl<S> Accept<TcpStream, S> for ConnectionLimit {
                     _conn_guard: conn_guard,
                     idle_read_timeout: self.idle_read_timeout,
                     read_deadline: None,
+                    read_armed_at: None,
+                    read_active: false,
                     write_timeout: self.write_timeout,
                     write_deadline: None,
+                    write_armed_at: None,
+                    write_active: false,
                 },
                 service,
             )
@@ -342,13 +357,14 @@ impl Drop for ConnMetricGuard {
 }
 
 struct IpSlot {
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    counts: Arc<[Mutex<HashMap<IpAddr, usize>>; PER_IP_SHARDS]>,
+    shard: usize,
     ip: IpAddr,
 }
 
 impl Drop for IpSlot {
     fn drop(&mut self) {
-        let mut counts = self.counts.lock().unwrap();
+        let mut counts = self.counts[self.shard].lock().unwrap();
         if let Some(count) = counts.get_mut(&self.ip) {
             *count -= 1;
             if *count == 0 {
@@ -361,6 +377,9 @@ impl Drop for IpSlot {
     }
 }
 
+/// Reusable per-connection read/write timeout wrapper.
+/// Keeps `Sleep` futures allocated once per connection and resets them with coarsened
+/// granularity so high-RPS keep-alive traffic avoids per-request heap allocs and timer-wheel churn.
 struct Limited<I> {
     io: I,
     _permit: OwnedSemaphorePermit,
@@ -368,8 +387,16 @@ struct Limited<I> {
     _conn_guard: ConnMetricGuard,
     idle_read_timeout: Duration,
     read_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    read_armed_at: Option<tokio::time::Instant>,
+    read_active: bool,
     write_timeout: Duration,
     write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    write_armed_at: Option<tokio::time::Instant>,
+    write_active: bool,
+}
+
+fn timeout_reset_granularity(timeout: Duration) -> Duration {
+    (timeout / 4).min(Duration::from_secs(1))
 }
 
 impl<I> Limited<I> {
@@ -377,12 +404,33 @@ impl<I> Limited<I> {
         if self.idle_read_timeout.is_zero() {
             return Poll::Pending;
         }
-        let sleep = self
-            .read_deadline
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.idle_read_timeout)));
+        let now = tokio::time::Instant::now();
+        let gran = timeout_reset_granularity(self.idle_read_timeout);
+        let sleep = match self.read_deadline.as_mut() {
+            Some(s) => {
+                if !self.read_active {
+                    self.read_active = true;
+                    let needs_reset = self
+                        .read_armed_at
+                        .is_none_or(|armed| now.saturating_duration_since(armed) >= gran);
+                    if needs_reset {
+                        s.as_mut().reset(now + self.idle_read_timeout);
+                        self.read_armed_at = Some(now);
+                    }
+                }
+                s
+            }
+            None => {
+                self.read_active = true;
+                self.read_armed_at = Some(now);
+                self.read_deadline
+                    .insert(Box::pin(tokio::time::sleep_until(now + self.idle_read_timeout)))
+            }
+        };
         match sleep.as_mut().poll(cx) {
             Poll::Ready(()) => {
-                self.read_deadline = None;
+                self.read_active = false;
+                self.read_armed_at = None;
                 Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "connection idle read timed out",
@@ -396,12 +444,33 @@ impl<I> Limited<I> {
         if self.write_timeout.is_zero() {
             return Poll::Pending;
         }
-        let sleep = self
-            .write_deadline
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
+        let now = tokio::time::Instant::now();
+        let gran = timeout_reset_granularity(self.write_timeout);
+        let sleep = match self.write_deadline.as_mut() {
+            Some(s) => {
+                if !self.write_active {
+                    self.write_active = true;
+                    let needs_reset = self
+                        .write_armed_at
+                        .is_none_or(|armed| now.saturating_duration_since(armed) >= gran);
+                    if needs_reset {
+                        s.as_mut().reset(now + self.write_timeout);
+                        self.write_armed_at = Some(now);
+                    }
+                }
+                s
+            }
+            None => {
+                self.write_active = true;
+                self.write_armed_at = Some(now);
+                self.write_deadline
+                    .insert(Box::pin(tokio::time::sleep_until(now + self.write_timeout)))
+            }
+        };
         match sleep.as_mut().poll(cx) {
             Poll::Ready(()) => {
-                self.write_deadline = None;
+                self.write_active = false;
+                self.write_armed_at = None;
                 Poll::Ready(Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "write timed out",
@@ -417,7 +486,7 @@ impl<I: AsyncRead + Unpin> AsyncRead for Limited<I> {
         let this = self.get_mut();
         match Pin::new(&mut this.io).poll_read(cx, buf) {
             Poll::Ready(res) => {
-                this.read_deadline = None;
+                this.read_active = false;
                 Poll::Ready(res)
             }
             Poll::Pending => match this.poll_read_timeout(cx) {
@@ -433,9 +502,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Limited<I> {
         let this = self.get_mut();
         match Pin::new(&mut this.io).poll_write(cx, buf) {
             Poll::Ready(res) => {
-                this.write_deadline = None;
+                this.write_active = false;
                 if matches!(res, Ok(n) if n > 0) {
-                    this.read_deadline = None;
+                    this.read_active = false;
                 }
                 Poll::Ready(res)
             }
@@ -453,9 +522,9 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Limited<I> {
         let this = self.get_mut();
         match Pin::new(&mut this.io).poll_write_vectored(cx, bufs) {
             Poll::Ready(res) => {
-                this.write_deadline = None;
+                this.write_active = false;
                 if matches!(res, Ok(n) if n > 0) {
-                    this.read_deadline = None;
+                    this.read_active = false;
                 }
                 Poll::Ready(res)
             }
@@ -472,7 +541,7 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Limited<I> {
         let this = self.get_mut();
         match Pin::new(&mut this.io).poll_flush(cx) {
             Poll::Ready(res) => {
-                this.write_deadline = None;
+                this.write_active = false;
                 Poll::Ready(res)
             }
             Poll::Pending => match this.poll_write_timeout(cx) {

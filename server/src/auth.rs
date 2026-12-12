@@ -338,11 +338,14 @@ impl FromStr for TrustedProxyNet {
 
 pub struct DiscordAuth {
     config: DiscordAuthConfig,
+    /// Precomputed HMAC-SHA256 inner/outer hash states for fast per-request session verification.
+    hmac_inner_init: Sha256,
+    hmac_outer_init: Sha256,
     /// When `Some`, local development auth bypasses Discord OAuth/Bot APIs (strictly loopback + `--dev-http`).
     dev_member: Option<VerifiedMember>,
     trusted_proxies: Vec<TrustedProxyNet>,
     http: reqwest::Client,
-    members: Mutex<HashMap<String, CachedMember>>,
+    members: std::sync::RwLock<HashMap<String, CachedMember>>,
     /// Coalesces concurrent Bot API lookups per user after TTL expiry.
     member_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Honors Discord 429 Retry-After backoff before falling back to grace cache.
@@ -366,12 +369,15 @@ impl DiscordAuth {
             .user_agent(concat!("addon-server/", env!("CARGO_PKG_VERSION")))
             .build()
             .context("initializing Discord HTTP client")?;
+        let (hmac_inner_init, hmac_outer_init) = precompute_hmac_sha256_states(&config.session_secret);
         Ok(DiscordAuth {
             config,
+            hmac_inner_init,
+            hmac_outer_init,
             dev_member: None,
             trusted_proxies: Vec::new(),
             http,
-            members: Mutex::default(),
+            members: std::sync::RwLock::default(),
             member_locks: tokio::sync::Mutex::default(),
             discord_backoff_until: Mutex::default(),
             pending: Mutex::default(),
@@ -423,15 +429,18 @@ impl DiscordAuth {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .context("initializing HTTP client")?;
+        let (hmac_inner_init, hmac_outer_init) = precompute_hmac_sha256_states(&cfg.session_secret);
         Ok(DiscordAuth {
             config: cfg,
+            hmac_inner_init,
+            hmac_outer_init,
             dev_member: Some(VerifiedMember {
                 user: AuthUser { id: user.id, username },
                 roles,
             }),
             trusted_proxies: Vec::new(),
             http,
-            members: Mutex::default(),
+            members: std::sync::RwLock::default(),
             member_locks: tokio::sync::Mutex::default(),
             discord_backoff_until: Mutex::default(),
             pending: Mutex::default(),
@@ -448,7 +457,7 @@ impl DiscordAuth {
         let now = Instant::now();
         let member_max_age = self.config.role_cache_ttl.saturating_add(self.config.outage_grace_ttl);
         {
-            let mut members = self.members.lock().unwrap();
+            let mut members = self.members.write().unwrap();
             members.retain(|_, m| now.duration_since(m.fetched_at) < member_max_age);
             if members.capacity() > 64 && members.len() * 4 < members.capacity() {
                 members.shrink_to(64);
@@ -594,7 +603,7 @@ impl DiscordAuth {
     }
 
     pub fn metrics_snapshot(&self) -> crate::metrics::AuthMetricsSnapshot {
-        let cached_members = self.members.lock().unwrap().len() as u64;
+        let cached_members = self.members.read().unwrap().len() as u64;
         let backoff_remaining_secs = self
             .discord_backoff_until
             .lock()
@@ -1254,7 +1263,7 @@ impl DiscordAuth {
         } else {
             self.config.role_cache_ttl.min(Duration::from_secs(30))
         };
-        if let Some(cached) = self.members.lock().unwrap().get(user_id).cloned() {
+        if let Some(cached) = self.members.read().unwrap().get(user_id).cloned() {
             if cached.fetched_at.elapsed() < ttl {
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return if cached.in_guild {
@@ -1277,7 +1286,7 @@ impl DiscordAuth {
         };
         let _guard = user_lock.lock().await;
 
-        let cached = self.members.lock().unwrap().get(user_id).cloned();
+        let cached = self.members.read().unwrap().get(user_id).cloned();
         if let Some(ref c) = cached {
             if c.fetched_at.elapsed() < ttl {
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -1367,7 +1376,7 @@ impl DiscordAuth {
     }
 
     fn cache_member(&self, user_id: &str, in_guild: bool, roles: Vec<String>) {
-        let mut map = self.members.lock().unwrap();
+        let mut map = self.members.write().unwrap();
         if map.len() >= MAX_MEMBER_CACHE && !map.contains_key(user_id) {
             let grace = self.config.outage_grace_ttl;
             map.retain(|_, v| v.fetched_at.elapsed() < grace);
@@ -1402,20 +1411,21 @@ impl DiscordAuth {
         };
         let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("serializing session claims"));
         let mac_input = format!("{SESSION_TOKEN_PREFIX}{payload}");
-        let mac = hmac_sha256(&self.config.session_secret, mac_input.as_bytes());
+        let mac = hmac_sha256_precomputed(&self.hmac_inner_init, &self.hmac_outer_init, mac_input.as_bytes());
         format!("{mac_input}.{}", URL_SAFE_NO_PAD.encode(mac))
     }
 
     fn verify_session_token(&self, token: &str) -> Option<SessionClaims> {
         let rest = token.strip_prefix(SESSION_TOKEN_PREFIX)?;
         let (payload_b64, sig_b64) = rest.split_once('.')?;
-        if sig_b64.contains('.') || payload_b64.len() > 4096 {
+        if sig_b64.contains('.') || payload_b64.len() > 4096 || sig_b64.len() != 43 {
             return None;
         }
-        let mac_input = format!("{SESSION_TOKEN_PREFIX}{payload_b64}");
-        let expected_mac = hmac_sha256(&self.config.session_secret, mac_input.as_bytes());
-        let provided_mac = URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
-        if !ct_eq(&expected_mac, &provided_mac) {
+        let mac_input_bytes = &token.as_bytes()[..SESSION_TOKEN_PREFIX.len() + payload_b64.len()];
+        let expected_mac = hmac_sha256_precomputed(&self.hmac_inner_init, &self.hmac_outer_init, mac_input_bytes);
+        let mut provided_buf = [0u8; 48];
+        let provided_len = URL_SAFE_NO_PAD.decode_slice(sig_b64, &mut provided_buf).ok()?;
+        if !ct_eq(&expected_mac, &provided_buf[..provided_len]) {
             return None;
         }
         let payload_bytes = URL_SAFE_NO_PAD.decode(payload_b64).ok()?;
@@ -1459,7 +1469,7 @@ fn sanitize_username(s: &str) -> String {
     }
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+fn precompute_hmac_sha256_states(key: &[u8]) -> (Sha256, Sha256) {
     const BLOCK: usize = 64;
     let mut k_block = [0u8; BLOCK];
     if key.len() > BLOCK {
@@ -1476,17 +1486,22 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     }
     let mut inner = Sha256::new();
     inner.update(ipad);
-    inner.update(data);
-    let inner_hash = inner.finalize();
-
     let mut outer = Sha256::new();
     outer.update(opad);
-    outer.update(inner_hash);
-    let out = outer.finalize();
     zeroize_bytes(&mut k_block);
     zeroize_bytes(&mut ipad);
     zeroize_bytes(&mut opad);
-    out.into()
+    (inner, outer)
+}
+
+fn hmac_sha256_precomputed(inner_init: &Sha256, outer_init: &Sha256, data: &[u8]) -> [u8; 32] {
+    let mut inner = inner_init.clone();
+    inner.update(data);
+    let inner_hash = inner.finalize();
+
+    let mut outer = outer_init.clone();
+    outer.update(inner_hash);
+    outer.finalize().into()
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {

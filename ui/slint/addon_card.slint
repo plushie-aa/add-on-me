@@ -1,9 +1,8 @@
 // Addon list section headings, Discord sign-in card, and addon card components.
 
-import { ListView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, AddonRow, AddonDetails, ListItem } from "theme.slint";
 import { SettingsState } from "state.slint";
-import { AccentButton, SoftButton, IconButton, Badge, Tag, Chevron, StarIcon, MarkdownView, SourceAvatar, DiscordAuthStrip } from "components.slint";
+import { ScrollView, Spinner, AccentButton, SoftButton, IconButton, Badge, Tag, Chevron, StarIcon, MarkdownView, SourceAvatar, DiscordAuthStrip } from "components.slint";
 
 // Grouped source panel row container (1px borders, divider, rounded bottom on last row).
 export component SectionPanelRow inherits Rectangle {
@@ -367,56 +366,67 @@ component AddonActions inherits HorizontalLayout {
         Spinner { indeterminate: true; width: 14px; height: 14px; }
     }
 
-    if root.confirming: Text {
-        horizontal-stretch: root.compact ? 1 : 0;
-        text: addon.dependents-warning != "" ? addon.dependents-warning : "Delete its files?";
-        color: Colors.attention;
-        font-size: 11px;
-        wrap: root.compact ? word-wrap : no-wrap;
-        vertical-alignment: center;
+    if root.confirming: HorizontalLayout {
+        spacing: root.compact ? 4px : 7px;
+        alignment: root.compact ? end : start;
+        Text {
+            horizontal-stretch: root.compact ? 1 : 0;
+            text: addon.dependents-warning != "" ? addon.dependents-warning : "Delete its files?";
+            color: Colors.attention;
+            font-size: 11px;
+            wrap: root.compact ? word-wrap : no-wrap;
+            vertical-alignment: center;
+        }
+        SoftButton {
+            text: "Remove";
+            height: root.compact ? 24px : 25px;
+            text-size: root.compact ? 11px : 12px;
+            pad-x: root.compact ? 7px : 9px;
+            danger: true;
+            enabled: !busy;
+            clicked => { root.remove(); }
+        }
+        SoftButton {
+            text: "Cancel";
+            height: root.compact ? 24px : 25px;
+            text-size: root.compact ? 11px : 12px;
+            pad-x: root.compact ? 7px : 9px;
+            clicked => { root.cancel-remove(); }
+        }
     }
-    if root.confirming: SoftButton {
-        text: "Remove";
-        height: root.compact ? 24px : 25px;
-        text-size: root.compact ? 11px : 12px;
-        pad-x: root.compact ? 7px : 9px;
-        danger: true;
-        enabled: !busy;
-        clicked => { root.remove(); }
-    }
-    if root.confirming: SoftButton {
-        text: "Cancel";
-        height: root.compact ? 24px : 25px;
-        text-size: root.compact ? 11px : 12px;
-        pad-x: root.compact ? 7px : 9px;
-        clicked => { root.cancel-remove(); }
-    }
-    if !root.confirming && addon.action != "": SoftButton {
-        accent: addon.action != "Reinstall";
-        text: addon.action;
-        height: root.compact ? 24px : 25px;
-        text-size: root.compact ? 11px : 12px;
-        pad-x: addon.action != "Reinstall"
-            ? (root.compact ? 8px : 10px)
-            : (root.compact ? 7px : 9px);
-        enabled: !busy;
-        clicked => { root.install(); }
-    }
-    if !root.confirming && addon.installed: SoftButton {
-        text: addon.disabled ? "Enable" : "Disable";
-        height: root.compact ? 24px : 25px;
-        text-size: root.compact ? 11px : 12px;
-        pad-x: root.compact ? 7px : 9px;
-        enabled: !busy;
-        clicked => { root.set-enabled(addon.disabled); }
-    }
-    if !root.confirming && addon.installed: SoftButton {
-        text: "Remove";
-        height: root.compact ? 24px : 25px;
-        text-size: root.compact ? 11px : 12px;
-        pad-x: root.compact ? 7px : 9px;
-        enabled: !busy;
-        clicked => { root.ask-remove(); }
+    if !root.confirming: HorizontalLayout {
+        spacing: root.compact ? 4px : 7px;
+        alignment: root.compact ? end : start;
+        if addon.action != "": SoftButton {
+            accent: addon.action != "Reinstall";
+            text: addon.action;
+            height: root.compact ? 24px : 25px;
+            text-size: root.compact ? 11px : 12px;
+            pad-x: addon.action != "Reinstall"
+                ? (root.compact ? 8px : 10px)
+                : (root.compact ? 7px : 9px);
+            enabled: !busy;
+            clicked => { root.install(); }
+        }
+        if addon.installed: HorizontalLayout {
+            spacing: root.compact ? 4px : 7px;
+            SoftButton {
+                text: addon.disabled ? "Enable" : "Disable";
+                height: root.compact ? 24px : 25px;
+                text-size: root.compact ? 11px : 12px;
+                pad-x: root.compact ? 7px : 9px;
+                enabled: !busy;
+                clicked => { root.set-enabled(addon.disabled); }
+            }
+            SoftButton {
+                text: "Remove";
+                height: root.compact ? 24px : 25px;
+                text-size: root.compact ? 11px : 12px;
+                pad-x: root.compact ? 7px : 9px;
+                enabled: !busy;
+                clicked => { root.ask-remove(); }
+            }
+        }
     }
 }
 
@@ -633,18 +643,18 @@ export component AddonDetailsPanel inherits Rectangle {
                 clicked => { root.open-folder(details.folder-path); }
             }
             if addon.installed && details.folder-path != "": SoftButton {
-                text: SettingsState.copied-tag == "addon-path:" + addon.source-url + "|" + addon.id ? "Copied" : "Copy path";
+                text: SettingsState.copied-tag == "addon-path:" + addon.card-key ? "Copied" : "Copy path";
                 height: 26px;
                 text-size: 12px;
                 pad-x: 10px;
-                clicked => { root.copy-text(details.folder-path, "addon-path:" + addon.source-url + "|" + addon.id); }
+                clicked => { root.copy-text(details.folder-path, "addon-path:" + addon.card-key); }
             }
             if addon.id != "": SoftButton {
-                text: SettingsState.copied-tag == "addon-id:" + addon.source-url + "|" + addon.id ? "Copied" : "Copy ID";
+                text: SettingsState.copied-tag == "addon-id:" + addon.card-key ? "Copied" : "Copy ID";
                 height: 26px;
                 text-size: 12px;
                 pad-x: 10px;
-                clicked => { root.copy-text(addon.id, "addon-id:" + addon.source-url + "|" + addon.id); }
+                clicked => { root.copy-text(addon.id, "addon-id:" + addon.card-key); }
             }
         }
         if details.files.length > 0: VerticalLayout {
@@ -663,52 +673,58 @@ export component AddonDetailsPanel inherits Rectangle {
                 border-width: 1px;
                 border-color: Colors.border;
                 clip: true;
-                ListView {
-                    for f in details.files: HorizontalLayout {
-                        height: 24px;
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 6px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: f.path;
-                            color: f.syncable && !f.sync-enabled ? Colors.muted : Colors.text-soft;
-                            font-size: 12px;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                        if f.syncable && f.live: VerticalLayout {
-                            alignment: center;
-                            Badge { text: "Live"; tint: Colors.live; }
-                        }
-                        if f.syncable: VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                height: 18px;
-                                border-radius: 9px;
-                                border-width: 1px;
-                                border-color: f.sync-enabled ? Theme.accent.with-alpha(0.45) : Colors.border;
-                                background: sync-touch.has-hover
-                                    ? (f.sync-enabled ? Theme.accent.with-alpha(0.32) : Colors.subtle-hover)
-                                    : (f.sync-enabled ? Theme.accent.with-alpha(0.20) : Colors.subtle-disabled);
-                                opacity: root.busy ? 0.5 : 1.0;
-                                animate background { duration: 90ms; }
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 8px;
-                                    alignment: center;
-                                    Text {
-                                        text: f.sync-enabled ? "Sync: On" : "Sync: Off";
-                                        color: f.sync-enabled ? Theme.accent : Colors.muted;
-                                        font-size: 11px;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
+                ScrollView {
+                    width: 100%;
+                    height: 100%;
+                    VerticalLayout {
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        alignment: start;
+                        for f in details.files: HorizontalLayout {
+                            height: 24px;
+                            padding-left: 8px;
+                            padding-right: 12px;
+                            spacing: 6px;
+                            Text {
+                                horizontal-stretch: 1;
+                                text: f.path;
+                                color: f.syncable && !f.sync-enabled ? Colors.muted : Colors.text-soft;
+                                font-size: 12px;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                            if f.syncable && f.live: VerticalLayout {
+                                alignment: center;
+                                Badge { text: "Live"; tint: Colors.live; }
+                            }
+                            if f.syncable: VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    height: 18px;
+                                    border-radius: 9px;
+                                    border-width: 1px;
+                                    border-color: f.sync-enabled ? Theme.accent.with-alpha(0.45) : Colors.border;
+                                    background: sync-touch.has-hover
+                                        ? (f.sync-enabled ? Theme.accent.with-alpha(0.32) : Colors.subtle-hover)
+                                        : (f.sync-enabled ? Theme.accent.with-alpha(0.20) : Colors.subtle-disabled);
+                                    opacity: root.busy ? 0.5 : 1.0;
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        alignment: center;
+                                        Text {
+                                            text: f.sync-enabled ? "Sync: On" : "Sync: Off";
+                                            color: f.sync-enabled ? Theme.accent : Colors.muted;
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
                                     }
-                                }
-                                sync-touch := TouchArea {
-                                    enabled: !root.busy;
-                                    mouse-cursor: pointer;
-                                    clicked => { root.toggle-file-sync(f.path, !f.sync-enabled); }
+                                    sync-touch := TouchArea {
+                                        enabled: !root.busy;
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-file-sync(f.path, !f.sync-enabled); }
+                                    }
                                 }
                             }
                         }
@@ -724,14 +740,102 @@ export component AddonDetailsPanel inherits Rectangle {
     }
 }
 
+component AddonIconBox inherits Rectangle {
+    in property <AddonRow> addon;
+    in property <length> box-size: 36px;
+    in property <length> label-size: 12px;
+
+    width: root.box-size;
+    height: root.box-size;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: addon.has-icon ? Colors.border
+        : addon.library ? Theme.accent.with-alpha(0.32)
+        : addon.installed ? Colors.ok.with-alpha(0.28)
+        : Colors.border;
+    background: addon.has-icon ? Colors.inset
+        : addon.library ? Theme.accent.with-alpha(0.14)
+        : addon.installed ? Colors.ok.with-alpha(0.10)
+        : Colors.inset;
+    clip: true;
+
+    Image {
+        visible: addon.has-icon;
+        width: 100%;
+        height: 100%;
+        source: addon.icon;
+        image-fit: cover;
+    }
+    Text {
+        visible: !addon.has-icon;
+        width: 100%;
+        height: 100%;
+        text: addon.initial;
+        color: addon.disabled ? Colors.muted.with-alpha(0.6)
+            : addon.library ? Theme.accent
+            : addon.installed ? Colors.ok
+            : Colors.muted;
+        font-size: root.label-size;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component AddonBadgesRow inherits HorizontalLayout {
+    in property <AddonRow> addon;
+    in property <bool> show-author: false;
+
+    spacing: 5px;
+    alignment: start;
+
+    if root.show-author && addon.author != "": Text {
+        min-width: 0px;
+        text: "by " + addon.author;
+        color: Colors.muted;
+        font-size: 11px;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    if addon.metrics != "": HorizontalLayout {
+        min-width: 0px;
+        spacing: 3px;
+        alignment: start;
+        if addon.has-rating: VerticalLayout {
+            alignment: center;
+            StarIcon { width: 10px; height: 10px; fill-color: Colors.attention; }
+        }
+        Text {
+            min-width: 0px;
+            text: addon.metrics;
+            color: Colors.muted;
+            font-size: 11px;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+    for b in addon.badges: VerticalLayout {
+        alignment: center;
+        Badge {
+            text: b.text;
+            tint: b.tone == "live" ? Colors.live
+                : b.tone == "attention" ? Colors.attention
+                : b.tone == "accent" ? Theme.accent
+                : b.tone == "members" ? Colors.members
+                : b.tone == "error" ? Colors.error
+                : b.tone == "ok" ? Colors.ok
+                : Colors.muted;
+        }
+    }
+}
+
+// List-mode flat addon card (single AddonActions instance, no compact dead branches).
 export component AddonCard inherits Rectangle {
     in property <AddonRow> addon;
     in property <bool> busy;
     in property <bool> card-busy: false;
     in property <bool> confirming;
     in property <bool> expanded;
-    in property <bool> compact: false;
-    in property <bool> flat: false;
     callback install();
     callback set-enabled(bool);
     callback ask-remove();
@@ -740,9 +844,159 @@ export component AddonCard inherits Rectangle {
     callback tag-clicked(string);
     callback toggle-details();
 
-    border-radius: root.flat ? 0px : 7px;
-    border-width: root.flat ? 0px : 1px;
-    clip: !root.flat;
+    background: card-touch.has-hover ? Colors.card-hover
+        : root.expanded ? Colors.card-expanded
+        : Colors.card;
+    card-touch := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-details(); } }
+
+    Rectangle {
+        visible: root.expanded || addon.tone == "error" || addon.tone == "attention";
+        x: 1px;
+        y: 6px;
+        width: 3px;
+        height: max(0px, parent.height - 12px);
+        border-radius: 1px;
+        background: root.expanded ? Theme.accent
+            : addon.tone == "error" ? Colors.error
+            : Colors.attention;
+    }
+
+    HorizontalLayout {
+        padding-top: 12px;
+        padding-bottom: 12px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+
+        VerticalLayout {
+            alignment: center;
+            AddonIconBox { addon: root.addon; box-size: 36px; label-size: 12px; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 2px;
+
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    min-width: 0px;
+                    text: addon.name;
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: addon.disabled ? Colors.muted : Colors.text;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                if root.expanded && addon.alias != "": Text {
+                    min-width: 0px;
+                    text: addon.alias;
+                    color: Colors.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if addon.author != "": Text {
+                    min-width: 0px;
+                    text: "by " + addon.author;
+                    color: Colors.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if addon.version != "": Text {
+                    text: addon.version;
+                    color: Colors.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                if addon.status != "": VerticalLayout {
+                    alignment: center;
+                    Badge {
+                        text: addon.status;
+                        tint: addon.tone == "ok" ? Colors.ok
+                            : addon.tone == "attention" ? Colors.attention
+                            : addon.tone == "error" ? Colors.error
+                            : Colors.muted;
+                    }
+                }
+            }
+            if addon.metrics != "" || addon.badges.length > 0: AddonBadgesRow {
+                addon: root.addon;
+                show-author: false;
+            }
+            if addon.description != "": Text {
+                min-width: 0px;
+                text: addon.description;
+                color: Colors.text-soft;
+                font-size: 12px;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                for tag[ti] in addon.tags: VerticalLayout {
+                    alignment: center;
+                    Tag {
+                        text: tag;
+                        active: addon.tag-active[ti];
+                        clicked => { root.tag-clicked(tag); }
+                    }
+                }
+                if addon.note != "": Text {
+                    min-width: 0px;
+                    text: addon.note;
+                    color: addon.tone == "error" ? Colors.error : Colors.muted;
+                    font-size: 11px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                DetailsTogglePill {
+                    expanded: root.expanded;
+                    hide-label: "Hide details";
+                    pad-y: 1px;
+                    clicked => { root.toggle-details(); }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            AddonActions {
+                addon: root.addon;
+                busy: root.busy;
+                card-busy: root.card-busy;
+                confirming: root.confirming;
+                compact: false;
+                install => { root.install(); }
+                set-enabled(on) => { root.set-enabled(on); }
+                ask-remove => { root.ask-remove(); }
+                cancel-remove => { root.cancel-remove(); }
+                remove => { root.remove(); }
+            }
+        }
+    }
+}
+
+// Grid-mode compact addon card (single AddonActions instance, no list-mode dead branches).
+export component AddonGridCard inherits Rectangle {
+    in property <AddonRow> addon;
+    in property <bool> busy;
+    in property <bool> card-busy: false;
+    in property <bool> confirming;
+    in property <bool> expanded;
+    callback install();
+    callback set-enabled(bool);
+    callback ask-remove();
+    callback cancel-remove();
+    callback remove();
+    callback tag-clicked(string);
+    callback toggle-details();
+
+    border-radius: 7px;
+    border-width: 1px;
+    clip: true;
     border-color: root.expanded ? Theme.accent.with-alpha(0.65)
         : addon.tone == "error" ? Colors.error.with-alpha(0.38)
         : addon.tone == "attention" ? Colors.attention.with-alpha(0.32)
@@ -750,70 +1004,26 @@ export component AddonCard inherits Rectangle {
     background: card-touch.has-hover ? Colors.card-hover
         : root.expanded ? Colors.card-expanded
         : Colors.card;
-    animate background { duration: 90ms; }
     card-touch := TouchArea { mouse-cursor: pointer; clicked => { root.toggle-details(); } }
 
-    // Subtle left status bar in flat grouped-panel mode for expanded / attention / error rows.
-    if root.flat && (root.expanded || addon.tone == "error" || addon.tone == "attention"): Rectangle {
-        x: 1px;
-        y: 6px;
-        width: 3px;
-        height: max(0px, parent.height - 12px);
-        border-radius: 1.5px;
-        background: root.expanded ? Theme.accent
-            : addon.tone == "error" ? Colors.error
-            : Colors.attention;
-    }
-
     VerticalLayout {
-        padding-top: root.compact ? 10px : 12px;
-        padding-bottom: root.compact ? 10px : 12px;
-        padding-left: root.compact ? 12px : 16px;
-        padding-right: root.compact ? 12px : 16px;
-        spacing: root.compact ? 7px : 8px;
+        padding: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 7px;
+
         HorizontalLayout {
             spacing: 12px;
             VerticalLayout {
-                alignment: root.compact ? start : center;
-                Rectangle {
-                    width: root.compact ? 32px : 36px;
-                    height: root.compact ? 32px : 36px;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: addon.has-icon ? Colors.border
-                        : addon.library ? Theme.accent.with-alpha(0.32)
-                        : addon.installed ? Colors.ok.with-alpha(0.28)
-                        : Colors.border;
-                    background: addon.has-icon ? Colors.inset
-                        : addon.library ? Theme.accent.with-alpha(0.14)
-                        : addon.installed ? Colors.ok.with-alpha(0.10)
-                        : Colors.inset;
-                    clip: true;
-                    if addon.has-icon: Image {
-                        width: 100%;
-                        height: 100%;
-                        source: addon.icon;
-                        image-fit: cover;
-                    }
-                    if !addon.has-icon: Text {
-                        text: addon.initial;
-                        color: addon.disabled ? Colors.muted.with-alpha(0.6)
-                            : addon.library ? Theme.accent
-                            : addon.installed ? Colors.ok
-                            : Colors.muted;
-                        font-size: root.compact ? 11px : 12px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
+                alignment: start;
+                AddonIconBox { addon: root.addon; box-size: 32px; label-size: 11px; }
             }
             VerticalLayout {
                 horizontal-stretch: 1;
                 min-width: 0px;
-                alignment: root.compact ? start : center;
-                spacing: 2.5px;
-                // Primary title + version + status row (proportioned cleanly below SourceHeading).
+                alignment: start;
+                spacing: 2px;
+
                 HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
@@ -825,22 +1035,6 @@ export component AddonCard inherits Rectangle {
                         color: addon.disabled ? Colors.muted : Colors.text;
                         overflow: elide;
                         vertical-alignment: center;
-                    }
-                    if !root.compact && root.expanded && addon.alias != "": Text {
-                        min-width: 0px;
-                        text: addon.alias;
-                        color: Colors.muted;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    if !root.compact && addon.author != "": Text {
-                        min-width: 0px;
-                        text: "by " + addon.author;
-                        color: Colors.muted;
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        overflow: elide;
                     }
                     if addon.version != "": Text {
                         text: addon.version;
@@ -859,59 +1053,9 @@ export component AddonCard inherits Rectangle {
                         }
                     }
                 }
-                // Secondary metadata & flags row (compact author, metrics, Live sync, Disabled/Members/Library/Unsigned/Warning).
-                if (root.compact && addon.author != "") || addon.metrics != "" || addon.has-live-sync || addon.disabled || addon.unsigned || addon.library || addon.restricted || addon.warning != "": HorizontalLayout {
-                    spacing: 5px;
-                    alignment: start;
-                    if root.compact && addon.author != "": Text {
-                        min-width: 0px;
-                        text: "by " + addon.author;
-                        color: Colors.muted;
-                        font-size: 11px;
-                        overflow: elide;
-                        vertical-alignment: center;
-                    }
-                    if addon.metrics != "": HorizontalLayout {
-                        min-width: 0px;
-                        spacing: 3px;
-                        alignment: start;
-                        if addon.has-rating: VerticalLayout {
-                            alignment: center;
-                            StarIcon { width: 10px; height: 10px; fill-color: Colors.attention; }
-                        }
-                        Text {
-                            min-width: 0px;
-                            text: addon.metrics;
-                            color: Colors.muted;
-                            font-size: 11px;
-                            overflow: elide;
-                            vertical-alignment: center;
-                        }
-                    }
-                    if addon.has-live-sync: VerticalLayout {
-                        alignment: center;
-                        Badge { text: "Live sync"; tint: Colors.live; }
-                    }
-                    if addon.disabled: VerticalLayout {
-                        alignment: center;
-                        Badge { text: "Disabled"; tint: Colors.muted; }
-                    }
-                    if addon.unsigned: VerticalLayout {
-                        alignment: center;
-                        Badge { text: "Unsigned"; tint: Colors.attention; }
-                    }
-                    if addon.library: VerticalLayout {
-                        alignment: center;
-                        Badge { text: "Library"; tint: Theme.accent; }
-                    }
-                    if addon.restricted: VerticalLayout {
-                        alignment: center;
-                        Badge { text: "Members"; tint: Colors.members; }
-                    }
-                    if addon.warning != "": VerticalLayout {
-                        alignment: center;
-                        Badge { text: "⚠ Warning"; tint: Colors.attention; }
-                    }
+                if addon.author != "" || addon.metrics != "" || addon.badges.length > 0: AddonBadgesRow {
+                    addon: root.addon;
+                    show-author: true;
                 }
                 if addon.description != "": Text {
                     min-width: 0px;
@@ -920,7 +1064,7 @@ export component AddonCard inherits Rectangle {
                     font-size: 12px;
                     overflow: elide;
                 }
-                if !root.compact || addon.tags.length > 0 || addon.note != "": HorizontalLayout {
+                if addon.tags.length > 0 || addon.note != "": HorizontalLayout {
                     spacing: 6px;
                     alignment: start;
                     for tag[ti] in addon.tags: VerticalLayout {
@@ -939,32 +1083,11 @@ export component AddonCard inherits Rectangle {
                         overflow: elide;
                         vertical-alignment: center;
                     }
-                    if !root.compact: DetailsTogglePill {
-                        expanded: root.expanded;
-                        hide-label: "Hide details";
-                        pad-y: 1px;
-                        clicked => { root.toggle-details(); }
-                    }
-                }
-            }
-            if !root.compact: VerticalLayout {
-                alignment: center;
-                AddonActions {
-                    addon: root.addon;
-                    busy: root.busy;
-                    card-busy: root.card-busy;
-                    confirming: root.confirming;
-                    compact: false;
-                    install => { root.install(); }
-                    set-enabled(on) => { root.set-enabled(on); }
-                    ask-remove => { root.ask-remove(); }
-                    cancel-remove => { root.cancel-remove(); }
-                    remove => { root.remove(); }
                 }
             }
         }
-        if root.compact: Rectangle { vertical-stretch: 1; }
-        if root.compact: HorizontalLayout {
+        Rectangle { vertical-stretch: 1; }
+        HorizontalLayout {
             min-height: 24px;
             spacing: 4px;
             if !root.confirming: VerticalLayout {

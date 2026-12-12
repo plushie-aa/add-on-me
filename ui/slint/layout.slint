@@ -71,9 +71,16 @@ export component Card inherits Rectangle {
             spacing: 10px;
             Rectangle { width: 4px; border-radius: 2px; background: Theme.accent; }
             VerticalLayout {
-                spacing: 3px;
+                spacing: root.hint != "" ? 3px : 0px;
                 Text { text: root.title; font-size: 15px; font-weight: 700; color: Colors.text; }
-                if root.hint != "": Text { text: root.hint; color: Colors.muted; font-size: 12px; wrap: word-wrap; }
+                Text {
+                    visible: root.hint != "";
+                    max-height: root.hint != "" ? 10000px : 0px;
+                    text: root.hint;
+                    color: Colors.muted;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
             }
         }
         @children
@@ -99,14 +106,16 @@ export component FormSection inherits VerticalLayout {
     spacing: 8px;
 
     VerticalLayout {
-        spacing: 2px;
+        spacing: root.hint != "" ? 2px : 0px;
         Text {
             text: root.title;
             color: Colors.text;
             font-size: 14px;
             font-weight: 700;
         }
-        if root.hint != "": Text {
+        Text {
+            visible: root.hint != "";
+            max-height: root.hint != "" ? 10000px : 0px;
             text: root.hint;
             color: Colors.muted;
             font-size: 12px;
@@ -144,7 +153,9 @@ export component LabeledInput inherits VerticalLayout {
         text <=> root.text;
         edited(val) => { root.edited(val); }
     }
-    if root.error != "" || root.hint != "": Text {
+    Text {
+        visible: root.error != "" || root.hint != "";
+        max-height: (root.error != "" || root.hint != "") ? 10000px : 0px;
         text: root.error != "" ? root.error : root.hint;
         color: root.error != "" ? Colors.error : Colors.muted;
         font-size: 11px;
@@ -200,7 +211,7 @@ export component ModalDialog inherits Rectangle {
                 Rectangle { width: 4px; border-radius: 2px; background: root.accent-color; }
                 VerticalLayout {
                     horizontal-stretch: 1;
-                    spacing: 2px;
+                    spacing: root.subtitle != "" ? 2px : 0px;
                     Text {
                         text: root.title;
                         font-size: 17px;
@@ -208,15 +219,18 @@ export component ModalDialog inherits Rectangle {
                         color: root.accent-color == Colors.attention ? Colors.attention : Colors.text;
                         overflow: elide;
                     }
-                    if root.subtitle != "": Text {
+                    Text {
+                        visible: root.subtitle != "";
+                        max-height: root.subtitle != "" ? 10000px : 0px;
                         text: root.subtitle;
                         font-size: 12px;
                         color: Colors.muted;
                         overflow: elide;
                     }
                 }
-                if root.closable: Rectangle {
-                    width: 28px;
+                Rectangle {
+                    visible: root.closable;
+                    width: root.closable ? 28px : 0px;
                     height: 28px;
                     border-radius: 14px;
                     background: close-touch.has-hover ? Colors.card-hover : transparent;
@@ -228,6 +242,7 @@ export component ModalDialog inherits Rectangle {
                         vertical-alignment: center;
                     }
                     close-touch := TouchArea {
+                        enabled: root.closable;
                         mouse-cursor: pointer;
                         clicked => { root.close-requested(); }
                     }

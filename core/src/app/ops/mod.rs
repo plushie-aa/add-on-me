@@ -143,14 +143,17 @@ pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
         match &result {
             Ok(list) => {
                 found += list.len();
-                rejected += list
-                    .iter()
-                    .filter(|a| matches!(app.trust(&source, &a.info), Trust::Rejected(_)))
-                    .count();
             }
             Err(e) => failed.push(format!("{}: {e}", source.name)),
         }
         app.store_remote(&source.url, result);
+        if let Some(Ok(list)) = app.remote.get(&source.url) {
+            rejected += app
+                .trust_for_list(&source, list)
+                .iter()
+                .filter(|t| matches!(t, Trust::Rejected(_)))
+                .count();
+        }
     }
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let mut message = if sources.len() == 1 {
@@ -210,10 +213,6 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
         match &result {
             Ok(list) => {
                 found = list.len();
-                rejected = list
-                    .iter()
-                    .filter(|a| matches!(app.trust(&src, &a.info), Trust::Rejected(_)))
-                    .count();
             }
             Err(e) => {
                 let err_msg = e.clone();
@@ -222,6 +221,13 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
             }
         }
         app.store_remote(&src.url, result);
+        if let Some(Ok(list)) = app.remote.get(&src.url) {
+            rejected = app
+                .trust_for_list(&src, list)
+                .iter()
+                .filter(|t| matches!(t, Trust::Rejected(_)))
+                .count();
+        }
     }
     let mut msg = format!(
         "{} offers {found} addon{}.",

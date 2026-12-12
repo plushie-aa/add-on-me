@@ -376,10 +376,23 @@ pub(super) fn sync_note(info: &AddonInfo, is_enabled: impl Fn(&str) -> bool) -> 
 }
 
 pub(super) fn join_note<const N: usize>(parts: [Option<String>; N]) -> String {
-    parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+    let mut it = parts.into_iter().flatten();
+    let Some(mut first) = it.next() else {
+        return String::new();
+    };
+    let Some(second) = it.next() else {
+        return first;
+    };
+    first.push_str(" · ");
+    first.push_str(&second);
+    for p in it {
+        first.push_str(" · ");
+        first.push_str(&p);
+    }
+    first
 }
 
-pub(super) fn base_row(info: &AddonInfo) -> Row {
+pub(super) fn base_row_for_view(info: &AddonInfo, include_keywords: bool) -> Row {
     Row {
         source_url: String::new(),
         id: info.id.clone(),
@@ -388,7 +401,11 @@ pub(super) fn base_row(info: &AddonInfo) -> Row {
         author: info.author.clone(),
         description: info.description.clone(),
         tags: info.tags.clone(),
-        keywords: info.keywords.clone(),
+        keywords: if include_keywords {
+            info.keywords.clone()
+        } else {
+            Vec::new()
+        },
         warning: info.warning.clone().unwrap_or_default(),
         library: info.library,
         icon: None,

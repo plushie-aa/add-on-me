@@ -538,7 +538,7 @@ fn search_and_installed_first() {
             .map(|i| match i {
                 Item::Source(s) => format!("[{}]", s.name),
                 Item::Tag { name, count } => format!("#{name} ({count})"),
-                Item::Addon(r) => r.name,
+                Item::Addon(r) => r.name.clone(),
             })
             .collect::<Vec<_>>()
     };

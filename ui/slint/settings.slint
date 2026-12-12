@@ -1,9 +1,8 @@
 // Settings page with Sources, Installing, Appearance, Advanced, Changelog, and Credits tabs.
 
-import { ScrollView, Spinner } from "std-widgets.slint";
 import { Theme, Colors, SourceItem } from "theme.slint";
 import { SettingsState } from "state.slint";
-import { AccentButton, SoftButton, LineEdit, NumberStepper, Switch, Badge, Tag, Chevron, Checkmark, SettingsTab, Card, MarkdownView, SourceAvatar, DiscordAuthStrip } from "components.slint";
+import { ScrollView, Spinner, AccentButton, SoftButton, LineEdit, NumberStepper, Switch, Badge, Tag, Chevron, Checkmark, SettingsTab, Card, MarkdownView, SourceAvatar, DiscordAuthStrip } from "components.slint";
 
 component SettingsSourcesTab inherits ScrollView {
     in property <bool> busy;
@@ -16,8 +15,6 @@ component SettingsSourcesTab inherits ScrollView {
     property <int> renaming-index: -1;
     property <string> rename-draft;
 
-    horizontal-scrollbar-policy: always-off;
-    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 24px;
         spacing: 18px;
@@ -270,7 +267,7 @@ component SettingsSourcesTab inherits ScrollView {
                             padding: 12px;
                             spacing: 8px;
                             Text {
-                                text: "Review or update pinned publisher key — confirm this key out-of-band with the server operator before saving.";
+                                text: "Review or update pinned publisher key: confirm this key out-of-band with the server operator before saving.";
                                 color: Colors.attention;
                                 font-size: 12px;
                                 wrap: word-wrap;
@@ -406,8 +403,6 @@ component SettingsInstallingTab inherits ScrollView {
     property <bool> self-update-dirty: SettingsState.self-update-url != SettingsState.saved-self-update-url
         || (!SettingsState.app-update-key-locked && SettingsState.self-update-key != SettingsState.saved-self-update-key);
 
-    horizontal-scrollbar-policy: always-off;
-    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 24px;
         spacing: 18px;
@@ -702,8 +697,6 @@ component SettingsAppearanceTab inherits ScrollView {
     property <bool> accent-dirty: SettingsState.accent-text != SettingsState.saved-accent;
     in-out property <bool> show-custom-palette: SettingsState.theme-preset == "custom";
 
-    horizontal-scrollbar-policy: always-off;
-    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 24px;
         spacing: 18px;
@@ -949,8 +942,6 @@ component SettingsAdvancedTab inherits ScrollView {
     in property <bool> can-browse;
     callback copy-text(string, string);
 
-    horizontal-scrollbar-policy: always-off;
-    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 24px;
         spacing: 18px;
@@ -1058,8 +1049,6 @@ component SettingsAdvancedTab inherits ScrollView {
 component SettingsChangelogTab inherits ScrollView {
     callback open-url(string);
 
-    horizontal-scrollbar-policy: always-off;
-    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 24px;
         spacing: 18px;
@@ -1187,8 +1176,6 @@ component SettingsChangelogTab inherits ScrollView {
 component SettingsCreditsTab inherits ScrollView {
     callback open-url(string);
 
-    horizontal-scrollbar-policy: always-off;
-    viewport-width: self.visible-width;
     VerticalLayout {
         padding: 18px;
         spacing: 14px;

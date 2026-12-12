@@ -200,7 +200,7 @@ fn run_sync() -> anyhow::Result<()> {
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(workers)
-                .max_blocking_threads(16)
+                .max_blocking_threads(64)
                 .enable_all()
                 .build()
                 .context("starting async runtime")?;
@@ -359,6 +359,9 @@ async fn run_async(cmd: Command) -> anyhow::Result<()> {
                     }
                     _ = ticker.tick() => {
                         let current = snapshot_live_files(&dir).await;
+                        if last_snapshot.as_ref() == Some(&current) && expires_in_days.is_none() {
+                            continue;
+                        }
                         if last_snapshot.as_ref() != Some(&current)
                             && !debounce.is_zero()
                             && !wait_for_stable_live_files(&dir, debounce).await

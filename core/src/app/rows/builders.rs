@@ -354,10 +354,11 @@ impl App {
         let parsed_base = details::ParsedSourceBase::parse(&source.url, &idx.allowed_hosts, idx.allow_http_images);
         let mut rows = Vec::with_capacity(if installed_only { 16 } else { list.len() });
         let mut listed_ids: HashSet<&str> = HashSet::with_capacity(list.len());
+        let include_keywords = !self.query.trim().is_empty();
         let mut total_count = 0usize;
         let mut skipped_count = 0usize;
         let mut skipped_warnings = 0usize;
-        for (remote, trust) in list.iter().zip(trusts) {
+        for (remote, trust) in list.iter().zip(trusts.iter()) {
             let info = &remote.info;
             let is_new_id = listed_ids.insert(info.id.as_str());
             if is_new_id {
@@ -385,7 +386,7 @@ impl App {
                 Some(m) => !m.is_sync_disabled(t),
                 None => !self.is_pre_sync_disabled(&info.id, t),
             });
-            let unsigned = trust == Trust::Unsigned;
+            let unsigned = *trust == Trust::Unsigned;
             let on_disk = installed.and_then(|m| idx.detected_for_managed(self, m)).or(detected);
             let local_dir = installed
                 .and_then(|m| (!m.path.is_empty()).then(|| m.install_dir.join(&m.path)))
@@ -442,7 +443,7 @@ impl App {
                 source_url: source.url.clone(),
                 icon,
                 icon_source,
-                ..base_row(info)
+                ..format::base_row_for_view(info, include_keywords)
             };
             if row.author.trim().is_empty() {
                 if let Some(a) = installed

@@ -1,7 +1,7 @@
 // Renders parsed Markdown blocks (headings, paragraphs, lists, quotes, code, rules, images).
 
-import { Spinner } from "std-widgets.slint";
 import { Theme, Colors, MarkdownBlock } from "theme.slint";
+import { Spinner } from "controls.slint";
 
 export component MarkdownView inherits VerticalLayout {
     in property <[MarkdownBlock]> blocks;

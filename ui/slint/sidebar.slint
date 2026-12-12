@@ -1,9 +1,8 @@
 // Collapsible left Sources sidebar for the Addons page.
 
-import { ScrollView } from "std-widgets.slint";
 import { Theme, Colors, SidebarSourceItem } from "theme.slint";
 import { SourceAvatar } from "icons.slint";
-import { SoftButton } from "controls.slint";
+import { ScrollView, SoftButton } from "controls.slint";
 
 component SidebarRow inherits Rectangle {
     in property <SidebarSourceItem> item;
@@ -100,8 +99,6 @@ export component SourcesSidebar inherits Rectangle {
 
         ScrollView {
             vertical-stretch: 1;
-            horizontal-scrollbar-policy: always-off;
-            viewport-width: self.visible-width;
             VerticalLayout {
                 spacing: 0px;
                 padding-right: 4px;

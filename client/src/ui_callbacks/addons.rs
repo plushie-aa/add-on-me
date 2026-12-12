@@ -460,14 +460,17 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     ui.on_toggle_update_preview_item({
         let ctx = ctx.clone();
         move |index| {
-            let entries = {
+            let idx = index.max(0) as usize;
+            let (new_sel, entries) = {
                 let mut list = ctx.pending_updates.lock_or_recover();
-                if let Some((_, sel)) = list.get_mut(index.max(0) as usize) {
+                let mut sel_now = false;
+                if let Some((_, sel)) = list.get_mut(idx) {
                     *sel = !*sel;
+                    sel_now = *sel;
                 }
-                list.clone()
+                (sel_now, list.clone())
             };
-            ctx.with_ui(move |ui| sync_update_preview_ui(&ui, &entries));
+            ctx.with_ui(move |ui| view_model::toggle_update_preview_row(&ui, idx, new_sel, &entries));
         }
     });
 
@@ -481,7 +484,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                 }
                 list.clone()
             };
-            ctx.with_ui(move |ui| sync_update_preview_ui(&ui, &entries));
+            ctx.with_ui(move |ui| view_model::select_all_update_preview_rows(&ui, selected, &entries));
         }
     });
 

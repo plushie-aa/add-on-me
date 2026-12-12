@@ -794,9 +794,9 @@ impl Visitor for ScriptLintVisitor {
         let Some(root_name) = ident_name(prefix_tok) else {
             return;
         };
-        let suffixes: Vec<&Suffix> = call.suffixes().collect();
-        match suffixes.as_slice() {
-            [Suffix::Call(Call::AnonymousCall(args)), ..] => {
+        let mut suffixes = call.suffixes();
+        match (suffixes.next(), suffixes.next()) {
+            (Some(Suffix::Call(Call::AnonymousCall(args))), _) => {
                 if root_name == "require" {
                     if let Some(target) = first_string_arg(args) {
                         if target.eq_ignore_ascii_case("ffi") {
@@ -811,7 +811,7 @@ impl Visitor for ScriptLintVisitor {
                     self.record_disallowed(root_name);
                 }
             }
-            [Suffix::Index(index), Suffix::Call(Call::AnonymousCall(_)), ..] => {
+            (Some(Suffix::Index(index)), Some(Suffix::Call(Call::AnonymousCall(_)))) => {
                 let member = match index {
                     Index::Dot { name, .. } => ident_name(name).map(str::to_string),
                     Index::Brackets { expression, .. } => match unwrap_parens(expression) {

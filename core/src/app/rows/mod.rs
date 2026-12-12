@@ -7,8 +7,8 @@ mod index;
 
 #[cfg(test)]
 pub use format::safe_kofi_url;
-use format::{base_row, combine_warnings, join_note, matches_query_tokens, same_version_label, sync_note};
 pub(crate) use format::{cam_has_update, same_dir, same_publisher};
+use format::{combine_warnings, join_note, matches_query_tokens, same_version_label, sync_note};
 pub use format::{human_size, sort_rows};
 pub(in crate::app) use format::{push_metadata_facts, MetadataView};
 use index::{IconLookup, ItemsSummary, ReadmeLookup, RowIndex, SectionBuildState};
@@ -21,6 +21,22 @@ use crate::{
 };
 
 use super::*;
+
+fn row_key_hash(source_url: &str, id: &str) -> (u64, u64) {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
+    use std::sync::OnceLock;
+
+    static SEEDS: OnceLock<(RandomState, RandomState)> = OnceLock::new();
+    let (s1, s2) = SEEDS.get_or_init(|| (RandomState::new(), RandomState::new()));
+    let mut h1 = s1.build_hasher();
+    source_url.hash(&mut h1);
+    id.hash(&mut h1);
+    let mut h2 = s2.build_hasher();
+    source_url.hash(&mut h2);
+    id.hash(&mut h2);
+    (h1.finish(), h2.finish())
+}
 
 impl App {
     /// `None` in headless tests populates all cards; `Some` populates only the expanded GUI card.
@@ -49,7 +65,7 @@ impl App {
         let idx = RowIndex::build(self);
         let mut items = Vec::new();
         let mut counts = FilterCounts::default();
-        let mut seen_for_counts: HashSet<(String, String)> = HashSet::new();
+        let mut seen_for_counts: HashSet<(u64, u64)> = HashSet::new();
         let mut seen_installed_ids: HashSet<String> = HashSet::new();
         let mut seen_disabled_ids: HashSet<String> = HashSet::new();
         let mut shown_count = 0usize;
@@ -295,10 +311,19 @@ impl App {
         }
         let mut dashboard_by_id: HashMap<String, (u8, usize)> = HashMap::new();
         let mut dashboard_count_updates: HashSet<String> = HashSet::new();
-        let mut seen_total_addons: HashSet<(&str, &str)> = HashSet::new();
-        let mut seen_total_updates: HashSet<(&str, &str)> = HashSet::new();
         let mut all_total_count = 0usize;
         let mut total_skipped = 0usize;
+        for s in &sections {
+            all_total_count += s.total_count;
+            total_skipped += s.skipped_count;
+        }
+        let need_seen_total = total_skipped == 0 && !(is_narrow_selection && effective_selected != ALL_SOURCES_KEY);
+        let mut seen_total_addons: HashSet<(&str, &str)> = if need_seen_total {
+            HashSet::with_capacity(all_total_count)
+        } else {
+            HashSet::new()
+        };
+        let mut seen_total_updates: HashSet<(&str, &str)> = HashSet::new();
         let dashboard_rank = |r: &Row| -> u8 {
             if FilterBy::Updates.matches(r) {
                 3
@@ -309,10 +334,10 @@ impl App {
             }
         };
         for s in &sections {
-            all_total_count += s.total_count;
-            total_skipped += s.skipped_count;
             for r in &s.rows {
-                seen_total_addons.insert((r.source_url.as_str(), r.id.as_str()));
+                if need_seen_total {
+                    seen_total_addons.insert((r.source_url.as_str(), r.id.as_str()));
+                }
                 if FilterBy::Updates.matches(r) && seen_total_updates.insert((r.source_url.as_str(), r.id.as_str())) {
                     total_updates += 1;
                 }
@@ -337,10 +362,10 @@ impl App {
         }
         let dashboard_total = dashboard_by_id.len();
         let dashboard_updates = dashboard_count_updates.len();
-        let all_sources_count = if (is_narrow_selection && effective_selected != ALL_SOURCES_KEY) || total_skipped > 0 {
-            all_total_count
-        } else {
+        let all_sources_count = if need_seen_total {
             seen_total_addons.len()
+        } else {
+            all_total_count
         };
         drop(seen_total_addons);
         drop(seen_total_updates);
@@ -488,7 +513,7 @@ impl App {
             .items
             .into_iter()
             .filter_map(|i| match i {
-                Item::Addon(r) => Some(*r),
+                Item::Addon(r) => Some(Arc::unwrap_or_clone(r)),
                 _ => None,
             })
             .collect()
@@ -509,9 +534,10 @@ impl App {
                 .filter(|r| matches_query_tokens(r, state.query_tokens))
                 .collect()
         };
+        state.seen_for_counts.reserve(query_matched.len());
         let mut unique_shown_in_section = 0usize;
         for r in &query_matched {
-            if state.seen_for_counts.insert((r.source_url.clone(), r.id.clone())) {
+            if state.seen_for_counts.insert(row_key_hash(&r.source_url, &r.id)) {
                 state.counts.all += 1;
                 if FilterBy::Installed.matches(r) && state.seen_installed_ids.insert(r.id.to_ascii_lowercase()) {
                     state.counts.installed += 1;
@@ -560,24 +586,44 @@ impl App {
         );
         if sort != SortBy::Tag {
             sort_rows(&mut rows, sort, descending, installed_first);
-            state.items.extend(rows.into_iter().map(Box::new).map(Item::Addon));
+            state.items.reserve(rows.len());
+            state.items.extend(rows.into_iter().map(Arc::new).map(Item::Addon));
             return;
         }
         // Pre-sort once by Name so every tag bucket is already in final display order (zero per-group sorts).
+        // Wrap each Row in `Arc` once so multi-tag addons share the row without deep-cloning.
         sort_rows(&mut rows, SortBy::Name, false, installed_first);
+        let arc_rows: Vec<Arc<Row>> = rows.into_iter().map(Arc::new).collect();
         let mut by_tag: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut untagged_indices: Vec<usize> = Vec::new();
-        for (i, r) in rows.iter().enumerate() {
-            if r.tags.is_empty() {
-                untagged_indices.push(i);
-            } else if r.tags.len() == 1 {
-                by_tag.entry(r.tags[0].to_lowercase()).or_default().push(i);
+        let push_tag = |by_tag: &mut BTreeMap<String, Vec<usize>>, raw: &str, idx: usize| {
+            if raw.bytes().all(|b| !b.is_ascii_uppercase()) && raw.is_ascii() {
+                if let Some(list) = by_tag.get_mut(raw) {
+                    list.push(idx);
+                } else {
+                    by_tag.insert(raw.to_string(), vec![idx]);
+                }
             } else {
-                let mut row_tags: Vec<String> = r.tags.iter().map(|t| t.to_lowercase()).collect();
-                row_tags.sort();
-                row_tags.dedup();
-                for tag in row_tags {
-                    by_tag.entry(tag).or_default().push(i);
+                by_tag.entry(raw.to_lowercase()).or_default().push(idx);
+            }
+        };
+        for (i, r) in arc_rows.iter().enumerate() {
+            match r.tags.as_slice() {
+                [] => untagged_indices.push(i),
+                [t] => push_tag(&mut by_tag, t, i),
+                [t1, t2] => {
+                    push_tag(&mut by_tag, t1, i);
+                    if !t1.eq_ignore_ascii_case(t2) {
+                        push_tag(&mut by_tag, t2, i);
+                    }
+                }
+                many => {
+                    let mut row_tags: Vec<String> = many.iter().map(|t| t.to_lowercase()).collect();
+                    row_tags.sort();
+                    row_tags.dedup();
+                    for tag in row_tags {
+                        by_tag.entry(tag).or_default().push(i);
+                    }
                 }
             }
         }
@@ -591,19 +637,21 @@ impl App {
                 name: tag,
                 count: indices.len(),
             });
+            state.items.reserve(indices.len());
             state
                 .items
-                .extend(indices.into_iter().map(|i| Item::Addon(Box::new(rows[i].clone()))));
+                .extend(indices.into_iter().map(|i| Item::Addon(Arc::clone(&arc_rows[i]))));
         }
         if !untagged_indices.is_empty() {
             state.items.push(Item::Tag {
                 name: String::new(),
                 count: untagged_indices.len(),
             });
+            state.items.reserve(untagged_indices.len());
             state.items.extend(
                 untagged_indices
                     .into_iter()
-                    .map(|i| Item::Addon(Box::new(rows[i].clone()))),
+                    .map(|i| Item::Addon(Arc::clone(&arc_rows[i]))),
             );
         }
     }
@@ -649,7 +697,13 @@ impl App {
                 }
             }
         }
+        // Cap eager icon fetches below `MAX_CACHED_IMAGES` (256) so huge catalogs don't thrash
+        // the image cache by evicting earlier visible icons while loading thousands of off-screen rows.
+        const MAX_EAGER_ICON_TARGETS: usize = 192;
         for item in &items {
+            if icon_targets.len() >= MAX_EAGER_ICON_TARGETS {
+                break;
+            }
             if let Item::Addon(r) = item {
                 if let Some(src) = r.icon_source.as_ref() {
                     if !media.images.contains_key(src) && seen_icons.insert(src) {

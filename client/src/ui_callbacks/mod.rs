@@ -56,6 +56,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |key| {
             ctx.shared.write_or_recover().toggle_section(&key);
+            view_model::reset_list_pagination();
             refresh_view_and_icons(&ctx);
         }
     });
@@ -110,7 +111,10 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 let installed_first = app.settings.installed_first;
                 app.set_list_order(sort, descending, installed_first)
             };
-            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+            ctx.with_ui(|ui| {
+                view_model::reset_list_pagination();
+                ui.invoke_reset_list_scroll();
+            });
             refresh_view(&ctx);
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
@@ -136,6 +140,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 let cols = window_grid_columns(&ui, None);
                 ctx.grid_columns.store(cols, Ordering::Relaxed);
                 ui.set_expanded_key("".into());
+                view_model::reset_list_pagination();
                 ui.invoke_reset_list_scroll();
             }
             let mode = if grid {
@@ -159,7 +164,10 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |idx| {
             ctx.shared.write_or_recover().filter = app::FilterBy::from_index(idx);
-            ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+            ctx.with_ui(|ui| {
+                view_model::reset_list_pagination();
+                ui.invoke_reset_list_scroll();
+            });
             refresh_view_and_icons(&ctx);
         }
     });
@@ -177,7 +185,10 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 search_timer.stop();
                 *pending_query.borrow_mut() = String::new();
                 ctx.shared.write_or_recover().query.clear();
-                ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+                ctx.with_ui(|ui| {
+                    view_model::reset_list_pagination();
+                    ui.invoke_reset_list_scroll();
+                });
                 refresh_view_and_icons(&ctx);
                 return;
             }
@@ -189,7 +200,10 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 std::time::Duration::from_millis(80),
                 move || {
                     ctx.shared.write_or_recover().query = pending_query.borrow().clone();
-                    ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+                    ctx.with_ui(|ui| {
+                        view_model::reset_list_pagination();
+                        ui.invoke_reset_list_scroll();
+                    });
                     refresh_view_and_icons(&ctx);
                 },
             );
@@ -209,8 +223,27 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
             *pending_query.borrow_mut() = next.clone();
             ui.set_search(next.clone().into());
             ctx.shared.write_or_recover().query = next;
+            view_model::reset_list_pagination();
             ui.invoke_reset_list_scroll();
             refresh_view_and_icons(&ctx);
+        }
+    });
+
+    ui.on_load_more_items({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                view_model::load_more_list_items(&ui);
+            }
+        }
+    });
+
+    ui.on_load_prev_items({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                view_model::load_prev_list_items(&ui);
+            }
         }
     });
 
@@ -283,7 +316,10 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
 
 fn select_source(ctx: &Ctx, key: &str) {
     let result = ctx.shared.write_or_recover().set_selected_source(key);
-    ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+    ctx.with_ui(|ui| {
+        view_model::reset_list_pagination();
+        ui.invoke_reset_list_scroll();
+    });
     refresh_view_and_icons(ctx);
     if let Err(e) = result {
         show_result(ctx, Err(e));
@@ -296,7 +332,10 @@ fn set_installed_first(ctx: &Ctx, installed_first: bool) {
         let (sort, descending) = (app.settings.sort, app.settings.descending);
         app.set_list_order(sort, descending, installed_first)
     };
-    ctx.with_ui(|ui| ui.invoke_reset_list_scroll());
+    ctx.with_ui(|ui| {
+        view_model::reset_list_pagination();
+        ui.invoke_reset_list_scroll();
+    });
     refresh_view(ctx);
     if let Err(e) = result {
         show_result(ctx, Err(e));

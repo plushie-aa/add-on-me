@@ -85,16 +85,25 @@ export struct AddonDetails {
     files: [FileEntry],
 }
 
+export struct AddonBadge {
+    text: string,
+    // "ok", "attention", "error", "accent", "members", "live", or "muted"
+    tone: string,
+}
+
 export struct AddonRow {
     // The server whose section the row is in ("file://…" for a local zip).
     source-url: string,
     id: string,
+    // Precomputed `"source-url|id"` lookup key to avoid per-card reactive string concatenation.
+    card-key: string,
     name: string,
     alias: string,
     author: string,
     description: string,
     tags: [string],
     tag-active: [bool],
+    badges: [AddonBadge],
     warning: string,
     library: bool,
     initial: string,
@@ -104,10 +113,7 @@ export struct AddonRow {
     status: string,
     // "ok", "attention", "error" or "muted": the colour of the status.
     tone: string,
-    unsigned: bool,
-    restricted: bool,
     disabled: bool,
-    has-live-sync: bool,
     dependents-warning: string,
     // Optional compact catalog metrics (e.g. "96% · 1.2k") and whether a rating star is shown.
     metrics: string,

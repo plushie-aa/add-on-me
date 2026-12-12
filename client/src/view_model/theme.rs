@@ -221,16 +221,6 @@ pub fn apply_theme(
     custom: &settings::CustomThemeColors,
     accent_hex: &str,
 ) {
-    if let Some(accent) = parse_color(accent_hex) {
-        let theme = ui.global::<Theme>();
-        theme.set_accent(accent);
-        theme.set_on_accent(if color_luma(accent) > 140.0 {
-            slint::Color::from_rgb_u8(0, 0, 0)
-        } else {
-            slint::Color::from_rgb_u8(255, 255, 255)
-        });
-    }
-
     let (base_w, base_b, base_c, base_t) = theme_base_hexes(preset);
     let pick = |override_hex: Option<&str>, fallback: &str| {
         if preset == settings::ThemePreset::Custom {
@@ -246,6 +236,28 @@ pub fn apply_theme(
     let bar = pick(custom.bar.as_deref(), base_b);
     let card = pick(custom.card.as_deref(), base_c);
     let text = pick(custom.text.as_deref(), base_t);
+
+    let parsed_accent = parse_color(accent_hex);
+    let theme = ui.global::<Theme>();
+    let colors = ui.global::<Colors>();
+    let accent_same = parsed_accent.is_none_or(|a| theme.get_accent() == a);
+    if accent_same
+        && colors.get_window() == window
+        && colors.get_bar() == bar
+        && colors.get_card() == card
+        && colors.get_text() == text
+    {
+        return;
+    }
+
+    if let Some(accent) = parsed_accent {
+        theme.set_accent(accent);
+        theme.set_on_accent(if color_luma(accent) > 140.0 {
+            slint::Color::from_rgb_u8(0, 0, 0)
+        } else {
+            slint::Color::from_rgb_u8(255, 255, 255)
+        });
+    }
 
     let is_light = color_luma(window) > 128.0;
     let is_hc = preset == settings::ThemePreset::HighContrast;
