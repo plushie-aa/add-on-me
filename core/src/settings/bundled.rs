@@ -26,10 +26,16 @@ pub fn bundled_config_path() -> Option<PathBuf> {
         .map(|dir| dir.join(BUNDLED_CONFIG_FILE))
 }
 
+pub const MAX_BUNDLED_WELCOME_CHARS: usize = 240;
+
 /// Optional `add-on-me.kdl` defaults restricted to signed HTTPS sources and benign UI preferences.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BundledConfig {
     pub sources: Vec<Source>,
+    /// Source URLs that explicitly opted into guided Discord onboarding via `require-discord=#true`.
+    pub require_discord_urls: Vec<String>,
+    /// Optional short plain-text welcome note shown in the bundled setup modal.
+    pub welcome: Option<String>,
     pub include_classic_catalog: Option<bool>,
     pub auto_update: Option<bool>,
     pub update_interval_minutes: Option<u32>,
@@ -77,7 +83,32 @@ impl BundledConfig {
                             src.name
                         );
                     }
+                    if parse_bool_prop(node, "require-discord")?.unwrap_or(false)
+                        && !cfg
+                            .require_discord_urls
+                            .iter()
+                            .any(|u| u.eq_ignore_ascii_case(&src.url))
+                    {
+                        cfg.require_discord_urls.push(src.url.clone());
+                    }
                     cfg.sources.push(src);
+                }
+                "welcome" => {
+                    let raw = node
+                        .get(0)
+                        .and_then(|v| v.as_string())
+                        .context("welcome needs a quoted string")?;
+                    if raw.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+                        bail!("welcome cannot contain control characters");
+                    }
+                    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if clean.is_empty() {
+                        bail!("welcome cannot be empty");
+                    }
+                    if clean.chars().count() > MAX_BUNDLED_WELCOME_CHARS {
+                        bail!("welcome is longer than {MAX_BUNDLED_WELCOME_CHARS} characters");
+                    }
+                    cfg.welcome = Some(clean);
                 }
                 "include-classic-catalog" => {
                     cfg.include_classic_catalog = Some(parse_bool_arg(node, "include-classic-catalog")?);
@@ -155,8 +186,9 @@ impl BundledConfig {
         Ok(Some((parsed, sha256)))
     }
 
-    pub fn summary_lines(&self, settings: &Settings, is_first_run: bool) -> Vec<String> {
-        let mut lines = Vec::new();
+    /// Splits the bundled config's planned changes into `(new_servers, preference_lines)`.
+    pub fn planned_changes(&self, settings: &Settings, is_first_run: bool) -> (Vec<(&Source, bool)>, Vec<String>) {
+        let mut servers = Vec::new();
         for src in &self.sources {
             let norm = src.url.trim().trim_end_matches('/');
             let already_present = settings
@@ -165,14 +197,11 @@ impl BundledConfig {
                 .any(|s| s.url.trim().trim_end_matches('/').eq_ignore_ascii_case(norm));
             let already_seeded = settings.seeded_sources.iter().any(|u| u.eq_ignore_ascii_case(norm));
             if !already_present && !already_seeded {
-                let key = src.key.as_deref().unwrap_or("(no key)");
-                let auto = if src.auto_update { ", auto-update on" } else { "" };
-                lines.push(format!(
-                    "Add server: {} — {} (pinned key: {}{auto})",
-                    src.name, src.url, key
-                ));
+                let req_discord = self.require_discord_urls.iter().any(|u| u.eq_ignore_ascii_case(norm));
+                servers.push((src, req_discord));
             }
         }
+        let mut prefs = Vec::new();
         if is_first_run {
             if self.include_classic_catalog == Some(false)
                 && settings
@@ -180,28 +209,44 @@ impl BundledConfig {
                     .iter()
                     .any(|s| s.url.eq_ignore_ascii_case(crate::api::CLASSIC_CATALOG_URL))
             {
-                lines.push("Omit the default ArcheAge Classic catalog on first run".into());
+                prefs.push("Omit the default ArcheAge Classic catalog on first run".into());
             }
             if let Some(accent) = &self.accent {
-                lines.push(format!("Default accent colour: {accent}"));
+                prefs.push(format!("Default accent colour: {accent}"));
             }
             if let Some(renderer) = self.renderer {
-                lines.push(format!("Default renderer: {}", renderer.key()));
+                prefs.push(format!("Default renderer: {}", renderer.key()));
             }
             if let Some(on) = self.auto_update {
                 let state = if on { "on" } else { "off" };
-                lines.push(format!("Default automatic updates: {state}"));
+                prefs.push(format!("Default automatic updates: {state}"));
             }
             if let Some(mins) = self.update_interval_minutes {
-                lines.push(format!("Default update interval: {mins} minutes"));
+                prefs.push(format!("Default update interval: {mins} minutes"));
             }
             if let Some(view) = self.view_mode {
-                lines.push(format!("Default view: {}", view.key()));
+                prefs.push(format!("Default view: {}", view.key()));
             }
             if let Some(sort) = self.sort {
-                lines.push(format!("Default sort: {}", sort.label()));
+                prefs.push(format!("Default sort: {}", sort.label()));
             }
         }
+        (servers, prefs)
+    }
+
+    pub fn summary_lines(&self, settings: &Settings, is_first_run: bool) -> Vec<String> {
+        let (servers, prefs) = self.planned_changes(settings, is_first_run);
+        let mut lines = Vec::with_capacity(servers.len() + prefs.len());
+        for (src, req_discord) in servers {
+            let key = src.key.as_deref().unwrap_or("(no key)");
+            let auto = if src.auto_update { ", auto-update on" } else { "" };
+            let discord = if req_discord { ", Discord sign-in required" } else { "" };
+            lines.push(format!(
+                "Add server: {} · {} (pinned key: {}{auto}{discord})",
+                src.name, src.url, key
+            ));
+        }
+        lines.extend(prefs);
         lines
     }
 }

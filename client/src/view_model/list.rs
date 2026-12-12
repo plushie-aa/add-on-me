@@ -44,33 +44,78 @@ impl ListPaginator {
         self.reset();
     }
 
-    fn build_window(&self) -> Vec<ListItem> {
+    /// Borrowed sliding-window view (0-2 sentinel rows + slice of `all_items`), avoiding up to
+    /// 180 full `ListItem` clones when the live `VecModel` already matches.
+    fn window_view(&self) -> WindowView<'_> {
         let total = self.all_items.len();
         if total == 0 {
-            return Vec::new();
+            return WindowView {
+                prev: None,
+                slice: &[],
+                more: None,
+            };
         }
         let start = self.window_start.min(total);
         let end = self.window_end.clamp(start, total);
-        let has_prev = start > 0;
-        let has_more = end < total;
-        let mut out = Vec::with_capacity((end - start) + usize::from(has_prev) + usize::from(has_more));
-        if has_prev {
+        let prev = (start > 0).then(|| {
             let step = start.min(LIST_PAGE_SIZE);
-            out.push(ListItem {
+            ListItem {
                 kind: "load-prev".into(),
                 title: format!("Show previous {step} items ({start} earlier)").into(),
                 ..ListItem::default()
-            });
-        }
-        out.extend(self.all_items[start..end].iter().cloned());
-        if has_more {
+            }
+        });
+        let more = (end < total).then(|| {
             let remaining = total - end;
             let next = remaining.min(LIST_PAGE_SIZE);
-            out.push(ListItem {
+            ListItem {
                 kind: "load-more".into(),
                 title: format!("Load {next} more ({remaining} remaining)").into(),
                 ..ListItem::default()
-            });
+            }
+        });
+        WindowView {
+            prev,
+            slice: &self.all_items[start..end],
+            more,
+        }
+    }
+}
+
+struct WindowView<'a> {
+    prev: Option<ListItem>,
+    slice: &'a [ListItem],
+    more: Option<ListItem>,
+}
+
+impl<'a> WindowView<'a> {
+    fn len(&self) -> usize {
+        usize::from(self.prev.is_some()) + self.slice.len() + usize::from(self.more.is_some())
+    }
+
+    fn get(&self, idx: usize) -> Option<&ListItem> {
+        let off = usize::from(self.prev.is_some());
+        if off == 1 && idx == 0 {
+            return self.prev.as_ref();
+        }
+        let rel = idx - off;
+        if rel < self.slice.len() {
+            return self.slice.get(rel);
+        }
+        if rel == self.slice.len() {
+            return self.more.as_ref();
+        }
+        None
+    }
+
+    fn to_vec(&self) -> Vec<ListItem> {
+        let mut out = Vec::with_capacity(self.len());
+        if let Some(ref p) = self.prev {
+            out.push(p.clone());
+        }
+        out.extend(self.slice.iter().cloned());
+        if let Some(ref m) = self.more {
+            out.push(m.clone());
         }
         out
     }
@@ -103,135 +148,115 @@ where
 }
 
 fn addon_row_eq(a: &AddonRow, b: &AddonRow) -> bool {
-    a.source_url == b.source_url
-        && a.id == b.id
-        && a.card_key == b.card_key
-        && a.name == b.name
-        && a.alias == b.alias
-        && a.author == b.author
-        && a.description == b.description
-        && a.warning == b.warning
-        && a.library == b.library
-        && a.initial == b.initial
-        && a.has_icon == b.has_icon
-        && a.icon == b.icon
-        && a.version == b.version
+    a.card_key == b.card_key
         && a.status == b.status
-        && a.tone == b.tone
-        && a.disabled == b.disabled
-        && a.dependents_warning == b.dependents_warning
-        && a.metrics == b.metrics
-        && a.has_rating == b.has_rating
-        && a.note == b.note
         && a.action == b.action
         && a.installed == b.installed
+        && a.disabled == b.disabled
+        && a.has_icon == b.has_icon
+        && a.version == b.version
+        && a.tone == b.tone
+        && a.name == b.name
+        && a.note == b.note
+        && a.metrics == b.metrics
+        && a.has_rating == b.has_rating
+        && a.warning == b.warning
+        && a.description == b.description
+        && a.author == b.author
+        && a.alias == b.alias
+        && a.library == b.library
+        && a.initial == b.initial
+        && a.dependents_warning == b.dependents_warning
+        && a.icon == b.icon
+        && a.source_url == b.source_url
+        && a.id == b.id
         && model_eq(&a.tags, &b.tags, |x, y| x == y)
         && model_eq(&a.tag_active, &b.tag_active, |x, y| x == y)
         && model_eq(&a.badges, &b.badges, |x, y| x == y)
 }
 
 fn list_item_eq(a: &ListItem, b: &ListItem) -> bool {
-    a.kind == b.kind
-        && a.title == b.title
-        && a.detail == b.detail
-        && a.error == b.error
-        && a.collapsed == b.collapsed
-        && a.key == b.key
-        && a.section == b.section
-        && a.address == b.address
-        && a.insecure == b.insecure
-        && a.auth_enabled == b.auth_enabled
-        && a.auth_required == b.auth_required
-        && a.auth_user == b.auth_user
-        && a.auth_status == b.auth_status
-        && a.signing_in == b.signing_in
-        && a.count == b.count
-        && a.installed == b.installed
-        && a.updates == b.updates
-        && a.key_mismatch_count == b.key_mismatch_count
-        && a.initial == b.initial
-        && a.has_source_icon == b.has_source_icon
-        && a.source_icon == b.source_icon
-        && a.is_classic == b.is_classic
-        && a.section_has_body == b.section_has_body
-        && a.section_first == b.section_first
-        && a.section_last == b.section_last
-        && a.grid_cols == b.grid_cols
-        && addon_row_eq(&a.addon, &b.addon)
-        && model_eq(&a.grid_cards, &b.grid_cards, addon_row_eq)
-}
-
-fn count_tail_matches<T: Clone + 'static>(
-    vec_model: &VecModel<T>,
-    items: &[T],
-    limit: usize,
-    eq: &impl Fn(&T, &T) -> bool,
-) -> usize {
-    let (old_len, new_len) = (vec_model.row_count(), items.len());
-    (0..limit)
-        .take_while(|&k| {
-            vec_model
-                .row_data(old_len - 1 - k)
-                .is_some_and(|o| eq(&o, &items[new_len - 1 - k]))
-        })
-        .count()
-}
-
-fn patch_prefix<T: Clone + 'static>(
-    vec_model: &VecModel<T>,
-    items: impl Iterator<Item = T>,
-    eq: &impl Fn(&T, &T) -> bool,
-) {
-    for (i, new_item) in items.enumerate() {
-        if !vec_model.row_data(i).is_some_and(|o| eq(&o, &new_item)) {
-            vec_model.set_row_data(i, new_item);
+    if a.kind != b.kind {
+        return false;
+    }
+    match a.kind.as_str() {
+        "addon" => {
+            a.section_first == b.section_first && a.section_last == b.section_last && addon_row_eq(&a.addon, &b.addon)
+        }
+        "addon-grid-row" => {
+            a.section_first == b.section_first
+                && a.section_last == b.section_last
+                && a.grid_cols == b.grid_cols
+                && model_eq(&a.grid_cards, &b.grid_cards, addon_row_eq)
+        }
+        "addon-details" => {
+            a.section_last == b.section_last && a.grid_cols == b.grid_cols && addon_row_eq(&a.addon, &b.addon)
+        }
+        "source" => {
+            a.key == b.key
+                && a.collapsed == b.collapsed
+                && a.count == b.count
+                && a.installed == b.installed
+                && a.updates == b.updates
+                && a.section_has_body == b.section_has_body
+                && a.title == b.title
+                && a.detail == b.detail
+                && a.error == b.error
+                && a.section == b.section
+                && a.address == b.address
+                && a.insecure == b.insecure
+                && a.auth_enabled == b.auth_enabled
+                && a.auth_required == b.auth_required
+                && a.auth_user == b.auth_user
+                && a.auth_status == b.auth_status
+                && a.signing_in == b.signing_in
+                && a.key_mismatch_count == b.key_mismatch_count
+                && a.initial == b.initial
+                && a.has_source_icon == b.has_source_icon
+                && a.source_icon == b.source_icon
+                && a.is_classic == b.is_classic
+        }
+        "tag" => a.title == b.title && a.detail == b.detail && a.section_last == b.section_last,
+        "load-prev" | "load-more" => a.title == b.title,
+        "discord-signin" => {
+            a.key == b.key && a.title == b.title && a.signing_in == b.signing_in && a.section_last == b.section_last
+        }
+        _ => {
+            a.title == b.title
+                && a.detail == b.detail
+                && a.key == b.key
+                && a.section_last == b.section_last
+                && addon_row_eq(&a.addon, &b.addon)
         }
     }
 }
 
-/// Patches an existing `VecModel<T>` in place so unchanged rows/inputs are not torn down.
-/// For large bulk replacements (>64 rows with a >32 row delta), swaps the backing vector in one
-/// reset; for single-row insertions/removals (e.g. expanding/collapsing details), aligns the tail
-/// via `insert`/`remove` so all unaffected rows keep their Slint widget instances.
+/// Patches a small existing `VecModel<T>` in place (sidebar, sources, top tags, discovery shelf)
+/// so unchanged items keep their Slint widget instances.
 pub(super) fn sync_vec_model<T: Clone + 'static>(
     existing: ModelRc<T>,
     mut items: Vec<T>,
     eq: impl Fn(&T, &T) -> bool,
     set_new: impl FnOnce(ModelRc<T>),
 ) {
-    if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<T>>() {
-        let (old_len, new_len) = (vec_model.row_count(), items.len());
-        if old_len.max(new_len) > 64 && old_len.abs_diff(new_len) > 32 {
-            vec_model.set_vec(items);
-            return;
-        }
-        // Single-row insertion or removal fast path (e.g. expanding/collapsing one card).
-        if old_len.abs_diff(new_len) == 1 && old_len.min(new_len) > 0 {
-            let limit = old_len.min(new_len);
-            let tail_match = count_tail_matches(vec_model, &items, limit, &eq);
-            if tail_match > 0 {
-                let pivot = limit - tail_match;
-                if new_len > old_len {
-                    vec_model.insert(pivot, items[pivot].clone());
-                } else {
-                    vec_model.remove(pivot);
-                }
-                patch_prefix(vec_model, items.into_iter().take(pivot), &eq);
-                return;
-            }
-        }
-        let common = old_len.min(new_len);
-        let mut iter = items.drain(..);
-        patch_prefix(vec_model, iter.by_ref().take(common), &eq);
-        for new_item in iter {
-            vec_model.push(new_item);
-        }
-        for _ in new_len..old_len {
-            let last = vec_model.row_count() - 1;
-            vec_model.remove(last);
-        }
-    } else {
+    let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<T>>() else {
         set_new(model_rc(items));
+        return;
+    };
+    let (old_len, new_len) = (vec_model.row_count(), items.len());
+    let common = old_len.min(new_len);
+    let mut iter = items.drain(..);
+    for (i, new_item) in iter.by_ref().take(common).enumerate() {
+        if !vec_model.row_data(i).is_some_and(|o| eq(&o, &new_item)) {
+            vec_model.set_row_data(i, new_item);
+        }
+    }
+    for new_item in iter {
+        vec_model.push(new_item);
+    }
+    for _ in new_len..old_len {
+        let last = vec_model.row_count() - 1;
+        vec_model.remove(last);
     }
 }
 
@@ -243,29 +268,84 @@ pub(super) fn matches_card_key(key: &str, source_url: &str, id: &str) -> bool {
         && key[source_url.len() + 1..] == *id
 }
 
-/// Patches the live `VecModel<ListItem>` in place, moving an existing `addon-details` row directly
-/// when the user switches which card is expanded so intermediate cards are not rebuilt.
-fn sync_list_items_direct(ui: &AppWindow, items: Vec<ListItem>) {
+/// Patches the live `VecModel<ListItem>` in place directly from a borrowed [`WindowView`],
+/// cloning only rows that actually changed/inserted and moving an existing `addon-details` row
+/// when switching which card is expanded.
+fn sync_list_window(ui: &AppWindow, view: &WindowView<'_>) {
     let existing = ui.get_items();
-    if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<ListItem>>() {
-        if vec_model.row_count() == items.len() && items.len() > 2 {
-            let old_details = (0..vec_model.row_count())
-                .find(|&i| vec_model.row_data(i).is_some_and(|it| it.kind == "addon-details"));
-            let new_details = items.iter().position(|it| it.kind == "addon-details");
-            if let (Some(od), Some(nd)) = (old_details, new_details) {
-                if od != nd {
-                    vec_model.remove(od);
-                    vec_model.insert(nd, items[nd].clone());
+    let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<ListItem>>() else {
+        ui.set_items(model_rc(view.to_vec()));
+        return;
+    };
+    let (old_len, new_len) = (vec_model.row_count(), view.len());
+    if old_len.max(new_len) > 64 && old_len.abs_diff(new_len) > 32 {
+        vec_model.set_vec(view.to_vec());
+        return;
+    }
+    if old_len == new_len && new_len > 2 {
+        let old_details = (0..old_len).find(|&i| vec_model.row_data(i).is_some_and(|it| it.kind == "addon-details"));
+        let new_details = (0..new_len).find(|&i| view.get(i).is_some_and(|it| it.kind == "addon-details"));
+        if let (Some(od), Some(nd)) = (old_details, new_details) {
+            if od != nd {
+                vec_model.remove(od);
+                if let Some(item) = view.get(nd) {
+                    vec_model.insert(nd, item.clone());
                 }
             }
         }
     }
-    sync_vec_model(existing, items, list_item_eq, |m| ui.set_items(m));
+    // Single-row insertion or removal fast path (e.g. expanding/collapsing one card).
+    if old_len.abs_diff(new_len) == 1 && old_len.min(new_len) > 0 {
+        let limit = old_len.min(new_len);
+        let tail_match = (0..limit)
+            .take_while(|&k| {
+                matches!(
+                    (vec_model.row_data(old_len - 1 - k), view.get(new_len - 1 - k)),
+                    (Some(o), Some(n)) if list_item_eq(&o, n)
+                )
+            })
+            .count();
+        if tail_match > 0 {
+            let pivot = limit - tail_match;
+            if new_len > old_len {
+                if let Some(item) = view.get(pivot) {
+                    vec_model.insert(pivot, item.clone());
+                }
+            } else {
+                vec_model.remove(pivot);
+            }
+            for i in 0..pivot {
+                if let Some(new_item) = view.get(i) {
+                    if !vec_model.row_data(i).is_some_and(|o| list_item_eq(&o, new_item)) {
+                        vec_model.set_row_data(i, new_item.clone());
+                    }
+                }
+            }
+            return;
+        }
+    }
+    let common = old_len.min(new_len);
+    for i in 0..common {
+        if let Some(new_item) = view.get(i) {
+            if !vec_model.row_data(i).is_some_and(|o| list_item_eq(&o, new_item)) {
+                vec_model.set_row_data(i, new_item.clone());
+            }
+        }
+    }
+    for i in common..new_len {
+        if let Some(new_item) = view.get(i) {
+            vec_model.push(new_item.clone());
+        }
+    }
+    for _ in new_len..old_len {
+        let last = vec_model.row_count() - 1;
+        vec_model.remove(last);
+    }
 }
 
 /// Updates the 3-page sliding-window paginator and patches the live `VecModel<ListItem>`.
 pub(super) fn sync_list_items(ui: &AppWindow, items: Vec<ListItem>) {
-    let (window, invalidate_anchor) = LIST_PAGINATOR.with(|cell| {
+    let invalidate_anchor = LIST_PAGINATOR.with(|cell| {
         let mut p = cell.borrow_mut();
         let old_len = p.all_items.len();
         let new_len = items.len();
@@ -292,22 +372,24 @@ pub(super) fn sync_list_items(ui: &AppWindow, items: Vec<ListItem>) {
             }
             p.window_end = p.window_end.clamp(min_end, max_end);
         }
-        let invalidate = new_len != old_len && new_len != old_len + 1 && old_len != new_len + 1;
-        (p.build_window(), invalidate)
+        let view = p.window_view();
+        sync_list_window(ui, &view);
+        new_len != old_len && new_len != old_len + 1 && old_len != new_len + 1
     });
-    sync_list_items_direct(ui, window);
     if invalidate_anchor {
         ui.invoke_invalidate_expanded_anchor();
     }
 }
 
-fn shift_list_window(
-    ui: &AppWindow,
-    update: impl FnOnce(&mut ListPaginator) -> Option<(Vec<ListItem>, Option<f32>)>,
-) -> bool {
-    let shift = LIST_PAGINATOR.with(|cell| update(&mut cell.borrow_mut()));
-    if let Some((w, ratio)) = shift {
-        sync_list_items_direct(ui, w);
+fn shift_list_window(ui: &AppWindow, update: impl FnOnce(&mut ListPaginator) -> Option<Option<f32>>) -> bool {
+    let shift = LIST_PAGINATOR.with(|cell| {
+        let mut p = cell.borrow_mut();
+        let ratio = update(&mut p)?;
+        let view = p.window_view();
+        sync_list_window(ui, &view);
+        Some(ratio)
+    });
+    if let Some(ratio) = shift {
         if let Some(r) = ratio {
             ui.invoke_adjust_list_scroll_ratio(r);
         } else {
@@ -333,7 +415,7 @@ pub fn load_more_list_items(ui: &AppWindow) -> bool {
         }
         let evicted = p.window_start.saturating_sub(old_start);
         let ratio = (evicted > 0 && old_span > 0).then_some(evicted as f32 / old_span as f32);
-        Some((p.build_window(), ratio))
+        Some(ratio)
     })
 }
 
@@ -349,7 +431,7 @@ pub fn load_prev_list_items(ui: &AppWindow) -> bool {
         p.window_end = p.window_end.min(max_end);
         let prepended = old_start.saturating_sub(p.window_start);
         let ratio = (prepended > 0 && old_span > 0).then_some(-(prepended as f32 / old_span as f32));
-        Some((p.build_window(), ratio))
+        Some(ratio)
     })
 }
 
@@ -432,7 +514,10 @@ pub(super) fn patch_paginated_icon(items_vm: Option<&VecModel<ListItem>>, slot: 
                     }
                 }
             }
-            IconSlot::SidebarSource(_) | IconSlot::SettingsSource(_) => {}
+            IconSlot::SidebarSource(_)
+            | IconSlot::SettingsSource(_)
+            | IconSlot::Discovery(_)
+            | IconSlot::BundledDiscord => {}
         }
     });
 }
@@ -564,16 +649,6 @@ pub(super) fn build_list_items(
     out
 }
 
-fn compact_count(n: u64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1}M", n as f64 / 1_000_000.0)
-    } else if n >= 1_000 {
-        format!("{:.1}k", n as f64 / 1_000.0)
-    } else {
-        n.to_string()
-    }
-}
-
 /// 1–2 char fallback icon monogram (first 2 letters, else 1–2 alphanumerics, else `"?"`).
 pub(super) fn addon_monogram(name: &str) -> String {
     let mut letters = ['\0'; 2];
@@ -610,15 +685,6 @@ pub(super) fn addon_monogram(name: &str) -> String {
         }
     }
     out
-}
-
-pub(super) fn format_compact_metrics(like_percentage: Option<u8>, downloads: u64) -> String {
-    match (like_percentage, downloads > 0) {
-        (Some(pct), true) => format!("{pct}% · {}", compact_count(downloads)),
-        (Some(pct), false) => format!("{pct}%"),
-        (None, true) => compact_count(downloads),
-        (None, false) => String::new(),
-    }
 }
 
 fn build_addon_details(details: app::Details, folder_path: String) -> AddonDetails {
@@ -677,7 +743,7 @@ fn addon_row(
     } else {
         format!("Required by {}. Delete anyway?", r.dependents.join(", "))
     };
-    let metrics = format_compact_metrics(r.like_percentage, r.downloads);
+    let metrics = app::format_compact_metrics(r.like_percentage, r.downloads);
     let initial = addon_monogram(&r.name);
     let is_expanded = matches_card_key(expanded_key, &r.source_url, &r.id);
     if is_expanded {
@@ -771,14 +837,7 @@ fn source_heading_item(h: app::SourceHeading, signing_in: &HashSet<String>) -> L
             _ => "server",
         }
         .into(),
-        initial: h
-            .name
-            .chars()
-            .find(|c| c.is_alphanumeric())
-            .unwrap_or('?')
-            .to_uppercase()
-            .collect::<String>()
-            .into(),
+        initial: app::first_alnum_upper(&h.name).into(),
         source_icon,
         has_source_icon,
         is_classic: h.is_classic,

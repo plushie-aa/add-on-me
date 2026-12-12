@@ -1211,16 +1211,8 @@ async fn per_server_publishing_author_keys_collaborators_and_moderator_review_li
     assert_eq!(unpub.status, "unpublished");
     assert!(!env.served.join("cool-addon.zip").exists());
 
-    let actions: Vec<String> = std::fs::read_to_string(env.served.join(".publish/audit.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<serde_json::Value>(line).unwrap()["action"]
-                .as_str()
-                .unwrap()
-                .to_string()
-        })
-        .collect();
+    let actions = addon_server::read_audit_actions(&env.served.join(".publish")).unwrap();
+    assert!(!env.served.join(".publish/audit.jsonl").exists());
     for expected in [
         "key_register",
         "submit_queued",

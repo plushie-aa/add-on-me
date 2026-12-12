@@ -26,12 +26,12 @@ use std::{
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
 use crate::{
-    api, app, markdown, settings, AddonDetails, AppWindow, ChangelogItem, ListItem, MarkdownBlock, SettingsState,
-    SidebarSourceItem, SourceItem, UpdatePreviewItem,
+    api, app, markdown, settings, AddonDetails, AppWindow, BundledServerItem, ChangelogItem, DiscoveryCardItem,
+    ListItem, MarkdownBlock, SettingsState, SidebarSourceItem, SourceItem, TagFilterItem, UpdatePreviewItem,
 };
 
 use images::{set_icon_slots, IconSlot};
-use list::{build_list_items, sync_list_items, sync_vec_model};
+use list::{addon_monogram, build_list_items, sync_list_items, sync_vec_model};
 
 const README_PREVIEW_MAX_BLOCKS: usize = 8;
 
@@ -406,6 +406,53 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         .map(str::to_lowercase)
         .filter(|t| !t.is_empty())
         .collect();
+    let top_tags: Vec<TagFilterItem> = s
+        .top_tags
+        .into_iter()
+        .map(|(tag, count)| {
+            let active = active_tags.contains(&tag);
+            TagFilterItem {
+                tag: tag.into(),
+                count: count.min(i32::MAX as usize) as i32,
+                active,
+            }
+        })
+        .collect();
+    sync_vec_model(ui.get_top_tags(), top_tags, |a, b| a == b, |m| ui.set_top_tags(m));
+    let discovery_cards: Vec<DiscoveryCardItem> = s
+        .discovery_items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            if let Some(src) = d.icon_source {
+                icon_slots.entry(src).or_default().push(IconSlot::Discovery(idx));
+            }
+            let (icon, has_icon) = match &d.icon {
+                Some(img) => (cached_slint_image(img), true),
+                None => (slint::Image::default(), false),
+            };
+            let initial = addon_monogram(&d.name);
+            DiscoveryCardItem {
+                source_url: d.source_url.into(),
+                id: d.id.into(),
+                name: d.name.into(),
+                author: d.author.into(),
+                description: d.description.into(),
+                badge: d.badge.into(),
+                badge_tone: d.badge_tone.into(),
+                has_rating: d.has_rating,
+                initial: initial.into(),
+                icon,
+                has_icon,
+            }
+        })
+        .collect();
+    sync_vec_model(
+        ui.get_discovery_items(),
+        discovery_cards,
+        |a, b| a == b,
+        |m| ui.set_discovery_items(m),
+    );
     let expanded_before = ui.get_expanded_key().to_string();
     let full_readme_dialog_blocks = if ui.get_show_readme() {
         let open_key = ui.get_readme_dialog_key().to_string();
@@ -466,13 +513,7 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
                 0
             };
             total_pending_reviews = total_pending_reviews.saturating_add(pending_reviews);
-            let initial: String = src
-                .name
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .unwrap_or('?')
-                .to_uppercase()
-                .collect();
+            let initial = app::first_alnum_upper(&src.name);
             let (icon, has_icon) = match s.source_icons.get(&src.url) {
                 Some(img) => (cached_slint_image(img), true),
                 None => (slint::Image::default(), false),
@@ -502,7 +543,6 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
         })
         .collect();
     sync_vec_model(ui.get_sources(), sources, |a, b| a == b, |m| ui.set_sources(m));
-    set_icon_slots(icon_slots);
     sync_prop!(
         ui,
         get_total_pending_reviews,
@@ -547,12 +587,151 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     }
     sync_prop!(ss, get_app_update_banner, set_app_update_banner, s.app_update_banner);
     if let Some(prompt) = s.bundled_prompt {
-        ui.set_bundled_prompt_path(prompt.path.into());
-        ui.set_bundled_prompt_items(model_rc(prompt.items.into_iter().map(SharedString::from).collect()));
-        ui.set_show_bundled_prompt(true);
+        let newly_shown = !ui.get_show_bundled_prompt();
+        sync_prop!(ui, str get_bundled_prompt_path, set_bundled_prompt_path, &prompt.path);
+        sync_prop!(ui, str get_bundled_prompt_filename, set_bundled_prompt_filename, &prompt.filename);
+        sync_prop!(ui, str get_bundled_prompt_welcome, set_bundled_prompt_welcome, &prompt.welcome);
+        let servers: Vec<BundledServerItem> = prompt
+            .servers
+            .into_iter()
+            .map(|srv| BundledServerItem {
+                name: srv.name.into(),
+                url: srv.url.into(),
+                key: srv.key.into(),
+                key_short: srv.key_short.into(),
+                auto_update: srv.auto_update,
+                require_discord: srv.require_discord,
+            })
+            .collect();
+        sync_vec_model(
+            ui.get_bundled_prompt_servers(),
+            servers,
+            |a, b| a == b,
+            |m| ui.set_bundled_prompt_servers(m),
+        );
+        let prefs: Vec<SharedString> = prompt.preferences.into_iter().map(SharedString::from).collect();
+        sync_vec_model(
+            ui.get_bundled_prompt_preferences(),
+            prefs,
+            |a, b| a == b,
+            |m| ui.set_bundled_prompt_preferences(m),
+        );
+        let items: Vec<SharedString> = prompt.items.into_iter().map(SharedString::from).collect();
+        sync_vec_model(
+            ui.get_bundled_prompt_items(),
+            items,
+            |a, b| a == b,
+            |m| ui.set_bundled_prompt_items(m),
+        );
+        sync_prop!(
+            ui,
+            str get_bundled_prompt_install_dir,
+            set_bundled_prompt_install_dir,
+            &prompt.install_dir
+        );
+        sync_prop!(
+            ui,
+            get_bundled_prompt_install_dir_detected,
+            set_bundled_prompt_install_dir_detected,
+            prompt.install_dir_detected
+        );
+        sync_prop!(
+            ui,
+            get_bundled_prompt_show_autostart,
+            set_bundled_prompt_show_autostart,
+            prompt.show_autostart_option
+        );
+        if newly_shown {
+            ui.set_bundled_prompt_autostart_checked(false);
+        }
+        sync_prop!(ui, get_show_bundled_prompt, set_show_bundled_prompt, true);
     } else {
-        ui.set_show_bundled_prompt(false);
+        sync_prop!(ui, get_show_bundled_prompt, set_show_bundled_prompt, false);
     }
+    if let Some(dp) = s.bundled_discord_prompt {
+        let switched = ui.get_bundled_discord_source_url().as_str() != dp.source_url.as_str();
+        sync_prop!(ui, str get_bundled_discord_source_url, set_bundled_discord_source_url, &dp.source_url);
+        sync_prop!(ui, str get_bundled_discord_source_name, set_bundled_discord_source_name, &dp.source_name);
+        sync_prop!(
+            ui,
+            str get_bundled_discord_source_initial,
+            set_bundled_discord_source_initial,
+            &dp.initial
+        );
+        if let Some(src) = dp.icon_source {
+            icon_slots.entry(src).or_default().push(IconSlot::BundledDiscord);
+        }
+        match dp.icon.as_ref() {
+            Some(img) => {
+                ui.set_bundled_discord_source_icon(cached_slint_image(img));
+                sync_prop!(ui, get_bundled_discord_has_icon, set_bundled_discord_has_icon, true);
+            }
+            None => {
+                if ui.get_bundled_discord_has_icon() {
+                    ui.set_bundled_discord_source_icon(slint::Image::default());
+                    ui.set_bundled_discord_has_icon(false);
+                }
+            }
+        }
+        sync_prop!(ui, get_bundled_discord_step, set_bundled_discord_step, dp.step as i32);
+        sync_prop!(
+            ui,
+            get_bundled_discord_total,
+            set_bundled_discord_total,
+            dp.total as i32
+        );
+        sync_prop!(
+            ui,
+            get_bundled_discord_signing_in,
+            set_bundled_discord_signing_in,
+            signing_in.contains(&dp.source_url)
+        );
+        sync_prop!(ui, str get_bundled_discord_auth_user, set_bundled_discord_auth_user, &dp.auth_user);
+        sync_prop!(ui, str get_bundled_discord_auth_status, set_bundled_discord_auth_status, &dp.auth_status);
+        sync_prop!(ui, str get_bundled_discord_auth_message, set_bundled_discord_auth_message, &dp.auth_message);
+        if switched {
+            ui.set_bundled_discord_error("".into());
+        }
+        sync_prop!(
+            ui,
+            get_show_bundled_discord_prompt,
+            set_show_bundled_discord_prompt,
+            true
+        );
+    } else {
+        sync_prop!(
+            ui,
+            get_show_bundled_discord_prompt,
+            set_show_bundled_discord_prompt,
+            false
+        );
+        sync_prop!(ui, str get_bundled_discord_error, set_bundled_discord_error, "");
+    }
+    if let Some(banner) = s.bundled_install_banner {
+        sync_prop!(
+            ui,
+            str get_bundled_install_source_url,
+            set_bundled_install_source_url,
+            &banner.source_url
+        );
+        sync_prop!(
+            ui,
+            str get_bundled_install_source_name,
+            set_bundled_install_source_name,
+            &banner.source_name
+        );
+        sync_prop!(
+            ui,
+            get_bundled_install_count,
+            set_bundled_install_count,
+            banner.count.min(i32::MAX as usize) as i32
+        );
+    } else {
+        sync_prop!(ui, str get_bundled_install_source_url, set_bundled_install_source_url, "");
+        sync_prop!(ui, str get_bundled_install_source_name, set_bundled_install_source_name, "");
+        sync_prop!(ui, get_bundled_install_count, set_bundled_install_count, 0);
+    }
+    set_icon_slots(icon_slots);
 }
 
 pub fn readme_blocks_model(blocks: &[app::ReadmeBlock], limit: usize) -> ModelRc<MarkdownBlock> {

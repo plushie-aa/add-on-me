@@ -28,16 +28,16 @@ use ops::Outcome;
 pub use ops::{
     add_classic_source, add_source, background_update_check, begin_discord_login, begin_image_fetches,
     begin_readme_fetch, cancel_image_fetches, commit_discord_login, finish_icon_fetch, finish_image_fetch,
-    finish_readme_fetch, install, poll_discord_login_once, poll_discord_login_raw, preview_updates, probe_source,
-    readme_targets_for, refresh, refresh_source, remove, rescan_detected_async, set_all_enabled, set_enabled,
-    set_file_sync, sync_all_changed_files, update_selected, SourceProbeResult,
+    finish_readme_fetch, install, install_all_from_source, poll_discord_login_once, poll_discord_login_raw,
+    preview_updates, probe_source, readme_targets_for, refresh, refresh_source, remove, rescan_detected_async,
+    set_all_enabled, set_enabled, set_file_sync, sync_all_changed_files, update_selected, SourceProbeResult,
 };
 #[cfg(test)]
 pub use profile::import_profile;
 pub use profile::{import_reviewed_profile, preview_import_profile, ProfileImportPreview};
-pub use rows::human_size;
 #[cfg(test)]
 use rows::safe_kofi_url;
+pub use rows::{first_alnum_upper, format_compact_metrics, human_size};
 pub use self_update_ops::{apply_app_update, check_app_update, configure_self_update};
 
 use std::{
@@ -207,6 +207,16 @@ pub struct App {
     pub pre_sync_disabled: HashMap<String, Vec<String>>,
     /// Unreviewed bundled `add-on-me.kdl` awaiting user consent.
     pub pending_bundled: Option<PendingBundledConfig>,
+    /// Newly applied bundled source URLs waiting on their first `/api/auth/info` check.
+    bundled_auth_check_urls: Vec<String>,
+    /// Bundled source URLs queued for the guided Discord sign-in onboarding modal.
+    bundled_discord_queue: Vec<String>,
+    /// Subset of bundled URLs that explicitly set `require-discord=#true` in `add-on-me.kdl`.
+    bundled_discord_hinted: HashSet<String>,
+    /// Initial batch size for the active Discord onboarding flow (`Step X of Y`).
+    bundled_discord_total: usize,
+    /// Optional bundled server URL eligible for the inline "Install all guild addons" starter banner.
+    bundled_install_banner_url: Option<String>,
     /// Compile-time baked self-update keys; when non-empty, locks out settings overrides.
     pub baked_update_keys: Vec<String>,
     pub last_refreshed: Option<std::time::Instant>,
@@ -268,11 +278,71 @@ fn trust_with_parsed_key(
     }
 }
 
+/// Shortens a long `ed25519:...` public key for compact UI display (e.g. `ed25519:krQan5OU…QwKg=`).
+fn shorten_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.len() <= 24 {
+        return trimmed.to_string();
+    }
+    let body = trimmed.strip_prefix("ed25519:").unwrap_or(trimmed);
+    if body.len() <= 16 || !body.is_ascii() {
+        return trimmed.to_string();
+    }
+    let prefix = if trimmed.starts_with("ed25519:") {
+        "ed25519:"
+    } else {
+        ""
+    };
+    format!("{prefix}{}…{}", &body[..8], &body[body.len() - 6..])
+}
+
+/// One structured server entry inside [`BundledPrompt`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundledServerEntry {
+    pub name: String,
+    pub url: String,
+    pub key: String,
+    pub key_short: String,
+    pub auto_update: bool,
+    pub require_discord: bool,
+}
+
 /// UI-facing summary of [`PendingBundledConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundledPrompt {
     pub path: String,
+    pub filename: String,
+    pub welcome: String,
+    pub servers: Vec<BundledServerEntry>,
+    pub preferences: Vec<String>,
     pub items: Vec<String>,
+    pub install_dir: String,
+    pub install_dir_detected: bool,
+    pub show_autostart_option: bool,
+}
+
+/// Guided Discord sign-in onboarding prompt for a bundled config source requiring Discord auth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundledDiscordPrompt {
+    pub source_url: String,
+    pub source_name: String,
+    pub step: usize,
+    pub total: usize,
+    pub auth_user: String,
+    /// `""`, `"forbidden"`, or `"unavailable"`.
+    pub auth_status: String,
+    pub auth_message: String,
+    pub initial: String,
+    pub icon: Option<Arc<DecodedImage>>,
+    pub icon_source: Option<ImageSource>,
+}
+
+/// Dismissible starter banner on a newly onboarded bundled server offering one-click install of its addons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundledInstallBanner {
+    pub source_url: String,
+    pub source_name: String,
+    pub count: usize,
 }
 
 /// One label/value fact inside [`Details`], with an optional clickable URL.
@@ -346,8 +416,25 @@ pub struct Row {
     pub downloads: u64,
     pub like_percentage: Option<u8>,
     pub votes: u64,
+    pub published_at: Option<String>,
     pub added_at: Option<String>,
     pub details: Details,
+}
+
+/// One highlight card in the catalog's collapsible "New & Popular" discovery shelf.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DiscoveryItem {
+    pub source_url: String,
+    pub id: String,
+    pub name: String,
+    pub author: String,
+    pub description: String,
+    pub badge: String,
+    /// `"accent"` for Updated/New highlights, `"ok"` or `"muted"` for Popular metrics.
+    pub badge_tone: &'static str,
+    pub has_rating: bool,
+    pub icon: Option<Arc<DecodedImage>>,
+    pub icon_source: Option<ImageSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,6 +590,8 @@ pub struct Snapshot {
     pub sidebar_sources: Vec<SidebarSource>,
     pub filter: FilterBy,
     pub filter_counts: FilterCounts,
+    pub top_tags: Vec<(String, usize)>,
+    pub discovery_items: Vec<DiscoveryItem>,
     pub query: String,
     pub shown_addon_count: usize,
     pub total_addon_count: usize,
@@ -521,6 +610,8 @@ pub struct Snapshot {
     pub app_update_notes: String,
     pub app_update_banner: bool,
     pub bundled_prompt: Option<BundledPrompt>,
+    pub bundled_discord_prompt: Option<BundledDiscordPrompt>,
+    pub bundled_install_banner: Option<BundledInstallBanner>,
     pub last_refreshed_label: String,
 }
 
@@ -669,6 +760,11 @@ impl App {
             github_web_url: GITHUB_WEB_URL.into(),
             pre_sync_disabled: HashMap::new(),
             pending_bundled: None,
+            bundled_auth_check_urls: Vec::new(),
+            bundled_discord_queue: Vec::new(),
+            bundled_discord_hinted: HashSet::new(),
+            bundled_discord_total: 0,
+            bundled_install_banner_url: None,
             baked_update_keys: self_update::baked_update_keys(),
             last_refreshed: None,
             autostart_enabled_cached: false,
@@ -831,22 +927,275 @@ impl App {
         (app, message)
     }
 
-    /// Applies `pending_bundled` and records its SHA-256 so the prompt won't repeat.
+    /// Applies `pending_bundled`, records its SHA-256 so the prompt won't repeat, and queues
+    /// any newly applied bundled servers for immediate Discord sign-in detection/onboarding.
     pub fn accept_bundled_config(&mut self) -> Result<String> {
+        self.accept_bundled_config_with_autostart(None)
+    }
+
+    /// Like [`App::accept_bundled_config`], optionally recording the user's inline start-at-login choice
+    /// so `AutostartDialog` does not need to open as a separate modal afterwards.
+    pub fn accept_bundled_config_with_autostart(&mut self, autostart: Option<bool>) -> Result<String> {
         let Some(pending) = self.pending_bundled.take() else {
             return Ok(String::new());
         };
+        if let Some(enable) = autostart {
+            if enable && crate::autostart::is_supported() {
+                crate::autostart::set_enabled(true)?;
+                self.autostart_enabled_cached = true;
+            }
+        }
         let added = pending.items.len();
-        self.update_setting(
+        let bundled_urls: Vec<String> = pending.config.sources.iter().map(|s| s.url.clone()).collect();
+        let hinted_urls: HashSet<String> = pending
+            .config
+            .require_discord_urls
+            .iter()
+            .map(|u| u.to_ascii_lowercase())
+            .collect();
+        let res = self.update_setting(
             |s| {
                 s.apply_bundled(&pending.config, pending.is_first_run);
                 s.mark_bundled_reviewed(&pending.sha256);
+                if autostart.is_some() {
+                    s.autostart_prompted = true;
+                }
             },
             format!(
                 "Applied bundled config ({added} change{}).",
                 if added == 1 { "" } else { "s" }
             ),
-        )
+        );
+        if res.is_ok() {
+            self.bundled_auth_check_urls.clear();
+            self.bundled_discord_queue.clear();
+            self.bundled_discord_hinted.clear();
+            self.bundled_discord_total = 0;
+            self.bundled_install_banner_url = None;
+            let mut primary_bundled: Option<String> = None;
+            for url in bundled_urls {
+                let Some(live_url) = self
+                    .settings
+                    .sources
+                    .iter()
+                    .find(|s| s.url.eq_ignore_ascii_case(&url))
+                    .map(|s| s.url.clone())
+                else {
+                    continue;
+                };
+                if primary_bundled.is_none() {
+                    primary_bundled = Some(live_url.clone());
+                }
+                let already_signed_in = self
+                    .source_auth
+                    .get(&live_url)
+                    .is_some_and(|a| a.user.is_some() && a.status.as_deref() != Some("forbidden"));
+                if already_signed_in {
+                    continue;
+                }
+                if hinted_urls.contains(&live_url.to_ascii_lowercase()) {
+                    self.bundled_discord_hinted.insert(live_url.clone());
+                    if !self.bundled_discord_queue.contains(&live_url) {
+                        self.bundled_discord_queue.push(live_url);
+                    }
+                } else if let Some(ai) = self.source_auth.get(&live_url) {
+                    if ai.enabled && ai.required && ai.user.is_none() && !self.bundled_discord_queue.contains(&live_url)
+                    {
+                        self.bundled_discord_queue.push(live_url);
+                    }
+                } else if !self.bundled_auth_check_urls.contains(&live_url) {
+                    self.bundled_auth_check_urls.push(live_url);
+                }
+            }
+            self.bundled_discord_total = self.bundled_discord_queue.len();
+            self.bundled_install_banner_url = primary_bundled;
+        }
+        res
+    }
+
+    /// Dismisses the inline "Install all addons" starter banner for a bundled server.
+    pub fn dismiss_bundled_install_banner(&mut self) {
+        self.bundled_install_banner_url = None;
+    }
+
+    /// Skips the current server in the bundled Discord onboarding modal (advancing to the next, if any).
+    pub fn skip_bundled_discord_prompt(&mut self) {
+        if !self.bundled_discord_queue.is_empty() {
+            let removed = self.bundled_discord_queue.remove(0);
+            self.bundled_discord_hinted.remove(&removed);
+        }
+        if self.bundled_discord_queue.is_empty() {
+            self.bundled_discord_total = 0;
+        }
+    }
+
+    /// True while a source URL is queued in the bundled Discord onboarding modal.
+    pub fn is_bundled_discord_onboarding(&self, url: &str) -> bool {
+        self.bundled_discord_queue.iter().any(|u| u == url)
+    }
+
+    /// Updates bundled Discord onboarding state after `/api/auth/info` is applied for `url`.
+    fn update_bundled_discord_for(&mut self, url: &str) {
+        let was_checking = self.bundled_auth_check_urls.iter().any(|u| u == url);
+        if was_checking {
+            self.bundled_auth_check_urls.retain(|u| u != url);
+            let needs_signin = self
+                .source_auth
+                .get(url)
+                .is_some_and(|ai| ai.enabled && ai.required && ai.user.is_none());
+            if needs_signin && !self.bundled_discord_queue.iter().any(|u| u == url) {
+                self.bundled_discord_queue.push(url.to_string());
+                self.bundled_discord_total = self.bundled_discord_total.max(self.bundled_discord_queue.len());
+            }
+            return;
+        }
+        if self.bundled_discord_queue.iter().any(|u| u == url) {
+            let hinted = self.bundled_discord_hinted.contains(url);
+            let (done, signed_in_ok) = match self.source_auth.get(url) {
+                Some(ai) if !ai.enabled => (true, false),
+                Some(ai) if !ai.required && !hinted => (true, false),
+                Some(ai) if ai.user.is_some() && ai.status.as_deref() != Some("forbidden") => (true, true),
+                _ => (false, false),
+            };
+            if done {
+                self.bundled_discord_queue.retain(|u| u != url);
+                self.bundled_discord_hinted.remove(url);
+                if self.bundled_discord_queue.is_empty() {
+                    self.bundled_discord_total = 0;
+                    if signed_in_ok && self.bundled_auth_check_urls.is_empty() {
+                        self.settings.selected_source = Some(url.to_string());
+                        self.expanded_sections.insert(url.to_string());
+                        self.bundled_install_banner_url = Some(url.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Clears pending initial auth-check holds for `sources` after a refresh finishes (even if offline).
+    pub(crate) fn finish_bundled_auth_check_for(&mut self, sources: &[Source]) {
+        if self.bundled_auth_check_urls.is_empty() {
+            return;
+        }
+        self.bundled_auth_check_urls
+            .retain(|url| !sources.iter().any(|s| s.url == *url));
+    }
+
+    pub(super) fn active_bundled_prompt(&self, autostart_supported: bool) -> Option<BundledPrompt> {
+        let p = self.pending_bundled.as_ref()?;
+        let (planned_servers, preferences) = p.config.planned_changes(&self.settings, p.is_first_run);
+        let servers = planned_servers
+            .into_iter()
+            .map(|(src, require_discord)| {
+                let key = src.key.clone().unwrap_or_default();
+                let key_short = shorten_key(&key);
+                BundledServerEntry {
+                    name: src.name.clone(),
+                    url: src.url.clone(),
+                    key,
+                    key_short,
+                    auto_update: src.auto_update,
+                    require_discord,
+                }
+            })
+            .collect();
+        let filename = p
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| crate::settings::BUNDLED_CONFIG_FILE.into());
+        let install_dir_detected = self.settings.default_install_dir.as_deref().is_some_and(|dir| {
+            dir.is_dir()
+                || (dir.file_name().is_some_and(|f| f.eq_ignore_ascii_case("addon"))
+                    && dir.parent().is_some_and(|p| p.is_dir()))
+        });
+        Some(BundledPrompt {
+            path: p.path.display().to_string(),
+            filename,
+            welcome: p.config.welcome.clone().unwrap_or_default(),
+            servers,
+            preferences,
+            items: p.items.clone(),
+            install_dir: self.install_dir_display(),
+            install_dir_detected,
+            show_autostart_option: autostart_supported && !self.settings.autostart_prompted,
+        })
+    }
+
+    pub(super) fn active_bundled_discord_prompt(&self) -> Option<BundledDiscordPrompt> {
+        if self.pending_bundled.is_some() {
+            return None;
+        }
+        let live_urls: Vec<&str> = self
+            .bundled_discord_queue
+            .iter()
+            .map(String::as_str)
+            .filter(|u| self.source_by_url(u).is_some())
+            .collect();
+        let url = *live_urls.first()?;
+        let source = self.source_by_url(url)?;
+        let total = self.bundled_discord_total.max(live_urls.len());
+        let step = total.saturating_sub(live_urls.len()) + 1;
+        let auth = self.source_auth.get(url);
+        let auth_user = auth
+            .and_then(|a| a.user.as_ref())
+            .map(|u| u.username.clone())
+            .unwrap_or_default();
+        let auth_status = auth.and_then(|a| a.status.as_deref()).unwrap_or("").to_string();
+        let auth_message = auth.and_then(|a| a.message.clone()).unwrap_or_default();
+        let allowed_hosts = self.allowed_image_origins();
+        let (icon, icon_source) = self.resolve_server_icon(
+            &source.url,
+            auth.and_then(|a| a.server_icon.as_deref()),
+            &allowed_hosts,
+            self.allow_http_images(),
+        );
+        Some(BundledDiscordPrompt {
+            source_url: source.url.clone(),
+            source_name: source.name.clone(),
+            step,
+            total,
+            auth_user,
+            auth_status,
+            auth_message,
+            initial: first_alnum_upper(&source.name),
+            icon,
+            icon_source,
+        })
+    }
+
+    pub(super) fn active_bundled_install_banner(
+        &self,
+        effective_selected: &str,
+        filtering: bool,
+        items: &[Item],
+    ) -> Option<BundledInstallBanner> {
+        if filtering || self.pending_bundled.is_some() || !self.bundled_discord_queue.is_empty() {
+            return None;
+        }
+        let url = self.bundled_install_banner_url.as_deref()?;
+        if effective_selected != url {
+            return None;
+        }
+        let source = self.source_by_url(url)?;
+        let mut installable = 0usize;
+        for item in items {
+            if let Item::Addon(r) = item {
+                if r.source_url == url {
+                    if r.installed {
+                        return None;
+                    }
+                    if r.action == "Install" && r.tone != Tone::Error {
+                        installable += 1;
+                    }
+                }
+            }
+        }
+        (installable > 0).then(|| BundledInstallBanner {
+            source_url: source.url.clone(),
+            source_name: source.name.clone(),
+            count: installable,
+        })
     }
 
     /// Ignores `pending_bundled` and records its SHA-256 until the file changes.
@@ -1328,6 +1677,15 @@ impl App {
         self.source_trust_cache.lock_or_recover().remove(&removed.url);
         self.source_auth.remove(&removed.url);
         self.publish_status.remove(&removed.url);
+        self.bundled_auth_check_urls.retain(|u| u != &removed.url);
+        self.bundled_discord_queue.retain(|u| u != &removed.url);
+        self.bundled_discord_hinted.remove(&removed.url);
+        if self.bundled_install_banner_url.as_deref() == Some(removed.url.as_str()) {
+            self.bundled_install_banner_url = None;
+        }
+        if self.bundled_discord_queue.is_empty() {
+            self.bundled_discord_total = 0;
+        }
         let _ = self.credentials.delete(&removed.url);
         if self.settings.selected_source.as_deref() == Some(removed.url.as_str()) {
             self.settings.selected_source = None;
@@ -1523,7 +1881,7 @@ impl App {
 
     pub fn set_accent(&mut self, text: &str) -> Result<String> {
         let color =
-            normalize_color(text).ok_or_else(|| anyhow!("{:?} is not a colour; use the form #60cdff", text.trim()))?;
+            normalize_color(text).ok_or_else(|| anyhow!("{:?} is not a colour; use the form #ff7eb6", text.trim()))?;
         self.update_setting(|s| s.accent = color.clone(), format!("Accent colour set to {color}."))
     }
 
@@ -2086,5 +2444,6 @@ impl App {
         } else if source.kind == SourceKind::Classic {
             self.source_auth.remove(&source.url);
         }
+        self.update_bundled_discord_for(&source.url);
     }
 }

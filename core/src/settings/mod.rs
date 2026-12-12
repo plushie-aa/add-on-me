@@ -8,7 +8,9 @@ mod profile;
 mod tests;
 
 pub(crate) use addon_shared::kdl_quote as kdl_string;
-pub use bundled::{bundled_config_path, BundledConfig, BUNDLED_CONFIG_FILE, MAX_BUNDLED_CONFIG_BYTES};
+pub use bundled::{
+    bundled_config_path, BundledConfig, BUNDLED_CONFIG_FILE, MAX_BUNDLED_CONFIG_BYTES, MAX_BUNDLED_WELCOME_CHARS,
+};
 pub use detect::{default_path, detect_aac_addon_dir, suggested_install_dir};
 #[cfg(any(target_os = "linux", test))]
 pub use detect::{detect_aac_addon_dir_linux, LINUX_AAC_DOCS_SUBPATH};
@@ -283,7 +285,7 @@ pub struct Settings {
 pub const DEFAULT_INTERVAL_MINUTES: u32 = 30;
 pub const MIN_INTERVAL_MINUTES: u32 = 1;
 pub const MAX_INTERVAL_MINUTES: u32 = 7 * 24 * 60;
-pub const DEFAULT_ACCENT: &str = "#60cdff";
+pub const DEFAULT_ACCENT: &str = "#ff7eb6";
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1120;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 660;
 pub const MIN_WINDOW_WIDTH: u32 = 640;
@@ -432,17 +434,19 @@ pub enum SortBy {
     Size,
     Downloads,
     Rating,
+    Updated,
     Added,
 }
 
 impl SortBy {
-    pub const ALL: [SortBy; 7] = [
+    pub const ALL: [SortBy; 8] = [
         SortBy::Name,
         SortBy::Tag,
         SortBy::Status,
         SortBy::Size,
         SortBy::Downloads,
         SortBy::Rating,
+        SortBy::Updated,
         SortBy::Added,
     ];
 
@@ -454,6 +458,7 @@ impl SortBy {
             SortBy::Size => "Size",
             SortBy::Downloads => "Downloads",
             SortBy::Rating => "Rating",
+            SortBy::Updated => "Recently updated",
             SortBy::Added => "Recently added",
         }
     }
@@ -466,6 +471,7 @@ impl SortBy {
             SortBy::Size => "size",
             SortBy::Downloads => "downloads",
             SortBy::Rating => "rating",
+            SortBy::Updated => "updated",
             SortBy::Added => "added",
         }
     }

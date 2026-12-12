@@ -105,7 +105,7 @@ impl App {
         idx.unmanaged_detected
             .iter()
             .copied()
-            .filter(|d| !idx.offered_folders_lower.contains(&d.folder.to_ascii_lowercase()))
+            .filter(|d| !idx.is_offered_folder(&d.folder))
             .map(|d| {
                 let lua = d.lua_meta();
                 let main_lua_problem = d.main_lua_problem();
@@ -185,11 +185,14 @@ impl App {
                 };
                 let dependents = idx.dependents_for(&d.folder, &d.folder);
                 let local_dir = d.install_dir.join(&d.folder);
-                let (cam_icon, cam_repo, cam_branch) = match &d.origin {
-                    DetectedOrigin::ClassicManager(cam) => {
-                        (cam.icon.as_deref(), cam.repo.as_str(), cam.branch.as_str())
-                    }
-                    DetectedOrigin::Manual => (None, "", ""),
+                let (cam_icon, cam_repo, cam_branch, cam_published_at) = match &d.origin {
+                    DetectedOrigin::ClassicManager(cam) => (
+                        cam.icon.as_deref(),
+                        cam.repo.as_str(),
+                        cam.branch.as_str(),
+                        cam.published_at.clone(),
+                    ),
+                    DetectedOrigin::Manual => (None, "", "", None),
                 };
                 let icon_ref = cam_icon.or(d.icon_file.as_deref());
                 let (icon, icon_source) = self.resolve_icon_with(&IconLookup {
@@ -218,6 +221,7 @@ impl App {
                     note,
                     installed: true,
                     folder_path: local_dir.display().to_string(),
+                    published_at: cam_published_at,
                     details: self.detected_details(d, None, "", idx),
                     ..Row::default()
                 }
@@ -293,6 +297,7 @@ impl App {
             downloads: m.downloads.unwrap_or(0),
             like_percentage: m.like_percentage,
             votes: m.votes.unwrap_or(0),
+            published_at: m.published_at.clone(),
             added_at: m.added_at.clone(),
             ..Row::default()
         }

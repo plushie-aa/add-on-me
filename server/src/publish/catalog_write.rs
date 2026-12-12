@@ -523,31 +523,6 @@ pub(super) fn remove_no_symlink(path: &Path) -> std::io::Result<()> {
     }
 }
 
-pub(super) fn append_private_line(path: &Path, line: &[u8]) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!("refusing to append to symlink {}", path.display());
-        }
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(path)
-        .with_context(|| format!("opening audit log {}", path.display()))?;
-    file.write_all(line)?;
-    Ok(())
-}
-
 pub(super) const MAX_PUBLISH_READ_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(crate) fn read_no_symlink(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {

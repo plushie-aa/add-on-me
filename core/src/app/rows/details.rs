@@ -113,7 +113,7 @@ impl App {
         }
     }
 
-    pub(super) fn resolve_server_icon(
+    pub(in crate::app) fn resolve_server_icon(
         &self,
         source_url: &str,
         raw_icon: Option<&str>,

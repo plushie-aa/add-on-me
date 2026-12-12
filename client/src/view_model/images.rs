@@ -10,7 +10,7 @@ use slint::VecModel;
 
 use super::list::{clear_list_paginator, patch_paginated_icon};
 use super::{clear_app_update_notes_cache, clear_color_wheel_cache};
-use crate::{markdown, AppWindow, ListItem, SidebarSourceItem, SourceItem};
+use crate::{markdown, AppWindow, DiscoveryCardItem, ListItem, SidebarSourceItem, SourceItem};
 
 const MAX_SLINT_IMAGE_CACHE_ENTRIES: usize = 256;
 // Sized to hold up to MAX_IMAGES_PER_README (24 × ~1.25 MiB) without re-decode thrashing; cleared on tray hide.
@@ -63,6 +63,8 @@ pub(super) enum IconSlot {
     ListSource(usize),
     SidebarSource(usize),
     SettingsSource(usize),
+    Discovery(usize),
+    BundledDiscord,
 }
 
 thread_local! {
@@ -144,6 +146,8 @@ pub fn patch_icons(ui: &AppWindow, batch: Vec<(markdown::ImageSource, Arc<markdo
     let sidebar_vm = sidebar_rc.as_any().downcast_ref::<VecModel<SidebarSourceItem>>();
     let sources_rc = ui.get_sources();
     let sources_vm = sources_rc.as_any().downcast_ref::<VecModel<SourceItem>>();
+    let discovery_rc = ui.get_discovery_items();
+    let discovery_vm = discovery_rc.as_any().downcast_ref::<VecModel<DiscoveryCardItem>>();
 
     ICON_SLOTS.with(|cell| {
         let slots_map = cell.borrow();
@@ -173,6 +177,21 @@ pub fn patch_icons(ui: &AppWindow, batch: Vec<(markdown::ImageSource, Arc<markdo
                                 item.has_icon = true;
                                 vm.set_row_data(idx, item);
                             }
+                        }
+                    }
+                    IconSlot::Discovery(idx) => {
+                        if let Some(vm) = discovery_vm {
+                            if let Some(mut item) = vm.row_data(idx) {
+                                item.icon = slint_img.clone();
+                                item.has_icon = true;
+                                vm.set_row_data(idx, item);
+                            }
+                        }
+                    }
+                    IconSlot::BundledDiscord => {
+                        if ui.get_show_bundled_discord_prompt() {
+                            ui.set_bundled_discord_source_icon(slint_img.clone());
+                            ui.set_bundled_discord_has_icon(true);
                         }
                     }
                 }

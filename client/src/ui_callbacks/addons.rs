@@ -48,10 +48,10 @@ fn run_local_dialog_install<Fut>(
     });
 }
 
-fn respond_bundled_config(ctx: &Ctx, accept: bool) {
+fn respond_bundled_config(ctx: &Ctx, accept: bool, start_at_login: Option<bool>) {
     let ok = ctx.apply_and_refresh(|app| {
         if accept {
-            app.accept_bundled_config()
+            app.accept_bundled_config_with_autostart(start_at_login)
         } else {
             app.ignore_bundled_config()
         }
@@ -540,11 +540,34 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
 
     ui.on_apply_bundled_config({
         let ctx = ctx.clone();
-        move || respond_bundled_config(&ctx, true)
+        let ui_weak = ui.as_weak();
+        move |start_at_login| {
+            let show_autostart = ui_weak.upgrade().is_some_and(|u| u.get_bundled_prompt_show_autostart());
+            let choice = show_autostart.then_some(if ctx.preview { false } else { start_at_login });
+            respond_bundled_config(&ctx, true, choice);
+        }
     });
 
     ui.on_ignore_bundled_config({
         let ctx = ctx.clone();
-        move || respond_bundled_config(&ctx, false)
+        move || respond_bundled_config(&ctx, false, None)
+    });
+
+    ui.on_install_all_from_source({
+        let ctx = ctx.clone();
+        move |source_url| {
+            let url = source_url.to_string();
+            run(&ctx, "Installing addons…".into(), move |c| async move {
+                app::install_all_from_source(&c.shared, &c.api, &url).await
+            });
+        }
+    });
+
+    ui.on_dismiss_bundled_install_banner({
+        let ctx = ctx.clone();
+        move || {
+            ctx.shared.write_or_recover().dismiss_bundled_install_banner();
+            refresh_view(&ctx);
+        }
     });
 }

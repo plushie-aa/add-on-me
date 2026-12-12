@@ -204,6 +204,9 @@ fn reads_hand_written_file() {
 
     let s = Settings::parse("list sort=\"status\" order=\"descending\" installed-first=#false").unwrap();
     assert_eq!((s.sort, s.descending, s.installed_first), (SortBy::Status, true, false));
+    let s = Settings::parse("list sort=\"updated\"").unwrap();
+    assert_eq!(s.sort, SortBy::Updated);
+    assert_eq!(Settings::parse(&s.to_kdl()).unwrap().sort, SortBy::Updated);
 
     for bad in [
         "auto-update #true interval-minutes=0",
@@ -361,10 +364,24 @@ fn bundled_config_applies_first_run_and_seeds_new_sources_without_readding_remov
     assert!(s.sources.iter().all(|src| src.url != "https://addons.guild.example"));
 
     let guild_only = BundledConfig::parse(&format!(
-        "include-classic-catalog #false\nsource \"Guild Only\" url=\"https://only.guild.example\" key=\"{pub_key}\"\n"
+        "welcome \"Welcome to Guild Only! Sign in with Discord after clicking Apply.\"\ninclude-classic-catalog #false\nsource \"Guild Only\" url=\"https://only.guild.example\" key=\"{pub_key}\" require-discord=#true\n"
     ))
     .unwrap();
+    assert_eq!(
+        guild_only.welcome.as_deref(),
+        Some("Welcome to Guild Only! Sign in with Discord after clicking Apply.")
+    );
+    assert_eq!(guild_only.require_discord_urls, vec!["https://only.guild.example"]);
     let mut s2 = Settings::first_run();
+    let (planned_servers, planned_prefs) = guild_only.planned_changes(&s2, true);
+    assert_eq!(planned_servers.len(), 1);
+    assert_eq!(planned_servers[0].0.name, "Guild Only");
+    assert!(planned_servers[0].1);
+    assert!(planned_prefs.iter().any(|p| p.contains("ArcheAge Classic")));
+    assert!(guild_only
+        .summary_lines(&s2, true)
+        .iter()
+        .any(|l| l.contains("Guild Only") && l.contains("Discord sign-in required")));
     assert!(s2.apply_bundled(&guild_only, true));
     assert_eq!((s2.sources.len(), s2.sources[0].name.as_str()), (1, "Guild Only"));
 }
@@ -372,7 +389,10 @@ fn bundled_config_applies_first_run_and_seeds_new_sources_without_readding_remov
 #[test]
 fn bundled_config_rejects_unsafe_directives_and_files() {
     let pub_key = addon_shared::format_public_key(&ed25519_dalek::SigningKey::from_bytes(&[9; 32]).verifying_key());
+    let long_welcome = format!("welcome \"{}\"", "a".repeat(MAX_BUNDLED_WELCOME_CHARS + 1));
     for (label, kdl) in [
+        ("overlong welcome", long_welcome),
+        ("control-char welcome", "welcome \"hi\\n\\x07there\"".into()),
         (
             "self-update",
             format!("self-update enabled=#true url=\"https://evil.example\" key=\"{pub_key}\""),

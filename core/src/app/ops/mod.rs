@@ -127,6 +127,7 @@ fn apply_refresh_results(app: &mut App, sources: &[Source], results: Vec<SourceF
                 .count();
         }
     }
+    app.finish_bundled_auth_check_for(sources);
     if failed.len() == sources.len() {
         bail!("{}", failed.join("; "));
     }

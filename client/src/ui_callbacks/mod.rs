@@ -222,6 +222,31 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
+    ui.on_focus_discovery_addon({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        let search_timer = search_timer.clone();
+        let pending_query = pending_query.clone();
+        move |source_url, id, name| {
+            let Some(ui) = weak.upgrade() else { return };
+            search_timer.stop();
+            let query = name.to_string();
+            let card_key = format!("{source_url}|{id}");
+            *pending_query.borrow_mut() = query.clone();
+            ui.set_search(query.clone().into());
+            ui.set_expanded_key(card_key.clone().into());
+            {
+                let mut app = ctx.shared.write_or_recover();
+                app.query = query;
+                app.set_expanded_key(card_key);
+            }
+            view_model::reset_list_pagination();
+            ui.invoke_reset_list_scroll();
+            crate::refresh_view_sync(&ctx, &ui);
+            ui.invoke_open_details(source_url, id);
+        }
+    });
+
     ui.on_load_more_items({
         let weak = ui.as_weak();
         move || {

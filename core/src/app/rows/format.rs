@@ -87,6 +87,12 @@ pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_fir
                 a.like_percentage.unwrap_or(0),
                 a.votes,
             )),
+            SortBy::Updated => b
+                .published_at
+                .as_deref()
+                .or(b.added_at.as_deref())
+                .unwrap_or("")
+                .cmp(a.published_at.as_deref().or(a.added_at.as_deref()).unwrap_or("")),
             SortBy::Added => b
                 .added_at
                 .as_deref()
@@ -432,9 +438,38 @@ pub(super) fn base_row_for_view(info: &AddonInfo, include_keywords: bool) -> Row
         downloads: info.downloads.unwrap_or(0),
         like_percentage: info.like_percentage,
         votes: info.votes.unwrap_or(0),
+        published_at: info.published_at.clone(),
         added_at: info.added_at.clone(),
         ..Row::default()
     }
+}
+
+fn compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+pub fn format_compact_metrics(like_percentage: Option<u8>, downloads: u64) -> String {
+    match (like_percentage, downloads > 0) {
+        (Some(pct), true) => format!("{pct}% · {}", compact_count(downloads)),
+        (Some(pct), false) => format!("{pct}%"),
+        (None, true) => compact_count(downloads),
+        (None, false) => String::new(),
+    }
+}
+
+/// Single uppercase initial for a source/heading avatar (first alphanumeric char, else `"?"`).
+pub fn first_alnum_upper(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('?')
+        .to_uppercase()
+        .collect()
 }
 
 pub fn human_size(bytes: u64) -> String {

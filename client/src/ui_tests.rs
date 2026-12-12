@@ -1709,3 +1709,320 @@ fn bench_large_addon_list_ram() {
         report("6. after tray close + trim_for_idle()");
     });
 }
+
+#[test]
+fn discovery_shelf_top_tags_and_updated_sort() {
+    run_on_ui_thread(|| {
+        let url = "https://aac.gaijin.dev";
+        let h = HeadlessHarness::new(|app| {
+            app.settings.sources.clear();
+            app.settings.sources.push(Source {
+                name: "ArcheAge Classic".into(),
+                url: url.into(),
+                kind: SourceKind::Classic,
+                ..Source::default()
+            });
+            app.settings.selected_source = Some(url.into());
+            app.settings.installed_first = false;
+            let mk = |id: &str, name: &str, tags: &[&str], dl: u64, like: Option<u8>, pub_at: &str| RemoteAddon {
+                info: AddonInfo {
+                    id: id.into(),
+                    name: name.into(),
+                    version: "1.0.0".into(),
+                    path: id.into(),
+                    author: "Tester".into(),
+                    description: format!("Description for {name}"),
+                    tags: tags.iter().map(|s| (*s).into()).collect(),
+                    downloads: Some(dl),
+                    like_percentage: like,
+                    votes: Some(12),
+                    added_at: Some("2025-01-01T00:00:00Z".into()),
+                    published_at: Some(pub_at.into()),
+                    ..AddonInfo::default()
+                },
+                has_release: true,
+            };
+            app.remote.insert(
+                url.into(),
+                Ok(vec![
+                    mk(
+                        "alpha",
+                        "Alpha Bars",
+                        &["ui", "hud"],
+                        5_400,
+                        Some(98),
+                        "2025-05-01T00:00:00Z",
+                    ),
+                    mk(
+                        "beta",
+                        "Beta Combat",
+                        &["combat", "ui"],
+                        1_200,
+                        Some(91),
+                        "2026-12-08T00:00:00Z",
+                    ),
+                    mk(
+                        "gamma",
+                        "Gamma Trade",
+                        &["trade", "ui"],
+                        400,
+                        Some(85),
+                        "2026-12-11T00:00:00Z",
+                    ),
+                    mk(
+                        "delta",
+                        "Delta Raid",
+                        &["raid", "combat"],
+                        8_200,
+                        Some(99),
+                        "2025-03-01T00:00:00Z",
+                    ),
+                ]),
+            );
+        });
+        h.pump_and_render();
+
+        // Top tags and discovery shelf populate and render in wide, compact, and collapsed states.
+        let top_tags = model_rows(&h.ui.get_top_tags());
+        assert!(top_tags.len() >= 4, "expected top tags, got {top_tags:?}");
+        assert_eq!(top_tags[0].tag.as_str(), "ui");
+        assert_eq!(top_tags[0].count, 3);
+        assert!(!top_tags[0].active);
+
+        let disc = model_rows(&h.ui.get_discovery_items());
+        assert_eq!(disc.len(), 4);
+        assert_eq!(disc[0].id.as_str(), "gamma");
+        assert_eq!(disc[0].badge.as_str(), "Updated");
+
+        h.ui.set_compact_window(true);
+        h.pump_and_render();
+        h.ui.set_discovery_collapsed(true);
+        h.pump_and_render();
+        h.ui.set_discovery_collapsed(false);
+        h.ui.set_compact_window(false);
+        h.pump_and_render();
+
+        // Toggling a top tag updates search, highlights the tag pill, and hides the discovery shelf.
+        h.ui.invoke_toggle_search_tag("ui".into());
+        h.pump_and_render();
+        assert_eq!(h.ui.get_search().as_str(), "#ui");
+        let ui_tag = find_row(&h.ui.get_top_tags(), |t| t.tag == "ui").expect("ui tag present");
+        assert!(ui_tag.active);
+        assert_eq!(h.ui.get_discovery_items().row_count(), 0);
+
+        h.ui.invoke_toggle_search_tag("ui".into());
+        h.pump_and_render();
+        assert_eq!(h.ui.get_search().as_str(), "");
+        assert_eq!(h.ui.get_discovery_items().row_count(), 4);
+
+        // Selecting SortBy::Updated via set_sort sorts newest published_at first.
+        let updated_idx = crate::settings::SortBy::ALL
+            .iter()
+            .position(|&s| s == crate::settings::SortBy::Updated)
+            .unwrap() as i32;
+        h.ui.invoke_set_sort(updated_idx, false);
+        h.pump_and_render();
+        assert_eq!(
+            h.ctx.shared.read_or_recover().settings.sort,
+            crate::settings::SortBy::Updated
+        );
+        let addon_ids: Vec<String> = model_rows(&h.ui.get_items())
+            .into_iter()
+            .filter(|it| it.kind == "addon")
+            .map(|it| it.addon.id.to_string())
+            .collect();
+        assert_eq!(addon_ids, vec!["gamma", "beta", "alpha", "delta"]);
+
+        // Clicking a discovery card focuses/searches and expands its details panel.
+        h.ui.invoke_focus_discovery_addon(url.into(), "delta".into(), "Delta Raid".into());
+        h.pump_and_render();
+        assert_eq!(h.ui.get_search().as_str(), "Delta Raid");
+        assert_eq!(h.ui.get_expanded_key().as_str(), format!("{url}|delta"));
+        assert!(find_row(&h.ui.get_items(), |it| it.kind == "addon-details").is_some());
+    });
+}
+
+#[test]
+fn bundled_discord_onboarding_modal_renders_and_transitions() {
+    run_on_ui_thread(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let pub_key = "ed25519:ctdJmkU3NMRW5EuxOsd2oKwjZXkCSqMffggL6V4n1UY=";
+        let guild_url = "https://guild.onboarding.example";
+        let bundled = tmp.path().join("add-on-me.kdl");
+        std::fs::write(
+            &bundled,
+            format!(
+                "welcome \"Welcome raiders!\"\n\
+                 appearance accent=\"#ff7eb6\"\n\
+                 source \"Guild Raid\" url=\"{guild_url}\" key=\"{pub_key}\" require-discord=#true\n"
+            ),
+        )
+        .unwrap();
+
+        let (ui, win) = create_headless_window();
+        let (mut app, _) = App::open_with_bundled(tmp.path().join("settings.kdl"), Some(&bundled));
+        app.set_expanded_key(String::new());
+        let shared = Arc::new(RwLock::new(app));
+        let rt = SHARED_RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("rt"));
+        let api = SHARED_API.get_or_init(|| Api::new().expect("api")).clone();
+        let ctx = Ctx::new(
+            shared.clone(),
+            api,
+            rt.handle().clone(),
+            Some(ui.as_weak()),
+            Tray::noop(),
+            Drawing::default(),
+            false,
+        );
+        init_static_models(&ui);
+        wire_ui_callbacks(&ui, &ctx);
+        let h = HeadlessHarness {
+            _tmp: tmp,
+            ui,
+            win,
+            buf: RefCell::new(Vec::new()),
+            ctx,
+        };
+        let snap0 = h.ctx.shared.read_or_recover().snapshot();
+        apply(&h.ui, snap0, 2, &Default::default());
+        h.pump_and_render();
+
+        assert!(h.ui.get_show_bundled_prompt());
+        assert_eq!(h.ui.get_bundled_prompt_filename().as_str(), "add-on-me.kdl");
+        assert_eq!(h.ui.get_bundled_prompt_welcome().as_str(), "Welcome raiders!");
+        assert_eq!(h.ui.get_bundled_prompt_servers().row_count(), 1);
+        let srv0 = h.ui.get_bundled_prompt_servers().row_data(0).unwrap();
+        assert_eq!(srv0.name.as_str(), "Guild Raid");
+        assert!(srv0.require_discord);
+        assert!(srv0.key_short.starts_with("ed25519:"));
+        assert!(!h.ui.get_show_bundled_discord_prompt());
+
+        // Accept bundled config with inline autostart off: guided Discord sign-in modal opens immediately.
+        h.ctx
+            .shared
+            .write_or_recover()
+            .accept_bundled_config_with_autostart(Some(false))
+            .unwrap();
+        let snap1 = h.ctx.shared.read_or_recover().snapshot();
+        apply(&h.ui, snap1, 2, &Default::default());
+        h.pump_and_render();
+
+        assert!(!h.ui.get_show_bundled_prompt());
+        assert!(h.ui.get_show_bundled_discord_prompt());
+        assert_eq!(h.ui.get_bundled_discord_source_name().as_str(), "Guild Raid");
+        assert_eq!(h.ui.get_bundled_discord_source_url().as_str(), guild_url);
+        assert_eq!(h.ui.get_bundled_discord_source_initial().as_str(), "G");
+        assert!(!h.ui.get_bundled_discord_has_icon());
+        assert!(!h.ui.get_bundled_discord_signing_in());
+
+        // Live server icon patches directly into the open Discord onboarding modal.
+        {
+            let mut app = h.ctx.shared.write_or_recover();
+            let src = app.source_by_url(guild_url).unwrap().clone();
+            app.apply_auth_info(
+                &src,
+                Some(AuthInfo {
+                    enabled: true,
+                    required: true,
+                    provider: Some("discord".into()),
+                    server_icon: Some(addon_shared::SERVER_ICON_PATH.into()),
+                    ..AuthInfo::default()
+                }),
+            );
+        }
+        let snap_icon = h.ctx.shared.read_or_recover().snapshot();
+        let icon_src = snap_icon
+            .bundled_discord_prompt
+            .as_ref()
+            .and_then(|p| p.icon_source.clone())
+            .expect("bundled discord modal should request server icon");
+        apply(&h.ui, snap_icon, 2, &Default::default());
+        let icon_img = Arc::new(crate::markdown::DecodedImage::from_rgba(2, 2, vec![255; 16]));
+        crate::view_model::patch_icons(&h.ui, vec![(icon_src, icon_img)]);
+        h.pump_and_render();
+        assert!(h.ui.get_bundled_discord_has_icon());
+
+        // Render signing-in spinner state and inline error state cleanly.
+        let signing_set: std::collections::HashSet<String> = [guild_url.to_string()].into_iter().collect();
+        let snap2 = h.ctx.shared.read_or_recover().snapshot();
+        apply(&h.ui, snap2, 2, &signing_set);
+        h.pump_and_render();
+        assert!(h.ui.get_bundled_discord_signing_in());
+
+        h.ui.set_bundled_discord_error("Browser could not be opened.".into());
+        let snap3 = h.ctx.shared.read_or_recover().snapshot();
+        apply(&h.ui, snap3, 2, &Default::default());
+        h.pump_and_render();
+        assert!(!h.ui.get_bundled_discord_signing_in());
+        assert_eq!(
+            h.ui.get_bundled_discord_error().as_str(),
+            "Browser could not be opened."
+        );
+
+        // Render forbidden-role state cleanly.
+        {
+            let mut app = h.ctx.shared.write_or_recover();
+            let src = app.source_by_url(guild_url).unwrap().clone();
+            app.apply_auth_info(
+                &src,
+                Some(AuthInfo {
+                    enabled: true,
+                    required: true,
+                    provider: Some("discord".into()),
+                    user: Some(AuthUser {
+                        id: "42".into(),
+                        username: "guest".into(),
+                    }),
+                    status: Some("forbidden".into()),
+                    message: Some("Missing Guild Member role.".into()),
+                    ..AuthInfo::default()
+                }),
+            );
+        }
+        let snap4 = h.ctx.shared.read_or_recover().snapshot();
+        apply(&h.ui, snap4, 2, &Default::default());
+        h.pump_and_render();
+        assert!(h.ui.get_show_bundled_discord_prompt());
+        assert_eq!(h.ui.get_bundled_discord_auth_status().as_str(), "forbidden");
+        assert_eq!(h.ui.get_bundled_discord_auth_user().as_str(), "guest");
+
+        // Skip dismisses the modal, clears error text, does not pop separate autostart dialog,
+        // and surfaces the starter "Install all" banner when uninstalled trusted addons exist.
+        {
+            let mut app = h.ctx.shared.write_or_recover();
+            app.settings.allow_unsigned = true;
+            app.settings
+                .sources
+                .iter_mut()
+                .find(|s| s.url == guild_url)
+                .unwrap()
+                .key = None;
+            let info = addon_shared::AddonInfo {
+                id: "starter_hud".into(),
+                name: "Starter HUD".into(),
+                version: "1.0.0".into(),
+                path: "StarterHud".into(),
+                ..Default::default()
+            };
+            app.remote.insert(
+                guild_url.to_string(),
+                Ok(vec![RemoteAddon {
+                    info,
+                    has_release: true,
+                }]),
+            );
+        }
+        h.ui.invoke_skip_bundled_discord();
+        h.pump_and_render();
+        assert!(!h.ui.get_show_bundled_discord_prompt());
+        assert!(!h.ui.get_show_autostart_prompt());
+        assert_eq!(h.ui.get_bundled_discord_error().as_str(), "");
+        assert_eq!(h.ui.get_bundled_install_count(), 1);
+        assert_eq!(h.ui.get_bundled_install_source_name().as_str(), "Guild Raid");
+
+        // Dismissing the starter banner hides it cleanly.
+        h.ui.invoke_dismiss_bundled_install_banner();
+        h.pump_and_render();
+        assert_eq!(h.ui.get_bundled_install_count(), 0);
+    });
+}

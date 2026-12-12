@@ -10,7 +10,7 @@ mod zip_inspect;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -274,29 +274,26 @@ struct PendingChallenge {
     created_at: Instant,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct RegisteredAuthorKey {
     pub(crate) public_key: String,
     pub(crate) username: String,
     pub(crate) registered_at: String,
     /// Set when a key was rotated without proving possession of the previous key; forces
     /// moderator review on the user's next submission even when `review_updates` is false.
-    #[serde(default)]
     pub(crate) force_review_next: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct PublishedAddonRecord {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) release: u64,
     pub(crate) path: String,
-    #[serde(flatten)]
     pub(crate) meta: AddonPublishMeta,
     pub(crate) owner_id: String,
     pub(crate) owner_name: String,
-    #[serde(default)]
     pub(crate) collaborators: Vec<CollaboratorInfo>,
 }
 
@@ -432,33 +429,25 @@ impl StoredSubmission {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct PersistedState {
-    #[serde(default)]
     pub(crate) keys: BTreeMap<String, RegisteredAuthorKey>,
-    #[serde(default)]
     pub(crate) addons: BTreeMap<String, PublishedAddonRecord>,
-    #[serde(default)]
     pub(crate) submissions: Vec<StoredSubmission>,
-    #[serde(default)]
     pub(crate) collaborator_requests: Vec<CollaboratorRequestInfo>,
     /// Replay cache persisted across restarts (`user_id:sig_hex -> unix_secs`).
-    #[serde(default)]
     pub(crate) recent_sigs: BTreeMap<String, i64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub(crate) struct AuditEntry {
     pub(crate) timestamp: String,
     pub(crate) action: &'static str,
     pub(crate) actor_id: String,
     pub(crate) actor_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) addon_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) target_id: Option<String>,
     pub(crate) outcome: &'static str,
-    #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) detail: String,
 }
 
@@ -733,10 +722,6 @@ impl PublishService {
         }
     }
 
-    fn audit_log_path(&self) -> PathBuf {
-        self.config.state_dir.join("audit.jsonl")
-    }
-
     fn staged_zip_path(&self, submission_id: &str) -> PathBuf {
         self.config
             .state_dir
@@ -914,18 +899,8 @@ impl PublishService {
                 }
             });
         }
-        let path = self.audit_log_path();
         let db = Arc::clone(&self.db);
-        let Ok(mut line) = serde_json::to_string(&entry) else {
-            return;
-        };
-        line.push('\n');
-        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-            db.insert_audit_entry(&entry)?;
-            append_private_line(&path, line.as_bytes())?;
-            Ok(())
-        })
-        .await;
+        let res = tokio::task::spawn_blocking(move || db.insert_audit_entry(&entry)).await;
         if let Err(e) = res {
             tracing::error!(error = %e, "publish audit log join error");
         } else if let Ok(Err(e)) = res {
@@ -1860,21 +1835,26 @@ pub(super) fn prune_unpublished_quarantine(unpublished_root: &Path) {
     }
 }
 
-/// Verifies publish SQLite/state consistency against the live catalog directory (`addon-server verify`).
-/// Returns `Ok(None)` if no publish state exists in `publish_dir`, or `Ok(Some(issues))`.
+/// Reads recorded audit action names from `publish_dir/publish.db` (empty when absent).
+#[doc(hidden)]
+pub fn read_audit_actions(publish_dir: &Path) -> anyhow::Result<Vec<String>> {
+    match PublishDb::open_readonly(publish_dir)? {
+        Some(db) => db.list_audit_actions(),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Verifies publish SQLite consistency against the live catalog directory (`addon-server verify`).
+/// Returns `Ok(None)` if no `publish.db` exists in `publish_dir`, or `Ok(Some(issues))`.
 pub fn verify_publish_consistency(catalog_dir: &Path, publish_dir: &Path) -> anyhow::Result<Option<Vec<String>>> {
-    let mut issues = Vec::new();
-    let state = if let Some(db) = PublishDb::open_readonly(publish_dir)? {
-        if let Err(e) = db.integrity_check() {
-            issues.push(format!("{e:#}"));
-        }
-        db.load_all()?
-    } else if let Some(bytes) = read_no_symlink(&publish_dir.join(crate::publish_db::LEGACY_STATE_JSON_FILE))? {
-        serde_json::from_slice::<PersistedState>(&bytes)
-            .with_context(|| format!("parsing legacy state.json in {}", publish_dir.display()))?
-    } else {
+    let Some(db) = PublishDb::open_readonly(publish_dir)? else {
         return Ok(None);
     };
+    let mut issues = Vec::new();
+    if let Err(e) = db.integrity_check() {
+        issues.push(format!("{e:#}"));
+    }
+    let state = db.load_all()?;
 
     for (id, rec) in &state.addons {
         let zip_path = catalog_dir.join(format!("{id}.zip"));

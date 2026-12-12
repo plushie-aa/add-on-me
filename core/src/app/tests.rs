@@ -2935,3 +2935,367 @@ fn media_cache_enforces_lru_byte_budgets_and_trim_for_idle() {
     assert!(app.parsed_readmes.lock_or_recover().is_empty());
     assert!(app.publish_status.is_empty());
 }
+
+#[test]
+fn discovery_updated_sort_top_tags_and_shelf() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = App::open(dir.path().join("settings.kdl"));
+    let url = "https://aac.gaijin.dev";
+    app.settings.sources.clear();
+    app.settings.sources.push(Source {
+        name: "ArcheAge Classic".into(),
+        url: url.into(),
+        kind: SourceKind::Classic,
+        ..Source::default()
+    });
+    app.settings.selected_source = Some(url.into());
+    app.settings.installed_first = false;
+
+    let make = |id: &str,
+                name: &str,
+                tags: &[&str],
+                downloads: u64,
+                like: Option<u8>,
+                added: Option<&str>,
+                published: Option<&str>| RemoteAddon {
+        info: AddonInfo {
+            id: id.into(),
+            name: name.into(),
+            version: "1.0.0".into(),
+            path: id.into(),
+            tags: tags.iter().map(|s| (*s).into()).collect(),
+            downloads: Some(downloads),
+            like_percentage: like,
+            votes: like.map(|_| 50),
+            added_at: added.map(Into::into),
+            published_at: published.map(Into::into),
+            ..AddonInfo::default()
+        },
+        has_release: true,
+    };
+
+    app.remote.insert(
+        url.into(),
+        Ok(vec![
+            make(
+                "old-pop",
+                "Old Popular",
+                &["ui", "hud"],
+                9_000,
+                Some(99),
+                Some("2025-01-01T00:00:00Z"),
+                Some("2025-02-01T00:00:00Z"),
+            ),
+            make(
+                "fresh-upd",
+                "Fresh Update",
+                &["ui", "combat"],
+                300,
+                Some(92),
+                Some("2025-03-01T00:00:00Z"),
+                Some("2026-12-10T00:00:00Z"),
+            ),
+            make(
+                "brand-new",
+                "Brand New",
+                &["ui", "trade"],
+                50,
+                None,
+                Some("2026-12-09T00:00:00Z"),
+                None,
+            ),
+            make(
+                "mid-pop",
+                "Mid Popular",
+                &["combat", "raid"],
+                4_500,
+                Some(95),
+                Some("2025-06-01T00:00:00Z"),
+                Some("2025-06-01T00:00:00Z"),
+            ),
+            make(
+                "already-in",
+                "Already Installed",
+                &["combat"],
+                50_000,
+                Some(100),
+                Some("2026-12-11T00:00:00Z"),
+                Some("2026-12-11T00:00:00Z"),
+            ),
+        ]),
+    );
+    app.settings.addons.push(ManagedAddon {
+        id: "already-in".into(),
+        name: "Already Installed".into(),
+        path: "already-in".into(),
+        version: "1.0.0".into(),
+        source: app.settings.sources[0].clone(),
+        install_dir: dir.path().to_path_buf(),
+        ..ManagedAddon::default()
+    });
+
+    // 1. SortBy::Updated uses published_at falling back to added_at (newest first).
+    app.settings.sort = SortBy::Updated;
+    app.settings.descending = false;
+    let ids: Vec<String> = app.rows().into_iter().map(|r| r.id).collect();
+    assert_eq!(ids, vec!["already-in", "fresh-upd", "brand-new", "mid-pop", "old-pop"]);
+    app.settings.descending = true;
+    let ids_rev: Vec<String> = app.rows().into_iter().map(|r| r.id).collect();
+    assert_eq!(
+        ids_rev,
+        vec!["old-pop", "mid-pop", "brand-new", "fresh-upd", "already-in"]
+    );
+    app.settings.descending = false;
+
+    // 2. Top tags + discovery shelf on selected catalog source.
+    let snap = app.snapshot();
+    assert_eq!(
+        snap.top_tags,
+        vec![
+            ("combat".into(), 3),
+            ("ui".into(), 3),
+            ("hud".into(), 1),
+            ("raid".into(), 1),
+            ("trade".into(), 1),
+        ]
+    );
+    // Discovery excludes already-installed addon, picks top 2 recent + top 2 popular.
+    let disc_ids: Vec<&str> = snap.discovery_items.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(disc_ids, vec!["fresh-upd", "brand-new", "old-pop", "mid-pop"]);
+    assert_eq!(snap.discovery_items[0].badge, "Updated");
+    assert_eq!(snap.discovery_items[1].badge, "New");
+    assert_eq!(snap.discovery_items[2].badge, "99% · 9.0k");
+    assert!(snap.discovery_items[2].has_rating);
+
+    // 3. Searching keeps top_tags stable while hiding the discovery shelf.
+    app.query = "#ui".into();
+    let filtered = app.snapshot();
+    assert_eq!(filtered.top_tags, snap.top_tags);
+    assert!(filtered.discovery_items.is_empty());
+
+    // 4. Dashboard and All sources do not show the catalog discovery shelf.
+    app.query.clear();
+    app.settings.selected_source = Some(DASHBOARD_KEY.into());
+    assert!(app.snapshot().discovery_items.is_empty());
+    app.settings.selected_source = Some(ALL_SOURCES_KEY.into());
+    assert!(app.snapshot().discovery_items.is_empty());
+}
+
+#[test]
+fn bundled_config_discord_onboarding_modal_flow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pub_key = addon_shared::format_public_key(&SigningKey::from_bytes(&[29; 32]).verifying_key());
+    let guild_url = "https://guild.example";
+    let bundled = tmp.path().join("dist/add-on-me.kdl");
+    write(
+        &bundled,
+        format!("source \"Guild Hub\" url=\"{guild_url}\" key=\"{pub_key}\"\n"),
+    );
+
+    // 1. Auto-detected Discord requirement after accepting bundled config.
+    let (mut app, _) = App::open_with_bundled(tmp.path().join("settings.kdl"), Some(&bundled));
+    assert!(app.snapshot().bundled_prompt.is_some());
+    assert!(app.snapshot().bundled_discord_prompt.is_none());
+
+    app.accept_bundled_config().unwrap();
+    // While awaiting the initial /api/auth/info check, autostart stays suppressed.
+    let mid = app.snapshot();
+    assert!(mid.bundled_prompt.is_none());
+    assert!(mid.bundled_discord_prompt.is_none());
+    assert!(!mid.show_autostart_prompt);
+
+    let src = app.source_by_url(guild_url).unwrap().clone();
+    app.apply_auth_info(
+        &src,
+        Some(addon_shared::AuthInfo {
+            enabled: true,
+            required: true,
+            provider: Some("discord".into()),
+            ..addon_shared::AuthInfo::default()
+        }),
+    );
+    app.finish_bundled_auth_check_for(std::slice::from_ref(&src));
+
+    let prompt = app
+        .snapshot()
+        .bundled_discord_prompt
+        .expect("Discord onboarding modal should open immediately");
+    assert_eq!(prompt.source_url, guild_url);
+    assert_eq!(prompt.source_name, "Guild Hub");
+    assert_eq!((prompt.step, prompt.total), (1, 1));
+    assert!(!app.snapshot().show_autostart_prompt);
+
+    // Signed in without required role: modal stays open with forbidden status.
+    app.apply_auth_info(
+        &src,
+        Some(addon_shared::AuthInfo {
+            enabled: true,
+            required: true,
+            provider: Some("discord".into()),
+            user: Some(addon_shared::AuthUser {
+                id: "1".into(),
+                username: "altuser".into(),
+            }),
+            status: Some("forbidden".into()),
+            message: Some("Need Raider role.".into()),
+            ..addon_shared::AuthInfo::default()
+        }),
+    );
+    let forbidden = app
+        .snapshot()
+        .bundled_discord_prompt
+        .expect("forbidden user stays in onboarding modal");
+    assert_eq!(forbidden.auth_status, "forbidden");
+    assert_eq!(forbidden.auth_user, "altuser");
+    assert_eq!(forbidden.auth_message, "Need Raider role.");
+
+    // Sign out keeps the modal open so user can switch Discord accounts.
+    app.sign_out_source(guild_url).unwrap();
+    let after_out = app
+        .snapshot()
+        .bundled_discord_prompt
+        .expect("modal remains open after sign-out");
+    assert!(after_out.auth_user.is_empty());
+    assert!(after_out.auth_status.is_empty());
+
+    // Successful sign-in dismisses the modal, selects the guild source, and unblocks autostart.
+    app.apply_auth_info(
+        &src,
+        Some(addon_shared::AuthInfo {
+            enabled: true,
+            required: true,
+            provider: Some("discord".into()),
+            user: Some(addon_shared::AuthUser {
+                id: "2".into(),
+                username: "mainuser".into(),
+            }),
+            status: Some("ok".into()),
+            ..addon_shared::AuthInfo::default()
+        }),
+    );
+    let done = app.snapshot();
+    assert!(done.bundled_discord_prompt.is_none());
+    assert_eq!(done.selected_source, guild_url);
+    if crate::autostart::is_supported() {
+        assert!(done.show_autostart_prompt);
+    }
+
+    // 2. Explicit `require-discord=#true` in bundled config opens modal immediately (multi-server).
+    let bundled2 = tmp.path().join("dist2/add-on-me.kdl");
+    write(
+        &bundled2,
+        format!(
+            "source \"One\" url=\"https://one.example\" key=\"{pub_key}\" require-discord=#true\n\
+             source \"Two\" url=\"https://two.example\" key=\"{pub_key}\" require-discord=#true\n"
+        ),
+    );
+    let (mut app2, _) = App::open_with_bundled(tmp.path().join("settings2.kdl"), Some(&bundled2));
+    app2.accept_bundled_config().unwrap();
+    let p1 = app2
+        .snapshot()
+        .bundled_discord_prompt
+        .expect("hinted server opens modal immediately");
+    assert_eq!((p1.source_name.as_str(), p1.step, p1.total), ("One", 1, 2));
+    app2.skip_bundled_discord_prompt();
+    let p2 = app2
+        .snapshot()
+        .bundled_discord_prompt
+        .expect("second server advances to step 2");
+    assert_eq!((p2.source_name.as_str(), p2.step, p2.total), ("Two", 2, 2));
+    app2.skip_bundled_discord_prompt();
+    assert!(app2.snapshot().bundled_discord_prompt.is_none());
+}
+
+#[tokio::test]
+async fn bundled_onboarding_welcome_inline_autostart_and_install_all_banner() {
+    let env = TestEnv::new();
+    let served = env.tmp.path().join("served_guild");
+    write_addon(
+        &served,
+        "raid_hud",
+        &[("RaidHud/main.lua", "return { v = 1 }")],
+        "name \"Raid HUD\"\nversion \"1.0\"\npath \"RaidHud\"\n",
+    );
+    write_addon(
+        &served,
+        "loot_track",
+        &[("LootTrack/main.lua", "return { v = 1 }")],
+        "name \"Loot Track\"\nversion \"1.0\"\npath \"LootTrack\"\n",
+    );
+    let url = start_addon_server(served).await;
+
+    let key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+    let pub_key = addon_shared::format_public_key(&key.verifying_key());
+    let bundled = env.tmp.path().join("dist/add-on-me.kdl");
+    write(
+        &bundled,
+        format!(
+            "welcome \"Welcome to House of Mantis!\"\n\
+             appearance accent=\"#ff7eb6\"\n\
+             source \"House of Mantis\" url=\"https://mantis.example\" key=\"{pub_key}\" require-discord=#true\n"
+        ),
+    );
+
+    let (mut app, _) = App::open_with_bundled(env.tmp.path().join("settings_onboard.kdl"), Some(&bundled));
+    app.settings.default_install_dir = Some(env.tmp.path().join("missing/addons"));
+    assert!(
+        !app.snapshot()
+            .bundled_prompt
+            .expect("bundled prompt should open")
+            .install_dir_detected
+    );
+    std::fs::create_dir_all(&env.addons).unwrap();
+    app.settings.default_install_dir = Some(env.addons.clone());
+    let prompt = app.snapshot().bundled_prompt.expect("bundled prompt should open");
+    assert_eq!(prompt.filename, "add-on-me.kdl");
+    assert_eq!(prompt.welcome, "Welcome to House of Mantis!");
+    assert_eq!(prompt.servers.len(), 1);
+    assert_eq!(prompt.servers[0].name, "House of Mantis");
+    assert_eq!(prompt.servers[0].key, pub_key);
+    assert!(prompt.servers[0].key_short.starts_with("ed25519:"));
+    assert!(prompt.servers[0].key_short.len() < pub_key.len());
+    assert!(prompt.servers[0].require_discord);
+    assert!(prompt.install_dir_detected);
+    assert_eq!(prompt.show_autostart_option, crate::autostart::is_supported());
+    assert!(prompt.preferences.iter().any(|p| p.contains("#ff7eb6")));
+
+    // Accepting with an inline autostart decision suppresses any separate autostart modal later.
+    app.accept_bundled_config_with_autostart(Some(false)).unwrap();
+    assert!(app.settings.autostart_prompted);
+    app.skip_bundled_discord_prompt();
+    assert!(!app.snapshot().show_autostart_prompt);
+
+    // Starter "Install all" banner appears on the newly onboarded bundled server when 0 addons are installed,
+    // installs all trusted addons in one click, and disappears afterwards.
+    let shared = env.shared(vec![src("Guild Pack", &url)], true, true);
+    {
+        let mut a = shared.write_or_recover();
+        a.settings.selected_source = Some(url.clone());
+        a.bundled_install_banner_url = Some(url.clone());
+        a.save().unwrap();
+    }
+    refresh(&shared, &env.api).await.unwrap();
+    {
+        let snap = shared.read_or_recover().snapshot();
+        let banner = snap.bundled_install_banner.expect("starter banner should show");
+        assert_eq!(
+            (banner.source_url.as_str(), banner.source_name.as_str(), banner.count),
+            (url.as_str(), "Guild Pack", 2)
+        );
+    }
+
+    // Filtering hides the banner temporarily without permanently dismissing it.
+    {
+        let mut a = shared.write_or_recover();
+        a.query = "Raid".into();
+        assert!(a.snapshot().bundled_install_banner.is_none());
+        a.query.clear();
+        assert!(a.snapshot().bundled_install_banner.is_some());
+    }
+
+    let summary = install_all_from_source(&shared, &env.api, &url).await.unwrap();
+    assert!(summary.contains("Installed 2 addons"), "{summary}");
+    assert!(env.addons.join("RaidHud/main.lua").exists());
+    assert!(env.addons.join("LootTrack/main.lua").exists());
+    assert!(shared.read_or_recover().snapshot().bundled_install_banner.is_none());
+}

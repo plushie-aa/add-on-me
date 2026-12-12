@@ -1,5 +1,6 @@
-use super::list::{addon_monogram, format_compact_metrics};
+use super::list::addon_monogram;
 use super::*;
+use crate::app::format_compact_metrics;
 use crate::AddonRow;
 
 #[test]

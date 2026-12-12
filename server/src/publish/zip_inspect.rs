@@ -911,6 +911,7 @@ fn is_previewable_text_path(rel: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use zip::{write::SimpleFileOptions, ZipWriter};
 
     fn build_zip(files: &[(&str, &[u8])]) -> Vec<u8> {

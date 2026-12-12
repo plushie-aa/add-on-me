@@ -1,7 +1,7 @@
 // Shared theme colours and UI data structs.
 
 export global Theme {
-    in-out property <color> accent: #60cdff;
+    in-out property <color> accent: #ff7eb6;
     in-out property <color> on-accent: #000000;
 }
 
@@ -333,4 +333,33 @@ export struct SidebarSourceItem {
     selected: bool,
     // Non-empty on the first item of a sidebar group ("SERVERS" or "LOCAL & DIRECT").
     group-header: string,
+}
+
+export struct TagFilterItem {
+    tag: string,
+    count: int,
+    active: bool,
+}
+
+export struct DiscoveryCardItem {
+    source-url: string,
+    id: string,
+    name: string,
+    author: string,
+    description: string,
+    badge: string,
+    badge-tone: string,
+    has-rating: bool,
+    initial: string,
+    icon: image,
+    has-icon: bool,
+}
+
+export struct BundledServerItem {
+    name: string,
+    url: string,
+    key: string,
+    key-short: string,
+    auto-update: bool,
+    require-discord: bool,
 }

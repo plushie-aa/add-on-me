@@ -1,10 +1,10 @@
 // Modal overlay dialogs built on the shared ModalDialog shell.
 
-import { Theme, Colors, MarkdownBlock, UpdatePreviewItem } from "theme.slint";
+import { Theme, Colors, MarkdownBlock, UpdatePreviewItem, BundledServerItem } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
 import {
-    ScrollView, Spinner, AccentButton, SoftButton, LineEdit, CheckBox, Badge, SegmentedControl,
-    ModalDialog, MarkdownView, DropZone, VCenter, SubCard, AlertBanner,
+    ScrollView, Spinner, AccentButton, SoftButton, CopyButton, LineEdit, CheckBox, Badge, SegmentedControl,
+    ModalDialog, MarkdownView, DropZone, SourceAvatar, VCenter, SubCard, AlertBanner,
     SubmissionInspectBar, SubmissionFileHeader, SubmissionFileList, SubmissionDiffBody
 } from "components.slint";
 
@@ -447,8 +447,8 @@ component ReviewChangesBody inherits VerticalLayout {
         font-weight: 600;
     }
     ScrollView {
-        vertical-stretch: 1;
-        VerticalLayout {
+        height: min(review-list.preferred-height, 220px);
+        review-list := VerticalLayout {
             spacing: 6px;
             padding-right: 8px;
             alignment: start;
@@ -482,31 +482,479 @@ component ReviewChangesBody inherits VerticalLayout {
     }
 }
 
-// Security consent gate for an unreviewed bundled `add-on-me.kdl` beside the binary.
+// Security consent & first-run setup modal for an unreviewed bundled `add-on-me.kdl` beside the binary.
 export component BundledConfigDialog inherits ModalDialog {
     in property <string> config-path;
-    in property <[string]> items;
-    callback apply();
+    in property <string> config-filename: "add-on-me.kdl";
+    in property <string> welcome-note;
+    in property <[BundledServerItem]> servers;
+    in property <[string]> preferences;
+    in property <string> install-dir;
+    in property <bool> install-dir-detected: false;
+    in property <bool> can-browse: false;
+    in property <bool> show-autostart-option: false;
+    in-out property <bool> autostart-checked: false;
+
+    callback apply(bool);
     callback ignore();
+    callback browse-install-dir();
+    callback copy-text(string, string);
 
-    title: "⚠ Bundled configuration detected";
-    subtitle: root.config-path;
-    max-dialog-width: 560px;
-    max-dialog-height: 460px;
+    title: "Bundled setup detected";
+    subtitle: "From " + root.config-filename;
+    max-dialog-width: 520px;
     closable: false;
-    accent-color: Colors.attention;
-    card-border-color: Colors.attention.with-alpha(0.55);
+    accent-color: Theme.accent;
 
-    ReviewChangesBody {
-        warning-tone: true;
-        banner-heading: "Only apply this file if you trust whoever gave you this download.";
-        banner-body: "An untrusted or planted add-on-me.kdl (for example, in a shared Downloads folder or a repackaged zip) can add third-party addon servers. Delete the file if you did not expect it.";
-        list-heading: "Changes this file wants to apply:";
-        items: root.items;
-        cancel-label: "Ignore";
-        confirm-label: "Apply config";
-        cancel-clicked => { root.ignore(); }
-        confirm-clicked => { root.apply(); }
+    VerticalLayout {
+        spacing: 10px;
+
+        if root.welcome-note != "": SubCard {
+            radius: 7px;
+            pad: 10px;
+            gap: 0px;
+            stroke: Theme.accent.with-alpha(0.35);
+            Text {
+                text: root.welcome-note;
+                color: Colors.text;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        AlertBanner {
+            tone: Colors.attention;
+            radius: 7px;
+            pad: 8px;
+            gap: 2px;
+            fill-alpha: 0.1;
+            stroke-alpha: 0.35;
+            Text {
+                text: "Only apply this setup if you trust who gave you this download.";
+                color: Colors.attention;
+                font-size: 12px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Delete " + root.config-filename + " if you did not expect a bundled config.";
+                color: Colors.text-soft;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.servers.length > 0 || root.preferences.length > 0: ScrollView {
+            height: min(bundled-list.preferred-height, 210px);
+            bundled-list := VerticalLayout {
+                spacing: 7px;
+                padding-right: 4px;
+                alignment: start;
+
+                for s[si] in root.servers: SubCard {
+                    radius: 7px;
+                    pad: 10px;
+                    gap: 4px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        Text {
+                            min-width: 0px;
+                            text: s.name;
+                            color: Colors.text;
+                            font-size: 13px;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        VCenter { Badge { text: "Pinned key"; tint: Colors.ok; } }
+                        if s.require-discord: VCenter { Badge { text: "Discord sign-in"; tint: Colors.members; } }
+                        if s.auto-update: VCenter { Badge { text: "Auto-update"; tint: Theme.accent; } }
+                    }
+                    Text {
+                        min-width: 0px;
+                        text: s.url;
+                        color: Colors.text-soft;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                    if s.key-short != "": HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        Text {
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            text: s.key-short;
+                            color: Colors.muted;
+                            font-size: 10px;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        VCenter {
+                            CopyButton {
+                                size: "xs";
+                                label: "Copy key";
+                                value: s.key;
+                                tag: "bundled-key-" + si;
+                                copy-text(v, t) => { root.copy-text(v, t); }
+                            }
+                        }
+                    }
+                }
+
+                if root.preferences.length > 0: SubCard {
+                    radius: 7px;
+                    pad: 9px;
+                    gap: 3px;
+                    Text {
+                        text: "First-run defaults";
+                        color: Colors.muted;
+                        font-size: 11px;
+                        font-weight: 600;
+                    }
+                    for pref in root.preferences: Text {
+                        text: "· " + pref;
+                        color: Colors.text-soft;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        SubCard {
+            radius: 7px;
+            pad: 9px;
+            gap: 3px;
+            HorizontalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Game addon folder";
+                    color: Colors.text;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                VCenter {
+                    Badge {
+                        text: root.install-dir-detected ? "Detected" : "Check folder";
+                        tint: root.install-dir-detected ? Colors.ok : Colors.attention;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if root.can-browse: VCenter {
+                    SoftButton {
+                        text: "Browse…";
+                        size: "xs";
+                        height: 22px;
+                        pad-x: 8px;
+                        clicked => { root.browse-install-dir(); }
+                    }
+                }
+            }
+            Text {
+                min-width: 0px;
+                text: root.install-dir != "" ? root.install-dir : "No addon folder selected yet";
+                color: Colors.muted;
+                font-size: 11px;
+                overflow: elide;
+            }
+        }
+
+        if root.show-autostart-option: Rectangle {
+            height: 28px;
+            border-radius: 6px;
+            background: autostart-ta.has-hover ? Colors.subtle-fill : transparent;
+            autostart-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.autostart-checked = !root.autostart-checked; }
+            }
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 6px;
+                spacing: 8px;
+                VCenter {
+                    CheckBox {
+                        checked: root.autostart-checked;
+                        toggled => { root.autostart-checked = !root.autostart-checked; }
+                    }
+                }
+                Text {
+                    text: "Start add on me in the system tray at login";
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+            }
+        }
+
+        Text {
+            min-width: 0px;
+            text: root.config-path;
+            color: Colors.muted.with-alpha(0.75);
+            font-size: 10px;
+            overflow: elide;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 2px;
+            SoftButton {
+                text: "Ignore";
+                clicked => { root.ignore(); }
+            }
+            AccentButton {
+                text: "Apply & continue";
+                clicked => { root.apply(root.autostart-checked); }
+            }
+        }
+    }
+}
+
+component OnboardingStepRow inherits HorizontalLayout {
+    in property <string> num;
+    in property <string> heading;
+    in property <string> body;
+    in property <bool> active: false;
+    in property <bool> done: false;
+
+    spacing: 10px;
+    alignment: start;
+
+    VCenter {
+        Rectangle {
+            width: 22px;
+            height: 22px;
+            border-radius: 11px;
+            border-width: 1px;
+            border-color: root.done ? Colors.ok
+                : root.active ? Colors.members
+                : Colors.border;
+            background: root.done ? Colors.ok.with-alpha(0.18)
+                : root.active ? Colors.members.with-alpha(0.24)
+                : Colors.inset;
+            if root.active: Spinner {
+                x: 4px;
+                y: 4px;
+                width: 14px;
+                height: 14px;
+                indeterminate: true;
+            }
+            if !root.active: Text {
+                width: 100%;
+                height: 100%;
+                text: root.num;
+                color: root.done ? Colors.ok : Colors.text;
+                font-size: 11px;
+                font-weight: 700;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 1px;
+        Text {
+            text: root.heading;
+            color: Colors.text;
+            font-size: 12px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.body;
+            color: Colors.muted;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// Guided Discord sign-in onboarding walkthrough for bundled config servers requiring Discord auth.
+export component BundledDiscordDialog inherits ModalDialog {
+    in property <string> server-name;
+    in property <string> server-url;
+    in property <string> server-initial;
+    in property <image> server-icon;
+    in property <bool> has-server-icon: false;
+    in property <int> step: 1;
+    in property <int> total: 1;
+    in property <bool> signing-in: false;
+    in property <string> auth-user;
+    in property <string> auth-status;
+    in property <string> auth-message;
+    in property <string> error-text;
+
+    callback sign-in();
+    callback cancel-sign-in();
+    callback sign-out();
+    callback skip();
+
+    title: "Sign in with Discord";
+    subtitle: root.total > 1
+        ? "Server " + root.step + " of " + root.total + " · " + root.server-name
+        : root.server-name;
+    max-dialog-width: 520px;
+    closable: false;
+    accent-color: root.auth-status == "forbidden" ? Colors.attention : Colors.members;
+
+    VerticalLayout {
+        spacing: 12px;
+
+        SubCard {
+            radius: 7px;
+            pad: 10px;
+            gap: 0px;
+            HorizontalLayout {
+                spacing: 10px;
+                VCenter {
+                    SourceAvatar {
+                        kind: "server";
+                        initial: root.server-initial != "" ? root.server-initial : "?";
+                        icon: root.server-icon;
+                        has-icon: root.has-server-icon;
+                        size: 32px;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: root.server-name;
+                        color: Colors.text;
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.server-url;
+                        color: Colors.muted;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+
+        if root.auth-status == "forbidden": AlertBanner {
+            tone: Colors.attention;
+            Text {
+                text: "Signed in as @" + root.auth-user + ", but access was denied.";
+                color: Colors.attention;
+                font-size: 12px;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            Text {
+                text: root.auth-message != ""
+                    ? root.auth-message
+                    : "This Discord account is missing a required role on " + root.server-name + ". Switch Discord accounts or ask an administrator for access.";
+                color: Colors.text-soft;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.auth-status != "forbidden": VerticalLayout {
+            spacing: 10px;
+            Text {
+                text: root.server-name + " requires Discord sign-in before you can browse or install its addons.";
+                color: Colors.text-soft;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            SubCard {
+                radius: 7px;
+                pad: 11px;
+                gap: 9px;
+                OnboardingStepRow {
+                    num: "1";
+                    heading: "Open Discord in your browser";
+                    body: "Click \"Sign in with Discord\" below to launch the secure Discord sign-in page.";
+                    done: root.signing-in;
+                }
+                OnboardingStepRow {
+                    num: "2";
+                    heading: "Authorize server membership";
+                    body: "Approve the prompt so " + root.server-name + " can verify your Discord account and roles.";
+                    active: root.signing-in;
+                }
+                OnboardingStepRow {
+                    num: "3";
+                    heading: "Return to add on me";
+                    body: "This window connects automatically and loads your addons as soon as you finish.";
+                }
+            }
+        }
+
+        if root.signing-in: AlertBanner {
+            tone: Colors.members;
+            HorizontalLayout {
+                spacing: 8px;
+                VCenter { Spinner { indeterminate: true; width: 14px; height: 14px; } }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 2px;
+                    Text {
+                        text: "Waiting for Discord sign-in in your browser…";
+                        color: Colors.text;
+                        font-size: 12px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: "Finish authorizing in your browser tab, or cancel to try again.";
+                        color: Colors.text-soft;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+
+        if !root.signing-in && root.error-text != "": AlertBanner {
+            tone: Colors.error;
+            Text {
+                text: root.error-text;
+                color: Colors.error;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 4px;
+
+            if root.auth-status == "forbidden": SoftButton {
+                text: "Continue anyway";
+                clicked => { root.skip(); }
+            }
+            if root.auth-status == "forbidden": AccentButton {
+                text: "Sign out & switch account";
+                clicked => { root.sign-out(); }
+            }
+
+            if root.auth-status != "forbidden": SoftButton {
+                text: "Skip for now";
+                clicked => { root.skip(); }
+            }
+            if root.auth-status != "forbidden" && root.signing-in: SoftButton {
+                text: "Cancel sign-in";
+                clicked => { root.cancel-sign-in(); }
+            }
+            if root.auth-status != "forbidden" && !root.signing-in: AccentButton {
+                text: root.error-text != "" ? "Try again" : "Sign in with Discord";
+                clicked => { root.sign-in(); }
+            }
+        }
     }
 }
 
@@ -520,11 +968,9 @@ export component ProfileImportDialog inherits ModalDialog {
 
     title: root.has-unpinned-sources ? "⚠ Review addon profile before importing" : "Review addon profile";
     subtitle: root.profile-path;
-    max-dialog-width: 560px;
-    max-dialog-height: 480px;
+    max-dialog-width: 540px;
     closable: !root.busy;
     accent-color: root.has-unpinned-sources ? Colors.attention : Theme.accent;
-    card-border-color: root.has-unpinned-sources ? Colors.attention.with-alpha(0.55) : Colors.border;
 
     ReviewChangesBody {
         warning-tone: root.has-unpinned-sources;
@@ -869,7 +1315,7 @@ export component ColorPickerDialog inherits ModalDialog {
             LineEdit {
                 horizontal-stretch: 1;
                 text <=> SettingsState.color-picker-hex;
-                placeholder-text: "#60cdff";
+                placeholder-text: "#ff7eb6";
                 edited(t) => { SettingsState.picker-set-hex(t); }
                 accepted => { SettingsState.picker-apply(); }
             }

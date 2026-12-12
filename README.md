@@ -12,7 +12,7 @@ Addon manager for **ArcheAge Classic** with private addon servers, auto-updates,
 - optional per-file sync
 - client and addon autoupdates
 - addon publishing & moderator review queue via Discord linking
-- built-in theme presets, full custom palette + HSV color wheel, and shareable theme codes
+- themeable
 
 > **Windows SmartScreen:** prebuilt `.exe` downloads are unsigned. click **More info -> Run anyway**.
 
@@ -24,22 +24,26 @@ always run the gui in `--release` or else you will have terrible performance.
 
 ```sh
 cargo run --release -p add-on-me                 # -- --tray (minimized) or -- --preview (clean isolated sandbox)
-cargo build --release -p add-on-me               
+cargo build --release -p add-on-me
 cargo build --release --bin add-on-me --target x86_64-pc-windows-gnu # windows
 ```
 
 ### Configuration
 
 - auto-detects addon folder
-- settings stored in `~/.config/add-on-me/settings.kdl` or `%APPDATA%\add-on-me\settings.kdl`. override with `ADD_ON_ME_SETTINGS`. add `trusted-certificate "/path/to/ca.pem"` for a private CA.
+- settings stored in 
+    - linux `~/.config/add-on-me/settings.kdl`
+    - windows `%APPDATA%\add-on-me\settings.kdl`
+    - override with `ADD_ON_ME_SETTINGS`
+    - add `trusted-certificate "/path/to/ca.pem"` for a private CA.
 - `add-on-me.kdl` beside the binary or set `ADD_ON_ME_BUNDLED_CONFIG` to pre-configure servers (`source "Name" url="https://..." key="ed25519:..."`) or first-run accent
-- defaults to Slint's OpenGL renderer (falling back to CPU automatically if unavailable); switch to CPU software rendering under **Settings -> Advanced**, or override with `SLINT_BACKEND`.
+- defaults to Slint's OpenGL renderer (falling back to CPU automatically if unavailable); switch to CPU software rendering under **Settings**, or override with `SLINT_BACKEND`.
 
 ---
 
 ## Server (`addon-server`)
 
-Serves `<id>.zip` addons, synced files, signed client updates, and optional in-client publishing over HTTPS.
+serves addons, synced files, signed client updates, and optional in-client publishing
 
 ```sh
 # production (HTTPS required)
@@ -55,9 +59,11 @@ cargo run -p addon-server -- --dir example-addons --dev-http
 ADDON_DOMAIN=addons.example.com docker compose up -d --build
 ```
 
-Precedence for server settings: CLI flags > environment variables (`ADDON_SERVER_*`, `DISCORD_*`, `PUBLISH_*`, `*_FILE` secret files) > `addon-server.kdl` (auto-loaded next to the binary unless `--no-config` is passed) > defaults. Control log verbosity with `RUST_LOG` (default: `addon_server=info,warn`).
+CLI flags > environment variables (`ADDON_SERVER_*`, `DISCORD_*`, `PUBLISH_*`, `*_FILE` secret files) > `addon-server.kdl`.
 
-### Folder layout & `<id>.kdl`
+`RUST_LOG` sets log verbosity (default: `addon_server=info,warn`).
+
+### folder layout & `<id>.kdl`
 
 ```text
 addons/
@@ -74,7 +80,7 @@ addons/
 
 ### Packing & signing
 
-Ensure you keep `publisher.key` offline unless online publishing is enabled!
+keep `publisher.key` offline unless online publishing is enabled!
 
 ```sh
 addon-server keygen --out ~/publisher.key
@@ -84,7 +90,7 @@ addon-server sign --bump --dir addons
 addon-server verify --dir addons
 ```
 
-For frequently changing non-code `live=#true` files, delegate a separate key:
+for `live=#true` files, you may optionally delegate a separate key:
 
 ```sh
 addon-server keygen --out ~/data.key
@@ -95,9 +101,9 @@ addon-server watch-data --key ~/data.key --dir addons --interval 5
 
 ### Discord auth & in-client publishing
 
-1. Create a Discord app with redirect `https://<host>/api/auth/discord/callback` and a zero-permission Bot in your guild.
-2. Set `DISCORD_GUILD_ID`, `ADDON_PUBLIC_URL`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_BOT_TOKEN`, and `AUTH_SESSION_SECRET` (32+ bytes; `*_FILE` supported). Optional: `DISCORD_REQUIRED_ROLES`, `ADDON_REQUIRE_AUTH=true`, `ADDON_AUTH_CLIENT_UPDATES=true`.
-3. To enable per-server publishing & review queue, also pass `--publish-key <signing.key>` (or `ADDON_PUBLISH_SIGNING_KEY`) and `--publish-reviewer-role <role-id>` (or `PUBLISH_REVIEWER_ROLES`). Optional: `--publish-data-key`, `--publish-allowed-role`, `--publish-review-updates`, `--publish-dir`, `--publish-webhook-url` (`PUBLISH_WEBHOOK_URL` / `PUBLISH_WEBHOOK_URL_FILE` for Discord moderator alerts).
+1. create a Discord app with redirect `https://<host>/api/auth/discord/callback` and a Bot in your guild. the bot requires no permissions by default
+2. set `DISCORD_GUILD_ID`, `ADDON_PUBLIC_URL`, `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_BOT_TOKEN`, and `AUTH_SESSION_SECRET` (32+ bytes; `*_FILE` supported). optional: `DISCORD_REQUIRED_ROLES`, `ADDON_REQUIRE_AUTH=true`, `ADDON_AUTH_CLIENT_UPDATES=true`.
+3. pass `--publish-key <signing.key>` (or `ADDON_PUBLISH_SIGNING_KEY`) and `--publish-reviewer-role <role-id>` (or `PUBLISH_REVIEWER_ROLES`) to enable publishing and review queue. Optional: `--publish-data-key`, `--publish-allowed-role`, `--publish-review-updates`, `--publish-dir`, `--publish-webhook-url` (`PUBLISH_WEBHOOK_URL` / `PUBLISH_WEBHOOK_URL_FILE` for Discord moderator alerts).
 
 ### Client self-updates
 
@@ -114,7 +120,7 @@ for GitHub Releases self-updates, store the private key in secret `CLIENT_SIGNIN
 - core: `GET /healthz`, `GET /metrics`, `GET /api/icon`, `GET /api/addons`, `GET /api/addons/{id}`, `/download`, `/icon`, `/files/{path}`
 - keys & client updates: `GET /api/publisher-key`, `/api/data-key`, `/api/client/publisher-key`, `/api/client/release`, `/api/client/download/{target}`
 - auth: `GET /api/auth/info`, `POST /api/auth/discord/start`, `GET /api/auth/discord/callback`, `POST /api/auth/discord/poll`
-- publishing: `GET /api/publish/status`, `POST /api/publish/key/{challenge,register}`, `POST /api/publish/submit`, `POST /api/publish/collaborators/{request,remove}`, `POST /api/publish/review/{submission,collaborator}`, `GET /api/publish/review/submission/{id}/{files,download}`, `GET /api/publish/addon/{id}/history`, `POST /api/publish/addon/{rollback,transfer,unpublish,policy}`, `POST /api/publish/sync/{upsert,remove}`
+- publishing: `GET /api/publish/status`, `POST /api/publish/key/{challenge,register}`, `POST /api/publish/submit`, `POST /api/publish/collaborators/{request,remove}`, `POST /api/publish/review/{submission,collaborator}`, `GET /api/publish/review/submission/{id}/{files,download}`, `GET /api/publish/addon/{id}/history`, `POST /api/publish/addon/{rollback,transfer,unpublish,policy}`, `POST /api/publish/addon/sync/{upsert,remove}`
 
 ## Development
 

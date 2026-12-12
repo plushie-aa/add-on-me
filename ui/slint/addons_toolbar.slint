@@ -1,8 +1,8 @@
 // Addons page filter/sort/view toolbar (single SelectBox across wide & compact layouts) and empty state.
 
-import { Colors } from "theme.slint";
+import { Theme, Colors, TagFilterItem, DiscoveryCardItem } from "theme.slint";
 import { SettingsState } from "state.slint";
-import { IconButton } from "icons.slint";
+import { Chevron, IconButton, StarIcon } from "icons.slint";
 import { AccentButton, FilterPill, SelectBox, SoftButton, ViewToggleButton, VCenter } from "controls.slint";
 
 export component AddonsToolbar inherits Rectangle {
@@ -125,7 +125,7 @@ export component AddonsToolbar inherits Rectangle {
 
             VCenter {
                 SelectBox {
-                    width: 124px;
+                    width: 146px;
                     height: 30px;
                     popup-align-right: !root.compact-window;
                     model: root.sort-names;
@@ -252,6 +252,386 @@ export component AddonsEmptyState inherits VerticalLayout {
         if root.selected-source != "__all__": SoftButton {
             text: "Show all sources";
             clicked => { root.select-source("__all__"); }
+        }
+    }
+}
+
+// Compact single-row clickable top-tag filter bar under the toolbar.
+export component TagFilterBar inherits Rectangle {
+    in property <[TagFilterItem]> tags;
+    callback toggle-tag(string);
+
+    vertical-stretch: 0;
+    height: 28px;
+    clip: true;
+
+    HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-bottom: 6px;
+        spacing: 6px;
+        alignment: start;
+
+        VCenter {
+            Text {
+                text: "Tags";
+                color: Colors.muted;
+                font-size: 11px;
+                font-weight: 600;
+            }
+        }
+
+        for item in root.tags: VCenter {
+            Rectangle {
+                height: 22px;
+                border-radius: 11px;
+                border-width: 1px;
+                border-color: item.active ? Theme.accent : Colors.border;
+                background: item.active
+                    ? (ta.has-hover ? Theme.accent.brighter(0.1) : Theme.accent)
+                    : (ta.has-hover ? Theme.accent.with-alpha(0.24) : Colors.subtle-fill);
+                animate background { duration: 90ms; }
+                accessible-role: button;
+                accessible-label: "#" + item.tag + " (" + item.count + ")";
+                accessible-action-default => { root.toggle-tag(item.tag); }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 4px;
+                    alignment: center;
+                    Text {
+                        text: "#" + item.tag;
+                        color: item.active ? Theme.on-accent : Colors.text-soft;
+                        font-size: 11px;
+                        font-weight: item.active ? 700 : 500;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: item.count;
+                        color: item.active ? Theme.on-accent.with-alpha(0.8) : Colors.muted;
+                        font-size: 10px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                }
+                ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.toggle-tag(item.tag); }
+                }
+            }
+        }
+    }
+}
+
+component DiscoveryCard inherits Rectangle {
+    in property <DiscoveryCardItem> item;
+    in property <bool> busy: false;
+    callback install(string, string);
+    callback focus-addon(string, string, string);
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: card-ta.has-hover ? Theme.accent.with-alpha(0.45) : Colors.border;
+    background: card-ta.has-hover ? Colors.card-hover : Colors.card;
+    animate background { duration: 90ms; }
+    clip: true;
+
+    card-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.focus-addon(item.source-url, item.id, item.name); }
+    }
+
+    VerticalLayout {
+        padding: 9px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            VCenter {
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    background: Colors.inset;
+                    clip: true;
+                    if item.has-icon: Image {
+                        width: 100%;
+                        height: 100%;
+                        source: item.icon;
+                        image-fit: cover;
+                    }
+                    if !item.has-icon: Text {
+                        width: 100%;
+                        height: 100%;
+                        text: item.initial;
+                        color: Theme.accent;
+                        font-size: 11px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                alignment: center;
+                spacing: 1px;
+                Text {
+                    min-width: 0px;
+                    text: item.name;
+                    color: Colors.text;
+                    font-size: 12px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                if item.author != "": Text {
+                    min-width: 0px;
+                    text: "by " + item.author;
+                    color: Colors.muted;
+                    font-size: 10px;
+                    overflow: elide;
+                }
+            }
+        }
+
+        if item.description != "": Text {
+            min-width: 0px;
+            text: item.description;
+            color: Colors.text-soft;
+            font-size: 11px;
+            overflow: elide;
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        HorizontalLayout {
+            spacing: 6px;
+            VCenter {
+                Rectangle {
+                    height: 18px;
+                    border-radius: 5px;
+                    background: Colors.tone(item.badge-tone).with-alpha(0.14);
+                    HorizontalLayout {
+                        padding-left: 6px;
+                        padding-right: 6px;
+                        spacing: 3px;
+                        alignment: center;
+                        if item.has-rating: VCenter {
+                            StarIcon { width: 9px; height: 9px; fill-color: Colors.attention; }
+                        }
+                        Text {
+                            text: item.badge;
+                            color: Colors.tone(item.badge-tone);
+                            font-size: 10px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            VCenter {
+                AccentButton {
+                    text: "Install";
+                    size: "xs";
+                    height: 22px;
+                    pad-x: 9px;
+                    enabled: !root.busy;
+                    clicked => { root.install(item.source-url, item.id); }
+                }
+            }
+        }
+    }
+}
+
+// Collapsible "New & Popular" highlight strip at the top of large catalog sources.
+export component DiscoveryShelf inherits Rectangle {
+    in property <[DiscoveryCardItem]> items;
+    in-out property <bool> collapsed: false;
+    in property <bool> busy: false;
+    in property <bool> compact-window: false;
+
+    callback install(string, string);
+    callback focus-addon(string, string, string);
+
+    vertical-stretch: 0;
+
+    VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: 8px;
+        padding-bottom: 2px;
+
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Colors.border;
+            background: Colors.section;
+
+            VerticalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: root.collapsed ? 8px : 10px;
+                spacing: root.collapsed ? 0px : 8px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        VCenter {
+                            Text {
+                                text: "New & Popular";
+                                color: Colors.text;
+                                font-size: 12px;
+                                font-weight: 700;
+                            }
+                        }
+                        VCenter {
+                            Text {
+                                text: "Uninstalled highlights";
+                                color: Colors.muted;
+                                font-size: 11px;
+                            }
+                        }
+                    }
+
+                    VCenter {
+                        Rectangle {
+                            height: 22px;
+                            border-radius: 5px;
+                            background: toggle-ta.has-hover ? Colors.subtle-hover : transparent;
+                            accessible-role: button;
+                            accessible-label: root.collapsed ? "Show New & Popular" : "Hide New & Popular";
+                            accessible-action-default => { root.collapsed = !root.collapsed; }
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 7px;
+                                spacing: 4px;
+                                alignment: center;
+                                Text {
+                                    text: root.collapsed ? "Show" : "Hide";
+                                    color: Colors.muted;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+                                VCenter {
+                                    Chevron {
+                                        width: 9px;
+                                        height: 9px;
+                                        direction: root.collapsed ? "right" : "down";
+                                        stroke-color: Colors.muted;
+                                    }
+                                }
+                            }
+                            toggle-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.collapsed = !root.collapsed; }
+                            }
+                        }
+                    }
+                }
+
+                if !root.collapsed && !root.compact-window: HorizontalLayout {
+                    spacing: 8px;
+                    for item in root.items: DiscoveryCard {
+                        item: item;
+                        busy: root.busy;
+                        install(s, id) => { root.install(s, id); }
+                        focus-addon(s, id, n) => { root.focus-addon(s, id, n); }
+                    }
+                }
+                if !root.collapsed && root.compact-window: VerticalLayout {
+                    spacing: 6px;
+                    for item in root.items: DiscoveryCard {
+                        item: item;
+                        busy: root.busy;
+                        install(s, id) => { root.install(s, id); }
+                        focus-addon(s, id, n) => { root.focus-addon(s, id, n); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Dismissible starter banner on a newly onboarded bundled server offering one-click install of its addons.
+export component BundledInstallBanner inherits Rectangle {
+    in property <string> server-name;
+    in property <int> count;
+    in property <bool> busy: false;
+    callback install-all();
+    callback dismiss();
+
+    vertical-stretch: 0;
+
+    VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-top: 8px;
+        padding-bottom: 2px;
+
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.accent.with-alpha(0.38);
+            background: Theme.accent.with-alpha(0.1);
+
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 12px;
+                padding-top: 9px;
+                padding-bottom: 9px;
+                spacing: 10px;
+
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    alignment: center;
+                    spacing: 2px;
+                    Text {
+                        text: "Ready to get started with " + root.server-name + "?";
+                        color: Colors.text;
+                        font-size: 13px;
+                        font-weight: 600;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.count == 1
+                            ? "1 addon is available to install from this server."
+                            : root.count + " addons are available to install from this server.";
+                        color: Colors.text-soft;
+                        font-size: 11px;
+                        overflow: elide;
+                    }
+                }
+                VCenter {
+                    SoftButton {
+                        text: "Dismiss";
+                        size: "sm";
+                        enabled: !root.busy;
+                        clicked => { root.dismiss(); }
+                    }
+                }
+                VCenter {
+                    AccentButton {
+                        text: root.count == 1 ? "Install addon" : "Install all " + root.count + " addons";
+                        size: "sm";
+                        enabled: !root.busy;
+                        clicked => { root.install-all(); }
+                    }
+                }
+            }
         }
     }
 }

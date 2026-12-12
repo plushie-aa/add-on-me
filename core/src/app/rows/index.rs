@@ -56,48 +56,69 @@ pub(super) struct ReadmeLookup<'a> {
     pub(super) allow_http: bool,
 }
 
+fn get_ci<'m, V>(map: &'m HashMap<String, V>, key: &str) -> Option<&'m V> {
+    if key.bytes().all(|b| !b.is_ascii_uppercase()) {
+        map.get(key)
+    } else {
+        map.get(&key.to_ascii_lowercase())
+    }
+}
+
+fn contains_ci_key(set: &HashSet<String>, key: &str) -> bool {
+    if key.bytes().all(|b| !b.is_ascii_uppercase()) {
+        set.contains(key)
+    } else {
+        set.contains(&key.to_ascii_lowercase())
+    }
+}
+
 impl<'a> RowIndex<'a> {
     pub(super) fn build(app: &'a App) -> Self {
         let managed_by_id: HashMap<&'a str, &'a ManagedAddon> =
             app.settings.addons.iter().map(|m| (m.id.as_str(), m)).collect();
 
-        let mut detected_by_folder_lower: HashMap<String, Vec<&'a DetectedAddon>> =
-            HashMap::with_capacity(app.detected.len());
-        for d in &app.detected {
-            detected_by_folder_lower
-                .entry(d.folder.to_ascii_lowercase())
-                .or_default()
-                .push(d);
-        }
+        let (detected_by_folder_lower, unmanaged_detected, unmanaged_by_folder_lower) = if app.detected.is_empty() {
+            (HashMap::new(), Vec::new(), HashMap::new())
+        } else {
+            let mut detected_by_folder_lower: HashMap<String, Vec<&'a DetectedAddon>> =
+                HashMap::with_capacity(app.detected.len());
+            for d in &app.detected {
+                detected_by_folder_lower
+                    .entry(d.folder.to_ascii_lowercase())
+                    .or_default()
+                    .push(d);
+            }
 
-        // Index managed addons by lowercased folder/id for O(1) unmanaged filtering.
-        let mut managed_folders_lower: HashMap<String, Vec<&'a ManagedAddon>> =
-            HashMap::with_capacity(app.settings.addons.len() * 2);
-        for m in &app.settings.addons {
-            if !m.path.is_empty() {
+            // Index managed addons by lowercased folder/id for O(1) unmanaged filtering.
+            let mut managed_folders_lower: HashMap<String, Vec<&'a ManagedAddon>> =
+                HashMap::with_capacity(app.settings.addons.len() * 2);
+            for m in &app.settings.addons {
+                if !m.path.is_empty() {
+                    managed_folders_lower
+                        .entry(m.path.to_ascii_lowercase())
+                        .or_default()
+                        .push(m);
+                }
                 managed_folders_lower
-                    .entry(m.path.to_ascii_lowercase())
+                    .entry(m.id.to_ascii_lowercase())
                     .or_default()
                     .push(m);
             }
-            managed_folders_lower
-                .entry(m.id.to_ascii_lowercase())
-                .or_default()
-                .push(m);
-        }
 
-        let mut unmanaged_detected = Vec::new();
-        let mut unmanaged_by_folder_lower: HashMap<String, &'a DetectedAddon> = HashMap::new();
-        for d in &app.detected {
-            let folder_lower = d.folder.to_ascii_lowercase();
-            let is_managed = managed_folders_lower
-                .get(&folder_lower)
-                .is_some_and(|list| list.iter().any(|m| app.same_dir_cached(&m.install_dir, &d.install_dir)));
-            if !is_managed {
-                unmanaged_detected.push(d);
-                unmanaged_by_folder_lower.entry(folder_lower).or_insert(d);
+            let mut unmanaged_detected = Vec::new();
+            let mut unmanaged_by_folder_lower: HashMap<String, &'a DetectedAddon> = HashMap::new();
+            for d in &app.detected {
+                let folder_lower = d.folder.to_ascii_lowercase();
+                let is_managed = managed_folders_lower
+                    .get(&folder_lower)
+                    .is_some_and(|list| list.iter().any(|m| app.same_dir_cached(&m.install_dir, &d.install_dir)));
+                if !is_managed {
+                    unmanaged_detected.push(d);
+                    unmanaged_by_folder_lower.entry(folder_lower).or_insert(d);
+                }
             }
-        }
+            (detected_by_folder_lower, unmanaged_detected, unmanaged_by_folder_lower)
+        };
 
         let mut dependents_by_key_lower: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
         for other in &app.settings.addons {
@@ -134,14 +155,17 @@ impl<'a> RowIndex<'a> {
         }
 
         let mut offered_folders_lower = HashSet::new();
-        if !unmanaged_detected.is_empty() {
+        if !unmanaged_by_folder_lower.is_empty() {
             for s in &app.settings.sources {
                 if let Some(Ok(list)) = app.remote.get(&s.url) {
                     for r in list {
-                        for d in &unmanaged_detected {
-                            if (!r.info.path.is_empty() && r.info.path.eq_ignore_ascii_case(&d.folder))
-                                || (!r.info.id.is_empty() && r.info.id.eq_ignore_ascii_case(&d.folder))
-                            {
+                        if !r.info.path.is_empty() {
+                            if let Some(d) = get_ci(&unmanaged_by_folder_lower, &r.info.path) {
+                                offered_folders_lower.insert(d.folder.to_ascii_lowercase());
+                            }
+                        }
+                        if !r.info.id.is_empty() && !r.info.id.eq_ignore_ascii_case(&r.info.path) {
+                            if let Some(d) = get_ci(&unmanaged_by_folder_lower, &r.info.id) {
                                 offered_folders_lower.insert(d.folder.to_ascii_lowercase());
                             }
                         }
@@ -165,9 +189,16 @@ impl<'a> RowIndex<'a> {
         }
     }
 
+    pub(super) fn is_offered_folder(&self, folder: &str) -> bool {
+        !self.offered_folders_lower.is_empty() && contains_ci_key(&self.offered_folders_lower, folder)
+    }
+
     pub(super) fn detected_for_managed(&self, app: &App, m: &ManagedAddon) -> Option<&'a DetectedAddon> {
+        if self.detected_by_folder_lower.is_empty() {
+            return None;
+        }
         if !m.path.is_empty() {
-            if let Some(list) = self.detected_by_folder_lower.get(&m.path.to_ascii_lowercase()) {
+            if let Some(list) = get_ci(&self.detected_by_folder_lower, &m.path) {
                 if let Some(&d) = list
                     .iter()
                     .find(|d| app.same_dir_cached(&m.install_dir, &d.install_dir))
@@ -176,7 +207,7 @@ impl<'a> RowIndex<'a> {
                 }
             }
         }
-        if let Some(list) = self.detected_by_folder_lower.get(&m.id.to_ascii_lowercase()) {
+        if let Some(list) = get_ci(&self.detected_by_folder_lower, &m.id) {
             if let Some(&d) = list
                 .iter()
                 .find(|d| app.same_dir_cached(&m.install_dir, &d.install_dir))
@@ -191,35 +222,31 @@ impl<'a> RowIndex<'a> {
         if self.unmanaged_by_folder_lower.is_empty() || id_or_path.is_empty() {
             return None;
         }
-        self.unmanaged_by_folder_lower
-            .get(&id_or_path.to_ascii_lowercase())
-            .copied()
+        get_ci(&self.unmanaged_by_folder_lower, id_or_path).copied()
     }
 
     pub(super) fn dependents_for(&self, id: &str, folder: &str) -> Vec<String> {
         if self.dependents_by_key_lower.is_empty() {
             return Vec::new();
         }
-        let id_low = id.to_ascii_lowercase();
-        let folder_low = folder.to_ascii_lowercase();
         let mut names = Vec::new();
         let mut collect_from = |key: &str| {
             if key.is_empty() {
                 return;
             }
-            if let Some(entries) = self.dependents_by_key_lower.get(key) {
+            if let Some(entries) = get_ci(&self.dependents_by_key_lower, key) {
                 for (owner_id, owner_path, display) in entries {
-                    let is_self = (!id_low.is_empty() && *owner_id == id_low)
-                        || (!folder_low.is_empty() && !owner_path.is_empty() && *owner_path == folder_low);
+                    let is_self = (!id.is_empty() && owner_id.eq_ignore_ascii_case(id))
+                        || (!folder.is_empty() && !owner_path.is_empty() && owner_path.eq_ignore_ascii_case(folder));
                     if !is_self {
                         names.push(display.clone());
                     }
                 }
             }
         };
-        collect_from(&id_low);
-        if folder_low != id_low {
-            collect_from(&folder_low);
+        collect_from(id);
+        if !folder.eq_ignore_ascii_case(id) {
+            collect_from(folder);
         }
         if names.len() > 1 {
             names.sort_by_key(|n| n.to_lowercase());
@@ -232,6 +259,8 @@ impl<'a> RowIndex<'a> {
 pub(super) struct ItemsSummary {
     pub(super) items: Vec<Item>,
     pub(super) filter_counts: FilterCounts,
+    pub(super) top_tags: Vec<(String, usize)>,
+    pub(super) discovery_items: Vec<DiscoveryItem>,
     pub(super) shown_addon_count: usize,
     pub(super) total_addon_count: usize,
     pub(super) pending_update_count: usize,
@@ -251,7 +280,17 @@ impl App {
                 }
             }
         }
-        let unmanaged = self.detected_unmanaged();
+        let managed_by_id: HashMap<&str, &ManagedAddon> =
+            self.settings.addons.iter().map(|m| (m.id.as_str(), m)).collect();
+        let unmanaged_by_folder: HashMap<String, &DetectedAddon> =
+            if self.settings.sources.iter().any(|s| s.kind == SourceKind::Classic) {
+                self.detected_unmanaged()
+                    .into_iter()
+                    .map(|d| (d.folder.to_ascii_lowercase(), d))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
         for source in &self.settings.sources {
             let Some(Ok(list)) = self.remote.get(&source.url) else {
                 continue;
@@ -261,7 +300,7 @@ impl App {
                     continue;
                 }
                 let info = &remote.info;
-                if let Some(m) = self.settings.addon(&info.id) {
+                if let Some(&m) = managed_by_id.get(info.id.as_str()) {
                     if m.source.url == source.url
                         && !matches!(self.trust(source, info), Trust::Rejected(_))
                         && compare_remote(source, m, remote) == Change::Newer
@@ -273,11 +312,15 @@ impl App {
                         };
                         pending.push(format!("{}@{ver}", info.id));
                     }
-                } else if source.kind == SourceKind::Classic {
-                    let detected = unmanaged.iter().copied().find(|d| {
-                        (!info.path.is_empty() && d.folder.eq_ignore_ascii_case(&info.path))
-                            || (!info.id.is_empty() && d.folder.eq_ignore_ascii_case(&info.id))
-                    });
+                } else if source.kind == SourceKind::Classic && !unmanaged_by_folder.is_empty() {
+                    let detected = (!info.path.is_empty())
+                        .then(|| get_ci(&unmanaged_by_folder, &info.path).copied())
+                        .flatten()
+                        .or_else(|| {
+                            (!info.id.is_empty())
+                                .then(|| get_ci(&unmanaged_by_folder, &info.id).copied())
+                                .flatten()
+                        });
                     if let Some(d) = detected {
                         if let DetectedOrigin::ClassicManager(cam) = &d.origin {
                             if !matches!(self.trust(source, info), Trust::Rejected(_)) && cam_has_update(cam, remote) {

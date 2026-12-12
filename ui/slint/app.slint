@@ -3,6 +3,7 @@
 import {
     Theme, Colors, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonBadge, AddonRow, AddonDetails, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
+    TagFilterItem, DiscoveryCardItem, BundledServerItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
     PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem, PublishGuildRoleItem,
     PublishDraftSyncItem
@@ -11,19 +12,20 @@ import { SettingsState, PublishState } from "state.slint";
 import { ScrollView, AccentButton, SoftButton, SourcesSidebar, MarkdownView, VCenter } from "components.slint";
 import { AppTitleBar, WindowResizeHandles } from "title_bar.slint";
 import { AppStatusFooter, StatusPopover, ToastBanner, ZipDropOverlay } from "status_bar.slint";
-import { AddonsToolbar, AddonsEmptyState } from "addons_toolbar.slint";
+import { AddonsToolbar, AddonsEmptyState, TagFilterBar, DiscoveryShelf, BundledInstallBanner } from "addons_toolbar.slint";
 import { SourceHeading, DiscordSignInCard, TagHeading, AddonCard, AddonGridCard, AddonDetailsPanel, SectionPanelRow } from "addon_card.slint";
 import { SettingsPage } from "settings.slint";
 import { PublishPage } from "publish.slint";
 import {
     InstallLocalDialog, ReadmeDialog, UpdatePreviewDialog,
-    BundledConfigDialog, ProfileImportDialog, AutostartDialog,
+    BundledConfigDialog, BundledDiscordDialog, ProfileImportDialog, AutostartDialog,
     ShortcutsDialog, InspectDiffDialog, ColorPickerDialog
 } from "dialogs.slint";
 
 export {
     Theme, Colors, SettingsState, PublishState, FileEntry, Fact, UpdatePreviewItem, MarkdownBlock,
     AddonBadge, AddonRow, AddonDetails, ListItem, SourceItem, SidebarSourceItem, ChangelogItem,
+    TagFilterItem, DiscoveryCardItem, BundledServerItem,
     PublishCollaboratorItem, PublishCollabRequestItem, PublishAddonItem, PublishSubmissionItem,
     PublishDiffLineItem, PublishSubmissionFileItem, PublishHistoryItem, PublishGuildRoleItem,
     PublishDraftSyncItem
@@ -71,8 +73,8 @@ export component AppWindow inherits Window {
     in property <string> selected-source-name;
     in property <[SidebarSourceItem]> sidebar-sources;
     property <bool> on-addons-page: !root.show-settings && !root.show-publish;
-    property <bool> blocking-modal-open: root.show-bundled-prompt || root.show-autostart-prompt
-        || root.show-profile-import || SettingsState.color-picker-open;
+    property <bool> blocking-modal-open: root.show-bundled-prompt || root.show-bundled-discord-prompt
+        || root.show-autostart-prompt || root.show-profile-import || SettingsState.color-picker-open;
     property <bool> other-modal-open: root.show-local || root.show-readme || root.show-update-preview
         || root.blocking-modal-open || PublishState.inspect-modal-open;
     property <bool> any-modal-open: root.other-modal-open || root.show-shortcuts;
@@ -85,6 +87,9 @@ export component AppWindow inherits Window {
     in property <int> count-updates;
     in property <int> count-disabled;
     in property <int> count-warnings;
+    in property <[TagFilterItem]> top-tags;
+    in property <[DiscoveryCardItem]> discovery-items;
+    in-out property <bool> discovery-collapsed: false;
     in property <int> pending-update-count;
     changed pending-update-count => {
         if root.pending-update-count == 0 {
@@ -105,7 +110,31 @@ export component AppWindow inherits Window {
     in property <string> update-preview-total-size;
     in-out property <bool> show-bundled-prompt: false;
     in property <string> bundled-prompt-path;
+    in property <string> bundled-prompt-filename;
+    in property <string> bundled-prompt-welcome;
+    in property <[BundledServerItem]> bundled-prompt-servers;
+    in property <[string]> bundled-prompt-preferences;
     in property <[string]> bundled-prompt-items;
+    in property <string> bundled-prompt-install-dir;
+    in property <bool> bundled-prompt-install-dir-detected: false;
+    in property <bool> bundled-prompt-show-autostart: false;
+    in-out property <bool> bundled-prompt-autostart-checked: false;
+    in-out property <bool> show-bundled-discord-prompt: false;
+    in property <string> bundled-discord-source-url;
+    in property <string> bundled-discord-source-name;
+    in property <string> bundled-discord-source-initial;
+    in property <image> bundled-discord-source-icon;
+    in property <bool> bundled-discord-has-icon: false;
+    in property <int> bundled-discord-step: 1;
+    in property <int> bundled-discord-total: 1;
+    in property <bool> bundled-discord-signing-in: false;
+    in property <string> bundled-discord-auth-user;
+    in property <string> bundled-discord-auth-status;
+    in property <string> bundled-discord-auth-message;
+    in-out property <string> bundled-discord-error;
+    in property <string> bundled-install-source-url;
+    in property <string> bundled-install-source-name;
+    in property <int> bundled-install-count: 0;
     in-out property <bool> show-profile-import: false;
     changed show-profile-import => {
         if !root.show-profile-import {
@@ -202,10 +231,14 @@ export component AppWindow inherits Window {
     callback toggle-update-preview-item(int);
     callback select-all-update-preview(bool);
     callback confirm-update-all();
-    callback apply-bundled-config();
+    callback apply-bundled-config(bool); // start-at-login checkbox state
     callback ignore-bundled-config();
+    callback skip-bundled-discord();
+    callback install-all-from-source(string);
+    callback dismiss-bundled-install-banner();
     callback search-changed(string);
     callback toggle-search-tag(string);
+    callback focus-discovery-addon(string, string, string); // source-url, addon id, name
     callback set-filter(int);
     callback set-sort(int, bool);
     callback set-view-mode(bool); // true = grid, false = list
@@ -350,7 +383,7 @@ export component AppWindow inherits Window {
                 }
             }
             if event.text == Key.Escape {
-                if root.show-bundled-prompt || root.show-autostart-prompt {
+                if root.show-bundled-prompt || root.show-bundled-discord-prompt || root.show-autostart-prompt {
                     return reject;
                 }
                 if SettingsState.color-picker-open {
@@ -595,6 +628,11 @@ export component AppWindow inherits Window {
                             set-view-mode(g) => { root.set-view-mode(g); }
                         }
 
+                        if root.top-tags.length > 0: TagFilterBar {
+                            tags: root.top-tags;
+                            toggle-tag(t) => { root.toggle-search-tag(t); }
+                        }
+
                         // ---- List area / Empty state
                         Rectangle {
                             vertical-stretch: 1;
@@ -634,6 +672,24 @@ export component AppWindow inherits Window {
                                 }
                                 VerticalLayout {
                                     alignment: start;
+                                    if root.bundled-install-count > 0: BundledInstallBanner {
+                                        server-name: root.bundled-install-source-name;
+                                        count: root.bundled-install-count;
+                                        busy: root.busy;
+                                        install-all => { root.install-all-from-source(root.bundled-install-source-url); }
+                                        dismiss => { root.dismiss-bundled-install-banner(); }
+                                    }
+                                    if root.discovery-items.length > 0: DiscoveryShelf {
+                                        items: root.discovery-items;
+                                        collapsed <=> root.discovery-collapsed;
+                                        busy: root.busy;
+                                        compact-window: root.compact-window;
+                                        install(src, id) => { root.confirm-remove-key = ""; root.install(src, id); }
+                                        focus-addon(src, id, name) => {
+                                            root.confirm-remove-key = "";
+                                            root.focus-discovery-addon(src, id, name);
+                                        }
+                                    }
                                     for item in root.items: row-box := VerticalLayout {
                                         if item.kind == "load-prev" || item.kind == "load-more": HorizontalLayout {
                                             padding-left: 20px;
@@ -871,9 +927,38 @@ export component AppWindow inherits Window {
 
     if root.show-bundled-prompt: BundledConfigDialog {
         config-path: root.bundled-prompt-path;
-        items: root.bundled-prompt-items;
-        apply => { root.apply-bundled-config(); }
+        config-filename: root.bundled-prompt-filename;
+        welcome-note: root.bundled-prompt-welcome;
+        servers: root.bundled-prompt-servers;
+        preferences: root.bundled-prompt-preferences;
+        install-dir: root.bundled-prompt-install-dir;
+        install-dir-detected: root.bundled-prompt-install-dir-detected;
+        can-browse: root.can-browse;
+        show-autostart-option: root.bundled-prompt-show-autostart;
+        autostart-checked <=> root.bundled-prompt-autostart-checked;
+        apply(start-at-login) => { root.apply-bundled-config(start-at-login); }
         ignore => { root.ignore-bundled-config(); }
+        browse-install-dir => { SettingsState.browse-install-dir(); }
+        copy-text(val, tag) => { root.copy-to-clipboard(val, tag); }
+    }
+
+    if !root.show-bundled-prompt && root.show-bundled-discord-prompt: BundledDiscordDialog {
+        server-name: root.bundled-discord-source-name;
+        server-url: root.bundled-discord-source-url;
+        server-initial: root.bundled-discord-source-initial;
+        server-icon: root.bundled-discord-source-icon;
+        has-server-icon: root.bundled-discord-has-icon;
+        step: root.bundled-discord-step;
+        total: root.bundled-discord-total;
+        signing-in: root.bundled-discord-signing-in;
+        auth-user: root.bundled-discord-auth-user;
+        auth-status: root.bundled-discord-auth-status;
+        auth-message: root.bundled-discord-auth-message;
+        error-text: root.bundled-discord-error;
+        sign-in => { root.discord-sign-in(root.bundled-discord-source-url); }
+        cancel-sign-in => { root.cancel-discord-sign-in(root.bundled-discord-source-url); }
+        sign-out => { root.discord-sign-out(root.bundled-discord-source-url); }
+        skip => { root.skip-bundled-discord(); }
     }
 
     if root.show-profile-import: ProfileImportDialog {
@@ -888,7 +973,7 @@ export component AppWindow inherits Window {
         }
     }
 
-    if !root.show-bundled-prompt && root.show-autostart-prompt: AutostartDialog {
+    if !root.show-bundled-prompt && !root.show-bundled-discord-prompt && root.show-autostart-prompt: AutostartDialog {
         respond(enable) => { root.respond-autostart-prompt(enable); }
     }
 

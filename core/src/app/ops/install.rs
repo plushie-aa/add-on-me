@@ -768,6 +768,7 @@ async fn update_selected_inner(
             sort_addons_txt_for(shared, &dir).await;
         }
     }
+    shared.write_or_recover().finish_bundled_auth_check_for(&sources);
     // Addons installed from local zips: reinstall on explicit update; in background only refresh their status.
     for (record, read) in refresh_local(shared).await {
         if background || selected_ids.is_some_and(|ids| !ids.contains(&record.id)) {
@@ -1154,5 +1155,59 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
         }
         rescan_detected_async(shared).await;
         Err(anyhow!(message))
+    }
+}
+
+/// Installs every trusted, installable, not-yet-installed addon offered by `source_url`.
+pub async fn install_all_from_source(shared: &Shared, api: &Api, source_url: &str) -> Result<String> {
+    let (source_name, ids): (String, Vec<String>) = {
+        let app = shared.read_or_recover();
+        let source = app
+            .source_by_url(source_url)
+            .cloned()
+            .ok_or_else(|| anyhow!("that source is no longer configured"))?;
+        let list = app
+            .remote
+            .get(source_url)
+            .and_then(|r| r.as_ref().ok())
+            .ok_or_else(|| anyhow!("refresh {} before installing its addons", source.name))?;
+        let trusts = app.trust_for_list(&source, list);
+        let ids: Vec<String> = list
+            .iter()
+            .zip(trusts.iter())
+            .filter(|(r, t)| {
+                r.has_release && !matches!(t, Trust::Rejected(_)) && app.settings.addon(&r.info.id).is_none()
+            })
+            .map(|(r, _)| r.info.id.clone())
+            .collect();
+        (source.name, ids)
+    };
+    shared.write_or_recover().dismiss_bundled_install_banner();
+    if ids.is_empty() {
+        return Ok(format!("All addons from {source_name} are already installed."));
+    }
+    let mut installed_count = 0usize;
+    let mut errors = Vec::new();
+    for id in ids {
+        if shared.read_or_recover().settings.addon(&id).is_some() {
+            continue; // already pulled in as a dependency of an earlier addon
+        }
+        match install(shared, api, source_url, &id).await {
+            Ok(_) => installed_count += 1,
+            Err(e) => errors.push(format!("{id}: {e:#}")),
+        }
+    }
+    if !errors.is_empty() && installed_count == 0 {
+        bail!("Could not install addons from {source_name}: {}", errors.join("; "));
+    }
+    let plural = if installed_count == 1 { "" } else { "s" };
+    if errors.is_empty() {
+        Ok(format!("Installed {installed_count} addon{plural} from {source_name}."))
+    } else {
+        Ok(format!(
+            "Installed {installed_count} addon{plural} from {source_name} ({} failed: {}).",
+            errors.len(),
+            errors.join("; ")
+        ))
     }
 }

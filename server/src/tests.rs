@@ -1803,7 +1803,7 @@ async fn auth_hardening_public_url_per_ip_limits_and_headers() {
 }
 
 #[tokio::test]
-async fn sqlite_wal_migration_ttl_sweeper_quotas_metrics_and_verify_consistency() {
+async fn sqlite_wal_ttl_sweeper_quotas_metrics_and_verify_consistency() {
     let tmp = tempfile::tempdir().unwrap();
     let catalog_dir = tmp.path().join("catalog");
     let publish_dir = catalog_dir.join(".publish");
@@ -1814,42 +1814,74 @@ async fn sqlite_wal_migration_ttl_sweeper_quotas_metrics_and_verify_consistency(
     let author_pub = format_public_key(&author_key.verifying_key());
     let alice_id = "222222222222222222";
 
-    // Build a valid addon zip and sign it in the catalog so live disk matches legacy state.json.
+    // Build a valid addon zip and sign it in the catalog so live disk matches SQLite state.
     let zip_bytes = make_zip(&[(
-        "LegacyAddon/main.lua",
-        b"return { name = 'Legacy Addon', version = '1.0.0', OnLoad = function() end }",
+        "SampleAddon/main.lua",
+        b"return { name = 'Sample Addon', version = '1.0.0', OnLoad = function() end }",
     )]);
     let zip_sha = hex::encode(Sha256::digest(&zip_bytes));
-    write_file(&catalog_dir.join("legacy-addon.zip"), &zip_bytes);
+    write_file(&catalog_dir.join("sample-addon.zip"), &zip_bytes);
     write_file(
-        &catalog_dir.join("legacy-addon.kdl"),
-        "name \"Legacy Addon\"\nversion \"1.0.0\"\nrelease 1\npath \"LegacyAddon\"\n",
+        &catalog_dir.join("sample-addon.kdl"),
+        "name \"Sample Addon\"\nversion \"1.0.0\"\nrelease 1\npath \"SampleAddon\"\n",
     );
     sign_addons(&catalog_dir, &server_key, &[], false).await.unwrap();
 
-    // Plant a legacy state.json with a linked key, one live addon, and one already-stale pending submission.
+    // Seed publish.db directly with a linked key, one live addon, and one already-stale pending submission.
     let old_sub_id = "abcdef0123456789abcdef01";
     write_file(
         &publish_dir.join("staged").join(format!("{old_sub_id}.zip")),
         &zip_bytes,
     );
-    let legacy_json = serde_json::json!({
-        "keys": { alice_id: { "public_key": author_pub, "username": "alice", "registered_at": "2026-01-01T00:00:00Z", "force_review_next": false } },
-        "addons": { "legacy-addon": { "id": "legacy-addon", "name": "Legacy Addon", "version": "1.0.0", "release": 1, "path": "LegacyAddon", "owner_id": alice_id, "owner_name": "alice" } },
-        "submissions": [{
-            "submission_id": old_sub_id, "addon_id": "stale-addon", "name": "Stale Addon", "version": "0.1.0",
-            "path": "StaleAddon", "submitter_id": alice_id, "submitter_name": "alice", "is_update": false,
-            "status": "pending", "zip_size": zip_bytes.len(), "zip_sha256": zip_sha, "created_at": "2020-01-01T00:00:00Z"
-        }],
-        "collaborator_requests": [],
-        "recent_sigs": {}
-    });
-    write_file(
-        &publish_dir.join("state.json"),
-        serde_json::to_vec_pretty(&legacy_json).unwrap(),
-    );
+    {
+        let db = crate::publish_db::PublishDb::open(&publish_dir).unwrap();
+        db.write_tx(|tx| {
+            tx.upsert_key(
+                alice_id,
+                &crate::publish::RegisteredAuthorKey {
+                    public_key: author_pub.clone(),
+                    username: "alice".into(),
+                    registered_at: "2026-01-01T00:00:00Z".into(),
+                    force_review_next: false,
+                },
+            )?;
+            tx.upsert_addon(&crate::publish::PublishedAddonRecord {
+                id: "sample-addon".into(),
+                name: "Sample Addon".into(),
+                version: "1.0.0".into(),
+                release: 1,
+                path: "SampleAddon".into(),
+                meta: addon_shared::publish::AddonPublishMeta::default(),
+                owner_id: alice_id.into(),
+                owner_name: "alice".into(),
+                collaborators: vec![],
+            })?;
+            tx.upsert_submission(&crate::publish::StoredSubmission {
+                submission_id: old_sub_id.into(),
+                addon_id: "stale-addon".into(),
+                name: "Stale Addon".into(),
+                version: "0.1.0".into(),
+                path: "StaleAddon".into(),
+                meta: addon_shared::publish::AddonPublishMeta::default(),
+                notes: String::new(),
+                submitter_id: alice_id.into(),
+                submitter_name: "alice".into(),
+                submitter_key: author_pub,
+                is_update: false,
+                status: "pending".into(),
+                zip_size: zip_bytes.len() as u64,
+                zip_sha256: zip_sha.clone(),
+                icon_ext: None,
+                lua_warnings: vec![],
+                sync_files: vec![],
+                created_at: "2020-01-01T00:00:00Z".into(),
+                review_note: String::new(),
+            })
+        })
+        .unwrap();
+    }
 
-    // Opening PublishService must auto-migrate state.json -> publish.db (WAL) and rename state.json.
+    // Opening PublishService loads persisted state directly from SQLite WAL.
     let svc = PublishService::new(test_publish_config(
         publish_dir.clone(),
         71,
@@ -1865,8 +1897,7 @@ async fn sqlite_wal_migration_ttl_sweeper_quotas_metrics_and_verify_consistency(
         pending_ttl: Duration::from_secs(60),
     });
     let h = TestPublishHarness::from_parts(tmp, catalog_dir, publish_dir, svc);
-    assert!(h.publish_dir.join("publish.db").is_file() && h.publish_dir.join("state.json.migrated").is_file());
-    assert!(!h.publish_dir.join("state.json").exists());
+    assert!(h.publish_dir.join("publish.db").is_file());
 
     // Healthy verify_dir_with_publish checks signatures + SQLite integrity + live/staged consistency.
     let report = verify_dir_with_publish(&h.catalog_dir, Some(&h.publish_dir))
@@ -1877,7 +1908,7 @@ async fn sqlite_wal_migration_ttl_sweeper_quotas_metrics_and_verify_consistency(
         "expected clean verify report: {report:?}"
     );
 
-    // TTL sweeper must expire the 2020 pending submission, remove its staged zip, and write audit log.
+    // TTL sweeper must expire the 2020 pending submission, remove its staged zip, and write SQLite audit_log only.
     assert_eq!(h.svc.sweep_expired_submissions().await, 1);
     assert!(!h.publish_dir.join("staged").join(format!("{old_sub_id}.zip")).exists());
     let snap = h.svc.metrics_snapshot().await;
@@ -1890,15 +1921,16 @@ async fn sqlite_wal_migration_ttl_sweeper_quotas_metrics_and_verify_consistency(
         ),
         (1, 1, 0, 1)
     );
-    let audit = std::fs::read_to_string(h.publish_dir.join("audit.jsonl")).unwrap();
-    assert!(audit.contains("\"submission_expired\""), "{audit}");
+    let actions = read_audit_actions(&h.publish_dir).unwrap();
+    assert!(actions.iter().any(|a| a == "submission_expired"), "{actions:?}");
+    assert!(!h.publish_dir.join("audit.jsonl").exists());
 
     // Re-opening PublishService reads persisted state directly from SQLite WAL.
     let alice = member(alice_id, "alice", &[]);
     let status = h.svc.status(&alice).await.unwrap();
     assert_eq!(
         (status.my_addons.len(), status.my_addons[0].id.as_str()),
-        (1, "legacy-addon")
+        (1, "sample-addon")
     );
 
     // Per-user addon count quota (max_addons_per_user = 1) rejects a second new addon.
@@ -1942,8 +1974,8 @@ async fn sqlite_wal_migration_ttl_sweeper_quotas_metrics_and_verify_consistency(
 
     // Verify catches release drift and orphaned staged files.
     write_file(
-        &h.catalog_dir.join("legacy-addon.kdl"),
-        "name \"Legacy Addon\"\nversion \"1.0.0\"\nrelease 99\npath \"LegacyAddon\"\n",
+        &h.catalog_dir.join("sample-addon.kdl"),
+        "name \"Sample Addon\"\nversion \"1.0.0\"\nrelease 99\npath \"SampleAddon\"\n",
     );
     write_file(&h.publish_dir.join("staged/orphan.zip"), b"junk");
     let bad_report = verify_dir_with_publish(&h.catalog_dir, Some(&h.publish_dir))

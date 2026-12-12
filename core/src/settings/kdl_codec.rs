@@ -479,8 +479,8 @@ pub(super) fn parse_interval_minutes(node: &KdlNode) -> Result<Option<u32>> {
 }
 
 pub(super) fn parse_accent(node: &KdlNode) -> Result<Option<String>> {
-    parse_str_prop(node, "accent", "a colour like \"#60cdff\"", |text| {
-        normalize_color(text).with_context(|| format!("accent {text:?} is not a colour like #60cdff"))
+    parse_str_prop(node, "accent", "a colour like \"#ff7eb6\"", |text| {
+        normalize_color(text).with_context(|| format!("accent {text:?} is not a colour like #ff7eb6"))
     })
 }
 
@@ -492,8 +492,9 @@ pub(super) fn parse_renderer(node: &KdlNode) -> Result<Option<Renderer>> {
 
 pub(super) fn parse_sort(node: &KdlNode) -> Result<Option<SortBy>> {
     parse_str_prop(node, "sort", "a word like \"name\"", |text| {
-        SortBy::from_key(text)
-            .with_context(|| format!("sort {text:?} must be name, tag, status, size, downloads, rating or added"))
+        SortBy::from_key(text).with_context(|| {
+            format!("sort {text:?} must be name, tag, status, size, downloads, rating, updated or added")
+        })
     })
 }
 

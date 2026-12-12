@@ -19,7 +19,7 @@ pub use auth::{AccessPolicy, AuthFailure, DiscordAuth, DiscordAuthConfig, Truste
 pub use catalog::{read_addon, read_addons, validate_server_icon_path};
 pub use metrics::ServerMetrics;
 pub use pack::{pack_addon, PackOptions, PackReport};
-pub use publish::{verify_publish_consistency, PublishConfig, PublishQuotas, PublishService};
+pub use publish::{read_audit_actions, verify_publish_consistency, PublishConfig, PublishQuotas, PublishService};
 pub use routes::{router, router_with_auth, router_with_metrics, router_with_options, router_with_server_icon};
 pub use signing::{
     has_client_release, sign_addons, sign_addons_with_options, sign_client_release, sign_client_release_with_options,

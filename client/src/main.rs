@@ -269,7 +269,7 @@ fn main() -> Result<()> {
             Api::new()?
         }
     };
-    let accent = u32::from_str_radix(app.settings.accent.trim_start_matches('#'), 16).unwrap_or(0x60cdff);
+    let accent = u32::from_str_radix(app.settings.accent.trim_start_matches('#'), 16).unwrap_or(0xff7eb6);
     let tray = if preview {
         tray::Tray::noop()
     } else {
@@ -394,6 +394,19 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn is_file_drop_blocked(ui: &AppWindow) -> bool {
+    ui.get_busy()
+        || ui.get_show_bundled_prompt()
+        || ui.get_show_bundled_discord_prompt()
+        || ui.get_show_autostart_prompt()
+        || ui.get_show_profile_import()
+        || ui.get_show_update_preview()
+        || ui.get_show_readme()
+        || ui.get_show_shortcuts()
+        || ui.global::<PublishState>().get_inspect_modal_open()
+        || ui.global::<SettingsState>().get_color_picker_open()
 }
 
 /// Creates the window (or brings the existing one to the front).
@@ -583,17 +596,7 @@ fn open_window(ctx: &Ctx) {
                         && !ui.get_show_settings()
                         && ui.global::<PublishState>().get_publish_tab() == 0;
                     let on_addons_page = !ui.get_show_settings() && !ui.get_show_publish();
-                    if !ui.get_busy()
-                        && !ui.get_show_bundled_prompt()
-                        && !ui.get_show_autostart_prompt()
-                        && !ui.get_show_profile_import()
-                        && !ui.get_show_update_preview()
-                        && !ui.get_show_readme()
-                        && !ui.get_show_shortcuts()
-                        && !ui.global::<PublishState>().get_inspect_modal_open()
-                        && !ui.global::<SettingsState>().get_color_picker_open()
-                        && (ui.get_show_local() || in_publish_submit || on_addons_page)
-                    {
+                    if !is_file_drop_blocked(&ui) && (ui.get_show_local() || in_publish_submit || on_addons_page) {
                         ui.set_dragging_file(true);
                     }
                 }
@@ -602,17 +605,7 @@ fn open_window(ctx: &Ctx) {
                 }
                 WindowEvent::DroppedFile(path) => {
                     ui.set_dragging_file(false);
-                    if ui.get_busy()
-                        || ui.get_show_settings()
-                        || ui.get_show_bundled_prompt()
-                        || ui.get_show_autostart_prompt()
-                        || ui.get_show_profile_import()
-                        || ui.get_show_update_preview()
-                        || ui.get_show_readme()
-                        || ui.get_show_shortcuts()
-                        || ui.global::<PublishState>().get_inspect_modal_open()
-                        || ui.global::<SettingsState>().get_color_picker_open()
-                    {
+                    if is_file_drop_blocked(&ui) || ui.get_show_settings() {
                         return EventResult::Propagate;
                     }
                     if os_dialogs::is_unc_path(path) {

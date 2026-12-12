@@ -4,6 +4,15 @@ use crate::*;
 
 static PROBE_SOURCE_GEN: AtomicU64 = AtomicU64::new(0);
 
+fn set_bundled_discord_error_if_active(ctx: &Ctx, url: &str, msg: String) {
+    let url = url.to_string();
+    ctx.with_ui(move |ui| {
+        if ui.get_show_bundled_discord_prompt() && ui.get_bundled_discord_source_url().as_str() == url {
+            ui.set_bundled_discord_error(msg.into());
+        }
+    });
+}
+
 fn cancel_discord_login(ctx: &Ctx, url: &str) {
     {
         let mut map = ctx.discord_logins.lock_or_recover();
@@ -255,6 +264,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                 next
             };
             ctx.signing_in.lock_or_recover().insert(source_url.clone());
+            set_bundled_discord_error_if_active(&ctx, &source_url, String::new());
             refresh_view(&ctx);
             fn is_current(c: &Ctx, url: &str, gen: u64) -> bool {
                 c.discord_logins.lock_or_recover().get(url).copied() == Some(gen)
@@ -315,6 +325,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                         Err(e) => {
                             clear_signing_in(&c, &source_url, attempt);
                             if is_current(&c, &source_url, attempt) {
+                                set_bundled_discord_error_if_active(&c, &source_url, format!("{e:#}"));
                                 show_result(&c, Err(e));
                             }
                             return;
@@ -326,6 +337,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                 if let Err(e) = open_res {
                     clear_signing_in(&c, &source_url, attempt);
                     if is_current(&c, &source_url, attempt) {
+                        set_bundled_discord_error_if_active(&c, &source_url, format!("{e:#}"));
                         show_result(&c, Err(e));
                     }
                     return;
@@ -359,14 +371,23 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                                 }
                                 Err(e) => {
                                     clear_signing_in(&c, &source_url, attempt);
+                                    set_bundled_discord_error_if_active(&c, &source_url, format!("{e:#}"));
                                     show_result(&c, Err(e));
                                     return;
                                 }
                                 Ok(true) => {}
                             }
                             c.signing_in.lock_or_recover().remove(&source_url);
-                            let listed = if !c.shared.read_or_recover().busy {
+                            let (is_busy, onboarding) = {
+                                let app = c.shared.read_or_recover();
+                                (app.busy, app.is_bundled_discord_onboarding(&source_url))
+                            };
+                            let listed = if !is_busy {
                                 app::refresh(&c.shared, &c.api)
+                                    .await
+                                    .unwrap_or_else(|e| format!("{e:#}"))
+                            } else if onboarding {
+                                app::refresh_source(&c.shared, &c.api, &source_url)
                                     .await
                                     .unwrap_or_else(|e| format!("{e:#}"))
                             } else {
@@ -392,6 +413,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                             }
                             clear_signing_in(&c, &source_url, attempt);
                             if is_current(&c, &source_url, attempt) {
+                                set_bundled_discord_error_if_active(&c, &source_url, format!("{e:#}"));
                                 show_result(&c, Err(e));
                             }
                             return;
@@ -400,12 +422,27 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                 }
                 clear_signing_in(&c, &source_url, attempt);
                 if is_current(&c, &source_url, attempt) {
-                    show_result(
-                        &c,
-                        Err(anyhow::anyhow!("Discord sign-in timed out after 5 minutes. Try again.")),
-                    );
+                    let msg = "Discord sign-in timed out after 5 minutes. Try again.";
+                    set_bundled_discord_error_if_active(&c, &source_url, msg.into());
+                    show_result(&c, Err(anyhow::anyhow!("{msg}")));
                 }
             });
+        }
+    });
+
+    ui.on_skip_bundled_discord({
+        let ctx = ctx.clone();
+        let weak = ui.as_weak();
+        move || {
+            let url = weak
+                .upgrade()
+                .map(|ui| ui.get_bundled_discord_source_url().to_string())
+                .unwrap_or_default();
+            if !url.is_empty() {
+                cancel_discord_login(&ctx, &url);
+            }
+            ctx.shared.write_or_recover().skip_bundled_discord_prompt();
+            refresh_view(&ctx);
         }
     });
 

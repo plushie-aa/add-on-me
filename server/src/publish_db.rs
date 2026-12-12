@@ -10,12 +10,9 @@ use addon_shared::publish::{AddonPublishMeta, CollaboratorInfo, CollaboratorRequ
 use anyhow::{bail, Context};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
-use crate::publish::{
-    read_no_symlink, AuditEntry, PersistedState, PublishedAddonRecord, RegisteredAuthorKey, StoredSubmission,
-};
+use crate::publish::{AuditEntry, PersistedState, PublishedAddonRecord, RegisteredAuthorKey, StoredSubmission};
 
 pub(crate) const PUBLISH_DB_FILE: &str = "publish.db";
-pub(crate) const LEGACY_STATE_JSON_FILE: &str = "state.json";
 
 pub(crate) struct PublishDb {
     path: PathBuf,
@@ -23,7 +20,7 @@ pub(crate) struct PublishDb {
 }
 
 impl PublishDb {
-    /// Opens (or creates) `state_dir/publish.db` in WAL mode and migrates legacy `state.json` if present.
+    /// Opens (or creates) `state_dir/publish.db` in WAL mode.
     pub(crate) fn open(state_dir: &Path) -> anyhow::Result<Self> {
         std::fs::create_dir_all(state_dir)
             .with_context(|| format!("creating publish state dir {}", state_dir.display()))?;
@@ -51,12 +48,10 @@ impl PublishDb {
 
         init_schema(&conn)?;
 
-        let db = PublishDb {
+        Ok(PublishDb {
             path: db_path,
             conn: Mutex::new(conn),
-        };
-        db.maybe_migrate_legacy_json(state_dir)?;
-        Ok(db)
+        })
     }
 
     /// Opens an existing `publish.db` read-only for offline consistency checks (`addon-server verify`).
@@ -236,51 +231,13 @@ impl PublishDb {
         self.write_tx(|tx| tx.insert_audit(entry))
     }
 
-    fn maybe_migrate_legacy_json(&self, state_dir: &Path) -> anyhow::Result<()> {
-        let legacy_path = state_dir.join(LEGACY_STATE_JSON_FILE);
-        let Some(bytes) = read_no_symlink(&legacy_path)? else {
-            return Ok(());
-        };
-        let is_empty = {
-            let conn = self.conn.lock().unwrap();
-            let k: i64 = conn.query_row("SELECT COUNT(*) FROM author_keys", [], |r| r.get(0))?;
-            let a: i64 = conn.query_row("SELECT COUNT(*) FROM published_addons", [], |r| r.get(0))?;
-            let s: i64 = conn.query_row("SELECT COUNT(*) FROM submissions", [], |r| r.get(0))?;
-            let c: i64 = conn.query_row("SELECT COUNT(*) FROM collaborator_requests", [], |r| r.get(0))?;
-            k == 0 && a == 0 && s == 0 && c == 0
-        };
-        if !is_empty {
-            return Ok(());
-        }
-        let legacy: PersistedState = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parsing legacy {} during SQLite migration", legacy_path.display()))?;
-        self.write_tx(|tx| {
-            for (uid, key) in &legacy.keys {
-                tx.upsert_key(uid, key)?;
-            }
-            for addon in legacy.addons.values() {
-                tx.upsert_addon(addon)?;
-            }
-            for sub in &legacy.submissions {
-                tx.upsert_submission(sub)?;
-            }
-            for cr in &legacy.collaborator_requests {
-                tx.upsert_collab_request(cr)?;
-            }
-            for (sig_key, seen_at) in &legacy.recent_sigs {
-                tx.put_replay_sig(sig_key, *seen_at)?;
-            }
-            Ok(())
-        })?;
-        let migrated_path = state_dir.join("state.json.migrated");
-        if let Err(e) = std::fs::rename(&legacy_path, &migrated_path) {
-            eprintln!(
-                "publish db warning: migrated {} to {} but could not rename legacy file: {e}",
-                legacy_path.display(),
-                self.path.display()
-            );
-        }
-        Ok(())
+    pub(crate) fn list_audit_actions(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT action FROM audit_log ORDER BY rowid")?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 }
 

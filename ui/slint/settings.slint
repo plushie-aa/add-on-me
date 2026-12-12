@@ -632,10 +632,10 @@ component PaletteColorField inherits VerticalLayout {
 component SettingsAppearanceTab inherits SettingsTabScroll {
     callback copy-text(string, string);
     property <[{hex: string, color: color}]> swatches: [
+        { hex: "#ff7eb6", color: #ff7eb6 },
         { hex: "#60cdff", color: #60cdff },
         { hex: "#7c9cff", color: #7c9cff },
         { hex: "#b28cff", color: #b28cff },
-        { hex: "#ff7eb6", color: #ff7eb6 },
         { hex: "#ff8a5c", color: #ff8a5c },
         { hex: "#f5c451", color: #f5c451 },
         { hex: "#5cc878", color: #5cc878 },
@@ -853,7 +853,7 @@ component SettingsAppearanceTab inherits SettingsTabScroll {
                 LineEdit {
                     width: 110px;
                     text <=> SettingsState.accent-text;
-                    placeholder-text: "#60cdff";
+                    placeholder-text: "#ff7eb6";
                     accepted => { SettingsState.set-accent(self.text); }
                 }
                 SoftButton { accent: root.accent-dirty; text: "Apply"; clicked => { SettingsState.set-accent(SettingsState.accent-text); } }

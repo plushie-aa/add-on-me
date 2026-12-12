@@ -9,7 +9,7 @@ mod index;
 pub use format::safe_kofi_url;
 pub(crate) use format::{cam_has_update, same_dir, same_publisher};
 use format::{combine_warnings, join_note, matches_query_info, matches_query_tokens, same_version_label, sync_note};
-pub use format::{human_size, sort_rows};
+pub use format::{first_alnum_upper, format_compact_metrics, human_size, sort_rows};
 pub(in crate::app) use format::{push_metadata_facts, MetadataView};
 use index::{IconLookup, ItemsSummary, ReadmeLookup, RowIndex, SectionBuildState};
 
@@ -36,6 +36,188 @@ fn row_key_hash(source_url: &str, id: &str) -> (u64, u64) {
     source_url.hash(&mut h2);
     id.hash(&mut h2);
     (h1.finish(), h2.finish())
+}
+
+const MAX_TOP_TAGS: usize = 8;
+const MAX_DISCOVERY_ITEMS: usize = 4;
+
+fn tally_tags_slice(counts: &mut HashMap<String, usize>, tags: &[String]) {
+    if tags.is_empty() {
+        return;
+    }
+    let bump = |counts: &mut HashMap<String, usize>, raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.is_ascii() && trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+            if let Some(c) = counts.get_mut(trimmed) {
+                *c += 1;
+            } else {
+                counts.insert(trimmed.to_string(), 1);
+            }
+        } else {
+            *counts.entry(trimmed.to_lowercase()).or_insert(0) += 1;
+        }
+    };
+    match tags {
+        [t] => bump(counts, t),
+        [t1, t2] => {
+            bump(counts, t1);
+            if !t1.trim().eq_ignore_ascii_case(t2.trim()) {
+                bump(counts, t2);
+            }
+        }
+        many => {
+            let mut uniq: Vec<String> = many
+                .iter()
+                .map(|t| t.trim().to_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            uniq.sort();
+            uniq.dedup();
+            for t in uniq {
+                *counts.entry(t).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
+fn tally_row_tags_into(counts: &mut HashMap<String, usize>, rows: &[Row]) {
+    for r in rows {
+        tally_tags_slice(counts, &r.tags);
+    }
+}
+
+fn tally_row_tags(rows: &[Row]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    tally_row_tags_into(&mut counts, rows);
+    counts
+}
+
+fn tally_remote_tags(counts: &mut HashMap<String, usize>, list: &[crate::api::RemoteAddon]) {
+    let mut seen_ids: HashSet<&str> = HashSet::with_capacity(list.len());
+    for remote in list {
+        if seen_ids.insert(remote.info.id.as_str()) {
+            tally_tags_slice(counts, &remote.info.tags);
+        }
+    }
+}
+
+fn finalize_top_tags(counts: HashMap<String, usize>, has_active_tag_query: bool) -> Vec<(String, usize)> {
+    let min_tags = if has_active_tag_query { 1 } else { 2 };
+    if counts.len() < min_tags {
+        return Vec::new();
+    }
+    let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
+    pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.truncate(MAX_TOP_TAGS);
+    pairs
+}
+
+fn build_discovery_items(rows: &[Row]) -> Vec<DiscoveryItem> {
+    fn ts_of(r: &Row) -> &str {
+        r.published_at.as_deref().or(r.added_at.as_deref()).unwrap_or("")
+    }
+    let eligible: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.installed && r.tone != Tone::Error && r.action == "Install")
+        .map(|(i, _)| i)
+        .collect();
+    if eligible.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut recent: Vec<usize> = eligible
+        .iter()
+        .copied()
+        .filter(|&i| !ts_of(&rows[i]).is_empty())
+        .collect();
+    recent.sort_unstable_by(|&a, &b| {
+        ts_of(&rows[b])
+            .cmp(ts_of(&rows[a]))
+            .then_with(|| rows[b].downloads.cmp(&rows[a].downloads))
+            .then_with(|| rows[a].name.cmp(&rows[b].name))
+    });
+
+    let mut popular: Vec<usize> = eligible
+        .iter()
+        .copied()
+        .filter(|&i| rows[i].downloads > 0 || rows[i].like_percentage.is_some())
+        .collect();
+    popular.sort_unstable_by(|&a, &b| {
+        rows[b]
+            .downloads
+            .cmp(&rows[a].downloads)
+            .then_with(|| {
+                rows[b]
+                    .like_percentage
+                    .unwrap_or(0)
+                    .cmp(&rows[a].like_percentage.unwrap_or(0))
+            })
+            .then_with(|| rows[b].votes.cmp(&rows[a].votes))
+            .then_with(|| rows[a].name.cmp(&rows[b].name))
+    });
+
+    let mut chosen: Vec<(usize, bool)> = Vec::with_capacity(MAX_DISCOVERY_ITEMS);
+    let mut used = HashSet::with_capacity(MAX_DISCOVERY_ITEMS);
+    // Up to 2 recently updated/new picks first.
+    for &i in recent.iter().take(2) {
+        if used.insert(i) {
+            chosen.push((i, false));
+        }
+    }
+    // Fill remaining slots (up to 4) with top popular picks.
+    for &i in &popular {
+        if chosen.len() >= MAX_DISCOVERY_ITEMS {
+            break;
+        }
+        if used.insert(i) {
+            chosen.push((i, true));
+        }
+    }
+    // Backfill from remaining recent picks if the catalog has timestamps but few/no metrics.
+    for &i in &recent {
+        if chosen.len() >= MAX_DISCOVERY_ITEMS {
+            break;
+        }
+        if used.insert(i) {
+            chosen.push((i, false));
+        }
+    }
+    if chosen.len() < 2 {
+        return Vec::new();
+    }
+    chosen
+        .into_iter()
+        .map(|(i, is_popular)| {
+            let r = &rows[i];
+            let (badge, badge_tone, has_rating) = if is_popular {
+                let m = format_compact_metrics(r.like_percentage, r.downloads);
+                (
+                    if m.is_empty() { "Popular".into() } else { m },
+                    "ok",
+                    r.like_percentage.is_some(),
+                )
+            } else {
+                let is_new = r.published_at.is_none() || r.published_at == r.added_at;
+                (if is_new { "New" } else { "Updated" }.into(), "accent", false)
+            };
+            DiscoveryItem {
+                source_url: r.source_url.clone(),
+                id: r.id.clone(),
+                name: r.name.clone(),
+                author: r.author.clone(),
+                description: r.description.clone(),
+                badge,
+                badge_tone,
+                has_rating,
+                icon: r.icon.clone(),
+                icon_source: r.icon_source.clone(),
+            }
+        })
+        .collect()
 }
 
 impl App {
@@ -297,8 +479,8 @@ impl App {
                 }
             }
         }
-        let mut dashboard_by_id: HashMap<String, (u8, usize)> = HashMap::new();
-        let mut dashboard_count_updates: HashSet<String> = HashSet::new();
+        // Single map of `lowercased_installed_id -> has_update` replaces both `dashboard_by_id` and `dashboard_count_updates`.
+        let mut dashboard_installed: HashMap<String, bool> = HashMap::new();
         let mut all_total_count = 0usize;
         let mut total_skipped = 0usize;
         for s in &sections {
@@ -315,44 +497,27 @@ impl App {
             HashSet::new()
         };
         let mut seen_total_updates: HashSet<(&str, &str)> = HashSet::new();
-        let dashboard_rank = |r: &Row| -> u8 {
-            if FilterBy::Updates.matches(r) {
-                3
-            } else if !r.status.starts_with("From ") {
-                2
-            } else {
-                1
-            }
-        };
         for s in &sections {
             for r in &s.rows {
                 if need_seen_total {
                     seen_total_addons.insert((r.source_url.as_str(), r.id.as_str()));
                 }
-                if FilterBy::Updates.matches(r) && seen_total_updates.insert((r.source_url.as_str(), r.id.as_str())) {
+                let is_update = FilterBy::Updates.matches(r);
+                if is_update && seen_total_updates.insert((r.source_url.as_str(), r.id.as_str())) {
                     total_updates += 1;
                 }
                 if r.installed {
                     let key = r.id.to_ascii_lowercase();
-                    let rank = dashboard_rank(r);
-                    match dashboard_by_id.get(&key).copied() {
-                        Some((prev_rank, slot)) if rank > prev_rank => {
-                            dashboard_by_id.insert(key.clone(), (rank, slot));
-                        }
-                        Some(_) => {}
-                        None => {
-                            let slot = dashboard_by_id.len();
-                            dashboard_by_id.insert(key.clone(), (rank, slot));
-                        }
-                    }
-                    if FilterBy::Updates.matches(r) {
-                        dashboard_count_updates.insert(key);
-                    }
+                    dashboard_installed
+                        .entry(key)
+                        .and_modify(|upd| *upd |= is_update)
+                        .or_insert(is_update);
                 }
             }
         }
-        let dashboard_total = dashboard_by_id.len();
-        let dashboard_updates = dashboard_count_updates.len();
+        let dashboard_total = dashboard_installed.len();
+        let dashboard_updates = dashboard_installed.values().filter(|&&upd| upd).count();
+        drop(dashboard_installed);
         let all_sources_count = if need_seen_total {
             seen_total_addons.len()
         } else {
@@ -382,14 +547,7 @@ impl App {
         });
         let make_sidebar_entry = |s: &SectionEntry| {
             let updates = s.rows.iter().filter(|r| FilterBy::Updates.matches(r)).count();
-            let initial = s
-                .heading
-                .name
-                .chars()
-                .find(|c| c.is_alphanumeric())
-                .unwrap_or('?')
-                .to_uppercase()
-                .collect::<String>();
+            let initial = first_alnum_upper(&s.heading.name);
             let display_name = if s.heading.key == DETECTED_SECTION {
                 "Addon folder".to_string()
             } else if s.heading.key == OTHER_SECTION {
@@ -426,6 +584,8 @@ impl App {
             .map_or(all_sources_count, |s| s.count);
         let single_source = effective_selected != ALL_SOURCES_KEY;
 
+        let top_tags;
+        let mut discovery_items = Vec::new();
         let mut state = SectionBuildState {
             items: &mut items,
             query_tokens: &query_tokens,
@@ -439,6 +599,15 @@ impl App {
         };
         if effective_selected == DASHBOARD_KEY {
             // Move winning installed rows directly without cloning.
+            let dashboard_rank = |r: &Row| -> u8 {
+                if FilterBy::Updates.matches(r) {
+                    3
+                } else if !r.status.starts_with("From ") {
+                    2
+                } else {
+                    1
+                }
+            };
             let mut winners: HashMap<String, (u8, usize)> = HashMap::with_capacity(dashboard_total);
             let mut dashboard_candidates: Vec<Row> = Vec::with_capacity(dashboard_total);
             for s in sections {
@@ -448,20 +617,23 @@ impl App {
                     }
                     let key = r.id.to_ascii_lowercase();
                     let rank = dashboard_rank(&r);
-                    match winners.get(&key).copied() {
-                        Some((prev_rank, slot)) if rank > prev_rank => {
-                            dashboard_candidates[slot] = r;
-                            winners.insert(key, (rank, slot));
+                    match winners.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => {
+                            let (prev_rank, slot) = *e.get();
+                            if rank > prev_rank {
+                                dashboard_candidates[slot] = r;
+                                e.insert((rank, slot));
+                            }
                         }
-                        Some(_) => {}
-                        None => {
+                        std::collections::hash_map::Entry::Vacant(e) => {
                             let slot = dashboard_candidates.len();
                             dashboard_candidates.push(r);
-                            winners.insert(key, (rank, slot));
+                            e.insert((rank, slot));
                         }
                     }
                 }
             }
+            top_tags = finalize_top_tags(tally_row_tags(&dashboard_candidates), self.query.contains('#'));
             if !dashboard_candidates.is_empty() {
                 let heading = SourceHeading {
                     note: "Installed addons across all configured servers and your addon folder.".into(),
@@ -470,17 +642,33 @@ impl App {
                 self.push_section(heading, dashboard_candidates, 0, 0, &mut state);
             }
         } else {
+            let mut tag_counts: HashMap<String, usize> = HashMap::new();
             for s in sections {
                 if single_source && s.heading.key != effective_selected {
                     continue;
                 }
+                if s.sidebar_kind == "server" {
+                    if let Some(Ok(list)) = self.remote.get(&s.heading.key) {
+                        tally_remote_tags(&mut tag_counts, list);
+                    } else {
+                        tally_row_tags_into(&mut tag_counts, &s.rows);
+                    }
+                } else {
+                    tally_row_tags_into(&mut tag_counts, &s.rows);
+                }
+                if single_source && !filtering && s.sidebar_kind == "server" && s.total_count >= 4 {
+                    discovery_items = build_discovery_items(&s.rows);
+                }
                 self.push_section(s.heading, s.rows, s.skipped_count, s.skipped_warnings, &mut state);
             }
+            top_tags = finalize_top_tags(tag_counts, self.query.contains('#'));
         }
 
         ItemsSummary {
             items,
             filter_counts: counts,
+            top_tags,
+            discovery_items,
             shown_addon_count: shown_count,
             total_addon_count,
             pending_update_count: total_updates,
@@ -663,6 +851,8 @@ impl App {
         let ItemsSummary {
             items,
             filter_counts,
+            top_tags,
+            discovery_items,
             shown_addon_count,
             total_addon_count,
             pending_update_count,
@@ -678,6 +868,13 @@ impl App {
                 source_icons.insert(s.key.clone(), img.clone());
             }
             if let Some(src) = s.icon_source.as_ref() {
+                if !media.images.contains_key(src) && seen_icons.insert(src) {
+                    icon_targets.push(src.clone());
+                }
+            }
+        }
+        for d in &discovery_items {
+            if let Some(src) = d.icon_source.as_ref() {
                 if !media.images.contains_key(src) && seen_icons.insert(src) {
                     icon_targets.push(src.clone());
                 }
@@ -701,9 +898,26 @@ impl App {
         drop(media);
         let autostart_supported = crate::autostart::is_supported();
         let autostart_enabled = autostart_supported && self.autostart_enabled_cached;
-        // Autostart prompt must appear only after any bundled config consent modal.
-        let show_autostart_prompt =
-            autostart_supported && !self.settings.autostart_prompted && self.pending_bundled.is_none();
+        let bundled_prompt = self.active_bundled_prompt(autostart_supported);
+        let bundled_discord_prompt = self.active_bundled_discord_prompt();
+        if let Some(src) = bundled_discord_prompt.as_ref().and_then(|dp| dp.icon_source.as_ref()) {
+            if !self.media.read_or_recover().images.contains_key(src)
+                && !icon_targets.iter().any(|existing| existing == src)
+            {
+                icon_targets.push(src.clone());
+            }
+        }
+        let bundled_install_banner = self.active_bundled_install_banner(
+            &selected_source,
+            !self.query.trim().is_empty() || self.filter != FilterBy::All,
+            &items,
+        );
+        // Autostart prompt must appear only after bundled config consent and Discord onboarding.
+        let show_autostart_prompt = autostart_supported
+            && !self.settings.autostart_prompted
+            && self.pending_bundled.is_none()
+            && self.bundled_auth_check_urls.is_empty()
+            && bundled_discord_prompt.is_none();
         let last_refreshed_label = self.last_refreshed_label();
         Snapshot {
             sources: self.settings.sources.clone(),
@@ -741,6 +955,8 @@ impl App {
             sidebar_sources,
             filter: self.filter,
             filter_counts,
+            top_tags,
+            discovery_items,
             query: self.query.clone(),
             shown_addon_count,
             total_addon_count,
@@ -766,10 +982,9 @@ impl App {
                 .map(|u| u.notes.clone())
                 .unwrap_or_default(),
             app_update_banner: self.available_app_update.is_some() && !self.app_update_dismissed,
-            bundled_prompt: self.pending_bundled.as_ref().map(|p| BundledPrompt {
-                path: p.path.display().to_string(),
-                items: p.items.clone(),
-            }),
+            bundled_prompt,
+            bundled_discord_prompt,
+            bundled_install_banner,
             last_refreshed_label,
         }
     }
