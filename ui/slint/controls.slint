@@ -9,7 +9,7 @@ export component Spinner inherits Rectangle {
     width: 16px;
     height: 16px;
 
-    property <angle> phase: root.indeterminate ? 360deg * mod(animation-tick(), 900ms) / 900ms : 0deg;
+    property <angle> phase: (root.indeterminate && root.visible) ? 360deg * mod(animation-tick(), 900ms) / 900ms : 0deg;
     property <length> dot-size: max(2px, round(min(root.width, root.height) / 5px) * 1px);
     property <length> orbit-r: max(2px, (min(root.width, root.height) - root.dot-size) / 2 - 1px);
     property <length> cx: (root.width - root.dot-size) / 2;
@@ -63,7 +63,7 @@ export component ScrollView inherits Rectangle {
     property <bool> show-bar: root.max-scroll > 1px;
     property <length> track-h: max(1px, root.height - 8px);
     property <length> thumb-h: root.show-bar
-        ? clamp(root.track-h * (fl.height / max(1px, fl.viewport-height)), 28px, root.track-h)
+        ? min(root.track-h, max(min(28px, root.track-h * 0.5), root.track-h * (fl.height / max(1px, fl.viewport-height))))
         : 0px;
     property <length> thumb-travel: max(1px, root.track-h - root.thumb-h);
     property <length> thumb-y: 4px + (root.show-bar ? clamp(-fl.viewport-y / root.max-scroll, 0.0, 1.0) * root.thumb-travel : 0px);
@@ -76,6 +76,7 @@ export component ScrollView inherits Rectangle {
         width: root.width;
         height: root.height;
         viewport-width: self.width;
+        interactive: false;
         flicked => { root.scrolled(); }
         @children
     }
@@ -104,6 +105,7 @@ export component ScrollView inherits Rectangle {
             mouse-cursor: pointer;
             property <length> drag-start-y;
             property <length> drag-start-vp;
+            property <length> drag-start-max;
             pointer-event(ev) => {
                 if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
                     if self.mouse-y < root.thumb-y || self.mouse-y > root.thumb-y + root.thumb-h {
@@ -112,10 +114,16 @@ export component ScrollView inherits Rectangle {
                     }
                     self.drag-start-y = self.mouse-y;
                     self.drag-start-vp = fl.viewport-y;
+                    self.drag-start-max = root.max-scroll;
                 }
             }
             moved => {
                 if self.pressed && root.show-bar {
+                    if self.drag-start-max != root.max-scroll {
+                        self.drag-start-y = self.mouse-y;
+                        self.drag-start-vp = fl.viewport-y;
+                        self.drag-start-max = root.max-scroll;
+                    }
                     fl.viewport-y = clamp(
                         self.drag-start-vp - (self.mouse-y - self.drag-start-y) * (root.max-scroll / root.thumb-travel),
                         -root.max-scroll,

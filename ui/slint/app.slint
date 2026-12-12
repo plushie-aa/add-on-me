@@ -247,6 +247,23 @@ export component AppWindow inherits Window {
         root.expanded-base-viewport-h = 0px;
     }
 
+    public function invalidate-expanded-anchor() {
+        root.expanded-row-y = -1px;
+        root.expanded-base-viewport-h = 0px;
+    }
+
+    public function adjust-list-scroll-ratio(ratio: float) {
+        if addon-list.viewport-height > 0px {
+            addon-list.viewport-y = clamp(
+                addon-list.viewport-y + addon-list.viewport-height * ratio,
+                -max(0px, addon-list.viewport-height - addon-list.visible-height),
+                0px
+            );
+        }
+        root.expanded-row-y = -1px;
+        root.expanded-base-viewport-h = 0px;
+    }
+
     function toggle-card-details(source-url: string, addon-id: string, currently-expanded: bool, row-y: length) {
         if !currently-expanded {
             if root.expanded-key != "" && root.expanded-row-y >= 0px && root.expanded-base-viewport-h > 0px && row-y > root.expanded-row-y {

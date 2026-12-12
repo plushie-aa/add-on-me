@@ -1154,6 +1154,9 @@ impl DiscordAuth {
 
     /// Queries the Discord Bot API to verify guild membership and return the member's authoritative username.
     pub async fn lookup_guild_member_username(&self, user_id: &str) -> Result<Option<String>, AuthFailure> {
+        if !addon_shared::is_valid_discord_snowflake(user_id) {
+            return Ok(None);
+        }
         if let Some(ref dev) = self.dev_member {
             if user_id == dev.user.id {
                 return Ok(Some(dev.user.username.clone()));

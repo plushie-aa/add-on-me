@@ -304,20 +304,18 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     ui.global::<SettingsState>().on_browse_aac_api_spec({
         let ctx = ctx.clone();
         move || {
-            let ctx = ctx.clone();
-            ctx.runtime.clone().spawn_blocking(move || {
-                if let Some(path) = os_dialogs::choose_file(os_dialogs::FileDialogSpec {
-                    title: "Choose ArcheAge Classic api.lua",
-                    filter_name: "Lua files",
-                    extensions: &["lua"],
-                    default_name: "",
-                    save: false,
-                }) {
-                    let result = ctx.shared.write_or_recover().set_aac_api_spec_path(&path);
-                    refresh_view(&ctx);
-                    show_result(&ctx, result);
-                    re_inspect_publish_draft_if_present(&ctx);
-                }
+            const API_SPEC_DIALOG: os_dialogs::FileDialogSpec = os_dialogs::FileDialogSpec {
+                title: "Choose ArcheAge Classic api.lua",
+                filter_name: "Lua files",
+                extensions: &["lua"],
+                default_name: "",
+                save: false,
+            };
+            spawn_file_dialog(&ctx, API_SPEC_DIALOG, |ctx, path| {
+                let result = ctx.shared.write_or_recover().set_aac_api_spec_path(&path);
+                refresh_view(&ctx);
+                show_result(&ctx, result);
+                re_inspect_publish_draft_if_present(&ctx);
             });
         }
     });

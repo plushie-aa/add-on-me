@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 #[derive(Clone, Copy)]
 pub struct FileDialogSpec {
@@ -80,8 +80,7 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
         anyhow::bail!("no folder path is set");
     }
-    let raw = path.to_string_lossy();
-    if raw.starts_with("\\\\") || raw.starts_with("//") {
+    if is_unc_path(path) {
         anyhow::bail!("refusing to open network/UNC path {}", path.display());
     }
     if !path.is_absolute() {
@@ -103,7 +102,8 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
     if !meta.is_dir() {
         anyhow::bail!("{} is not a folder", path.display());
     }
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical =
+        std::fs::canonicalize(path).with_context(|| format!("could not resolve folder {}", path.display()))?;
     if is_unsafe_folder_name(&canonical) {
         anyhow::bail!("refusing to open shell-handled folder {}", canonical.display());
     }
@@ -112,7 +112,11 @@ pub fn open_local_folder(path: &Path) -> Result<()> {
         // Strip Windows `\\?\` verbatim prefix that Explorer / ShellExecuteW rejects.
         let win_str = canonical.to_string_lossy();
         let display_str = win_str.strip_prefix("\\\\?\\").unwrap_or(&win_str);
-        if display_str.starts_with("\\\\") || display_str.starts_with("UNC\\") {
+        if is_unc_str(display_str)
+            || display_str
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("UNC\\") || p.eq_ignore_ascii_case("UNC/"))
+        {
             anyhow::bail!("refusing to open network/UNC path {}", path.display());
         }
         use std::ptr::{null, null_mut};
@@ -200,9 +204,24 @@ pub fn choose_folder(title: &str) -> Option<String> {
     (!path.is_empty()).then_some(path)
 }
 
+fn is_unc_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    matches!(bytes, [b'\\' | b'/', b'\\' | b'/', ..])
+}
+
+fn is_canonical_unc_or_device(canonical: &Path) -> bool {
+    let s = canonical.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        return is_unc_str(rest)
+            || rest
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case("UNC\\") || p.eq_ignore_ascii_case("UNC/"));
+    }
+    is_unc_str(&s)
+}
+
 pub fn is_unc_path(path: &Path) -> bool {
-    let raw = path.to_string_lossy();
-    raw.starts_with("\\\\") || raw.starts_with("//")
+    is_unc_str(&path.to_string_lossy())
 }
 
 /// Validates a file path dropped onto the window for "Install from file".
@@ -210,12 +229,19 @@ pub fn validate_dropped_zip_path(path: &Path) -> Result<String, String> {
     if is_unc_path(path) {
         return Err("Network/UNC paths cannot be dropped here; copy the file locally first.".into());
     }
-    let meta = std::fs::symlink_metadata(path).ok();
-    if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Could not access dropped file.".to_string())?;
+    if meta.file_type().is_symlink() {
         return Err("Refusing to open a symlinked file.".into());
     }
-    if meta.as_ref().is_some_and(|m| m.is_dir()) {
+    if meta.is_dir() {
         return Err("Drop a .zip file, not a folder.".into());
+    }
+    if !meta.is_file() {
+        return Err("Drop a regular .zip file.".into());
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|_| "Could not resolve dropped file path.".to_string())?;
+    if is_canonical_unc_or_device(&canonical) {
+        return Err("Network/UNC paths cannot be dropped here; copy the file locally first.".into());
     }
     let is_zip = path
         .extension()
@@ -232,12 +258,19 @@ pub fn validate_dropped_publish_path(path: &Path) -> Result<String, String> {
     if is_unc_path(path) {
         return Err("Network/UNC paths cannot be dropped here; copy the addon locally first.".into());
     }
-    let meta = std::fs::symlink_metadata(path).ok();
-    if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| "Could not access dropped path.".to_string())?;
+    if meta.file_type().is_symlink() {
         return Err("Refusing to open a symlinked file or folder.".into());
     }
-    if meta.as_ref().is_some_and(|m| m.is_dir()) {
+    let canonical = std::fs::canonicalize(path).map_err(|_| "Could not resolve dropped path.".to_string())?;
+    if is_canonical_unc_or_device(&canonical) {
+        return Err("Network/UNC paths cannot be dropped here; copy the addon locally first.".into());
+    }
+    if meta.is_dir() {
         return Ok(path.to_string_lossy().into_owned());
+    }
+    if !meta.is_file() {
+        return Err("Drop an addon .zip archive or addon folder here.".into());
     }
     let is_zip = path
         .extension()
@@ -277,8 +310,15 @@ mod tests {
         assert!(validate_dropped_zip_path(Path::new(r"\\evil.example\share\addon.zip"))
             .unwrap_err()
             .contains("Network/UNC"));
+        assert!(validate_dropped_zip_path(Path::new(r"\/evil.example\share\addon.zip"))
+            .unwrap_err()
+            .contains("Network/UNC"));
+        assert!(validate_dropped_zip_path(Path::new(r"/\evil.example/share/addon.zip"))
+            .unwrap_err()
+            .contains("Network/UNC"));
         assert!(validate_dropped_publish_path(Path::new("//evil.example/share/MyAddon"))
             .unwrap_err()
             .contains("Network/UNC"));
+        assert!(validate_dropped_zip_path(&tmp.path().join("does-not-exist.zip")).is_err());
     }
 }

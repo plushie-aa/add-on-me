@@ -529,13 +529,13 @@ pub async fn set_file_sync(
         let Some(mut m) = app.settings.addon(id).cloned() else {
             let entry = app.pre_sync_disabled.entry(id.to_string()).or_default();
             if enabled {
-                entry.retain(|t| t != target);
+                entry.retain(|t| !t.eq_ignore_ascii_case(target));
                 if entry.is_empty() {
                     app.pre_sync_disabled.remove(id);
                 }
                 return Ok(format!("Will sync {target} when installed."));
             } else {
-                if !entry.iter().any(|t| t == target) {
+                if !entry.iter().any(|t| t.eq_ignore_ascii_case(target)) {
                     entry.push(target.to_string());
                     entry.sort();
                 }
@@ -616,30 +616,34 @@ pub async fn set_file_sync(
     };
 
     let (source, info, sync_file, m, owned_by_others, other_paths, auth_token, allow_http) = sync_job;
+    let canonical_target = sync_file.target.as_str();
     let dest = m.install_dir.clone();
     if !dest.is_dir() {
         bail!(
-            "The folder {} is not there, so {target} was not synced.",
+            "The folder {} is not there, so {canonical_target} was not synced.",
             dest.display()
         );
     }
-    if clean_rel_path(target).as_deref() != Some(target) {
-        bail!("{}'s config asks to sync to an unsafe path: {target:?}", info.name);
+    if clean_rel_path(canonical_target).as_deref() != Some(canonical_target) {
+        bail!(
+            "{}'s config asks to sync to an unsafe path: {canonical_target:?}",
+            info.name
+        );
     }
     {
         let (d, t, zip_files, o, od) = (
             dest.clone(),
-            vec![target.to_string()],
+            vec![canonical_target.to_string()],
             m.files.clone(),
             owned_by_others,
             other_paths,
         );
         let addon_path = m.path.clone();
-        // The user explicitly opted back in to syncing `target`, so allow overwriting
+        // The user explicitly opted back in to syncing `canonical_target`, so allow overwriting
         // any local copy left behind while syncing was disabled.
         let mut previously: Vec<String> = m.synced.iter().map(|s| s.target.clone()).collect();
-        if !previously.iter().any(|p| p == target) {
-            previously.push(target.to_string());
+        if !previously.iter().any(|p| p.eq_ignore_ascii_case(canonical_target)) {
+            previously.push(canonical_target.to_string());
         }
         tokio::task::spawn_blocking(move || {
             installer::check_sync_targets(&installer::SyncTargetsCheck {
@@ -657,7 +661,7 @@ pub async fn set_file_sync(
         .context("the sync task failed")??;
     }
 
-    let (d, t, sha) = (dest.clone(), target.to_string(), sync_file.sha256.clone());
+    let (d, t, sha) = (dest.clone(), canonical_target.to_string(), sync_file.sha256.clone());
     let stale = tokio::task::spawn_blocking(move || installer::needs_sync(&d, &t, &sha))
         .await
         .context("the sync task failed")?;
@@ -665,7 +669,7 @@ pub async fn set_file_sync(
         let bytes = api
             .download_synced_authed(&source.url, &info.id, &sync_file, auth_token.as_deref(), allow_http)
             .await?;
-        let (d, t, is_live) = (dest.clone(), target.to_string(), sync_file.live);
+        let (d, t, is_live) = (dest.clone(), canonical_target.to_string(), sync_file.live);
         tokio::task::spawn_blocking(move || -> Result<()> {
             if is_live {
                 addon_shared::validate_live_data_bytes(&t, &bytes)
@@ -680,8 +684,10 @@ pub async fn set_file_sync(
     {
         let mut app = shared.write_or_recover();
         if let Some(record) = app.settings.addons.iter_mut().find(|a| a.id == id) {
-            record.set_sync_disabled(target, false);
-            record.synced.retain(|s| !s.target.eq_ignore_ascii_case(target));
+            record.set_sync_disabled(canonical_target, false);
+            record
+                .synced
+                .retain(|s| !s.target.eq_ignore_ascii_case(canonical_target));
             record.synced.push(SyncedFile {
                 target: sync_file.target.clone(),
                 sha256: sync_file.sha256.to_ascii_lowercase(),

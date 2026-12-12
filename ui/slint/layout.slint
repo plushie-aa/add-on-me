@@ -191,7 +191,8 @@ export component ModalDialog inherits Rectangle {
         width: min(root.max-dialog-width, root.width - 40px);
         height: root.max-dialog-height > 0px
             ? min(root.max-dialog-height, root.height - 40px)
-            : body.preferred-height;
+            : min(body.preferred-height, root.height - 40px);
+        clip: true;
         x: (parent.width - self.width) / 2;
         y: max(20px, (parent.height - self.height) / 2);
         background: Colors.card;

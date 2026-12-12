@@ -123,14 +123,41 @@ pub fn inspect_file(path: &Path) -> MainLuaStatus {
 
 /// Validates `main.lua` and all addon `.lua` files on disk (without following symlinks) and collects warnings.
 pub fn inspect_addon_dir(addon_dir: &Path) -> MainLuaStatus {
+    inspect_addon_dir_with_api(addon_dir, None).0
+}
+
+/// Validates `main.lua` and all addon `.lua` files on disk in a single parse pass, optionally
+/// running advisory [`crate::api_check`] checks on the same parsed ASTs.
+pub fn inspect_addon_dir_with_api(
+    addon_dir: &Path,
+    api_spec: Option<&crate::api_check::ApiSpec>,
+) -> (MainLuaStatus, Vec<crate::api_check::ApiFinding>) {
     let mut rel_files: Vec<String> = Vec::new();
-    collect_dir_files(addon_dir, "", &mut rel_files);
+    collect_dir_files(addon_dir, "", 0, &mut rel_files);
     rel_files.sort();
-    inspect_addon_dir_with_files(addon_dir, &rel_files)
+    inspect_addon_dir_with_files_and_api(addon_dir, &rel_files, api_spec)
 }
 
 /// Same as [`inspect_addon_dir`], reusing a pre-walked relative file list.
 pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> MainLuaStatus {
+    inspect_addon_dir_with_files_and_api(addon_dir, rel_files, None).0
+}
+
+/// Same as [`inspect_addon_dir_with_api`], reusing a pre-walked relative file list so each
+/// `.lua` file is read and parsed at most once.
+pub fn inspect_addon_dir_with_files_and_api(
+    addon_dir: &Path,
+    rel_files: &[String],
+    api_spec: Option<&crate::api_check::ApiSpec>,
+) -> (MainLuaStatus, Vec<crate::api_check::ApiFinding>) {
+    for rel in rel_files {
+        if crate::clean_rel_path(rel).as_deref() != Some(rel.as_str()) {
+            return (
+                MainLuaStatus::Invalid(format!("unsafe relative file path: {rel:?}")),
+                Vec::new(),
+            );
+        }
+    }
     let main_rel = rel_files
         .iter()
         .find(|r| r.eq_ignore_ascii_case("main.lua"))
@@ -139,12 +166,13 @@ pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> M
     let main_lua_path = addon_dir.join(main_rel);
     let main_bytes = match read_lua_file_no_symlink(&main_lua_path, "main.lua") {
         Ok(Some(b)) => b,
-        Ok(None) => return MainLuaStatus::Missing,
-        Err(why) => return MainLuaStatus::Invalid(why),
+        Ok(None) => return (MainLuaStatus::Missing, Vec::new()),
+        Err(why) => return (MainLuaStatus::Invalid(why), Vec::new()),
     };
-    let (mut info, main_lint) = match parse_main_lua_with_lint(&main_bytes) {
+    let mut api_session = api_spec.map(crate::api_check::ApiCheckSession::new);
+    let (mut info, main_lint) = match parse_main_lua_with_lint_and_api(&main_bytes, main_rel, api_session.as_mut()) {
         Ok(res) => res,
-        Err(why) => return MainLuaStatus::Invalid(why),
+        Err(why) => return (MainLuaStatus::Invalid(why), Vec::new()),
     };
 
     let folder_name = addon_dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -165,32 +193,50 @@ pub fn inspect_addon_dir_with_files(addon_dir: &Path, rel_files: &[String]) -> M
             Ok(Some(b)) => b,
             Ok(None) => continue,
             Err(reason) => {
-                return MainLuaStatus::InvalidScript {
-                    path: rel.clone(),
-                    reason,
-                    main_info: Box::new(info),
-                };
+                return (
+                    MainLuaStatus::InvalidScript {
+                        path: rel.clone(),
+                        reason,
+                        main_info: Box::new(info),
+                    },
+                    Vec::new(),
+                );
             }
         };
-        match lint_lua_script(&bytes) {
+        match lint_lua_script_with_api(&bytes, rel, api_session.as_mut()) {
             Ok(lint) => all_lints.push((rel.clone(), lint)),
             Err(reason) => {
-                return MainLuaStatus::InvalidScript {
-                    path: rel.clone(),
-                    reason,
-                    main_info: Box::new(info),
-                };
+                return (
+                    MainLuaStatus::InvalidScript {
+                        path: rel.clone(),
+                        reason,
+                        main_info: Box::new(info),
+                    },
+                    Vec::new(),
+                );
             }
         }
     }
 
     append_addon_lint_warnings(&mut info.warnings, folder_name, &files_lower, &all_lints);
-    MainLuaStatus::Valid(info)
+    let api_findings = api_session.map_or_else(Vec::new, crate::api_check::ApiCheckSession::finish);
+    (MainLuaStatus::Valid(info), api_findings)
 }
 
 /// Parses and lints one non-`main.lua` script or standalone Lua object/expression (e.g. `api.File:Read` data files).
 pub fn lint_lua_script(bytes: &[u8]) -> Result<ScriptLint, String> {
+    lint_lua_script_with_api(bytes, "", None)
+}
+
+fn lint_lua_script_with_api(
+    bytes: &[u8],
+    rel: &str,
+    api_session: Option<&mut crate::api_check::ApiCheckSession<'_>>,
+) -> Result<ScriptLint, String> {
     let ast = parse_lua_script_or_expr_ast(bytes)?;
+    if let Some(session) = api_session {
+        session.check_ast(rel, &ast);
+    }
     Ok(lint_ast(&ast))
 }
 
@@ -257,8 +303,10 @@ fn read_lua_file_no_symlink(path: &Path, label: &str) -> Result<Option<Vec<u8>>,
         .map_err(|e| format!("{e:#}"))
 }
 
-fn collect_dir_files(dir: &Path, prefix: &str, out: &mut Vec<String>) {
-    if out.len() >= MAX_ADDON_WALK_FILES {
+const MAX_ADDON_WALK_DEPTH: usize = 32;
+
+fn collect_dir_files(dir: &Path, prefix: &str, depth: usize, out: &mut Vec<String>) {
+    if depth >= MAX_ADDON_WALK_DEPTH || out.len() >= MAX_ADDON_WALK_FILES {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -284,7 +332,7 @@ fn collect_dir_files(dir: &Path, prefix: &str, out: &mut Vec<String>) {
             continue;
         }
         if ft.is_dir() {
-            collect_dir_files(&entry.path(), &rel, out);
+            collect_dir_files(&entry.path(), &rel, depth + 1, out);
         } else if ft.is_file() {
             out.push(rel);
         }
@@ -417,18 +465,26 @@ fn check_lua_nesting_depth(src: &str) -> Result<(), String> {
                 }
                 b"do" | b"if" | b"repeat" | b"function" => {
                     unary_run = 0;
-                    if let Some(top) = binop_stack.last_mut() {
-                        *top = 0;
-                    }
                     block_depth += 1;
                     check_limit(delim_depth, block_depth, 0)?;
+                    binop_stack.push(0);
                 }
-                b"end" | b"until" => {
+                b"end" => {
                     unary_run = 0;
+                    block_depth = block_depth.saturating_sub(1);
+                    if binop_stack.len() > 1 {
+                        binop_stack.pop();
+                    }
+                }
+                b"until" => {
+                    unary_run = 0;
+                    block_depth = block_depth.saturating_sub(1);
+                    if binop_stack.len() > 1 {
+                        binop_stack.pop();
+                    }
                     if let Some(top) = binop_stack.last_mut() {
                         *top = 0;
                     }
-                    block_depth = block_depth.saturating_sub(1);
                 }
                 b"local" | b"return" | b"then" | b"elseif" | b"else" | b"while" | b"for" | b"in" | b"break"
                 | b"goto" => {
@@ -729,6 +785,14 @@ fn check_pure_data_key(key: &Expression, depth: usize, budget: &mut usize) -> Re
 }
 
 fn parse_main_lua_with_lint(bytes: &[u8]) -> Result<(MainLuaInfo, ScriptLint), String> {
+    parse_main_lua_with_lint_and_api(bytes, "main.lua", None)
+}
+
+fn parse_main_lua_with_lint_and_api(
+    bytes: &[u8],
+    rel: &str,
+    api_session: Option<&mut crate::api_check::ApiCheckSession<'_>>,
+) -> Result<(MainLuaInfo, ScriptLint), String> {
     if bytes.is_empty() {
         return Err("file is empty".into());
     }
@@ -742,6 +806,9 @@ fn parse_main_lua_with_lint(bytes: &[u8]) -> Result<(MainLuaInfo, ScriptLint), S
     state.visit_block(root, 0);
     let info = state.finish()?;
     let lint = lint_ast(&ast);
+    if let Some(session) = api_session {
+        session.check_ast(rel, &ast);
+    }
     Ok((info, lint))
 }
 
@@ -1825,5 +1892,15 @@ return { run = run }
         let double_bom_shebang = b"\xEF\xBB\xBF\xEF\xBB\xBF#!/bin/sh\nreturn { a = 1 }\n";
         let err = validate_lua_data_literal(double_bom_shebang).unwrap_err();
         assert!(err.contains("shebang"), "{err}");
+
+        // `function() end + function() end + ...` must NOT reset the enclosing binary-op chain counter.
+        let fn_chain = format!("return {}", vec!["function() end"; 200].join(" + "));
+        let err = validate_lua_syntax(fn_chain.as_bytes()).unwrap_err();
+        assert!(err.contains("nesting depth"), "{err}");
+
+        // `inspect_addon_dir_with_files_and_api` must reject unsafe relative paths.
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, _) = inspect_addon_dir_with_files_and_api(tmp.path(), &["../escape.lua".to_string()], None);
+        assert!(matches!(st, MainLuaStatus::Invalid(msg) if msg.contains("unsafe")));
     }
 }

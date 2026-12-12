@@ -473,6 +473,7 @@ fn publish_segments_url(base_url: &str, segments: &[&str]) -> Result<reqwest::Ur
     let mut url = parse_base(base_url)?;
     url.path_segments_mut()
         .map_err(|_| anyhow!("base URL {base_url:?} cannot be a base"))?
+        .pop_if_empty()
         .extend(segments.iter().copied());
     Ok(url)
 }

@@ -104,7 +104,9 @@ pub async fn rescan_detected_async(shared: &Shared) {
         .unwrap_or_default(),
         None => Vec::new(),
     };
-    shared.write_or_recover().detected = found;
+    let mut app = shared.write_or_recover();
+    app.detected = found;
+    app.aac_api_cache.lock_or_recover().dir_results.clear();
 }
 
 /// Fetches the selected source's addon list.

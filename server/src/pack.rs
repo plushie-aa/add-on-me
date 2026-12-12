@@ -73,7 +73,35 @@ pub async fn pack_addon(
         anyhow::bail!("invalid addon folder path {addon_path:?}");
     }
 
-    let main_status = addon_shared::main_lua::inspect_addon_dir(&canonical);
+    let walked = addon_shared::collect_addon_pack_files(
+        &canonical,
+        &addon_shared::PackWalkOptions {
+            max_files: MAX_PACK_FILES,
+            max_depth: MAX_PACK_DEPTH,
+            max_unpacked_bytes: None,
+            symlinks: addon_shared::PackSymlinkPolicy::Skip,
+            reject_special_files: false,
+        },
+    )?;
+    let mut files = walked.files;
+    let skipped_symlinks = walked.skipped_symlinks;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let api_spec: Option<std::borrow::Cow<'_, addon_shared::api_check::ApiSpec>> =
+        if opts.check_api || opts.api_spec.is_some() {
+            Some(match &opts.api_spec {
+                Some(path) => std::borrow::Cow::Owned(
+                    addon_shared::api_check::ApiSpec::load_file(path)
+                        .map_err(|e| anyhow::anyhow!("loading --api-spec {}: {e}", path.display()))?,
+                ),
+                None => std::borrow::Cow::Borrowed(addon_shared::api_check::ApiSpec::default_bundled()),
+            })
+        } else {
+            None
+        };
+    let rel_files: Vec<String> = files.iter().map(|(rel, _)| rel.clone()).collect();
+    let (main_status, api_findings) =
+        addon_shared::main_lua::inspect_addon_dir_with_files_and_api(&canonical, &rel_files, api_spec.as_deref());
     if let Some(problem) = main_status.problem() {
         anyhow::bail!("{} cannot be packed: {problem}", opts.addon_dir.display());
     }
@@ -100,51 +128,7 @@ pub async fn pack_addon(
         );
     }
 
-    let walked = addon_shared::collect_addon_pack_files(
-        &opts.addon_dir,
-        &addon_shared::PackWalkOptions {
-            max_files: MAX_PACK_FILES,
-            max_depth: MAX_PACK_DEPTH,
-            max_unpacked_bytes: None,
-            symlinks: addon_shared::PackSymlinkPolicy::Skip,
-            reject_special_files: false,
-        },
-    )?;
-    let mut files = walked.files;
-    let skipped_symlinks = walked.skipped_symlinks;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let zip_path = opts.out_dir.join(format!("{id}.zip"));
-    let tmp = tempfile::Builder::new()
-        .prefix(&format!(".{id}.zip-"))
-        .tempfile_in(&opts.out_dir)
-        .with_context(|| format!("creating temp zip in {}", opts.out_dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("setting permissions for {}", zip_path.display()))?;
-    }
-    {
-        let mut writer = zip::ZipWriter::new(std::io::BufWriter::with_capacity(64 * 1024, tmp.as_file()));
-        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        for (rel, full) in &files {
-            let entry_name = format!("{addon_path}/{rel}");
-            writer
-                .start_file(&entry_name, options)
-                .with_context(|| format!("adding {entry_name} to zip"))?;
-            let mut src = std::fs::File::open(full).with_context(|| format!("reading {}", full.display()))?;
-            std::io::copy(&mut src, &mut writer).with_context(|| format!("writing {entry_name} to zip"))?;
-        }
-        let mut finished = writer.finish().context("finishing addon zip")?;
-        finished.flush().context("flushing addon zip")?;
-        finished.get_ref().sync_all().context("syncing addon zip")?;
-    }
-    tmp.persist(&zip_path)
-        .map_err(|e| e.error)
-        .with_context(|| format!("replacing {}", zip_path.display()))?;
-
+    // Read and validate `<id>.kdl` before overwriting `<id>.zip` so a malformed KDL never leaves a half-packed release.
     let kdl_path = opts.out_dir.join(format!("{id}.kdl"));
     let existing_text = match std::fs::read_to_string(&kdl_path) {
         Ok(text) => text,
@@ -187,6 +171,37 @@ pub async fn pack_addon(
         updated = set_top_level_kdl_node(&updated, "release", "release 1");
     }
     parse_config(&updated, &id).with_context(|| format!("validating {}", kdl_path.display()))?;
+
+    let zip_path = opts.out_dir.join(format!("{id}.zip"));
+    let tmp = tempfile::Builder::new()
+        .prefix(&format!(".{id}.zip-"))
+        .tempfile_in(&opts.out_dir)
+        .with_context(|| format!("creating temp zip in {}", opts.out_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("setting permissions for {}", zip_path.display()))?;
+    }
+    {
+        let mut writer = zip::ZipWriter::new(std::io::BufWriter::with_capacity(64 * 1024, tmp.as_file()));
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (rel, full) in &files {
+            let entry_name = format!("{addon_path}/{rel}");
+            writer
+                .start_file(&entry_name, options)
+                .with_context(|| format!("adding {entry_name} to zip"))?;
+            let mut src = std::fs::File::open(full).with_context(|| format!("reading {}", full.display()))?;
+            std::io::copy(&mut src, &mut writer).with_context(|| format!("writing {entry_name} to zip"))?;
+        }
+        let mut finished = writer.finish().context("finishing addon zip")?;
+        finished.flush().context("flushing addon zip")?;
+        finished.get_ref().sync_all().context("syncing addon zip")?;
+    }
+    tmp.persist(&zip_path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("replacing {}", zip_path.display()))?;
     write_replacing(&kdl_path, updated.as_bytes())?;
 
     if existing_cfg.icon.is_none() {
@@ -255,19 +270,7 @@ pub async fn pack_addon(
         );
     }
 
-    let mut api_notes = Vec::new();
-    if opts.check_api || opts.api_spec.is_some() {
-        let spec = match &opts.api_spec {
-            Some(path) => std::borrow::Cow::Owned(
-                addon_shared::api_check::ApiSpec::load_file(path)
-                    .map_err(|e| anyhow::anyhow!("loading --api-spec {}: {e}", path.display()))?,
-            ),
-            None => std::borrow::Cow::Borrowed(addon_shared::api_check::ApiSpec::default_bundled()),
-        };
-        for finding in addon_shared::api_check::check_addon_dir(&opts.addon_dir, &spec) {
-            api_notes.push(finding.to_string());
-        }
-    }
+    let api_notes: Vec<String> = api_findings.into_iter().map(|f| f.to_string()).collect();
 
     Ok(PackReport {
         id,

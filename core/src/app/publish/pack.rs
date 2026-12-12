@@ -63,6 +63,7 @@ pub fn pack_folder_to_zip_bytes_excluding(
             .compression_method(CompressionMethod::Deflated)
             .unix_permissions(0o644);
         let mut written_unpacked: u64 = 0;
+        let mut seen_entries: std::collections::HashSet<String> = std::collections::HashSet::with_capacity(files.len());
         for (rel, full) in &files {
             let meta = std::fs::symlink_metadata(full).with_context(|| format!("inspecting {}", full.display()))?;
             if meta.file_type().is_symlink() {
@@ -78,6 +79,11 @@ pub fn pack_folder_to_zip_bytes_excluding(
                 rel.as_str()
             };
             let entry_name = format!("{expected_folder}/{pack_rel}");
+            if !seen_entries.insert(entry_name.to_ascii_lowercase()) {
+                bail!(
+                    "Addon folder contains duplicate or case-colliding files for {entry_name:?} (remove duplicate Main.lua / main.lua)."
+                );
+            }
             if excluded_targets
                 .iter()
                 .any(|excl| sync_paths_overlap_ci(&entry_name, excl))

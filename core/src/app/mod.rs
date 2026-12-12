@@ -297,6 +297,7 @@ struct CachedSourceTrusts {
     list_ptr: usize,
     list_len: usize,
     first_fp: (u64, u64),
+    mid_fp: (u64, u64),
     last_fp: (u64, u64),
     source_name: String,
     source_key: Option<String>,
@@ -446,6 +447,40 @@ pub struct PendingBundledConfig {
     pub config: crate::settings::BundledConfig,
     pub is_first_run: bool,
     pub items: Vec<String>,
+}
+
+fn trust_with_parsed_key(
+    source: &Source,
+    info: &AddonInfo,
+    key: Option<&ed25519_dalek::VerifyingKey>,
+    now_unix: i64,
+) -> Trust {
+    let Some(key) = key else {
+        return Trust::Rejected(format!("the publisher key saved for {} is unreadable", source.name));
+    };
+    match verify(info, key) {
+        Ok(()) if info.path.is_empty() => Trust::Rejected("not trusted: it has no folder (path)".into()),
+        Ok(()) => {
+            if addon_shared::has_live_sync(info) {
+                let Some(dk_text) = info.data_key.as_deref() else {
+                    return Trust::Rejected("not trusted: live synced data has no publisher-approved data key".into());
+                };
+                let Some(dk) = parse_public_key(dk_text) else {
+                    return Trust::Rejected("not trusted: live data key is unreadable".into());
+                };
+                if let Err(problem) = addon_shared::verify_data_at(info, &dk, now_unix) {
+                    return Trust::Rejected(format!("not trusted: live data ({problem})"));
+                }
+            }
+            Trust::Signed
+        }
+        Err(SignatureProblem::Missing) => Trust::Rejected(format!(
+            "not trusted: {} (and {} has a publisher key)",
+            SignatureProblem::Missing,
+            source.name
+        )),
+        Err(problem) => Trust::Rejected(format!("not trusted: {problem}")),
+    }
 }
 
 /// UI-facing summary of [`PendingBundledConfig`].
@@ -1279,7 +1314,7 @@ impl App {
                             .map_or(0, |d| d.as_secs() as i64)
                             >= exp
                     });
-                if !expired && hit.fingerprint == fingerprint {
+                if (!expired || matches!(hit.trust, Trust::Rejected(_))) && hit.fingerprint == fingerprint {
                     return hit.trust.clone();
                 }
             }
@@ -1313,6 +1348,11 @@ impl App {
         let list_ptr = list.as_ptr() as usize;
         let list_len = list.len();
         let first_fp = trust_cache_fingerprint(&source.name, key_str, &list[0].info);
+        let mid_fp = if list_len > 2 {
+            trust_cache_fingerprint(&source.name, key_str, &list[list_len / 2].info)
+        } else {
+            first_fp
+        };
         let last_fp = if list_len > 1 {
             trust_cache_fingerprint(&source.name, key_str, &list[list_len - 1].info)
         } else {
@@ -1324,6 +1364,7 @@ impl App {
                 if hit.list_ptr == list_ptr
                     && hit.list_len == list_len
                     && hit.first_fp == first_fp
+                    && hit.mid_fp == mid_fp
                     && hit.last_fp == last_fp
                     && hit.source_kind == source.kind
                     && hit.allow_unsigned == self.settings.allow_unsigned
@@ -1362,7 +1403,7 @@ impl App {
                             .as_deref()
                             .and_then(addon_shared::parse_utc_timestamp_secs)
                             .is_some_and(|exp| now_unix >= exp);
-                        !expired && h.fingerprint == fp
+                        (!expired || matches!(h.trust, Trust::Rejected(_))) && h.fingerprint == fp
                     });
                     if let Some(h) = hit {
                         results.push(Some(h.trust.clone()));
@@ -1373,10 +1414,31 @@ impl App {
                 }
             }
             if !misses.is_empty() {
-                let computed: Vec<(usize, (u64, u64), Trust)> = misses
-                    .into_iter()
-                    .map(|(idx, fp)| (idx, fp, self.trust_uncached(source, &list[idx].info)))
-                    .collect();
+                let parsed_key = parse_public_key(key_text);
+                let compute_one = |&(idx, fp): &(usize, (u64, u64))| -> (usize, (u64, u64), Trust) {
+                    (
+                        idx,
+                        fp,
+                        trust_with_parsed_key(source, &list[idx].info, parsed_key.as_ref(), now_unix),
+                    )
+                };
+                let computed: Vec<(usize, (u64, u64), Trust)> = if misses.len() >= 32 && parsed_key.is_some() {
+                    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+                    let chunk_size = misses.len().div_ceil(workers);
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = misses
+                            .chunks(chunk_size)
+                            .map(|chunk| s.spawn(|| chunk.iter().map(compute_one).collect::<Vec<_>>()))
+                            .collect();
+                        let mut out = Vec::with_capacity(misses.len());
+                        for h in handles {
+                            out.extend(h.join().expect("trust verify worker panicked"));
+                        }
+                        out
+                    })
+                } else {
+                    misses.iter().map(compute_one).collect()
+                };
                 let mut cache = self.trust_cache.lock_or_recover();
                 let entry = cache.entry(source.url.clone()).or_default();
                 if entry.len().saturating_add(computed.len()) > MAX_TRUST_CACHE_PER_SOURCE {
@@ -1397,7 +1459,7 @@ impl App {
             }
             results
                 .into_iter()
-                .map(|t| t.unwrap_or(Trust::Unsigned))
+                .map(|t| t.unwrap_or_else(|| Trust::Rejected("trust verification result missing".into())))
                 .collect::<Vec<_>>()
                 .into()
         } else {
@@ -1420,6 +1482,7 @@ impl App {
                     .as_deref()
                     .and_then(addon_shared::parse_utc_timestamp_secs)
             })
+            .filter(|&exp| exp > now_unix)
             .min();
         self.source_trust_cache.lock_or_recover().insert(
             source.url.clone(),
@@ -1427,6 +1490,7 @@ impl App {
                 list_ptr,
                 list_len,
                 first_fp,
+                mid_fp,
                 last_fp,
                 source_name: source.name.clone(),
                 source_key: source.key.clone(),
@@ -1459,37 +1523,11 @@ impl App {
                 ))
             };
         };
-        let Some(key) = parse_public_key(key_text) else {
-            return Trust::Rejected(format!("the publisher key saved for {} is unreadable", source.name));
-        };
-        match verify(info, &key) {
-            Ok(()) if info.path.is_empty() => Trust::Rejected("not trusted: it has no folder (path)".into()),
-            Ok(()) => {
-                if addon_shared::has_live_sync(info) {
-                    let Some(dk_text) = info.data_key.as_deref() else {
-                        return Trust::Rejected(
-                            "not trusted: live synced data has no publisher-approved data key".into(),
-                        );
-                    };
-                    let Some(dk) = parse_public_key(dk_text) else {
-                        return Trust::Rejected("not trusted: live data key is unreadable".into());
-                    };
-                    let now_unix = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs() as i64);
-                    if let Err(problem) = addon_shared::verify_data_at(info, &dk, now_unix) {
-                        return Trust::Rejected(format!("not trusted: live data ({problem})"));
-                    }
-                }
-                Trust::Signed
-            }
-            Err(SignatureProblem::Missing) => Trust::Rejected(format!(
-                "not trusted: {} (and {} has a publisher key)",
-                SignatureProblem::Missing,
-                source.name
-            )),
-            Err(problem) => Trust::Rejected(format!("not trusted: {problem}")),
-        }
+        let parsed_key = parse_public_key(key_text);
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        trust_with_parsed_key(source, info, parsed_key.as_ref(), now_unix)
     }
 
     /// Adds a source, pinning the publisher key for signed sources (Classic catalogs use HTTPS + SHA-256).
@@ -2325,6 +2363,9 @@ impl App {
 
     /// Updates Discord auth metadata; drops the bearer token only on explicit rejection (not `forbidden`/`unavailable`).
     pub fn apply_auth_info(&mut self, source: &Source, auth_info: Option<addon_shared::AuthInfo>) {
+        if self.source_by_url(&source.url).is_none() {
+            return;
+        }
         if let Some(ai) = auth_info {
             let should_clear_token = ai.enabled
                 && self.credentials.get(&source.url).is_some()

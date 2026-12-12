@@ -161,7 +161,7 @@ export component SubmissionDiffBody inherits VerticalLayout {
                 }
             }
         }
-        if !root.fill-height && PublishState.inspect-files[PublishState.inspect-selected].diff-truncated: Text {
+        if PublishState.inspect-files[PublishState.inspect-selected].diff-truncated: Text {
             text: "Diff truncated due to size or line budget; switch to Full file to inspect.";
             color: Colors.attention;
             font-size: 11px;
@@ -171,7 +171,7 @@ export component SubmissionDiffBody inherits VerticalLayout {
     if root.show-preview: VerticalLayout {
         vertical-stretch: root.fill-height ? 1 : 0;
         spacing: 4px;
-        if !root.fill-height && PublishState.inspect-files[PublishState.inspect-selected].change == "modified"
+        if PublishState.inspect-files[PublishState.inspect-selected].change == "modified"
             && PublishState.inspect-files[PublishState.inspect-selected].diff-truncated
             && !PublishState.inspect-files[PublishState.inspect-selected].has-diff: Text {
             text: "File exceeded inline diff limit; showing preview:";

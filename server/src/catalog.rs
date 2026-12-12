@@ -604,67 +604,120 @@ async fn scan(state: &AppState) -> anyhow::Result<Vec<(PathBuf, anyhow::Result<A
         .collect())
 }
 
-pub(crate) async fn scan_with_policies(
-    state: &AppState,
-) -> anyhow::Result<Vec<(PathBuf, anyhow::Result<(AddonInfo, AccessPolicy)>)>> {
-    let dir = (*state.dir).clone();
-    let (mut found, mut live_paths, to_load) = tokio::task::spawn_blocking(move || {
-        let mut found: Vec<(PathBuf, anyhow::Result<(AddonInfo, AccessPolicy)>)> = Vec::new();
-        let mut live_paths = HashSet::new();
-        let mut to_load: Vec<(String, PathBuf, Metadata)> = Vec::new();
-        let entries = std::fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.context("reading addon folder")?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("zip") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
-                continue;
-            };
-            if !is_valid_id(&id) {
-                found.push((
-                    path,
-                    Err(anyhow::anyhow!(
-                        "addon file names may only use letters, digits, '-', '_' and '.'"
-                    )),
-                ));
-                continue;
-            }
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                found.push((
-                    path.clone(),
-                    Err(anyhow::anyhow!("refusing to follow symlink {}", path.display())),
-                ));
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            live_paths.insert(path.clone());
-            to_load.push((id, path, meta));
+type ScannedAddonEntry = (PathBuf, anyhow::Result<(AddonInfo, AccessPolicy)>);
+type LoadedAddonEntry = (String, PathBuf, anyhow::Result<(AddonInfo, AccessPolicy)>);
+
+pub(crate) async fn scan_with_policies(state: &AppState) -> anyhow::Result<Vec<ScannedAddonEntry>> {
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || scan_with_policies_sync(&st))
+        .await
+        .context("addon directory scan task failed")?
+}
+
+fn scan_with_policies_sync(state: &AppState) -> anyhow::Result<Vec<ScannedAddonEntry>> {
+    let dir = &*state.dir;
+    let mut found: Vec<(PathBuf, anyhow::Result<(AddonInfo, AccessPolicy)>)> = Vec::new();
+    let mut live_paths = HashSet::new();
+    let mut root_entries: HashSet<String> = HashSet::new();
+    let mut to_load: Vec<(String, PathBuf, Metadata)> = Vec::new();
+    let entries = std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.context("reading addon folder")?;
+        let file_name = entry.file_name();
+        if let Some(name_str) = file_name.to_str() {
+            root_entries.insert(name_str.to_ascii_lowercase());
         }
-        Ok::<_, anyhow::Error>((found, live_paths, to_load))
-    })
-    .await
-    .context("addon directory scan task failed")??;
-    let concurrency = std::thread::available_parallelism().map_or(8, |n| n.get().clamp(4, 16));
-    let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
-    let mut tasks = tokio::task::JoinSet::new();
-    for (id, path, meta) in to_load {
-        let sem = sem.clone();
-        let st = state.clone();
-        tasks.spawn(async move {
-            let _permit = sem.acquire_owned().await;
-            let res = load_info_with_policy(&st, &id, &path, &meta).await;
-            (id, path, res)
-        });
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("zip") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        if !is_valid_id(&id) {
+            found.push((
+                path,
+                Err(anyhow::anyhow!(
+                    "addon file names may only use letters, digits, '-', '_' and '.'"
+                )),
+            ));
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            found.push((
+                path.clone(),
+                Err(anyhow::anyhow!("refusing to follow symlink {}", path.display())),
+            ));
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        live_paths.insert(path.clone());
+        to_load.push((id, path, meta));
     }
-    while let Some(joined) = tasks.join_next().await {
-        let (id, path, info_and_policy) = joined.context("addon scan task failed")?;
+
+    // Read optional server-wide `data.pub` once; defer any read error to live-sync addons that actually need it.
+    let shared_data_key: Result<Option<String>, String> = if root_entries.contains(&DATA_KEY_FILE.to_ascii_lowercase())
+    {
+        match read_bounded_text_sync(&dir.join(DATA_KEY_FILE), MAX_SIG_BYTES, "data key") {
+            Ok(opt) => Ok(opt
+                .map(|t| t.trim().to_string())
+                .filter(|t| parse_public_key(t).is_some())),
+            Err(e) => Err(format!("{e:#}")),
+        }
+    } else {
+        Ok(None)
+    };
+
+    // Snapshot cached hashes once so worker threads read lock-free and batch-insert misses afterward.
+    let hash_snapshot: HashMap<PathBuf, CachedHash> = state.hashes.lock().unwrap().clone();
+    let load_chunk = |chunk: &[(String, PathBuf, Metadata)]| {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut new_hashes: Vec<(PathBuf, CachedHash)> = Vec::new();
+        let mut chunk_results: Vec<LoadedAddonEntry> = Vec::with_capacity(chunk.len());
+        for (id, path, meta) in chunk {
+            let res = load_info_with_policy_sync(
+                state,
+                id,
+                path,
+                meta,
+                &root_entries,
+                shared_data_key.as_ref().map(|opt| opt.as_deref()),
+                &hash_snapshot,
+                &mut new_hashes,
+                &mut buf,
+            );
+            chunk_results.push((id.clone(), path.clone(), res));
+        }
+        (chunk_results, new_hashes)
+    };
+
+    let (loaded, all_new_hashes): (Vec<LoadedAddonEntry>, Vec<(PathBuf, CachedHash)>) = if to_load.len() >= 16 {
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+        let chunk_size = to_load.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = to_load
+                .chunks(chunk_size)
+                .map(|chunk| s.spawn(|| load_chunk(chunk)))
+                .collect();
+            let mut results = Vec::with_capacity(to_load.len());
+            let mut hashes = Vec::new();
+            for h in handles {
+                let (r, nh) = h.join().expect("catalog scan worker panicked");
+                results.extend(r);
+                hashes.extend(nh);
+            }
+            (results, hashes)
+        })
+    } else {
+        load_chunk(&to_load)
+    };
+
+    for (id, path, info_and_policy) in loaded {
         if let Ok((ref ok, _)) = info_and_policy {
             let sync_root = files_dir(state, &id);
             for s in &ok.sync {
@@ -673,7 +726,8 @@ pub(crate) async fn scan_with_policies(
         }
         found.push((path, info_and_policy));
     }
-    // Prune stale addon hashes while keeping client/ and server icon hashes intact.
+
+    // Merge newly computed hashes and prune stale entries under a single lock.
     let client_dir = state.dir.join(CLIENT_DIR);
     if let Some(ref icon_path) = state.server_icon {
         live_paths.insert((**icon_path).clone());
@@ -681,11 +735,20 @@ pub(crate) async fn scan_with_policies(
     for ext in ICON_EXTENSIONS {
         live_paths.insert(state.dir.join(format!("icon.{ext}")));
     }
-    state
-        .hashes
-        .lock()
-        .unwrap()
-        .retain(|path, _| path.starts_with(&client_dir) || live_paths.contains(path));
+    {
+        let mut hashes = state.hashes.lock().unwrap();
+        hashes.retain(|path, _| path.starts_with(&client_dir) || live_paths.contains(path));
+        for (p, ch) in all_new_hashes {
+            if hashes.len() >= MAX_HASH_CACHE_ENTRIES && !hashes.contains_key(&p) {
+                let remove_n = (MAX_HASH_CACHE_ENTRIES / 4).max(1);
+                let keys: Vec<PathBuf> = hashes.keys().take(remove_n).cloned().collect();
+                for k in keys {
+                    hashes.remove(&k);
+                }
+            }
+            hashes.insert(p, ch);
+        }
+    }
     found.sort_by_cached_key(|(path, result)| match result {
         Ok((info, _)) => (false, info.name.to_lowercase(), info.id.clone()),
         Err(_) => (true, path.display().to_string(), String::new()),
@@ -711,7 +774,11 @@ pub async fn read_addon(dir: &Path, id: &str) -> anyhow::Result<Option<AddonInfo
     }
 }
 
-fn read_bounded_text_sync(path: &Path, max_bytes: u64, what: &str) -> anyhow::Result<Option<String>> {
+fn read_bounded_text_with_stamp_sync(
+    path: &Path,
+    max_bytes: u64,
+    what: &str,
+) -> anyhow::Result<Option<(String, FileStamp)>> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(pm) = std::fs::symlink_metadata(parent) {
             if pm.file_type().is_symlink() {
@@ -747,6 +814,7 @@ fn read_bounded_text_sync(path: &Path, max_bytes: u64, what: &str) -> anyhow::Re
             anyhow::bail!("{what} ({}) changed while opening", path.display());
         }
     }
+    let stamp = FileStamp::of(&opened_meta);
     let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(max_bytes as usize));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
@@ -759,7 +827,23 @@ fn read_bounded_text_sync(path: &Path, max_bytes: u64, what: &str) -> anyhow::Re
         );
     }
     let text = String::from_utf8(bytes).with_context(|| format!("{what} ({}) is not valid UTF-8", path.display()))?;
-    Ok(Some(text))
+    Ok(Some((text, stamp)))
+}
+
+fn read_bounded_text_sync(path: &Path, max_bytes: u64, what: &str) -> anyhow::Result<Option<String>> {
+    Ok(read_bounded_text_with_stamp_sync(path, max_bytes, what)?.map(|(text, _)| text))
+}
+
+async fn read_bounded_text_with_stamp(
+    path: &Path,
+    max_bytes: u64,
+    what: &str,
+) -> anyhow::Result<Option<(String, FileStamp)>> {
+    let path = path.to_path_buf();
+    let what = what.to_string();
+    tokio::task::spawn_blocking(move || read_bounded_text_with_stamp_sync(&path, max_bytes, &what))
+        .await
+        .context("bounded text read task failed")?
 }
 
 pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -> anyhow::Result<Option<String>> {
@@ -831,10 +915,10 @@ pub(crate) async fn load_client_release(
                     client_dir.join(&rel_file).display()
                 )
             })?;
-        let sha256 = sha256_cached(state, &file_path, &meta).await?;
+        let (size, sha256) = sha256_cached(state, &file_path, &meta).await?;
         targets.push(ClientTarget {
             target: target.clone(),
-            size: meta.len(),
+            size,
             sha256,
         });
         files.push((target, file_path));
@@ -1012,6 +1096,257 @@ async fn load_info(state: &AppState, id: &str, path: &Path, meta: &Metadata) -> 
     Ok(load_info_with_policy(state, id, path, meta).await?.0)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn load_info_with_policy_sync(
+    state: &AppState,
+    id: &str,
+    path: &Path,
+    meta: &Metadata,
+    root_entries: &HashSet<String>,
+    shared_data_key: Result<Option<&str>, &String>,
+    hash_snapshot: &HashMap<PathBuf, CachedHash>,
+    new_hashes: &mut Vec<(PathBuf, CachedHash)>,
+    hash_buf: &mut [u8],
+) -> anyhow::Result<(AddonInfo, AccessPolicy)> {
+    let id_lower = id.to_ascii_lowercase();
+    let kdl_name_lower = format!("{id_lower}.kdl");
+    let config_path = path.with_extension("kdl");
+    let config_text = if root_entries.contains(&kdl_name_lower) {
+        read_bounded_text_sync(&config_path, MAX_KDL_BYTES, "addon config")?.unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let config = parse_config(&config_text, id).with_context(|| format!("in {}", config_path.display()))?;
+    let policy = policy_of(&config);
+    let (zip_size, sha256) = sha256_cached_sync(path, meta, hash_snapshot, new_hashes, hash_buf)?;
+
+    let mut sync = Vec::with_capacity(config.sync.len());
+    let sync_root = files_dir(state, id);
+    let mut has_live = false;
+    for entry in &config.sync {
+        let file = &entry.path;
+        let target = &entry.target;
+        let file_path = check_no_symlinks_under_sync(&sync_root, file).with_context(|| {
+            format!(
+                "the config syncs {file}, but {} is invalid or missing",
+                sync_root.join(file).display()
+            )
+        })?;
+        let file_meta = std::fs::symlink_metadata(&file_path)
+            .with_context(|| format!("the config syncs {file}, but {} is missing", file_path.display()))?;
+        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+            anyhow::bail!(
+                "the config syncs {file}, but {} is not a regular file",
+                file_path.display()
+            );
+        }
+        if entry.live {
+            has_live = true;
+        }
+        let (file_size, file_sha256) = sha256_cached_sync(&file_path, &file_meta, hash_snapshot, new_hashes, hash_buf)?;
+        sync.push(SyncFile {
+            path: file.clone(),
+            target: target.clone(),
+            size: file_size,
+            sha256: file_sha256,
+            live: entry.live,
+        });
+    }
+
+    let data_key = if has_live {
+        match config.data_key {
+            Some(k) => Some(k),
+            None => match shared_data_key {
+                Ok(opt) => opt.map(str::to_string),
+                Err(why) => anyhow::bail!("{why}"),
+            },
+        }
+    } else {
+        config.data_key
+    };
+    let (data_release, data_expires_at, data_signature) = if has_live {
+        let data_sig_lower = format!("{id_lower}.data.sig");
+        if root_entries.contains(&data_sig_lower) {
+            let sig_path = path.with_extension("data.sig");
+            match read_bounded_text_sync(&sig_path, MAX_SIG_BYTES, "addon data signature")? {
+                Some(text) => {
+                    let sig = parse_data_signature_file(&text).with_context(|| format!("in {}", sig_path.display()))?;
+                    (Some(sig.release), sig.expires_at, Some(sig.signature))
+                }
+                None => (None, None, None),
+            }
+        } else {
+            (None, None, None)
+        }
+    } else {
+        (None, None, None)
+    };
+
+    let has_subdir = root_entries.contains(&id_lower);
+    let long_description = match config.long_description {
+        Some(text) => text,
+        None => {
+            const MAX_README_BYTES: u64 = 512 * 1024;
+            let mut readme = None;
+            if has_subdir {
+                if let Ok(rp) = check_no_symlinks_under_sync(&sync_root, "README.md") {
+                    if let Ok(Some(text)) = read_bounded_text_sync(&rp, MAX_README_BYTES, "README.md") {
+                        if !text.trim().is_empty() {
+                            readme = Some(text);
+                        }
+                    }
+                }
+            }
+            if readme.is_none() {
+                let md_lower = format!("{id_lower}.md");
+                if root_entries.contains(&md_lower) {
+                    let flat = state.dir.join(format!("{id}.md"));
+                    if let Ok(Some(text)) = read_bounded_text_sync(&flat, MAX_README_BYTES, "README.md") {
+                        if !text.trim().is_empty() {
+                            readme = Some(text);
+                        }
+                    }
+                }
+            }
+            readme.unwrap_or_default()
+        }
+    };
+
+    let icon = if resolve_addon_icon_fast_sync(state, id, &id_lower, config.icon.as_deref(), has_subdir, root_entries)
+        .is_some()
+    {
+        Some(icon_path(id))
+    } else {
+        config.icon.filter(|raw| {
+            let trimmed = raw.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            lower.starts_with("https://") || lower.starts_with("http://")
+        })
+    };
+
+    let sig_lower = format!("{id_lower}.sig");
+    let signature = if root_entries.contains(&sig_lower) {
+        read_bounded_text_sync(&path.with_extension("sig"), MAX_SIG_BYTES, "addon signature")?
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    } else {
+        None
+    };
+
+    Ok((
+        AddonInfo {
+            id: id.to_string(),
+            name: config.name.unwrap_or_else(|| id.to_string()),
+            alias: config.alias.unwrap_or_default(),
+            version: config.version.unwrap_or_else(|| sha256[..8].to_string()),
+            release: config.release,
+            description: config.description.unwrap_or_default(),
+            long_description,
+            release_notes: config.release_notes,
+            path: config.path,
+            tags: config.tags,
+            author: config.author.unwrap_or_default(),
+            repo: config.repo.unwrap_or_default(),
+            branch: config.branch.unwrap_or_default(),
+            icon,
+            dependencies: config.dependencies,
+            keywords: config.keywords,
+            warning: config.warning,
+            library: config.library,
+            kofi: config.kofi,
+            added_at: config.added_at,
+            published_at: config.published_at,
+            commit: config.commit,
+            downloads: config.downloads,
+            like_percentage: config.like_percentage,
+            votes: config.votes,
+            size: zip_size,
+            sha256,
+            sync,
+            data_key,
+            min_data_release: config.min_data_release,
+            data_release,
+            data_expires_at,
+            data_signature,
+            restricted: addon_requires_auth(state, &policy),
+            signature,
+        },
+        policy,
+    ))
+}
+
+fn resolve_addon_icon_fast_sync(
+    state: &AppState,
+    id: &str,
+    id_lower: &str,
+    configured: Option<&str>,
+    has_subdir: bool,
+    root_entries: &HashSet<String>,
+) -> Option<(PathBuf, Metadata, &'static str)> {
+    let configured = configured.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(raw) = configured {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("https://") || lower.starts_with("http://") {
+            return None;
+        }
+        if !has_subdir {
+            return None;
+        }
+        let rel = clean_rel_path(raw)?;
+        let path = check_no_symlinks_under_sync(&files_dir(state, id), &rel).ok()?;
+        let (meta, mime) = validate_icon_file_sync(&path)?;
+        return Some((path, meta, mime));
+    }
+    if has_subdir {
+        let sub = files_dir(state, id);
+        for ext in ICON_EXTENSIONS {
+            let rel = format!("icon.{ext}");
+            if let Ok(path) = check_no_symlinks_under_sync(&sub, &rel) {
+                if let Some((meta, mime)) = validate_icon_file_sync(&path) {
+                    return Some((path, meta, mime));
+                }
+            }
+        }
+    }
+    if !id.eq_ignore_ascii_case("icon") {
+        for ext in ICON_EXTENSIONS {
+            let flat_lower = format!("{id_lower}.{ext}");
+            if root_entries.contains(&flat_lower) {
+                let flat = state.dir.join(format!("{id}.{ext}"));
+                if let Some((meta, mime)) = validate_icon_file_sync(&flat) {
+                    return Some((flat, meta, mime));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sha256_cached_sync(
+    path: &Path,
+    meta: &Metadata,
+    hash_snapshot: &HashMap<PathBuf, CachedHash>,
+    new_hashes: &mut Vec<(PathBuf, CachedHash)>,
+    buf: &mut [u8],
+) -> anyhow::Result<(u64, String)> {
+    let stamp = FileStamp::of(meta);
+    if let Some(c) = hash_snapshot.get(path) {
+        if c.stamp == stamp {
+            return Ok((c.stamp.size, c.sha256.clone()));
+        }
+    }
+    let (actual_stamp, sha256) = sha256_file_with_stamp_buf(path, buf)?;
+    let size = actual_stamp.size;
+    new_hashes.push((
+        path.to_path_buf(),
+        CachedHash {
+            stamp: actual_stamp,
+            sha256: sha256.clone(),
+        },
+    ));
+    Ok((size, sha256))
+}
+
 pub(crate) async fn load_info_with_policy(
     state: &AppState,
     id: &str,
@@ -1020,7 +1355,7 @@ pub(crate) async fn load_info_with_policy(
 ) -> anyhow::Result<(AddonInfo, AccessPolicy)> {
     let config = read_config(path, id).await?;
     let policy = policy_of(&config);
-    let sha256 = sha256_cached(state, path, meta).await?;
+    let (zip_size, sha256) = sha256_cached(state, path, meta).await?;
     let mut sync = Vec::new();
     let sync_root = files_dir(state, id);
     let mut has_live = false;
@@ -1045,11 +1380,12 @@ pub(crate) async fn load_info_with_policy(
         if entry.live {
             has_live = true;
         }
+        let (file_size, file_sha256) = sha256_cached(state, &file_path, &file_meta).await?;
         sync.push(SyncFile {
             path: file.clone(),
             target: target.clone(),
-            size: file_meta.len(),
-            sha256: sha256_cached(state, &file_path, &file_meta).await?,
+            size: file_size,
+            sha256: file_sha256,
             live: entry.live,
         });
     }
@@ -1112,7 +1448,7 @@ pub(crate) async fn load_info_with_policy(
             downloads: config.downloads,
             like_percentage: config.like_percentage,
             votes: config.votes,
-            size: meta.len(),
+            size: zip_size,
             sha256,
             sync,
             data_key,
@@ -1433,20 +1769,47 @@ pub(crate) async fn cached_server_icon(state: &AppState) -> Option<CachedServerI
     let resolved = resolve_server_icon(state).await;
     let entry = match resolved {
         Some((path, meta, content_type)) => {
-            let stamp = FileStamp::of(&meta);
+            let mut stamp = FileStamp::of(&meta);
             let bytes = if meta.len() <= MAX_CACHED_ICON_ITEM_BYTES {
                 let p = path.clone();
-                tokio::task::spawn_blocking(move || std::fs::read(&p).ok().map(axum::body::Bytes::from))
-                    .await
-                    .ok()
-                    .flatten()
+                let expected = meta.clone();
+                let ext = icon_ext_and_mime(&p).map(|(e, _)| e);
+                match tokio::task::spawn_blocking(move || -> Option<(axum::body::Bytes, FileStamp)> {
+                    let ext = ext?;
+                    let (file, opened_meta) = open_verified_regular_file_sync(&p, &expected).ok()??;
+                    let len = opened_meta.len();
+                    if len == 0 || len > MAX_CACHED_ICON_ITEM_BYTES {
+                        return None;
+                    }
+                    let mut buf = Vec::with_capacity(len as usize);
+                    file.take(MAX_CACHED_ICON_ITEM_BYTES.saturating_add(1))
+                        .read_to_end(&mut buf)
+                        .ok()?;
+                    if buf.is_empty()
+                        || buf.len() as u64 > MAX_CACHED_ICON_ITEM_BYTES
+                        || !addon_shared::has_valid_image_magic(ext, &buf)
+                    {
+                        return None;
+                    }
+                    Some((axum::body::Bytes::from(buf), FileStamp::of(&opened_meta)))
+                })
+                .await
+                .ok()
+                .flatten()
+                {
+                    Some((b, opened_stamp)) => {
+                        stamp = opened_stamp;
+                        Some(b)
+                    }
+                    None => return None,
+                }
             } else {
                 None
             };
             let hash = if let Some(ref b) = bytes {
                 hex::encode(Sha256::digest(b))
             } else {
-                sha256_cached(state, &path, &meta).await.ok()?
+                sha256_cached(state, &path, &meta).await.ok()?.1
             };
             let short = hash.get(..12).unwrap_or(&hash);
             let url_path = format!("{}?v={short}", addon_shared::SERVER_ICON_PATH);
@@ -1503,20 +1866,8 @@ pub(crate) async fn read_cached_small_file(
             return Ok(slot.content.map(|(b, _)| b));
         }
     }
-    let text = read_bounded_text(&path, max_bytes, label).await?;
-    let content = match text {
-        Some(t) => {
-            let p = path.clone();
-            let stamp =
-                tokio::task::spawn_blocking(move || std::fs::symlink_metadata(&p).ok().map(|m| FileStamp::of(&m)))
-                    .await
-                    .ok()
-                    .flatten();
-            let bytes = axum::body::Bytes::from(t);
-            stamp.map(|s| (bytes, s))
-        }
-        None => None,
-    };
+    let text_with_stamp = read_bounded_text_with_stamp(&path, max_bytes, label).await?;
+    let content = text_with_stamp.map(|(t, s)| (axum::body::Bytes::from(t), s));
     let result = content.as_ref().map(|(b, _)| b.clone());
     let mut cache = state.small_file_cache.write().unwrap();
     if cache.len() >= 16 && !cache.contains_key(&path) {
@@ -1532,11 +1883,11 @@ pub(crate) async fn read_cached_small_file(
     Ok(result)
 }
 
-async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow::Result<String> {
+async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow::Result<(u64, String)> {
     let stamp = FileStamp::of(meta);
     if let Some(c) = state.hashes.lock().unwrap().get(path) {
         if c.stamp == stamp {
-            return Ok(c.sha256.clone());
+            return Ok((c.stamp.size, c.sha256.clone()));
         }
     }
     // Coalesce concurrent cache misses so large files are hashed once.
@@ -1556,11 +1907,12 @@ async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow
     let _guard = path_lock.lock().await;
     if let Some(c) = state.hashes.lock().unwrap().get(path) {
         if c.stamp == stamp {
-            return Ok(c.sha256.clone());
+            return Ok((c.stamp.size, c.sha256.clone()));
         }
     }
     let owned = path.to_path_buf();
     let (actual_stamp, sha256) = tokio::task::spawn_blocking(move || sha256_file_with_stamp(&owned)).await??;
+    let size = actual_stamp.size;
     {
         let mut hashes = state.hashes.lock().unwrap();
         if hashes.len() >= MAX_HASH_CACHE_ENTRIES && !hashes.contains_key(path) {
@@ -1578,10 +1930,15 @@ async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow
             },
         );
     }
-    Ok(sha256)
+    Ok((size, sha256))
 }
 
 fn sha256_file_with_stamp(path: &Path) -> anyhow::Result<(FileStamp, String)> {
+    let mut buf = vec![0u8; 64 * 1024];
+    sha256_file_with_stamp_buf(path, &mut buf)
+}
+
+fn sha256_file_with_stamp_buf(path: &Path, buf: &mut [u8]) -> anyhow::Result<(FileStamp, String)> {
     let link_meta = std::fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
     if link_meta.file_type().is_symlink() || !link_meta.is_file() {
         anyhow::bail!("refusing to hash symlink or non-file {}", path.display());
@@ -1600,9 +1957,8 @@ fn sha256_file_with_stamp(path: &Path) -> anyhow::Result<(FileStamp, String)> {
     }
     let stamp = FileStamp::of(&meta);
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf)?;
+        let n = file.read(buf)?;
         if n == 0 {
             break;
         }

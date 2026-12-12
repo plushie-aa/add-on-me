@@ -741,7 +741,7 @@ pub async fn download_submission_zip(
                 bail!("{} is a directory", dest.display());
             }
         }
-        std::fs::write(&dest, &bytes).with_context(|| format!("writing {}", dest.display()))?;
+        crate::write_atomic_file(&dest, &bytes, false).with_context(|| format!("writing {}", dest.display()))?;
         Ok(())
     })
     .await

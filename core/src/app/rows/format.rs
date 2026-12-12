@@ -52,24 +52,32 @@ pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_fir
     if rows.len() <= 1 {
         return;
     }
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_by(|&ia, &ib| {
-        let (a, b) = (&rows[ia], &rows[ib]);
-        let a_upd = a.status == "Update available";
-        let b_upd = b.status == "Update available";
-        let upd_ord = (!a_upd).cmp(&(!b_upd));
-        if upd_ord != std::cmp::Ordering::Equal {
-            return upd_ord;
+    // Precompute compact `(not_update, not_installed, idx)` keys so O(N log N) comparisons avoid
+    // repeated `"Update available"` string checks and cache-unfriendly jumps into 400-byte `Row`s.
+    let mut keys: Vec<(bool, bool, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            (
+                r.status != "Update available",
+                if installed_first { !r.installed } else { false },
+                i,
+            )
+        })
+        .collect();
+    keys.sort_unstable_by(|&(au, ai, ia), &(bu, bi, ib)| {
+        let head = au.cmp(&bu).then_with(|| ai.cmp(&bi));
+        if head != std::cmp::Ordering::Equal {
+            return head;
         }
-        if installed_first {
-            let inst_ord = (!a.installed).cmp(&(!b.installed));
-            if inst_ord != std::cmp::Ordering::Equal {
-                return inst_ord;
-            }
+        let (a, b) = (&rows[ia], &rows[ib]);
+        if matches!(sort, SortBy::Name | SortBy::Tag) {
+            let name_ord = cmp_ci(&a.name, &b.name);
+            let primary = if descending { name_ord.reverse() } else { name_ord };
+            return primary.then_with(|| a.id.cmp(&b.id));
         }
         let primary = match sort {
-            // (Tag is shown as groups, see App::items; within a group, by name.)
-            SortBy::Name | SortBy::Tag => cmp_ci(&a.name, &b.name),
+            SortBy::Name | SortBy::Tag => unreachable!(),
             SortBy::Status => status_rank(a).cmp(&status_rank(b)),
             SortBy::Size => a.size.cmp(&b.size),
             // Metric sorts put the highest/newest first by default (reversed when descending).
@@ -93,13 +101,13 @@ pub fn sort_rows(rows: &mut [Row], sort: SortBy, descending: bool, installed_fir
     // Apply the computed permutation in place.
     let mut visited = vec![false; rows.len()];
     for i in 0..rows.len() {
-        if visited[i] || order[i] == i {
+        if visited[i] || keys[i].2 == i {
             continue;
         }
         let mut cur = i;
-        while !visited[order[cur]] {
+        while !visited[keys[cur].2] {
             visited[cur] = true;
-            let next = order[cur];
+            let next = keys[cur].2;
             if next == i {
                 break;
             }
@@ -173,6 +181,19 @@ pub(super) fn matches_query_tokens(row: &Row, tokens: &[String]) -> bool {
             || contains_ci(&row.description, tok)
             || row.tags.iter().any(|t| contains_ci(t, tok))
             || row.keywords.iter().any(|k| contains_ci(k, tok))
+    })
+}
+
+/// Same zero-allocation search matcher evaluated directly on [`AddonInfo`] before building a [`Row`].
+pub(super) fn matches_query_info(info: &AddonInfo, tokens: &[String]) -> bool {
+    tokens.iter().all(|tok| {
+        contains_ci(&info.name, tok)
+            || contains_ci(&info.alias, tok)
+            || contains_ci(&info.id, tok)
+            || contains_ci(&info.author, tok)
+            || contains_ci(&info.description, tok)
+            || info.tags.iter().any(|t| contains_ci(t, tok))
+            || info.keywords.iter().any(|k| contains_ci(k, tok))
     })
 }
 
@@ -406,7 +427,7 @@ pub(super) fn base_row_for_view(info: &AddonInfo, include_keywords: bool) -> Row
         } else {
             Vec::new()
         },
-        warning: info.warning.clone().unwrap_or_default(),
+        warning: info.warning.as_deref().map(str::trim).unwrap_or_default().to_string(),
         library: info.library,
         icon: None,
         icon_source: None,

@@ -8,7 +8,7 @@ mod index;
 #[cfg(test)]
 pub use format::safe_kofi_url;
 pub(crate) use format::{cam_has_update, same_dir, same_publisher};
-use format::{combine_warnings, join_note, matches_query_tokens, same_version_label, sync_note};
+use format::{combine_warnings, join_note, matches_query_info, matches_query_tokens, same_version_label, sync_note};
 pub use format::{human_size, sort_rows};
 pub(in crate::app) use format::{push_metadata_facts, MetadataView};
 use index::{IconLookup, ItemsSummary, ReadmeLookup, RowIndex, SectionBuildState};
@@ -157,7 +157,7 @@ impl App {
                             "Your Discord account is missing a required role on this server.".into()
                         };
                     }
-                    let res = self.source_rows(source, list, &idx, installed_only);
+                    let res = self.source_rows(source, list, &idx, installed_only, &query_tokens);
                     heading.key_mismatch_count = res.key_mismatch_count;
                     (res.rows, res.total_count, res.skipped_count, res.skipped_warnings)
                 }
@@ -298,7 +298,7 @@ impl App {
                 if s.sidebar_kind == "server" && needs_full && s.skipped_count > 0 {
                     if let Some(source) = self.source_by_url(&s.heading.key) {
                         if let Some(Ok(list)) = self.remote.get(&source.url) {
-                            let res = self.source_rows(source, list, &idx, false);
+                            let res = self.source_rows(source, list, &idx, false, &query_tokens);
                             s.rows = res.rows;
                             s.total_count = res.total_count;
                             s.skipped_count = res.skipped_count;
@@ -317,7 +317,10 @@ impl App {
             all_total_count += s.total_count;
             total_skipped += s.skipped_count;
         }
-        let need_seen_total = total_skipped == 0 && !(is_narrow_selection && effective_selected != ALL_SOURCES_KEY);
+        let need_seen_total = sections.len() > 1
+            && total_skipped == 0
+            && query_tokens.is_empty()
+            && !(is_narrow_selection && effective_selected != ALL_SOURCES_KEY);
         let mut seen_total_addons: HashSet<(&str, &str)> = if need_seen_total {
             HashSet::with_capacity(all_total_count)
         } else {
@@ -599,12 +602,17 @@ impl App {
         let push_tag = |by_tag: &mut BTreeMap<String, Vec<usize>>, raw: &str, idx: usize| {
             if raw.bytes().all(|b| !b.is_ascii_uppercase()) && raw.is_ascii() {
                 if let Some(list) = by_tag.get_mut(raw) {
-                    list.push(idx);
+                    if list.last() != Some(&idx) {
+                        list.push(idx);
+                    }
                 } else {
                     by_tag.insert(raw.to_string(), vec![idx]);
                 }
             } else {
-                by_tag.entry(raw.to_lowercase()).or_default().push(idx);
+                let list = by_tag.entry(raw.to_lowercase()).or_default();
+                if list.last() != Some(&idx) {
+                    list.push(idx);
+                }
             }
         };
         for (i, r) in arc_rows.iter().enumerate() {
@@ -613,9 +621,7 @@ impl App {
                 [t] => push_tag(&mut by_tag, t, i),
                 [t1, t2] => {
                     push_tag(&mut by_tag, t1, i);
-                    if !t1.eq_ignore_ascii_case(t2) {
-                        push_tag(&mut by_tag, t2, i);
-                    }
+                    push_tag(&mut by_tag, t2, i);
                 }
                 many => {
                     let mut row_tags: Vec<String> = many.iter().map(|t| t.to_lowercase()).collect();

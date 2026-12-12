@@ -345,6 +345,8 @@ impl App {
                     let icon_ref = info
                         .icon
                         .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .or_else(|| installed.and_then(|m| crate::detected::local_icon_rel(&m.files, &m.path)))
                         .or_else(|| on_disk.and_then(|d| d.icon_file.as_deref()));
                     let (repo, branch, long_desc) = match (installed, detected) {
@@ -414,6 +416,8 @@ impl App {
             let icon_ref = m
                 .icon
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .or_else(|| crate::detected::local_icon_rel(&m.files, &m.path))
                 .or_else(|| detected.and_then(|d| d.icon_file.as_deref()));
             let local_readme = detected.and_then(|d| d.read_readme());

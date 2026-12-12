@@ -183,6 +183,7 @@ impl HeadlessHarness {
             snapshot_seq: Arc::new(AtomicU64::new(0)),
             window_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
             auto_collapsed_sidebar: Arc::new(AtomicBool::new(false)),
+            preview: false,
         };
 
         init_static_models(&ui);

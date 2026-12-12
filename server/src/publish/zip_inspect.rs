@@ -90,6 +90,9 @@ pub(super) struct ValidatedZip {
 
 pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<ValidatedZip> {
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("not a valid zip file")?;
+    if archive.has_duplicate_names() {
+        bail!("zip contains duplicate entries for the same file");
+    }
     if archive.len() > MAX_ZIP_ENTRIES {
         bail!("zip holds {} entries (max {MAX_ZIP_ENTRIES})", archive.len());
     }

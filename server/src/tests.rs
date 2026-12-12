@@ -2952,4 +2952,14 @@ return addon
         "custom api.lua should clear advisory note: {:?}",
         rep_custom.api_notes
     );
+
+    // Invalid/directory `data.pub` must NOT break catalog scanning for non-live addons.
+    std::fs::create_dir_all(rep_custom.zip_path.parent().unwrap().join("data.pub")).unwrap();
+    let scanned = read_addons(rep_custom.zip_path.parent().unwrap()).await.unwrap();
+    assert_eq!(scanned.len(), 1);
+    assert!(
+        scanned[0].1.is_ok(),
+        "non-live addon should still load: {:?}",
+        scanned[0].1
+    );
 }

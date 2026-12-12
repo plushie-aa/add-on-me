@@ -925,15 +925,27 @@ export component InspectDiffDialog inherits ModalDialog {
                         HorizontalLayout {
                             padding: 8px;
                             padding-bottom: 4px;
+                            spacing: 6px;
                             Text {
                                 horizontal-stretch: 1;
-                                text: PublishState.inspect-files[PublishState.inspect-selected].path
+                                text: "[" + PublishState.inspect-files[PublishState.inspect-selected].change + "]  "
+                                    + PublishState.inspect-files[PublishState.inspect-selected].path
                                     + "  ·  " + PublishState.inspect-files[PublishState.inspect-selected].size
                                     + "  ·  sha256: " + PublishState.inspect-files[PublishState.inspect-selected].sha256;
                                 color: Colors.muted;
                                 font-family: "monospace";
                                 font-size: 11px;
                                 overflow: elide;
+                            }
+                        }
+                        if PublishState.inspect-files[PublishState.inspect-selected].change == "removed": HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-bottom: 4px;
+                            Text {
+                                text: "Removed in this update.";
+                                color: Colors.error;
+                                font-size: 11px;
                             }
                         }
                         Rectangle { height: 1px; background: Colors.border; }

@@ -583,6 +583,9 @@ impl PublishService {
         req: RollbackAddonRequest,
     ) -> Result<AddonManageResponse, PublishError> {
         self.check_user_rate_limit("manage", &member.user.id, 20, Duration::from_secs(600))?;
+        if !self.is_reviewer(member) {
+            self.check_can_submit(member)?;
+        }
         let addon_id = req.addon_id.trim().to_string();
         if !is_valid_id(&addon_id) {
             return Err(PublishError::bad_request("Invalid addon ID."));

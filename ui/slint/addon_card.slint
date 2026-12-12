@@ -371,10 +371,11 @@ component AddonActions inherits HorizontalLayout {
         alignment: root.compact ? end : start;
         Text {
             horizontal-stretch: root.compact ? 1 : 0;
+            max-width: root.compact ? 10000px : 240px;
             text: addon.dependents-warning != "" ? addon.dependents-warning : "Delete its files?";
             color: Colors.attention;
             font-size: 11px;
-            wrap: root.compact ? word-wrap : no-wrap;
+            wrap: word-wrap;
             vertical-alignment: center;
         }
         SoftButton {

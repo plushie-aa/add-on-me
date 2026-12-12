@@ -395,9 +395,17 @@ fn inspect_draft_zip_file(
         sync_files,
     });
     if let Some(spec) = api_spec {
-        let mut scripts: Vec<(String, Vec<u8>)> = Vec::new();
+        const MAX_LUA_SCRIPTS: usize = 512;
+        const MAX_TOTAL_LUA_BYTES: u64 = 32 * 1024 * 1024;
+        let mut session = addon_shared::api_check::ApiCheckSession::new(spec);
         let prefix = format!("{root}/");
-        for i in 0..archive.len().min(4096) {
+        let mut lua_count: usize = 0;
+        let mut lua_bytes_total: u64 = 0;
+        let mut buf: Vec<u8> = Vec::new();
+        for i in 0..archive.len() {
+            if lua_count >= MAX_LUA_SCRIPTS || lua_bytes_total >= MAX_TOTAL_LUA_BYTES {
+                break;
+            }
             let Ok(entry) = archive.by_index(i) else { continue };
             if entry.is_dir() || entry.is_symlink() || entry.size() > main_lua::MAX_MAIN_LUA_BYTES as u64 {
                 continue;
@@ -406,22 +414,25 @@ fn inspect_draft_zip_file(
                 continue;
             };
             let raw = enclosed.to_string_lossy().replace('\\', "/");
-            let rel = raw.strip_prefix(&prefix).unwrap_or(raw.as_str());
+            let Some(rel) = raw.strip_prefix(&prefix) else {
+                continue;
+            };
             if rel.is_empty() || !main_lua::is_lua_rel_path(rel) || main_lua::is_skipped_addon_subpath(rel) {
                 continue;
             }
-            let mut buf = Vec::with_capacity((entry.size() as usize).min(64 * 1024));
-            if entry
-                .take(main_lua::MAX_MAIN_LUA_BYTES as u64 + 1)
-                .read_to_end(&mut buf)
-                .is_ok()
-                && buf.len() <= main_lua::MAX_MAIN_LUA_BYTES
-            {
-                scripts.push((rel.to_string(), buf));
+            let remaining = MAX_TOTAL_LUA_BYTES.saturating_sub(lua_bytes_total);
+            let max_read = (main_lua::MAX_MAIN_LUA_BYTES as u64).min(remaining);
+            if entry.size() > max_read {
+                continue;
+            }
+            buf.clear();
+            if entry.take(max_read.saturating_add(1)).read_to_end(&mut buf).is_ok() && buf.len() as u64 <= max_read {
+                lua_count += 1;
+                lua_bytes_total = lua_bytes_total.saturating_add(buf.len() as u64);
+                session.check_bytes(rel, &buf);
             }
         }
-        let refs: Vec<(&str, &[u8])> = scripts.iter().map(|(r, b)| (r.as_str(), b.as_slice())).collect();
-        for finding in addon_shared::api_check::check_lua_scripts(&refs, spec) {
+        for finding in session.finish() {
             meta.api_notes.push(finding.to_string());
         }
     }
@@ -434,7 +445,7 @@ fn inspect_draft_folder(dir_path: &Path, api_spec: Option<&addon_shared::api_che
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let rel_files: Vec<String> = files.iter().map(|(rel, _)| rel.clone()).collect();
-    let status = main_lua::inspect_addon_dir_with_files(&addon_dir, &rel_files);
+    let (status, api_findings) = main_lua::inspect_addon_dir_with_files_and_api(&addon_dir, &rel_files, api_spec);
     if let Some(problem) = status.problem() {
         bail!(
             "{} is not a valid ArcheAge Classic addon ({problem})",
@@ -526,10 +537,8 @@ fn inspect_draft_folder(dir_path: &Path, api_spec: Option<&addon_shared::api_che
         icon_bytes,
         sync_files,
     });
-    if let Some(spec) = api_spec {
-        for finding in addon_shared::api_check::check_addon_dir(&addon_dir, spec) {
-            meta.api_notes.push(finding.to_string());
-        }
+    for finding in api_findings {
+        meta.api_notes.push(finding.to_string());
     }
     Ok(meta)
 }

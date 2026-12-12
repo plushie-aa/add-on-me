@@ -42,6 +42,16 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     ui.global::<SettingsState>().on_set_auto_detect_install_dir({
         let ctx = ctx.clone();
         move |on| {
+            if ctx.preview && on {
+                refresh_view(&ctx);
+                show_result(
+                    &ctx,
+                    Err(anyhow::anyhow!(
+                        "Auto-detecting the real addon folder is disabled in --preview mode."
+                    )),
+                );
+                return;
+            }
             let (result, saved) = {
                 let mut app = ctx.shared.write_or_recover();
                 let r = app.set_auto_detect_install_dir(on);
@@ -207,6 +217,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |on, minutes| {
             let result = ctx.shared.write_or_recover().set_auto_update(on, minutes.max(1) as u32);
+            refresh_view(&ctx);
             show_result(&ctx, result);
         }
     });
@@ -223,6 +234,14 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     ui.global::<SettingsState>().on_set_autostart({
         let ctx = ctx.clone();
         move |on| {
+            if ctx.preview {
+                refresh_view(&ctx);
+                show_result(
+                    &ctx,
+                    Err(anyhow::anyhow!("Changing OS autostart is disabled in --preview mode.")),
+                );
+                return;
+            }
             let result = ctx.shared.write_or_recover().set_autostart(on);
             refresh_view(&ctx);
             show_result(&ctx, result);
@@ -232,6 +251,15 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     ui.on_respond_autostart_prompt({
         let ctx = ctx.clone();
         move |enable| {
+            if ctx.preview && enable {
+                let _ = ctx.shared.write_or_recover().respond_autostart_prompt(false);
+                refresh_view(&ctx);
+                show_result(
+                    &ctx,
+                    Err(anyhow::anyhow!("Changing OS autostart is disabled in --preview mode.")),
+                );
+                return;
+            }
             let result = ctx.shared.write_or_recover().respond_autostart_prompt(enable);
             refresh_view(&ctx);
             show_result(&ctx, result);
@@ -387,6 +415,15 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     ui.global::<SettingsState>().on_apply_app_update({
         let ctx = ctx.clone();
         move || {
+            if ctx.preview {
+                show_result(
+                    &ctx,
+                    Err(anyhow::anyhow!(
+                        "Installing app self-updates is disabled in --preview mode."
+                    )),
+                );
+                return;
+            }
             run(
                 &ctx,
                 "Downloading and verifying add on me update…".into(),

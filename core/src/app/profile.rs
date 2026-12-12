@@ -185,25 +185,8 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
     let mut installed_count = 0usize;
     let mut updated_state = 0usize;
     for entry in &profile.addons {
-        {
-            let mut app = shared.write_or_recover();
-            if let Some(existing) = app.settings.addons.iter_mut().find(|a| a.id == entry.id) {
-                if existing.sync_disabled != entry.sync_disabled {
-                    existing.sync_disabled = entry.sync_disabled.clone();
-                    for target in &entry.sync_disabled {
-                        existing.synced.retain(|s| !s.target.eq_ignore_ascii_case(target));
-                    }
-                    let _ = app.save();
-                    updated_state += 1;
-                }
-            } else if !entry.sync_disabled.is_empty() {
-                app.pre_sync_disabled
-                    .insert(entry.id.clone(), entry.sync_disabled.clone());
-            }
-        }
-
         let (already_installed, resolved_source_url, effective_id) = {
-            let app = shared.read_or_recover();
+            let mut app = shared.write_or_recover();
             let resolved = app
                 .settings
                 .sources
@@ -220,6 +203,27 @@ async fn import_parsed_profile(shared: &Shared, api: &Api, profile: crate::setti
             } else {
                 entry.id.clone()
             };
+            if let Some(existing) = app
+                .settings
+                .addons
+                .iter_mut()
+                .find(|a| a.id == entry.id || a.id == derived_id)
+            {
+                if existing.sync_disabled != entry.sync_disabled {
+                    existing.sync_disabled = entry.sync_disabled.clone();
+                    for target in &entry.sync_disabled {
+                        existing.synced.retain(|s| !s.target.eq_ignore_ascii_case(target));
+                    }
+                    if let Err(e) = app.save() {
+                        notes.push(format!("{} save: {e:#}", entry.id));
+                    } else {
+                        updated_state += 1;
+                    }
+                }
+            } else if !entry.sync_disabled.is_empty() {
+                app.pre_sync_disabled
+                    .insert(derived_id.clone(), entry.sync_disabled.clone());
+            }
             let installed = app.settings.addon(&entry.id).is_some() || app.settings.addon(&derived_id).is_some();
             (installed, resolved, derived_id)
         };

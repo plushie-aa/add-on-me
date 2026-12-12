@@ -16,7 +16,11 @@ pub fn clear_color_wheel_cache() {
 }
 
 pub fn parse_color(hex: &str) -> Option<slint::Color> {
-    let v = u32::from_str_radix(hex.strip_prefix('#')?, 16).ok()?;
+    let raw = hex.strip_prefix('#')?;
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(raw, 16).ok()?;
     Some(slint::Color::from_rgb_u8((v >> 16) as u8, (v >> 8) as u8, v as u8))
 }
 
@@ -238,6 +242,15 @@ pub fn apply_theme(
     let text = pick(custom.text.as_deref(), base_t);
 
     let parsed_accent = parse_color(accent_hex);
+    let is_light = color_luma(window) > 128.0;
+    let is_hc = preset == settings::ThemePreset::HighContrast;
+    let expected_border_a: u8 = if is_hc {
+        0x68
+    } else if is_light {
+        0x22
+    } else {
+        0x17
+    };
     let theme = ui.global::<Theme>();
     let colors = ui.global::<Colors>();
     let accent_same = parsed_accent.is_none_or(|a| theme.get_accent() == a);
@@ -246,6 +259,7 @@ pub fn apply_theme(
         && colors.get_bar() == bar
         && colors.get_card() == card
         && colors.get_text() == text
+        && colors.get_border().alpha() == expected_border_a
     {
         return;
     }
@@ -259,8 +273,6 @@ pub fn apply_theme(
         });
     }
 
-    let is_light = color_luma(window) > 128.0;
-    let is_hc = preset == settings::ThemePreset::HighContrast;
     let dir: i16 = if is_light { -1 } else { 1 };
 
     let card_hover = shift_color(card, dir * if is_hc { 14 } else { 6 });

@@ -48,6 +48,9 @@ impl ScannedArchive {
 }
 
 fn scan_archive<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<ScannedArchive> {
+    if archive.has_duplicate_names() {
+        bail!("the zip contains duplicate entries for the same file");
+    }
     if archive.len() > MAX_ENTRIES {
         bail!(
             "the zip holds {} entries, more than the {MAX_ENTRIES} allowed",
@@ -57,8 +60,37 @@ fn scan_archive<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<ScannedAr
     let mut unpacked: u64 = 0;
     let mut all_files: Vec<(usize, String)> = Vec::new();
     let mut all_dirs: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen_files: HashMap<String, String> = HashMap::new();
+    let mut seen_dirs: HashMap<String, String> = HashMap::new();
     let mut roots: HashMap<String, usize> = HashMap::new();
+
+    let register_dir_chain = |seen_dirs: &mut HashMap<String, String>,
+                              seen_files: &HashMap<String, String>,
+                              dir_rel: &str|
+     -> Result<()> {
+        let mut end = 0usize;
+        for part in dir_rel.split('/') {
+            if part.is_empty() {
+                continue;
+            }
+            end = if end == 0 { part.len() } else { end + 1 + part.len() };
+            let prefix = &dir_rel[..end];
+            let lower = prefix.to_lowercase();
+            if seen_files.contains_key(&lower) {
+                bail!("the zip contains both a file and a folder with the same path ({prefix:?})");
+            }
+            if let Some(existing) = seen_dirs.get(&lower) {
+                if existing != prefix {
+                    bail!(
+                        "the zip contains two folders whose names differ only in upper/lower case ({existing:?} and {prefix:?})"
+                    );
+                }
+            } else {
+                seen_dirs.insert(lower, prefix.to_string());
+            }
+        }
+        Ok(())
+    };
 
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).context("reading the zip")?;
@@ -85,18 +117,30 @@ fn scan_archive<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<ScannedAr
         }
         match kind {
             EntryKind::Dir => {
-                all_dirs.push(rel);
+                register_dir_chain(&mut seen_dirs, &seen_files, &rel)?;
+                if !all_dirs.iter().any(|d| d == &rel) {
+                    all_dirs.push(rel);
+                }
             }
             EntryKind::File => {
-                // Guard against case-insensitive collisions on Windows/macOS.
-                if seen.insert(rel.to_lowercase()) {
-                    if let Some((top, "main.lua")) = rel.split_once('/') {
-                        roots.insert(top.to_string(), i);
+                if let Some((parent, _)) = rel.rsplit_once('/') {
+                    register_dir_chain(&mut seen_dirs, &seen_files, parent)?;
+                }
+                let lower = rel.to_lowercase();
+                if seen_dirs.contains_key(&lower) {
+                    bail!("the zip contains both a file and a folder with the same path ({rel:?})");
+                }
+                // Reject both exact duplicate entries (review/install parser differential) and case-only collisions.
+                if let Some(existing) = seen_files.insert(lower, rel.clone()) {
+                    if existing == rel {
+                        bail!("the zip contains duplicate entries for the same file ({rel:?})");
                     }
-                    all_files.push((i, rel));
-                } else if !all_files.iter().any(|(_, r)| *r == rel) {
                     bail!("the zip contains two files whose names differ only in upper/lower case ({rel:?})");
                 }
+                if let Some((top, "main.lua")) = rel.split_once('/') {
+                    roots.insert(top.to_string(), i);
+                }
+                all_files.push((i, rel));
             }
             EntryKind::Other => unreachable!(),
         }
@@ -259,12 +303,13 @@ fn install_scanned_archive<R: Read + Seek>(
             }
         }
     }
-    let reserved_lower: HashSet<String> = reserved.iter().map(|r| r.to_ascii_lowercase()).collect();
+    let reserved_lower: Vec<String> = reserved.iter().map(|r| r.to_ascii_lowercase()).collect();
     let mut file_plan: Vec<(usize, String, String)> = Vec::new();
     for (index, rel) in all_files {
         if let Some(sub) = rel.strip_prefix(&root_prefix) {
             let final_rel = format!("{addon_path}/{sub}");
-            if reserved_lower.contains(&final_rel.to_ascii_lowercase()) {
+            let final_lower = final_rel.to_ascii_lowercase();
+            if reserved_lower.iter().any(|r| paths_overlap_lower(&final_lower, r)) {
                 bail!("not installed, because {final_rel} conflicts with a file synced by the addon's config");
             }
             file_plan.push((index, sub.to_string(), final_rel));
@@ -458,7 +503,7 @@ pub fn check_sync_targets(check: &SyncTargetsCheck<'_>) -> Result<()> {
         }) {
             bail!("the addon's config syncs both {t} and {other}, which collide or nest");
         }
-        if zip_lower.contains(t_lower) {
+        if zip_lower.iter().any(|z| paths_overlap_lower(z, t_lower)) {
             conflicts.push(format!("{t} (also in the addon's zip)"));
         } else if let Some(owner) = owned_lower.get(t_lower) {
             conflicts.push(format!("{t} (belongs to {owner})"));
@@ -477,6 +522,12 @@ pub fn check_sync_targets(check: &SyncTargetsCheck<'_>) -> Result<()> {
         bail!("cannot sync files: {}", conflicts.join(", "));
     }
     Ok(())
+}
+
+fn paths_overlap_lower(a_lower: &str, b_lower: &str) -> bool {
+    a_lower == b_lower
+        || (a_lower.starts_with(b_lower) && a_lower.as_bytes().get(b_lower.len()) == Some(&b'/'))
+        || (b_lower.starts_with(a_lower) && b_lower.as_bytes().get(a_lower.len()) == Some(&b'/'))
 }
 
 /// True when `dest/target` is missing, symlinked, oversized, or doesn't hash to `sha256`.
@@ -1549,5 +1600,66 @@ pub(crate) mod tests {
             let err = install_basic(&v1, dest, "SymAddon").unwrap_err().to_string();
             assert!(err.contains("symbolic link"), "{err}");
         }
+    }
+
+    #[test]
+    fn rejects_duplicate_zip_entries_case_dir_collisions_and_sync_prefix_overlap() {
+        let valid_main = "return { name = 'Test', OnLoad = function() end }\n";
+
+        // 1. Exact duplicate zip entry (review/install parser differential).
+        // Craft a raw archive with duplicate filenames by patching a placeholder name in place.
+        let mut dup_zip = make_zip(&[("MyAddon/main.lua", valid_main), ("MyAddon/main.lub", valid_main)]);
+        let needle = b"MyAddon/main.lub";
+        let replacement = b"MyAddon/main.lua";
+        let mut patched = 0usize;
+        for i in 0..=dup_zip.len().saturating_sub(needle.len()) {
+            if &dup_zip[i..i + needle.len()] == needle {
+                dup_zip[i..i + needle.len()].copy_from_slice(replacement);
+                patched += 1;
+            }
+        }
+        assert_eq!(patched, 2, "expected local + central directory filename entries");
+        let err = inspect_zip(&dup_zip).err().expect("duplicate zip entry").to_string();
+        assert!(err.contains("duplicate entries"), "{err}");
+
+        // 2. Case-only directory segment collision (`Sub` vs `sub`).
+        let dir_case_zip = make_zip(&[
+            ("MyAddon/main.lua", valid_main),
+            ("MyAddon/Sub/a.lua", "return 1\n"),
+            ("MyAddon/sub/b.lua", "return 2\n"),
+        ]);
+        let err = inspect_zip(&dir_case_zip)
+            .err()
+            .expect("dir case collision")
+            .to_string();
+        assert!(err.contains("two folders"), "{err}");
+
+        // 3. File-vs-directory collision (`foo` file and `foo/bar.lua`).
+        let file_dir_zip = make_zip(&[
+            ("MyAddon/main.lua", valid_main),
+            ("MyAddon/foo", "data"),
+            ("MyAddon/foo/bar.lua", "return 1\n"),
+        ]);
+        let err = inspect_zip(&file_dir_zip)
+            .err()
+            .expect("file vs dir collision")
+            .to_string();
+        assert!(err.contains("both a file and a folder"), "{err}");
+
+        // 4. Zip-vs-sync prefix overlap (`MyAddon/data` file in zip vs `MyAddon/data/prices.json` synced).
+        let tmp = tempfile::tempdir().unwrap();
+        let err = check_sync_targets(&SyncTargetsCheck {
+            dest: tmp.path(),
+            addon_path: "MyAddon",
+            targets: &["MyAddon/data/prices.json".to_string()],
+            zip_files: &["MyAddon/main.lua".to_string(), "MyAddon/data".to_string()],
+            previously_synced: &[],
+            owned_by_others: &HashMap::new(),
+            other_paths: &HashMap::new(),
+            replacing_folder: false,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("also in the addon's zip"), "{err}");
     }
 }

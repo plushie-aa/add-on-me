@@ -7,9 +7,37 @@ pub mod config;
 pub mod main_lua;
 pub mod publish;
 
+use std::borrow::Cow;
+
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+
+#[inline]
+fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+#[inline]
+fn decode_ed25519_sig(encoded: &str) -> Result<Signature, SignatureProblem> {
+    let trimmed = encoded.trim();
+    // 64 raw bytes in standard base64 is 86 chars unpadded or 88 chars padded (`==`).
+    if trimmed.len() < 86 || trimmed.len() > 88 {
+        return Err(SignatureProblem::Malformed);
+    }
+    let mut buf = [0u8; 66];
+    let n = B64
+        .decode_slice(trimmed.as_bytes(), &mut buf)
+        .map_err(|_| SignatureProblem::Malformed)?;
+    if n != 64 {
+        return Err(SignatureProblem::Malformed);
+    }
+    Signature::from_slice(&buf[..64]).map_err(|_| SignatureProblem::Malformed)
+}
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -246,14 +274,16 @@ pub fn client_signing_payload(info: &ClientRelease) -> Vec<u8> {
         notes: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         expires_at: Option<&'a str>,
-        targets: Vec<(&'a str, u64, String)>,
+        targets: Vec<(&'a str, u64, Cow<'a, str>)>,
     }
-    let mut targets: Vec<(&str, u64, String)> = info
+    let mut targets: Vec<(&str, u64, Cow<'_, str>)> = info
         .targets
         .iter()
-        .map(|t| (t.target.as_str(), t.size, t.sha256.to_ascii_lowercase()))
+        .map(|t| (t.target.as_str(), t.size, ascii_lower_cow(&t.sha256)))
         .collect();
-    targets.sort_by(|a, b| a.0.cmp(b.0));
+    if targets.len() > 1 {
+        targets.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    }
     let payload = Payload {
         version: &info.version,
         release: info.release,
@@ -261,8 +291,10 @@ pub fn client_signing_payload(info: &ClientRelease) -> Vec<u8> {
         expires_at: info.expires_at.as_deref(),
         targets,
     };
-    let mut out = b"addon-manager client-release v1\n".to_vec();
-    out.extend(serde_json::to_vec(&payload).expect("serialising plain data cannot fail"));
+    const PREFIX: &[u8] = b"addon-manager client-release v1\n";
+    let mut out = Vec::with_capacity(PREFIX.len() + 256);
+    out.extend_from_slice(PREFIX);
+    serde_json::to_writer(&mut out, &payload).expect("serialising plain data cannot fail");
     out
 }
 
@@ -379,8 +411,7 @@ fn verify_client_release_inner(
     now_unix_secs: Option<i64>,
 ) -> Result<(), SignatureProblem> {
     let encoded = info.signature.as_deref().ok_or(SignatureProblem::Missing)?;
-    let bytes = B64.decode(encoded.trim()).map_err(|_| SignatureProblem::Malformed)?;
-    let signature = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
+    let signature = decode_ed25519_sig(encoded)?;
     key.verify_strict(&client_signing_payload(info), &signature)
         .map_err(|_| SignatureProblem::Invalid)?;
     if info.release == 0 {
@@ -486,8 +517,8 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         path: &'a str,
         tags: Vec<&'a str>,
         size: u64,
-        sha256: String,
-        sync: Vec<(&'a str, &'a str, u64, String)>,
+        sha256: Cow<'a, str>,
+        sync: Vec<(&'a str, &'a str, u64, Cow<'a, str>)>,
         #[serde(skip_serializing_if = "str::is_empty")]
         author: &'a str,
         #[serde(skip_serializing_if = "str::is_empty")]
@@ -527,20 +558,43 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         #[serde(skip_serializing_if = "Option::is_none")]
         release_notes: Option<&'a str>,
     }
-    let mut tags: Vec<&str> = info.tags.iter().map(String::as_str).collect();
-    tags.sort_unstable();
-    tags.dedup();
-    let mut keywords: Vec<&str> = info.keywords.iter().map(String::as_str).collect();
-    keywords.sort_unstable();
-    keywords.dedup();
-    let dependencies: Vec<&str> = info.dependencies.iter().map(String::as_str).collect();
-    let mut live_sync: Vec<(&str, &str)> = info
-        .sync
-        .iter()
-        .filter(|f| f.live)
-        .map(|f| (f.path.as_str(), f.target.as_str()))
-        .collect();
-    live_sync.sort_unstable();
+    let tags: Vec<&str> = if info.tags.is_empty() {
+        Vec::new()
+    } else {
+        let mut t: Vec<&str> = info.tags.iter().map(String::as_str).collect();
+        if t.len() > 1 {
+            t.sort_unstable();
+            t.dedup();
+        }
+        t
+    };
+    let keywords: Vec<&str> = if info.keywords.is_empty() {
+        Vec::new()
+    } else {
+        let mut k: Vec<&str> = info.keywords.iter().map(String::as_str).collect();
+        if k.len() > 1 {
+            k.sort_unstable();
+            k.dedup();
+        }
+        k
+    };
+    let dependencies: Vec<&str> = if info.dependencies.is_empty() {
+        Vec::new()
+    } else {
+        info.dependencies.iter().map(String::as_str).collect()
+    };
+    let mut live_sync: Vec<(&str, &str)> = Vec::new();
+    let mut static_sync: Vec<(&str, &str, u64, Cow<'_, str>)> = Vec::new();
+    for f in &info.sync {
+        if f.live {
+            live_sync.push((f.path.as_str(), f.target.as_str()));
+        } else {
+            static_sync.push((f.path.as_str(), f.target.as_str(), f.size, ascii_lower_cow(&f.sha256)));
+        }
+    }
+    if live_sync.len() > 1 {
+        live_sync.sort_unstable();
+    }
     let payload = Payload {
         id: &info.id,
         name: &info.name,
@@ -552,20 +606,8 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         path: &info.path,
         tags,
         size: info.size,
-        sha256: info.sha256.to_ascii_lowercase(),
-        sync: info
-            .sync
-            .iter()
-            .filter(|f| !f.live)
-            .map(|f| {
-                (
-                    f.path.as_str(),
-                    f.target.as_str(),
-                    f.size,
-                    f.sha256.to_ascii_lowercase(),
-                )
-            })
-            .collect(),
+        sha256: ascii_lower_cow(&info.sha256),
+        sync: static_sync,
         author: &info.author,
         repo: &info.repo,
         branch: &info.branch,
@@ -586,8 +628,10 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         live_sync,
         release_notes: info.release_notes.as_deref().filter(|s| !s.is_empty()),
     };
-    let mut out = b"addon-manager release v1\n".to_vec();
-    out.extend(serde_json::to_vec(&payload).expect("serialising plain data cannot fail"));
+    const PREFIX: &[u8] = b"addon-manager release v1\n";
+    let mut out = Vec::with_capacity(PREFIX.len() + 384);
+    out.extend_from_slice(PREFIX);
+    serde_json::to_writer(&mut out, &payload).expect("serialising plain data cannot fail");
     out
 }
 
@@ -872,8 +916,10 @@ pub fn data_signing_payload(info: &AddonInfo) -> Vec<u8> {
         data_expires_at: info.data_expires_at.as_deref().filter(|s| !s.is_empty()),
         files,
     };
-    let mut out = b"addon-manager data v1\n".to_vec();
-    out.extend(serde_json::to_vec(&payload).expect("serialising plain data cannot fail"));
+    const PREFIX: &[u8] = b"addon-manager data v1\n";
+    let mut out = Vec::with_capacity(PREFIX.len() + 256);
+    out.extend_from_slice(PREFIX);
+    serde_json::to_writer(&mut out, &payload).expect("serialising plain data cannot fail");
     out
 }
 
@@ -904,8 +950,7 @@ fn verify_data_inner(
         }
     }
     let encoded = info.data_signature.as_deref().ok_or(SignatureProblem::Missing)?;
-    let bytes = B64.decode(encoded.trim()).map_err(|_| SignatureProblem::Malformed)?;
-    let signature = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
+    let signature = decode_ed25519_sig(encoded)?;
     data_key
         .verify_strict(&data_signing_payload(info), &signature)
         .map_err(|_| SignatureProblem::Invalid)?;
@@ -957,8 +1002,7 @@ impl std::fmt::Display for SignatureProblem {
 
 pub fn verify(info: &AddonInfo, key: &VerifyingKey) -> Result<(), SignatureProblem> {
     let encoded = info.signature.as_deref().ok_or(SignatureProblem::Missing)?;
-    let bytes = B64.decode(encoded.trim()).map_err(|_| SignatureProblem::Malformed)?;
-    let signature = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
+    let signature = decode_ed25519_sig(encoded)?;
     key.verify_strict(&signing_payload(info), &signature)
         .map_err(|_| SignatureProblem::Invalid)?;
     if info.release.is_none() {

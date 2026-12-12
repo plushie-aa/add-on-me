@@ -281,10 +281,13 @@ async fn prometheus_metrics(
                 .into_response();
         }
     } else {
-        let is_proxied = headers.contains_key("x-forwarded-for") || headers.contains_key("forwarded");
+        let is_proxied = headers.contains_key("x-forwarded-for")
+            || headers.contains_key("forwarded")
+            || headers.contains_key("x-real-ip")
+            || headers.contains_key("cf-connecting-ip");
         let non_loopback = connect
             .as_ref()
-            .is_some_and(|Extension(ConnectInfo(addr))| !addr.ip().to_canonical().is_loopback());
+            .is_none_or(|Extension(ConnectInfo(addr))| !addr.ip().to_canonical().is_loopback());
         if is_proxied || non_loopback {
             return (
                 StatusCode::FORBIDDEN,
@@ -499,12 +502,26 @@ impl FromRequestParts<AppState> for PublishSyncUpsertGuard {
     }
 }
 
+/// Runs a publish mutation in a detached task so HTTP disconnects or timeouts cannot abort an
+/// in-flight live catalog write / sign / SQLite commit mid-way.
+async fn run_uncancellable<F, T>(fut: F) -> Result<Json<T>, ApiError>
+where
+    F: std::future::Future<Output = Result<T, crate::publish::PublishError>> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::spawn(fut)
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::Error::from(e).context("publish task panicked")))?
+        .map(Json)
+        .map_err(ApiError::from)
+}
+
 async fn publish_submit(
     State(state): State<AppState>,
     PublishSubmitGuard(publish, member, permit): PublishSubmitGuard,
     Json(req): Json<PublishSubmitRequest>,
 ) -> Result<Json<addon_shared::publish::PublishSubmitResponse>, ApiError> {
-    Ok(Json(publish.submit_with_permit(&state, &member, req, permit).await?))
+    run_uncancellable(async move { publish.submit_with_permit(&state, &member, req, permit).await }).await
 }
 
 async fn publish_collab_request(
@@ -531,7 +548,7 @@ async fn publish_review_submission(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<ReviewDecisionRequest>,
 ) -> Result<Json<addon_shared::publish::ReviewDecisionResponse>, ApiError> {
-    Ok(Json(publish.review_submission(&state, &member, req).await?))
+    run_uncancellable(async move { publish.review_submission(&state, &member, req).await }).await
 }
 
 async fn publish_review_files(
@@ -583,7 +600,7 @@ async fn publish_addon_unpublish(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<UnpublishAddonRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    Ok(Json(publish.unpublish_addon(&state, &member, req).await?))
+    run_uncancellable(async move { publish.unpublish_addon(&state, &member, req).await }).await
 }
 
 async fn publish_addon_transfer(
@@ -591,7 +608,7 @@ async fn publish_addon_transfer(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<TransferOwnerRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    Ok(Json(publish.transfer_owner(&state, &member, req).await?))
+    run_uncancellable(async move { publish.transfer_owner(&state, &member, req).await }).await
 }
 
 async fn publish_addon_policy(
@@ -599,7 +616,7 @@ async fn publish_addon_policy(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<UpdateAddonPolicyRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    Ok(Json(publish.update_addon_policy(&state, &member, req).await?))
+    run_uncancellable(async move { publish.update_addon_policy(&state, &member, req).await }).await
 }
 
 async fn publish_addon_history(
@@ -614,7 +631,7 @@ async fn publish_addon_rollback(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<RollbackAddonRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    Ok(Json(publish.rollback_addon(&state, &member, req).await?))
+    run_uncancellable(async move { publish.rollback_addon(&state, &member, req).await }).await
 }
 
 async fn publish_sync_file_upsert(
@@ -622,11 +639,7 @@ async fn publish_sync_file_upsert(
     PublishSyncUpsertGuard(publish, member, permit): PublishSyncUpsertGuard,
     Json(req): Json<PublishSyncFileUpsertRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    Ok(Json(
-        publish
-            .upsert_sync_file_with_permit(&state, &member, req, permit)
-            .await?,
-    ))
+    run_uncancellable(async move { publish.upsert_sync_file_with_permit(&state, &member, req, permit).await }).await
 }
 
 async fn publish_sync_file_remove(
@@ -634,7 +647,7 @@ async fn publish_sync_file_remove(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<PublishSyncFileRemoveRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    Ok(Json(publish.remove_sync_file(&state, &member, req).await?))
+    run_uncancellable(async move { publish.remove_sync_file(&state, &member, req).await }).await
 }
 
 async fn auth_discord_start(

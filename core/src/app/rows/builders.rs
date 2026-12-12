@@ -243,6 +243,8 @@ impl App {
         let icon_ref = m
             .icon
             .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .or_else(|| crate::detected::local_icon_rel(&m.files, &m.path))
             .or_else(|| detected.and_then(|d| d.icon_file.as_deref()));
         let (icon, icon_source) = self.resolve_icon_with(&IconLookup {
@@ -340,6 +342,7 @@ impl App {
         list: &[RemoteAddon],
         idx: &RowIndex<'_>,
         installed_only: bool,
+        query_tokens: &[String],
     ) -> SourceRowsResult {
         let place = |m: &ManagedAddon| self.place(m);
         let trusts = self.trust_for_list(source, list);
@@ -352,18 +355,22 @@ impl App {
             0
         };
         let parsed_base = details::ParsedSourceBase::parse(&source.url, &idx.allowed_hosts, idx.allow_http_images);
-        let mut rows = Vec::with_capacity(if installed_only { 16 } else { list.len() });
+        let mut rows = Vec::with_capacity(if installed_only || !query_tokens.is_empty() {
+            16
+        } else {
+            list.len()
+        });
         let mut listed_ids: HashSet<&str> = HashSet::with_capacity(list.len());
-        let include_keywords = !self.query.trim().is_empty();
+        let include_keywords = !query_tokens.is_empty();
         let mut total_count = 0usize;
         let mut skipped_count = 0usize;
         let mut skipped_warnings = 0usize;
         for (remote, trust) in list.iter().zip(trusts.iter()) {
             let info = &remote.info;
-            let is_new_id = listed_ids.insert(info.id.as_str());
-            if is_new_id {
-                total_count += 1;
+            if !listed_ids.insert(info.id.as_str()) {
+                continue;
             }
+            total_count += 1;
             let installed = idx.managed_by_id.get(info.id.as_str()).copied();
             let detected = if installed.is_none() {
                 idx.find_detected_unmanaged(&info.path)
@@ -371,16 +378,19 @@ impl App {
             } else {
                 None
             };
-            if installed_only && installed.is_none() && detected.is_none() {
-                if is_new_id {
+            if installed.is_none() && detected.is_none() {
+                if installed_only {
                     skipped_count += 1;
                     let has_warning = info.warning.as_deref().is_some_and(|w| !w.trim().is_empty())
                         || matches!(trust, Trust::Unsigned | Trust::Rejected(_));
                     if has_warning {
                         skipped_warnings += 1;
                     }
+                    continue;
                 }
-                continue;
+                if !query_tokens.is_empty() && !matches_query_info(info, query_tokens) {
+                    continue;
+                }
             }
             let sync = sync_note(info, |t| match installed {
                 Some(m) => !m.is_sync_disabled(t),
@@ -394,20 +404,26 @@ impl App {
             let icon_ref = info
                 .icon
                 .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .or_else(|| installed.and_then(|m| crate::detected::local_icon_rel(&m.files, &m.path)))
                 .or_else(|| on_disk.and_then(|d| d.icon_file.as_deref()));
-            let icon_source = self.resolve_icon_source_with(
-                &IconLookup {
-                    icon: icon_ref,
-                    source_base: Some(source.url.as_str()),
-                    repo: &info.repo,
-                    branch: &info.branch,
-                    local_dir: local_dir.as_deref(),
-                    allowed_hosts: &idx.allowed_hosts,
-                    allow_http: idx.allow_http_images,
-                },
-                parsed_base.as_ref(),
-            );
+            let icon_source = if icon_ref.is_some() {
+                self.resolve_icon_source_with(
+                    &IconLookup {
+                        icon: icon_ref,
+                        source_base: Some(source.url.as_str()),
+                        repo: &info.repo,
+                        branch: &info.branch,
+                        local_dir: local_dir.as_deref(),
+                        allowed_hosts: &idx.allowed_hosts,
+                        allow_http: idx.allow_http_images,
+                    },
+                    parsed_base.as_ref(),
+                )
+            } else {
+                None
+            };
             let icon = None;
             let disabled = match (installed, detected) {
                 (Some(m), _) => m.disabled || on_disk.is_some_and(|d| !d.in_addons_txt),

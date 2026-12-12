@@ -353,7 +353,11 @@ mod linux {
                     "children-display".to_string(),
                     Value::from("submenu").try_to_owned().expect("owned value"),
                 );
-            } else if let Some((label, _)) = MENU_ITEMS.get((id - 1) as usize) {
+            } else if let Some((label, _)) = id
+                .checked_sub(1)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| MENU_ITEMS.get(i))
+            {
                 props.insert(
                     "label".to_string(),
                     Value::from(*label).try_to_owned().expect("owned value"),
@@ -426,7 +430,11 @@ mod linux {
 
             fn event(&self, id: i32, event_id: &str, _data: OwnedValue, _timestamp: u32) {
                 if event_id == "clicked" {
-                    if let Some((_, ev)) = MENU_ITEMS.get((id - 1) as usize) {
+                    if let Some((_, ev)) = id
+                        .checked_sub(1)
+                        .and_then(|i| usize::try_from(i).ok())
+                        .and_then(|i| MENU_ITEMS.get(i))
+                    {
                         (self.on_event)(*ev);
                     }
                 }
@@ -435,7 +443,11 @@ mod linux {
             fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
                 for (id, event_id, _, _) in events {
                     if event_id == "clicked" {
-                        if let Some((_, ev)) = MENU_ITEMS.get((id - 1) as usize) {
+                        if let Some((_, ev)) = id
+                            .checked_sub(1)
+                            .and_then(|i| usize::try_from(i).ok())
+                            .and_then(|i| MENU_ITEMS.get(i))
+                        {
                             (self.on_event)(*ev);
                         }
                     }

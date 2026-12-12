@@ -60,19 +60,27 @@ impl Settings {
                     }
                 }
                 "window" => {
-                    if let Some(v) = node.get("width") {
+                    let parsed_w = if let Some(v) = node.get("width") {
                         let w = v
                             .as_integer()
                             .and_then(|n| u32::try_from(n).ok())
                             .context("window width needs a positive whole number")?;
-                        settings.window_width = Some(w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH));
-                    }
-                    if let Some(v) = node.get("height") {
+                        Some(w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH))
+                    } else {
+                        None
+                    };
+                    let parsed_h = if let Some(v) = node.get("height") {
                         let h = v
                             .as_integer()
                             .and_then(|n| u32::try_from(n).ok())
                             .context("window height needs a positive whole number")?;
-                        settings.window_height = Some(h.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT));
+                        Some(h.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT))
+                    } else {
+                        None
+                    };
+                    if let (Some(w), Some(h)) = (parsed_w, parsed_h) {
+                        settings.window_width = Some(w);
+                        settings.window_height = Some(h);
                     }
                 }
                 "appearance" => {

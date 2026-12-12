@@ -303,7 +303,11 @@ pub async fn sign_addons_with_options(
             anyhow::bail!("there are no addon .zip files in {}", dir.display());
         }
     } else {
+        let mut seen_ids = std::collections::HashSet::with_capacity(ids.len());
         for id in ids {
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
             let result = match read_addon(dir, id).await {
                 Ok(Some(info)) => Ok(info),
                 Ok(None) => Err(anyhow::anyhow!("there is no {id}.zip in {}", dir.display())),
@@ -356,45 +360,80 @@ pub async fn sign_addons_with_options(
         anyhow::bail!("nothing was signed:\n  {}", problems.join("\n  "));
     }
 
-    let mut signed = Vec::new();
-    for (mut info, new_release, new_version) in work {
-        let new_min_data_release = if new_release.is_some() {
-            info.data_release.filter(|&dr| dr > info.min_data_release.unwrap_or(0))
-        } else {
-            None
-        };
-        if new_release.is_some() || new_version.is_some() || new_min_data_release.is_some() {
-            let kdl_path = dir.join(format!("{}.kdl", info.id));
-            update_addon_kdl(
-                &kdl_path,
-                &info.id,
-                new_release,
-                new_version.as_deref(),
-                new_min_data_release,
+    let dir_owned = dir.to_path_buf();
+    let key_owned = key.clone();
+    let key_path_owned = key_path.clone();
+    let public_owned = public.clone();
+    let has_skipped = !skipped.is_empty();
+    let signed: Vec<AddonInfo> = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<AddonInfo>> {
+        let sign_one = |(mut info, new_release, new_version): (AddonInfo, Option<u64>, Option<String>)| -> anyhow::Result<AddonInfo> {
+            let new_min_data_release = if new_release.is_some() {
+                info.data_release.filter(|&dr| dr > info.min_data_release.unwrap_or(0))
+            } else {
+                None
+            };
+            if new_release.is_some() || new_version.is_some() || new_min_data_release.is_some() {
+                let kdl_path = dir_owned.join(format!("{}.kdl", info.id));
+                update_addon_kdl(
+                    &kdl_path,
+                    &info.id,
+                    new_release,
+                    new_version.as_deref(),
+                    new_min_data_release,
+                )?;
+                if let Some(rel) = new_release {
+                    info.release = Some(rel);
+                }
+                if let Some(ver) = new_version {
+                    info.version = ver;
+                }
+                if let Some(min_dr) = new_min_data_release {
+                    info.min_data_release = Some(min_dr);
+                }
+            }
+            info.signature = None;
+            let signature = addon_shared::sign(&info, &key_owned);
+            write_replacing(
+                &dir_owned.join(format!("{}.sig", info.id)),
+                format!("{signature}\n").as_bytes(),
             )?;
-            if let Some(rel) = new_release {
-                info.release = Some(rel);
+            info.signature = Some(signature);
+            debug_assert_eq!(verify(&info, &verifying), Ok(()));
+            Ok(info)
+        };
+        let signed: Vec<AddonInfo> = if work.len() >= 16 {
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
+            let chunk_size = work.len().div_ceil(workers);
+            let mut chunks: Vec<Vec<_>> = Vec::with_capacity(workers);
+            let mut iter = work.into_iter();
+            loop {
+                let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
+                if chunk.is_empty() {
+                    break;
+                }
+                chunks.push(chunk);
             }
-            if let Some(ver) = new_version {
-                info.version = ver;
-            }
-            if let Some(min_dr) = new_min_data_release {
-                info.min_data_release = Some(min_dr);
-            }
+            std::thread::scope(|s| -> anyhow::Result<Vec<AddonInfo>> {
+                let handles: Vec<_> = chunks
+                    .into_iter()
+                    .map(|chunk| s.spawn(|| chunk.into_iter().map(&sign_one).collect::<anyhow::Result<Vec<_>>>()))
+                    .collect();
+                let mut out = Vec::new();
+                for h in handles {
+                    out.extend(h.join().expect("sign worker panicked")?);
+                }
+                Ok(out)
+            })?
+        } else {
+            work.into_iter().map(sign_one).collect::<anyhow::Result<Vec<_>>>()?
+        };
+        if !same_key && (!signed.is_empty() || has_skipped) {
+            write_replacing(&key_path_owned, format!("{public_owned}\n").as_bytes())?;
         }
-        info.signature = None;
-        let signature = addon_shared::sign(&info, key);
-        write_replacing(
-            &dir.join(format!("{}.sig", info.id)),
-            format!("{signature}\n").as_bytes(),
-        )?;
-        info.signature = Some(signature);
-        debug_assert_eq!(verify(&info, &verifying), Ok(()));
-        signed.push(info);
-    }
-    if !same_key && (!signed.is_empty() || !skipped.is_empty()) {
-        write_replacing(&key_path, format!("{public}\n").as_bytes())?;
-    }
+        Ok(signed)
+    })
+    .await
+    .context("addon signing task failed")??;
     Ok(SignReport { signed, skipped })
 }
 
@@ -484,7 +523,11 @@ pub async fn sign_data_addons_with_rolling_expiry(
             }
         }
     } else {
+        let mut seen_ids = std::collections::HashSet::with_capacity(ids.len());
         for id in ids {
+            if !seen_ids.insert(id.clone()) {
+                continue;
+            }
             let result = match read_addon(dir, id).await {
                 Ok(Some(info)) if has_live_sync(&info) => Ok(info),
                 Ok(Some(_)) => Err(anyhow::anyhow!("addon {id} has no live=#true synced files")),
@@ -591,23 +634,32 @@ pub async fn sign_data_addons_with_rolling_expiry(
         }
     }
 
-    let mut signed = Vec::new();
-    for mut info in work {
-        let prev_high = info.data_release.unwrap_or(0).max(info.min_data_release.unwrap_or(0));
-        let next_release = prev_high.saturating_add(1).max(1);
-        info.data_release = Some(next_release);
-        info.data_expires_at = expires_clean.clone();
-        info.data_signature = None;
-        let signature = addon_shared::sign_data(&info, key);
-        let content = format_data_signature_file_with_expiry(next_release, &signature, expires_clean.as_deref());
-        write_replacing(&dir.join(format!("{}.data.sig", info.id)), content.as_bytes())?;
-        info.data_signature = Some(signature);
-        debug_assert_eq!(verify_data(&info, &verifying), Ok(()));
-        signed.push((info.id, next_release));
-    }
-    if needs_server_data_pub && !same_key {
-        write_replacing(&key_path, format!("{public}\n").as_bytes())?;
-    }
+    let dir_owned = dir.to_path_buf();
+    let key_owned = key.clone();
+    let key_path_owned = key_path.clone();
+    let public_owned = public.clone();
+    let signed = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<(String, u64)>> {
+        let mut signed = Vec::with_capacity(work.len());
+        for mut info in work {
+            let prev_high = info.data_release.unwrap_or(0).max(info.min_data_release.unwrap_or(0));
+            let next_release = prev_high.saturating_add(1).max(1);
+            info.data_release = Some(next_release);
+            info.data_expires_at = expires_clean.clone();
+            info.data_signature = None;
+            let signature = addon_shared::sign_data(&info, &key_owned);
+            let content = format_data_signature_file_with_expiry(next_release, &signature, expires_clean.as_deref());
+            write_replacing(&dir_owned.join(format!("{}.data.sig", info.id)), content.as_bytes())?;
+            info.data_signature = Some(signature);
+            debug_assert_eq!(verify_data(&info, &verifying), Ok(()));
+            signed.push((info.id, next_release));
+        }
+        if needs_server_data_pub && !same_key {
+            write_replacing(&key_path_owned, format!("{public_owned}\n").as_bytes())?;
+        }
+        Ok(signed)
+    })
+    .await
+    .context("data signing task failed")??;
     Ok(SignDataReport { signed, skipped })
 }
 

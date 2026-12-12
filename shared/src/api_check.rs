@@ -289,64 +289,94 @@ impl fmt::Display for ApiFinding {
     }
 }
 
-/// Checks one or more `(relative_path, lua_bytes)` files against `spec`.
-/// Strictly non-blocking: files with syntax errors are skipped (already reported by `main_lua`).
-/// Processes one AST at a time to keep peak memory small and avoids a separate pre-pass for `api:Emit`.
-pub fn check_lua_scripts(scripts: &[(&str, &[u8])], spec: &ApiSpec) -> Vec<ApiFinding> {
-    let mut emitted_events: HashSet<String> = HashSet::new();
-    let mut pending_events: Vec<(String, String, usize)> = Vec::new();
-    let mut dedup: BTreeSet<ApiFinding> = BTreeSet::new();
-    let mut seen_unlisted: HashSet<String> = HashSet::new();
+/// Streaming per-AST `api.lua` checker so callers that already parsed each `.lua` file
+/// (e.g. `main_lua`) can run advisory API checks on the same AST without parsing twice.
+pub struct ApiCheckSession<'a> {
+    spec: &'a ApiSpec,
+    emitted_events: HashSet<String>,
+    pending_events: Vec<(String, String, usize)>,
+    dedup: BTreeSet<ApiFinding>,
+    seen_unlisted: HashSet<String>,
+}
 
-    for (rel, bytes) in scripts {
-        let Ok(ast) = parse_lua_ast(bytes) else {
-            continue;
-        };
+impl<'a> ApiCheckSession<'a> {
+    pub fn new(spec: &'a ApiSpec) -> Self {
+        Self {
+            spec,
+            emitted_events: HashSet::new(),
+            pending_events: Vec::new(),
+            dedup: BTreeSet::new(),
+            seen_unlisted: HashSet::new(),
+        }
+    }
+
+    pub fn check_ast(&mut self, rel: &str, ast: &full_moon::ast::Ast) {
         let mut checker = ApiChecker {
             file: rel,
-            spec,
-            emitted_events: &mut emitted_events,
-            pending_events: &mut pending_events,
+            spec: self.spec,
+            emitted_events: &mut self.emitted_events,
+            pending_events: &mut self.pending_events,
             scopes: vec![HashMap::new()],
-            findings: &mut dedup,
-            seen_unlisted: &mut seen_unlisted,
+            findings: &mut self.dedup,
+            seen_unlisted: &mut self.seen_unlisted,
         };
         checker.visit_block(ast.nodes(), 0);
     }
 
-    // Resolve buffered `api.On("EVENT", ...)` checks now that all files' `api:Emit(...)` calls are known.
-    for (event, file, line) in pending_events {
-        if emitted_events.contains(&event) {
-            continue;
+    pub fn check_bytes(&mut self, rel: &str, bytes: &[u8]) {
+        if let Ok(ast) = crate::main_lua::parse_lua_ast(bytes) {
+            self.check_ast(rel, &ast);
         }
-        if !seen_unlisted.insert(format!("event:{event}")) {
-            continue;
-        }
-        let hint = match closest_match(&event, spec.ui_events.iter().map(String::as_str)) {
-            Some(best) => {
-                format!("event `{event}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)")
-            }
-            None => format!("event `{event}` is not listed in api.lua (may be a custom or undocumented AAC event)"),
-        };
-        dedup.insert(ApiFinding {
-            file,
-            line,
-            severity: ApiSeverity::Hint,
-            message: hint,
-        });
     }
 
-    let total = dedup.len();
-    let mut out: Vec<ApiFinding> = dedup.into_iter().take(MAX_API_FINDINGS).collect();
-    if total > MAX_API_FINDINGS {
-        out.push(ApiFinding {
-            file: String::new(),
-            line: 0,
-            severity: ApiSeverity::Hint,
-            message: format!("… and {} more advisory api.lua note(s)", total - MAX_API_FINDINGS),
-        });
+    pub fn finish(mut self) -> Vec<ApiFinding> {
+        // Resolve buffered `api.On("EVENT", ...)` checks now that all files' `api:Emit(...)` calls are known.
+        for (event, file, line) in self.pending_events {
+            if self.emitted_events.contains(&event) {
+                continue;
+            }
+            if !self.seen_unlisted.insert(format!("event:{event}")) {
+                continue;
+            }
+            let hint = match closest_match(&event, self.spec.ui_events.iter().map(String::as_str)) {
+                Some(best) => {
+                    format!("event `{event}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)")
+                }
+                None => format!("event `{event}` is not listed in api.lua (may be a custom or undocumented AAC event)"),
+            };
+            self.dedup.insert(ApiFinding {
+                file,
+                line,
+                severity: ApiSeverity::Hint,
+                message: hint,
+            });
+        }
+
+        let total = self.dedup.len();
+        let mut out: Vec<ApiFinding> = self.dedup.into_iter().take(MAX_API_FINDINGS).collect();
+        if total > MAX_API_FINDINGS {
+            out.push(ApiFinding {
+                file: String::new(),
+                line: 0,
+                severity: ApiSeverity::Hint,
+                message: format!("… and {} more advisory api.lua note(s)", total - MAX_API_FINDINGS),
+            });
+        }
+        out
     }
-    out
+}
+
+/// Checks one or more `(relative_path, lua_bytes)` files against `spec`.
+/// Strictly non-blocking: files with syntax errors are skipped (already reported by `main_lua`).
+/// Processes one AST at a time to keep peak memory small and avoids a separate pre-pass for `api:Emit`.
+pub fn check_lua_scripts(scripts: &[(&str, &[u8])], spec: &ApiSpec) -> Vec<ApiFinding> {
+    let mut session = ApiCheckSession::new(spec);
+    for (rel, bytes) in scripts {
+        if let Ok(ast) = parse_lua_ast(bytes) {
+            session.check_ast(rel, &ast);
+        }
+    }
+    session.finish()
 }
 
 /// Checks all non-skipped `.lua` files under `addon_dir` against `spec`.

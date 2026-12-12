@@ -283,7 +283,7 @@ fn sync_list_items_direct(ui: &AppWindow, items: Vec<ListItem>) {
 
 /// Updates the 3-page sliding-window paginator and patches the live `VecModel<ListItem>`.
 pub(super) fn sync_list_items(ui: &AppWindow, items: Vec<ListItem>) {
-    let window = LIST_PAGINATOR.with(|cell| {
+    let (window, invalidate_anchor) = LIST_PAGINATOR.with(|cell| {
         let mut p = cell.borrow_mut();
         let old_len = p.all_items.len();
         let new_len = items.len();
@@ -302,30 +302,52 @@ pub(super) fn sync_list_items(ui: &AppWindow, items: Vec<ListItem>) {
                 p.window_start = new_len.saturating_sub(LIST_PAGE_SIZE);
             }
             let min_end = (p.window_start + LIST_PAGE_SIZE).min(new_len);
-            let max_end = (p.window_start + LIST_MAX_WINDOW_ROWS).min(new_len);
+            let mut max_end = (p.window_start + LIST_MAX_WINDOW_ROWS).min(new_len);
+            // If the last visible row in a full 3-page window is expanded, allow +1 row so its
+            // `addon-details` panel is not clipped off the bottom of the window.
+            if p.all_items.get(max_end).is_some_and(|it| it.kind == "addon-details") {
+                max_end = (max_end + 1).min(new_len);
+            }
             p.window_end = p.window_end.clamp(min_end, max_end);
         }
-        p.build_window()
+        let invalidate = new_len != old_len && new_len != old_len + 1 && old_len != new_len + 1;
+        (p.build_window(), invalidate)
     });
     sync_list_items_direct(ui, window);
+    if invalidate_anchor {
+        ui.invoke_invalidate_expanded_anchor();
+    }
 }
 
 /// Advances the sliding window by one page (keeping at most 3 pages mounted in Slint).
 pub fn load_more_list_items(ui: &AppWindow) -> bool {
-    let window = LIST_PAGINATOR.with(|cell| {
+    let shift = LIST_PAGINATOR.with(|cell| {
         let mut p = cell.borrow_mut();
         let total = p.all_items.len();
         if p.window_end >= total {
             return None;
         }
+        let old_start = p.window_start;
+        let old_span = p.window_end.saturating_sub(old_start);
         p.window_end = (p.window_end + LIST_PAGE_SIZE).min(total);
         if p.window_end.saturating_sub(p.window_start) > LIST_MAX_WINDOW_ROWS {
             p.window_start = p.window_end - LIST_MAX_WINDOW_ROWS;
         }
-        Some(p.build_window())
+        let evicted = p.window_start.saturating_sub(old_start);
+        let ratio = if evicted > 0 && old_span > 0 {
+            Some(evicted as f32 / old_span as f32)
+        } else {
+            None
+        };
+        Some((p.build_window(), ratio))
     });
-    if let Some(w) = window {
+    if let Some((w, ratio)) = shift {
         sync_list_items_direct(ui, w);
+        if let Some(r) = ratio {
+            ui.invoke_adjust_list_scroll_ratio(r);
+        } else {
+            ui.invoke_invalidate_expanded_anchor();
+        }
         true
     } else {
         false
@@ -334,20 +356,33 @@ pub fn load_more_list_items(ui: &AppWindow) -> bool {
 
 /// Shifts the sliding window backward by one page (keeping at most 3 pages mounted in Slint).
 pub fn load_prev_list_items(ui: &AppWindow) -> bool {
-    let window = LIST_PAGINATOR.with(|cell| {
+    let shift = LIST_PAGINATOR.with(|cell| {
         let mut p = cell.borrow_mut();
         if p.window_start == 0 {
             return None;
         }
+        let old_start = p.window_start;
+        let old_span = p.window_end.saturating_sub(old_start);
         p.window_start = p.window_start.saturating_sub(LIST_PAGE_SIZE);
         let max_end = (p.window_start + LIST_MAX_WINDOW_ROWS).min(p.all_items.len());
         if p.window_end > max_end {
             p.window_end = max_end;
         }
-        Some(p.build_window())
+        let prepended = old_start.saturating_sub(p.window_start);
+        let ratio = if prepended > 0 && old_span > 0 {
+            Some(-(prepended as f32 / old_span as f32))
+        } else {
+            None
+        };
+        Some((p.build_window(), ratio))
     });
-    if let Some(w) = window {
+    if let Some((w, ratio)) = shift {
         sync_list_items_direct(ui, w);
+        if let Some(r) = ratio {
+            ui.invoke_adjust_list_scroll_ratio(r);
+        } else {
+            ui.invoke_invalidate_expanded_anchor();
+        }
         true
     } else {
         false
@@ -383,15 +418,35 @@ pub(super) fn patch_paginated_icon(items_vm: Option<&VecModel<ListItem>>, slot: 
                 }
             }
             IconSlot::GridCard(row_idx, col_idx) => {
-                // `grid_cards` is an Rc<VecModel<AddonRow>> shared between `all_items` and live `items_vm`,
-                // so patching it in place updates both simultaneously.
+                let mut backing_ptr: Option<*const VecModel<AddonRow>> = None;
                 if let Some(item) = p.all_items.get(row_idx) {
                     if item.kind == "addon-grid-row" {
                         if let Some(cards_vm) = item.grid_cards.as_any().downcast_ref::<VecModel<AddonRow>>() {
+                            backing_ptr = Some(cards_vm as *const _);
                             if let Some(mut card) = cards_vm.row_data(col_idx) {
                                 card.icon = slint_img.clone();
                                 card.has_icon = true;
                                 cards_vm.set_row_data(col_idx, card);
+                            }
+                        }
+                    }
+                }
+                // If `sync_vec_model` kept an earlier identical `Rc<VecModel<AddonRow>>` on the live row,
+                // patch that live `VecModel` too so decoded icons always appear immediately.
+                if let (Some(vm), Some(live_idx)) = (items_vm, in_window(row_idx)) {
+                    if let Some(live_item) = vm.row_data(live_idx) {
+                        if live_item.kind == "addon-grid-row" {
+                            if let Some(live_cards_vm) =
+                                live_item.grid_cards.as_any().downcast_ref::<VecModel<AddonRow>>()
+                            {
+                                let same_rc = backing_ptr.is_some_and(|bp| std::ptr::eq(bp, live_cards_vm));
+                                if !same_rc {
+                                    if let Some(mut card) = live_cards_vm.row_data(col_idx) {
+                                        card.icon = slint_img.clone();
+                                        card.has_icon = true;
+                                        live_cards_vm.set_row_data(col_idx, card);
+                                    }
+                                }
                             }
                         }
                     }

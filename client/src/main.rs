@@ -78,6 +78,7 @@ struct Ctx {
     /// Incremented on every window open/close-to-tray to immediately cancel stale icon/README fetch loops.
     window_gen: Arc<tokio::sync::watch::Sender<u64>>,
     auto_collapsed_sidebar: Arc<AtomicBool>,
+    preview: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -273,6 +274,7 @@ fn main() -> Result<()> {
         snapshot_seq: Arc::new(AtomicU64::new(0)),
         window_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
         auto_collapsed_sidebar: Arc::new(AtomicBool::new(false)),
+        preview,
     };
     *ctx_slot.lock_or_recover() = Some(ctx.clone());
 
@@ -372,6 +374,8 @@ fn main() -> Result<()> {
 fn open_window(ctx: &Ctx) {
     if let Some(existing) = WINDOW.with(|w| w.borrow().as_ref().map(|ui| ui.as_weak())) {
         if let Some(ui) = existing.upgrade() {
+            *ctx.ui.lock_or_recover() = Some(ui.as_weak());
+            ctx.window_gen.send_modify(|g| *g = g.wrapping_add(1));
             let _ = ui.show();
             ui.window().with_winit_window(|w| {
                 w.set_minimized(false);
@@ -559,6 +563,9 @@ fn open_window(ctx: &Ctx) {
                         && !ui.get_show_profile_import()
                         && !ui.get_show_update_preview()
                         && !ui.get_show_readme()
+                        && !ui.get_show_shortcuts()
+                        && !ui.global::<PublishState>().get_inspect_modal_open()
+                        && !ui.global::<SettingsState>().get_color_picker_open()
                         && (ui.get_show_local() || in_publish_submit || on_addons_page)
                     {
                         ui.set_dragging_file(true);
@@ -576,6 +583,9 @@ fn open_window(ctx: &Ctx) {
                         || ui.get_show_profile_import()
                         || ui.get_show_update_preview()
                         || ui.get_show_readme()
+                        || ui.get_show_shortcuts()
+                        || ui.global::<PublishState>().get_inspect_modal_open()
+                        || ui.global::<SettingsState>().get_color_picker_open()
                     {
                         return EventResult::Propagate;
                     }
@@ -725,7 +735,14 @@ fn spawn_folder_dialog(ctx: &Ctx, title: &'static str, on_picked: impl FnOnce(Ct
 fn close_to_tray(ctx: &Ctx) {
     flush_window_size(ctx);
     *ctx.ui.lock_or_recover() = None;
-    ctx.window_gen.send_modify(|g| *g = g.wrapping_add(1));
+    let close_gen = {
+        let mut next = 0u64;
+        ctx.window_gen.send_modify(|g| {
+            *g = g.wrapping_add(1);
+            next = *g;
+        });
+        next
+    };
     *ctx.changelog_cache.lock_or_recover() = None;
     {
         let mut pending = ctx.pending_updates.lock_or_recover();
@@ -735,8 +752,13 @@ fn close_to_tray(ctx: &Ctx) {
     *ctx.pending_profile_import.lock_or_recover() = None;
     ctx.shared.write_or_recover().trim_for_idle();
     ctx.api.trim_cache_for_idle();
+    let window_gen = ctx.window_gen.clone();
     // Dropped from the event loop rather than inside one of its own callbacks.
-    let _ = slint::invoke_from_event_loop(|| {
+    let _ = slint::invoke_from_event_loop(move || {
+        // If `open_window` ran before this deferred close executed, keep the re-opened window intact.
+        if *window_gen.borrow() != close_gen {
+            return;
+        }
         view_model::clear_image_cache();
         if let Some(ui) = WINDOW.with(|w| w.borrow_mut().take()) {
             let _ = ui.hide();

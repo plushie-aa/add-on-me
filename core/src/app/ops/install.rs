@@ -838,6 +838,26 @@ async fn update_selected_inner(
     }
 }
 
+fn find_trusted_detected_unmanaged<'a>(app: &'a App, id: &str) -> Option<&'a crate::detected::DetectedAddon> {
+    if let Some(d) = app.find_detected_unmanaged(id) {
+        return Some(d);
+    }
+    for source in &app.settings.sources {
+        let Some(Ok(list)) = app.remote.get(&source.url) else {
+            continue;
+        };
+        if let Some(r) = list.iter().find(|r| r.info.id == id && !r.info.path.is_empty()) {
+            if matches!(app.trust(source, &r.info), Trust::Rejected(_)) {
+                continue;
+            }
+            if let Some(d) = app.find_detected_unmanaged(&r.info.path) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
 /// Toggles an installed addon in `addons.txt` while keeping its files and `.data/` intact.
 pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<String> {
     let (managed, detected_opt, dependents) = {
@@ -849,16 +869,7 @@ pub async fn set_enabled(shared: &Shared, id: &str, enabled: bool) -> Result<Str
             }
         }
         let detected = if managed.is_none() {
-            app.find_detected_unmanaged(id)
-                .or_else(|| {
-                    app.remote
-                        .values()
-                        .flatten()
-                        .flatten()
-                        .find(|r| r.info.id == id && !r.info.path.is_empty())
-                        .and_then(|r| app.find_detected_unmanaged(&r.info.path))
-                })
-                .cloned()
+            find_trusted_detected_unmanaged(&app, id).cloned()
         } else {
             None
         };
@@ -1091,16 +1102,7 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
             }
         }
         let detected = if managed.is_none() {
-            app.find_detected_unmanaged(id)
-                .or_else(|| {
-                    app.remote
-                        .values()
-                        .flatten()
-                        .flatten()
-                        .find(|r| r.info.id == id && !r.info.path.is_empty())
-                        .and_then(|r| app.find_detected_unmanaged(&r.info.path))
-                })
-                .cloned()
+            find_trusted_detected_unmanaged(&app, id).cloned()
         } else {
             None
         };

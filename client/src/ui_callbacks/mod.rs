@@ -56,7 +56,6 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |key| {
             ctx.shared.write_or_recover().toggle_section(&key);
-            view_model::reset_list_pagination();
             refresh_view_and_icons(&ctx);
         }
     });
