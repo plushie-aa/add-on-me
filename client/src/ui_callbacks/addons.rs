@@ -2,67 +2,98 @@
 
 use crate::*;
 
-pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
-    ui.global::<SettingsState>().on_set_install_dir({
-        let ctx = ctx.clone();
-        move |dir| {
-            let (result, saved) = {
-                let mut app = ctx.shared.write_or_recover();
-                let r = app.set_install_dir(&dir);
-                let s = r.is_ok().then(|| app.install_dir_display());
-                (r, s)
-            };
-            if let Some(saved) = saved {
-                // Show the folder as saved (e.g. with ~ expanded).
-                ctx.with_ui(move |ui| ui.global::<SettingsState>().set_install_dir(saved.into()));
+fn apply_install_dir_change(
+    ctx: &Ctx,
+    fallback_shown: Option<String>,
+    mutate: impl FnOnce(&mut App) -> Result<String>,
+) {
+    let (result, saved) = {
+        let mut app = ctx.shared.write_or_recover();
+        let r = mutate(&mut app);
+        let s = r.is_ok().then(|| app.install_dir_display());
+        (r, s)
+    };
+    if let Some(shown) = saved.or(fallback_shown) {
+        ctx.with_ui(move |ui| ui.global::<SettingsState>().set_install_dir(shown.into()));
+    }
+    refresh_view(ctx);
+    show_result(ctx, result);
+}
+
+fn run_local_dialog_install<Fut>(
+    ctx: &Ctx,
+    busy_label: &str,
+    op: impl FnOnce(Ctx) -> Fut + Send + 'static,
+    clear_on_ok: impl FnOnce(&AppWindow) + Send + 'static,
+) where
+    Fut: Future<Output = Result<String>> + Send + 'static,
+{
+    ctx.with_ui(|ui| ui.set_local_error("".into()));
+    run(ctx, busy_label.into(), move |c| async move {
+        match op(c.clone()).await {
+            Ok(message) => {
+                c.with_ui(move |ui| {
+                    clear_on_ok(&ui);
+                    ui.set_show_local(false);
+                });
+                Ok(message)
             }
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            Err(e) => {
+                // Shown in the dialog, which stays open to try again.
+                let why = format!("{e:#}");
+                c.with_ui(move |ui| ui.set_local_error(why.into()));
+                Err(e)
+            }
         }
     });
+}
 
-    ui.global::<SettingsState>().on_browse_install_dir({
+fn respond_bundled_config(ctx: &Ctx, accept: bool) {
+    let ok = ctx.apply_and_refresh(|app| {
+        if accept {
+            app.accept_bundled_config()
+        } else {
+            app.ignore_bundled_config()
+        }
+    });
+    if ok {
+        if accept {
+            let accent = ctx.shared.read_or_recover().settings.accent.clone();
+            ctx.with_ui(move |ui| ui.global::<SettingsState>().set_accent_text(accent.into()));
+        }
+        kick_off_startup_checks(ctx);
+    }
+}
+
+pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
+    let ss = ui.global::<SettingsState>();
+    ss.on_set_install_dir({
+        let ctx = ctx.clone();
+        move |dir| apply_install_dir_change(&ctx, None, |app| app.set_install_dir(&dir))
+    });
+
+    ss.on_browse_install_dir({
         let ctx = ctx.clone();
         move || {
             spawn_folder_dialog(&ctx, "Choose your ArcheAge addons folder", |ctx, picked| {
-                let (result, saved) = {
-                    let mut app = ctx.shared.write_or_recover();
-                    let r = app.set_install_dir(&picked);
-                    let s = r.is_ok().then(|| app.install_dir_display());
-                    (r, s)
-                };
-                let shown = saved.unwrap_or(picked);
-                ctx.with_ui(move |ui| ui.global::<SettingsState>().set_install_dir(shown.into()));
-                refresh_view(&ctx);
-                show_result(&ctx, result);
+                let fallback = picked.clone();
+                apply_install_dir_change(&ctx, Some(fallback), |app| app.set_install_dir(&picked));
             });
         }
     });
 
-    ui.global::<SettingsState>().on_set_auto_detect_install_dir({
+    ss.on_set_auto_detect_install_dir({
         let ctx = ctx.clone();
         move |on| {
             if ctx.preview && on {
-                refresh_view(&ctx);
-                show_result(
-                    &ctx,
+                ctx.apply_and_refresh(|_| {
                     Err(anyhow::anyhow!(
                         "Auto-detecting the real addon folder is disabled in --preview mode."
-                    )),
-                );
+                    ))
+                });
                 return;
             }
-            let (result, saved) = {
-                let mut app = ctx.shared.write_or_recover();
-                let r = app.set_auto_detect_install_dir(on);
-                let s = r.is_ok().then(|| app.install_dir_display());
-                (r, s)
-            };
-            if let Some(saved) = saved {
-                ctx.with_ui(move |ui| ui.global::<SettingsState>().set_install_dir(saved.into()));
-            }
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            apply_install_dir_change(&ctx, None, |app| app.set_auto_detect_install_dir(on));
         }
     });
 
@@ -81,24 +112,12 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |path| {
             let path = path.to_string();
-            ctx.with_ui(|ui| ui.set_local_error("".into()));
-            run(&ctx, "Installing from the zip…".into(), move |c| async move {
-                match app::install_local(&c.shared, &c.api, &path).await {
-                    Ok(message) => {
-                        c.with_ui(|ui| {
-                            ui.set_local_zip("".into());
-                            ui.set_show_local(false);
-                        });
-                        Ok(message)
-                    }
-                    Err(e) => {
-                        // Shown in the dialog, which stays open to try again.
-                        let why = format!("{e:#}");
-                        c.with_ui(move |ui| ui.set_local_error(why.into()));
-                        Err(e)
-                    }
-                }
-            });
+            run_local_dialog_install(
+                &ctx,
+                "Installing from the zip…",
+                move |c| async move { app::install_local(&c.shared, &c.api, &path).await },
+                |ui| ui.set_local_zip("".into()),
+            );
         }
     });
 
@@ -106,25 +125,16 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |url, branch, folder| {
             let (url, branch, folder) = (url.to_string(), branch.to_string(), folder.to_string());
-            ctx.with_ui(|ui| ui.set_local_error("".into()));
-            run(&ctx, "Downloading addon from GitHub…".into(), move |c| async move {
-                match app::install_github(&c.shared, &c.api, &url, &branch, &folder).await {
-                    Ok(message) => {
-                        c.with_ui(|ui| {
-                            ui.set_github_url("".into());
-                            ui.set_github_branch("".into());
-                            ui.set_github_folder("".into());
-                            ui.set_show_local(false);
-                        });
-                        Ok(message)
-                    }
-                    Err(e) => {
-                        let why = format!("{e:#}");
-                        c.with_ui(move |ui| ui.set_local_error(why.into()));
-                        Err(e)
-                    }
-                }
-            });
+            run_local_dialog_install(
+                &ctx,
+                "Downloading addon from GitHub…",
+                move |c| async move { app::install_github(&c.shared, &c.api, &url, &branch, &folder).await },
+                |ui| {
+                    ui.set_github_url("".into());
+                    ui.set_github_branch("".into());
+                    ui.set_github_folder("".into());
+                },
+            );
         }
     });
 
@@ -213,60 +223,46 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_set_auto_update({
+    ss.on_set_auto_update({
         let ctx = ctx.clone();
         move |on, minutes| {
-            let result = ctx.shared.write_or_recover().set_auto_update(on, minutes.max(1) as u32);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| app.set_auto_update(on, minutes.max(1) as u32));
         }
     });
 
-    ui.global::<SettingsState>().on_set_tray_notifications({
+    ss.on_set_tray_notifications({
         let ctx = ctx.clone();
         move |on| {
-            let result = ctx.shared.write_or_recover().set_tray_notifications(on);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| app.set_tray_notifications(on));
         }
     });
 
-    ui.global::<SettingsState>().on_set_autostart({
+    ss.on_set_autostart({
         let ctx = ctx.clone();
         move |on| {
-            if ctx.preview {
-                refresh_view(&ctx);
-                show_result(
-                    &ctx,
-                    Err(anyhow::anyhow!("Changing OS autostart is disabled in --preview mode.")),
-                );
-                return;
-            }
-            let result = ctx.shared.write_or_recover().set_autostart(on);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| {
+                if ctx.preview {
+                    anyhow::bail!("Changing OS autostart is disabled in --preview mode.");
+                }
+                app.set_autostart(on)
+            });
         }
     });
 
     ui.on_respond_autostart_prompt({
         let ctx = ctx.clone();
         move |enable| {
-            if ctx.preview && enable {
-                let _ = ctx.shared.write_or_recover().respond_autostart_prompt(false);
-                refresh_view(&ctx);
-                show_result(
-                    &ctx,
-                    Err(anyhow::anyhow!("Changing OS autostart is disabled in --preview mode.")),
-                );
-                return;
-            }
-            let result = ctx.shared.write_or_recover().respond_autostart_prompt(enable);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| {
+                if ctx.preview && enable {
+                    let _ = app.respond_autostart_prompt(false);
+                    anyhow::bail!("Changing OS autostart is disabled in --preview mode.");
+                }
+                app.respond_autostart_prompt(enable)
+            });
         }
     });
 
-    ui.global::<SettingsState>().on_export_profile({
+    ss.on_export_profile({
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, SAVE_PROFILE_DIALOG, |ctx, path| {
@@ -291,7 +287,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_import_profile({
+    ss.on_import_profile({
         let ctx = ctx.clone();
         move || {
             spawn_file_dialog(&ctx, OPEN_PROFILE_DIALOG, |ctx, path| {
@@ -352,19 +348,17 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_set_self_update_enabled({
+    ss.on_set_self_update_enabled({
         let ctx = ctx.clone();
         move |on| {
-            let result = ctx.shared.write_or_recover().set_self_update_enabled(on);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| app.set_self_update_enabled(on));
             if on && ctx.shared.read_or_recover().app_update_check_due_with(&ctx.api) {
                 spawn_background_app_update_check(&ctx);
             }
         }
     });
 
-    ui.global::<SettingsState>().on_save_self_update({
+    ss.on_save_self_update({
         let ctx = ctx.clone();
         move || {
             let Some(ui) = WINDOW
@@ -403,7 +397,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_check_app_update({
+    ss.on_check_app_update({
         let ctx = ctx.clone();
         move || {
             run(&ctx, "Checking for add on me updates…".into(), |c| async move {
@@ -412,7 +406,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_apply_app_update({
+    ss.on_apply_app_update({
         let ctx = ctx.clone();
         move || {
             if ctx.preview {
@@ -439,7 +433,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_dismiss_app_update({
+    ss.on_dismiss_app_update({
         let ctx = ctx.clone();
         move || {
             ctx.shared.write_or_recover().dismiss_app_update();
@@ -546,31 +540,11 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
 
     ui.on_apply_bundled_config({
         let ctx = ctx.clone();
-        move || {
-            let result = ctx.shared.write_or_recover().accept_bundled_config();
-            if result.is_ok() {
-                let accent = ctx.shared.read_or_recover().settings.accent.clone();
-                ctx.with_ui(move |ui| ui.global::<SettingsState>().set_accent_text(accent.into()));
-            }
-            refresh_view(&ctx);
-            let ok = result.is_ok();
-            show_result(&ctx, result);
-            if ok {
-                kick_off_startup_checks(&ctx);
-            }
-        }
+        move || respond_bundled_config(&ctx, true)
     });
 
     ui.on_ignore_bundled_config({
         let ctx = ctx.clone();
-        move || {
-            let result = ctx.shared.write_or_recover().ignore_bundled_config();
-            refresh_view(&ctx);
-            let ok = result.is_ok();
-            show_result(&ctx, result);
-            if ok {
-                kick_off_startup_checks(&ctx);
-            }
-        }
+        move || respond_bundled_config(&ctx, false)
     });
 }

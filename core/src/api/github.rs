@@ -1,36 +1,45 @@
 use super::*;
 
-struct GithubAssetOpts<'a> {
+struct GithubFetchOpts<'a> {
     what: &'a str,
+    accept: &'a str,
     limit: u64,
     deadline: Duration,
     report_progress: bool,
     expected_sha256: Option<&'a str>,
+    allow_not_found: bool,
+    use_cache: bool,
 }
 
+enum GithubFetchOutcome {
+    NotFound,
+    Cached(Arc<[u8]>),
+    Response {
+        response: reqwest::Response,
+        cache_key: Option<String>,
+    },
+}
+
+const GITHUB_ASSET_ACCEPT: &str = "application/octet-stream, application/json, */*";
+
 impl Api {
-    /// Fetches a GitHub Releases asset, restricting redirects to GitHub's HTTPS hosts (or loopback in tests).
-    async fn fetch_github_release_asset(
+    /// Redirect-following GET for GitHub release assets and repo archives, restricting redirects
+    /// to GitHub's HTTPS download hosts (or same-origin loopback in tests).
+    async fn send_github_get(
         &self,
         github_base: &str,
         repo: &str,
-        tail_segments: &[&str],
-        opts: &GithubAssetOpts<'_>,
-    ) -> Result<Option<Vec<u8>>> {
-        let (what, limit, deadline, report_progress, expected_sha256) = (
-            opts.what,
-            opts.limit,
-            opts.deadline,
-            opts.report_progress,
-            opts.expected_sha256,
-        );
+        path_segments: &[&str],
+        opts: &GithubFetchOpts<'_>,
+    ) -> Result<GithubFetchOutcome> {
+        let repo = repo.trim().trim_matches('/');
         if !is_valid_github_repo(repo) {
             bail!("{repo:?} is not a valid GitHub owner/repository");
         }
         let base = parse_base(github_base)?;
         let is_test_loopback = cfg!(test) && base.host_str().is_some_and(is_loopback_host);
         if base.scheme() != "https" && !(base.scheme() == "http" && is_test_loopback) {
-            bail!("GitHub release downloads require https://");
+            bail!("GitHub downloads require https://");
         }
         let mut url = base.clone();
         {
@@ -38,25 +47,26 @@ impl Api {
                 .path_segments_mut()
                 .map_err(|_| anyhow::anyhow!("{github_base:?} cannot be used as a GitHub base URL"))?;
             segs.pop_if_empty();
-            for part in repo.split('/') {
-                segs.push(part);
-            }
-            for part in tail_segments {
-                segs.push(part);
-            }
+            segs.extend(repo.split('/'));
+            segs.extend(path_segments.iter().copied());
         }
 
-        let cache_key = (!report_progress && expected_sha256.is_none()).then(|| conditional_cache_key(&url, None));
-        let end = Instant::now() + deadline;
+        let cache_key = (opts.use_cache && !opts.report_progress && opts.expected_sha256.is_none())
+            .then(|| conditional_cache_key(&url, None));
+        let end = Instant::now() + opts.deadline;
+        let policy = RedirectPolicy::GitHubDownload {
+            base: &base,
+            is_test_loopback,
+        };
         for _ in 0..=MAX_CLASSIC_REDIRECTS {
             let remaining = end.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                bail!("downloading {what} from GitHub timed out");
+                bail!("downloading {} from GitHub timed out", opts.what);
             }
             let mut req = self
                 .http
                 .get(url.clone())
-                .header("Accept", "application/octet-stream, application/json, */*")
+                .header("Accept", opts.accept)
                 .timeout(remaining);
             let cached_body = if let Some(ref key) = cache_key {
                 let (r, body) = self.apply_conditional_headers(req, key);
@@ -69,40 +79,14 @@ impl Api {
                 .send()
                 .await
                 .with_context(|| format!("could not reach {github_base}/{repo}"))?;
-            if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            if cache_key.is_some() && response.status() == reqwest::StatusCode::NOT_MODIFIED {
                 if let Some(body) = cached_body {
-                    return Ok(Some(body.to_vec()));
+                    return Ok(GithubFetchOutcome::Cached(body));
                 }
-                bail!("GitHub returned 304 Not Modified without a cached {what}");
+                bail!("GitHub returned 304 Not Modified without a cached {}", opts.what);
             }
             if response.status().is_redirection() {
-                let Some(loc) = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    bail!("GitHub returned a redirect without a Location header for {what}");
-                };
-                let next = url
-                    .join(loc)
-                    .with_context(|| format!("invalid redirect {loc:?} while downloading {what}"))?;
-                if !next.username().is_empty() || next.password().is_some() {
-                    bail!("GitHub release download for {what} redirected to a URL with embedded credentials");
-                }
-                let next_host = next.host_str().unwrap_or_default();
-                if is_test_loopback {
-                    if !same_origin(&next, &base) {
-                        bail!("test GitHub release download redirected off-origin to {next}");
-                    }
-                } else {
-                    if next.scheme() != "https" {
-                        bail!("GitHub release download for {what} redirected to non-https URL ({next})");
-                    }
-                    if !is_allowed_github_download_host(next_host) {
-                        bail!("GitHub release download for {what} redirected to disallowed host {next_host:?}");
-                    }
-                }
-                url = next;
+                url = resolve_redirect(&url, response.headers(), opts.what, &policy)?;
                 continue;
             }
             if let Some(delay) = self.record_backoff_if_rate_limited(&base, &response) {
@@ -112,29 +96,37 @@ impl Api {
                     format_backoff(delay)
                 );
             }
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(None);
+            if opts.allow_not_found && response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(GithubFetchOutcome::NotFound);
             }
-            let resp_headers = cache_key.is_some().then(|| response.headers().clone());
-            let bytes = read_bounded_with_progress(
-                response,
-                github_base,
-                what,
-                limit,
-                if report_progress {
-                    self.progress.as_deref()
-                } else {
-                    None
-                },
-                expected_sha256,
-            )
-            .await?;
-            if let (Some(key), Some(headers)) = (cache_key, resp_headers) {
-                self.store_cached_response(key, &headers, &bytes);
-            }
-            return Ok(Some(bytes));
+            return Ok(GithubFetchOutcome::Response { response, cache_key });
         }
-        bail!("too many redirects while downloading {what} from GitHub")
+        bail!("too many redirects while downloading {} from GitHub", opts.what)
+    }
+
+    /// Fetches a GitHub Releases asset into memory (with conditional caching when eligible).
+    async fn fetch_github_release_asset(
+        &self,
+        github_base: &str,
+        repo: &str,
+        tail_segments: &[&str],
+        opts: &GithubFetchOpts<'_>,
+    ) -> Result<Option<Vec<u8>>> {
+        match self.send_github_get(github_base, repo, tail_segments, opts).await? {
+            GithubFetchOutcome::NotFound => Ok(None),
+            GithubFetchOutcome::Cached(body) => Ok(Some(body.to_vec())),
+            GithubFetchOutcome::Response { response, cache_key } => {
+                let resp_headers = cache_key.is_some().then(|| response.headers().clone());
+                let cb = self.progress.as_deref().filter(|_| opts.report_progress);
+                let bytes =
+                    read_bounded_with_progress(response, github_base, opts.what, opts.limit, cb, opts.expected_sha256)
+                        .await?;
+                if let (Some(key), Some(headers)) = (cache_key, resp_headers) {
+                    self.store_cached_response(key, &headers, &bytes);
+                }
+                Ok(Some(bytes))
+            }
+        }
     }
 
     async fn fetch_github_release_asset_spool(
@@ -142,108 +134,25 @@ impl Api {
         github_base: &str,
         repo: &str,
         path_segments: &[&str],
-        opts: &GithubAssetOpts<'_>,
+        opts: &GithubFetchOpts<'_>,
     ) -> Result<Option<crate::spool::Spool>> {
-        let GithubAssetOpts {
-            what,
-            limit,
-            deadline,
-            report_progress,
-            expected_sha256,
-        } = *opts;
-        let repo = repo.trim().trim_matches('/');
-        if !is_valid_github_repo(repo) {
-            bail!("invalid GitHub repository {repo:?}");
-        }
-        let base = parse_base(github_base)?;
-        let is_test_loopback = cfg!(test) && base.scheme() == "http" && base.host_str().is_some_and(is_loopback_host);
-        if base.scheme() != "https" && !is_test_loopback {
-            bail!("GitHub release downloads require https://");
-        }
-        let mut url = base.clone();
-        {
-            let mut segs = url
-                .path_segments_mut()
-                .map_err(|_| anyhow::anyhow!("{github_base:?} cannot be used as a base address"))?;
-            segs.pop_if_empty();
-            for part in repo.split('/') {
-                segs.push(part);
-            }
-            for part in path_segments {
-                segs.push(part);
+        match self.send_github_get(github_base, repo, path_segments, opts).await? {
+            GithubFetchOutcome::NotFound => Ok(None),
+            GithubFetchOutcome::Cached(_) => unreachable!("spooled fetch disables conditional cache"),
+            GithubFetchOutcome::Response { response, .. } => {
+                let cb = self.progress.as_deref().filter(|_| opts.report_progress);
+                let spool = read_bounded_spool_with_progress(
+                    response,
+                    github_base,
+                    opts.what,
+                    opts.limit,
+                    cb,
+                    opts.expected_sha256,
+                )
+                .await?;
+                Ok(Some(spool))
             }
         }
-
-        let end = Instant::now() + deadline;
-        for _ in 0..=MAX_CLASSIC_REDIRECTS {
-            let remaining = end.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!("downloading {what} from GitHub timed out");
-            }
-            let response = self
-                .http
-                .get(url.clone())
-                .header("Accept", "application/octet-stream, application/json, */*")
-                .timeout(remaining)
-                .send()
-                .await
-                .with_context(|| format!("could not reach {github_base}/{repo}"))?;
-            if response.status().is_redirection() {
-                let Some(loc) = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    bail!("GitHub returned a redirect without a Location header for {what}");
-                };
-                let next = url
-                    .join(loc)
-                    .with_context(|| format!("invalid redirect {loc:?} while downloading {what}"))?;
-                if !next.username().is_empty() || next.password().is_some() {
-                    bail!("GitHub release download for {what} redirected to a URL with embedded credentials");
-                }
-                let next_host = next.host_str().unwrap_or_default();
-                if is_test_loopback {
-                    if !same_origin(&next, &base) {
-                        bail!("test GitHub release download redirected off-origin to {next}");
-                    }
-                } else {
-                    if next.scheme() != "https" {
-                        bail!("GitHub release download for {what} redirected to non-https URL ({next})");
-                    }
-                    if !is_allowed_github_download_host(next_host) {
-                        bail!("GitHub release download for {what} redirected to disallowed host {next_host:?}");
-                    }
-                }
-                url = next;
-                continue;
-            }
-            if let Some(delay) = self.record_backoff_if_rate_limited(&base, &response) {
-                bail!(
-                    "GitHub asked us to slow down (HTTP {}); waiting {} before checking again",
-                    response.status().as_u16(),
-                    format_backoff(delay)
-                );
-            }
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            let spool = read_bounded_spool_with_progress(
-                response,
-                github_base,
-                what,
-                limit,
-                if report_progress {
-                    self.progress.as_deref()
-                } else {
-                    None
-                },
-                expected_sha256,
-            )
-            .await?;
-            return Ok(Some(spool));
-        }
-        bail!("too many redirects while downloading {what} from GitHub")
     }
 
     pub async fn github_client_publisher_key(&self, github_base: &str, repo: &str) -> Result<String> {
@@ -252,12 +161,15 @@ impl Api {
                 github_base,
                 repo,
                 &["releases", "latest", "download", GITHUB_CLIENT_KEY_ASSET],
-                &GithubAssetOpts {
+                &GithubFetchOpts {
                     what: "the app update publisher key",
+                    accept: GITHUB_ASSET_ACCEPT,
                     limit: 1024,
                     deadline: Duration::from_secs(30),
                     report_progress: false,
                     expected_sha256: None,
+                    allow_not_found: true,
+                    use_cache: true,
                 },
             )
             .await?
@@ -281,12 +193,15 @@ impl Api {
                 github_base,
                 repo,
                 &["releases", "latest", "download", GITHUB_CLIENT_RELEASE_ASSET],
-                &GithubAssetOpts {
+                &GithubFetchOpts {
                     what: "the app release manifest",
+                    accept: GITHUB_ASSET_ACCEPT,
                     limit: crate::self_update::MAX_CLIENT_RELEASE_BYTES,
                     deadline: Duration::from_secs(30),
                     report_progress: false,
                     expected_sha256: None,
+                    allow_not_found: true,
+                    use_cache: true,
                 },
             )
             .await?
@@ -451,12 +366,15 @@ impl Api {
         };
         let fallback_tag = ver.strip_prefix('v').unwrap_or(ver).to_string();
 
-        let asset_opts = GithubAssetOpts {
+        let asset_opts = GithubFetchOpts {
             what: &what,
+            accept: GITHUB_ASSET_ACCEPT,
             limit: target.size,
             deadline: Duration::from_secs(30 * 60),
             report_progress: true,
             expected_sha256: Some(&target.sha256),
+            allow_not_found: true,
+            use_cache: false,
         };
         let spool = match self
             .fetch_github_release_asset_spool(
@@ -503,108 +421,44 @@ impl Api {
         github_base: &str,
         target: &GitHubTarget,
     ) -> Result<crate::spool::Spool> {
-        let base = parse_base(github_base)?;
-        let is_test_loopback = cfg!(test) && base.scheme() == "http" && base.host_str().is_some_and(is_loopback_host);
-        if base.scheme() != "https" && !is_test_loopback {
-            bail!("GitHub archive downloads require https://");
-        }
-        let mut url = base.clone();
-        {
-            let mut segs = url
-                .path_segments_mut()
-                .map_err(|_| anyhow::anyhow!("{github_base:?} cannot be used as a base address"))?;
-            segs.pop_if_empty();
-            for part in target.repo.split('/') {
-                segs.push(part);
-            }
-            segs.push("archive");
-            match &target.git_ref {
-                GitHubRef::Head => {
-                    segs.push("HEAD.zip");
-                }
-                GitHubRef::Branch(branch) => {
-                    segs.push("refs");
-                    segs.push("heads");
-                    let mut parts = branch.split('/').peekable();
-                    while let Some(part) = parts.next() {
-                        if parts.peek().is_none() {
-                            segs.push(&format!("{part}.zip"));
-                        } else {
-                            segs.push(part);
-                        }
-                    }
-                }
-                GitHubRef::Tag(tag) => {
-                    segs.push("refs");
-                    segs.push("tags");
-                    let mut parts = tag.split('/').peekable();
-                    while let Some(part) = parts.next() {
-                        if parts.peek().is_none() {
-                            segs.push(&format!("{part}.zip"));
-                        } else {
-                            segs.push(part);
-                        }
+        let mut tail_owned: Vec<String> = vec!["archive".into()];
+        match &target.git_ref {
+            GitHubRef::Head => tail_owned.push("HEAD.zip".into()),
+            GitHubRef::Branch(ref_name) | GitHubRef::Tag(ref_name) => {
+                tail_owned.push("refs".into());
+                tail_owned.push(match target.git_ref {
+                    GitHubRef::Branch(_) => "heads".into(),
+                    GitHubRef::Tag(_) => "tags".into(),
+                    GitHubRef::Head => unreachable!(),
+                });
+                let mut parts = ref_name.split('/').peekable();
+                while let Some(part) = parts.next() {
+                    if parts.peek().is_none() {
+                        tail_owned.push(format!("{part}.zip"));
+                    } else {
+                        tail_owned.push(part.into());
                     }
                 }
             }
         }
-
-        let what = &target.repo;
-        let deadline = Instant::now() + Duration::from_secs(30 * 60);
-        for _ in 0..=MAX_CLASSIC_REDIRECTS {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!("downloading {what} from GitHub timed out");
-            }
-            let response = self
-                .http
-                .get(url.clone())
-                .header("Accept", "application/zip, application/octet-stream, */*")
-                .timeout(remaining)
-                .send()
-                .await
-                .with_context(|| format!("downloading {what} from GitHub"))?;
-            if response.status().is_redirection() {
-                let Some(loc) = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    bail!("GitHub returned a redirect without a Location header for {what}");
-                };
-                let next = url
-                    .join(loc)
-                    .with_context(|| format!("invalid redirect {loc:?} while downloading {what}"))?;
-                if !next.username().is_empty() || next.password().is_some() {
-                    bail!("GitHub release download for {what} redirected to a URL with embedded credentials");
-                }
-                let next_host = next.host_str().unwrap_or_default();
-                if is_test_loopback {
-                    if !same_origin(&next, &base) {
-                        bail!("test GitHub download redirected off-origin to {next}");
-                    }
-                } else {
-                    if next.scheme() != "https" {
-                        bail!("GitHub download for {what} redirected to non-https URL ({next})");
-                    }
-                    if !is_allowed_github_download_host(next_host) {
-                        bail!("GitHub download for {what} redirected to disallowed host {next_host:?}");
-                    }
-                }
-                url = next;
-                continue;
-            }
-            return read_bounded_spool_with_progress(
-                response,
-                github_base,
-                what,
-                MAX_ZIP_BYTES,
-                self.progress.as_deref(),
-                None,
-            )
-            .await;
-        }
-        bail!("too many redirects while downloading {what} from GitHub")
+        let tail_refs: Vec<&str> = tail_owned.iter().map(String::as_str).collect();
+        let opts = GithubFetchOpts {
+            what: &target.repo,
+            accept: "application/zip, application/octet-stream, */*",
+            limit: MAX_ZIP_BYTES,
+            deadline: Duration::from_secs(30 * 60),
+            report_progress: true,
+            expected_sha256: None,
+            allow_not_found: false,
+            use_cache: false,
+        };
+        let Some(spool) = self
+            .fetch_github_release_asset_spool(github_base, &target.repo, &tail_refs, &opts)
+            .await?
+        else {
+            unreachable!("archive fetch sets allow_not_found=false")
+        };
+        Ok(spool)
     }
 
     /// Fetches `{raw_base}/{repo}/refs/heads/{branch}/README.md` (`Ok(None)` on 404).
@@ -627,19 +481,14 @@ impl Api {
                 .path_segments_mut()
                 .map_err(|_| anyhow::anyhow!("{raw_base:?} cannot be used as a README base URL"))?;
             segs.pop_if_empty();
-            for part in repo.split('/') {
-                segs.push(part);
-            }
-            segs.push("refs");
-            segs.push("heads");
-            for part in branch.split('/') {
-                segs.push(part);
-            }
+            segs.extend(repo.split('/'));
+            segs.extend(["refs", "heads"]);
+            segs.extend(branch.split('/'));
             segs.push("README.md");
         }
 
         let base_origin = url.clone();
-        let base_scheme = url.scheme().to_string();
+        let policy = RedirectPolicy::GitHubReadme { base: &base_origin };
         for _ in 0..=3 {
             let response = self
                 .http
@@ -649,30 +498,7 @@ impl Api {
                 .await
                 .with_context(|| format!("could not fetch README.md for {repo}"))?;
             if response.status().is_redirection() {
-                let Some(loc) = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    bail!("README redirect for {repo} had no Location header");
-                };
-                let next = url.join(loc).context("invalid redirect while fetching README.md")?;
-                if !next.username().is_empty() || next.password().is_some() {
-                    bail!("README redirect for {repo} contained embedded credentials");
-                }
-                if base_scheme == "https" && next.scheme() != "https" {
-                    bail!("refusing insecure redirect while fetching README.md for {repo}");
-                }
-                let host = next.host_str().unwrap_or("").to_ascii_lowercase();
-                let allowed = same_origin(&next, &base_origin)
-                    || matches!(
-                        host.as_str(),
-                        "raw.githubusercontent.com" | "github.com" | "www.github.com"
-                    );
-                if !allowed {
-                    bail!("refusing README redirect for {repo} to disallowed host {host:?}");
-                }
-                url = next;
+                url = resolve_redirect(&url, response.headers(), &format!("README.md for {repo}"), &policy)?;
                 continue;
             }
             if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -705,6 +531,11 @@ impl Api {
         }
         let mut current = initial.clone();
         let base_scheme = current.scheme().to_string();
+        let policy = RedirectPolicy::Image {
+            base_scheme: &base_scheme,
+            allowed_origins,
+            allow_http,
+        };
         for _ in 0..=5 {
             let mut req = self.http.get(current.clone()).timeout(Duration::from_secs(15));
             if let Some(tok) = auth_token {
@@ -720,21 +551,7 @@ impl Api {
                 if auth_token.is_some() {
                     bail!("refusing redirect on authenticated image fetch");
                 }
-                let Some(loc) = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    bail!("image redirect had no Location header");
-                };
-                let next = current.join(loc).context("invalid image redirect")?;
-                if base_scheme == "https" && next.scheme() != "https" {
-                    bail!("refusing insecure redirect while fetching image");
-                }
-                if !crate::markdown::is_safe_image_url(&next, allowed_origins, allow_http) {
-                    bail!("refusing image redirect to untrusted origin: {next}");
-                }
-                current = next;
+                current = resolve_redirect(&current, response.headers(), "image", &policy)?;
                 continue;
             }
             return read_bounded(

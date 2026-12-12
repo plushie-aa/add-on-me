@@ -1,5 +1,6 @@
 //! The manager's state and operations, independent of the window.
 
+mod cache;
 mod deps;
 mod local;
 mod ops;
@@ -10,6 +11,9 @@ mod self_update_ops;
 
 #[cfg(test)]
 mod tests;
+
+use cache::{random_poll_jitter, AacApiCache, CachedCustomApiSpec};
+pub use cache::{ImageState, MediaCache, ReadmeBlock, ReadmeState};
 
 use crate::{MutexExt, RwLockExt};
 #[cfg(test)]
@@ -56,179 +60,10 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+use cache::{MAX_CACHED_IMAGES, MAX_CACHED_IMAGE_BYTES, MAX_CACHED_READMES, MAX_CACHED_README_BYTES};
 use local::expand_tilde;
-const MAX_CACHED_IMAGES: usize = 256;
-const MAX_CACHED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CACHED_READMES: usize = 16;
-const MAX_CACHED_README_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PARSED_READMES: usize = 32;
-
-/// Separate cache for fetched READMEs and decoded icons/images so background
-/// media completions never need a write lock on [`App`].
-#[derive(Default)]
-pub struct MediaCache {
-    pub readmes: HashMap<(String, String), ReadmeState>,
-    pub images: HashMap<ImageSource, ImageState>,
-    readme_meta: HashMap<(String, String), (u64, usize)>,
-    image_meta: HashMap<ImageSource, (u64, usize, bool)>,
-    readme_bytes: usize,
-    image_bytes: usize,
-    access_seq: u64,
-}
-
-impl MediaCache {
-    fn next_seq(&mut self) -> u64 {
-        self.access_seq = self.access_seq.wrapping_add(1);
-        self.access_seq
-    }
-
-    pub fn clear_readmes(&mut self) {
-        self.readmes.clear();
-        self.readme_meta.clear();
-        self.readme_bytes = 0;
-    }
-
-    /// Clears cached READMEs and evicts failed image entries so a refresh retries them,
-    /// while preserving in-flight and successfully decoded icons/images.
-    pub fn clear_on_refresh(&mut self) {
-        self.clear_readmes();
-        self.images
-            .retain(|_, state| matches!(state, ImageState::Loading | ImageState::Loaded(Some(_))));
-        self.image_meta.retain(|k, _| self.images.contains_key(k));
-        self.image_bytes = self.image_meta.values().map(|(_, b, _)| *b).sum();
-    }
-
-    /// Evicts failed (`Loaded(None)`) image entries from both `images` and `image_meta` so a refresh retries them.
-    pub fn clear_failed_images(&mut self) {
-        self.images
-            .retain(|_, state| !matches!(state, ImageState::Loaded(None)));
-        self.image_meta.retain(|k, _| self.images.contains_key(k));
-        self.image_bytes = self.image_meta.values().map(|(_, b, _)| *b).sum();
-    }
-
-    /// Removes a pending `Loading` slot (e.g. if an icon fetch is cancelled before completion).
-    pub(crate) fn cancel_loading_image(&mut self, key: &ImageSource) {
-        if matches!(self.images.get(key), Some(ImageState::Loading)) {
-            self.images.remove(key);
-            if let Some((_, bytes, _)) = self.image_meta.remove(key) {
-                self.image_bytes = self.image_bytes.saturating_sub(bytes);
-            }
-        }
-    }
-
-    /// Releases all cached READMEs and decoded bitmaps when the window hides to the tray.
-    pub fn clear_for_idle(&mut self) {
-        self.readmes.clear();
-        self.readmes.shrink_to_fit();
-        self.images.clear();
-        self.images.shrink_to_fit();
-        self.readme_meta.clear();
-        self.readme_meta.shrink_to_fit();
-        self.image_meta.clear();
-        self.image_meta.shrink_to_fit();
-        self.readme_bytes = 0;
-        self.image_bytes = 0;
-    }
-
-    pub(crate) fn insert_readme(&mut self, key: (String, String), state: ReadmeState) {
-        let new_bytes = match &state {
-            ReadmeState::Loaded(Some(s)) => s.len(),
-            _ => 0,
-        };
-        if let Some((_, old_bytes)) = self.readme_meta.remove(&key) {
-            self.readme_bytes = self.readme_bytes.saturating_sub(old_bytes);
-        }
-        let seq = self.next_seq();
-        self.readme_bytes = self.readme_bytes.saturating_add(new_bytes);
-        self.readme_meta.insert(key.clone(), (seq, new_bytes));
-        self.readmes.insert(key.clone(), state);
-        self.evict_readmes(&key);
-    }
-
-    fn evict_readmes(&mut self, keep: &(String, String)) {
-        while self.readmes.len() > MAX_CACHED_READMES || self.readme_bytes > MAX_CACHED_README_BYTES {
-            let victim = self
-                .readme_meta
-                .iter()
-                .filter(|(k, _)| *k != keep && !matches!(self.readmes.get(*k), Some(ReadmeState::Loading)))
-                .min_by_key(|(k, (seq, _))| {
-                    let is_miss = matches!(self.readmes.get(*k), Some(ReadmeState::Loaded(None)));
-                    (!is_miss, *seq)
-                })
-                .map(|(k, _)| k.clone());
-            let Some(victim) = victim else {
-                break;
-            };
-            self.readmes.remove(&victim);
-            if let Some((_, bytes)) = self.readme_meta.remove(&victim) {
-                self.readme_bytes = self.readme_bytes.saturating_sub(bytes);
-            }
-        }
-    }
-
-    pub(crate) fn insert_image(&mut self, key: ImageSource, state: ImageState, is_icon: bool) {
-        let new_bytes = match &state {
-            ImageState::Loaded(Some(img)) => img.byte_len(),
-            _ => 0,
-        };
-        if let Some((_, old_bytes, _)) = self.image_meta.remove(&key) {
-            self.image_bytes = self.image_bytes.saturating_sub(old_bytes);
-        }
-        let seq = self.next_seq();
-        self.image_bytes = self.image_bytes.saturating_add(new_bytes);
-        self.image_meta.insert(key.clone(), (seq, new_bytes, is_icon));
-        self.images.insert(key.clone(), state);
-        self.evict_images(Some(&key), is_icon, MAX_CACHED_IMAGES);
-    }
-
-    pub(crate) fn evict_images(&mut self, keep: Option<&ImageSource>, prefer_drop_non_icon: bool, max_entries: usize) {
-        while self.images.len() > max_entries || self.image_bytes > MAX_CACHED_IMAGE_BYTES {
-            let victim = self
-                .image_meta
-                .iter()
-                .filter(|(k, _)| keep != Some(*k) && !matches!(self.images.get(*k), Some(ImageState::Loading)))
-                .min_by_key(|(k, (seq, _, is_icon))| {
-                    let is_miss = matches!(self.images.get(*k), Some(ImageState::Loaded(None)));
-                    let protect_icon = prefer_drop_non_icon && *is_icon;
-                    (!is_miss, protect_icon, *seq)
-                })
-                .map(|(k, _)| k.clone());
-            let Some(victim) = victim else {
-                break;
-            };
-            self.images.remove(&victim);
-            if let Some((_, bytes, _)) = self.image_meta.remove(&victim) {
-                self.image_bytes = self.image_bytes.saturating_sub(bytes);
-            }
-        }
-    }
-
-    pub(crate) fn begin_image_slot(&mut self, key: ImageSource) -> bool {
-        if self.images.contains_key(&key) {
-            return false;
-        }
-        if self.images.len() >= MAX_CACHED_IMAGES {
-            self.evict_images(None, true, MAX_CACHED_IMAGES.saturating_sub(1));
-        }
-        if self.images.len() >= MAX_CACHED_IMAGES {
-            return false;
-        }
-        let seq = self.next_seq();
-        self.image_meta.insert(key.clone(), (seq, 0, true));
-        self.images.insert(key, ImageState::Loading);
-        true
-    }
-
-    #[cfg(test)]
-    pub fn image_bytes(&self) -> usize {
-        self.image_bytes
-    }
-
-    #[cfg(test)]
-    pub fn readme_bytes(&self) -> usize {
-        self.readme_bytes
-    }
-}
 
 pub type Shared = Arc<RwLock<App>>;
 
@@ -238,56 +73,6 @@ pub const CLASSIC_BACKGROUND_MIN_INTERVAL: std::time::Duration = std::time::Dura
 pub const GITHUB_APP_UPDATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 /// Min background interval for self-hosted `addon-server` self-update checks.
 pub const SERVER_APP_UPDATE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-const POLL_JITTER_MAX_SECS: u64 = 5 * 60;
-
-fn random_poll_jitter() -> std::time::Duration {
-    let mut buf = [0u8; 4];
-    if getrandom::fill(&mut buf).is_ok() {
-        let secs = (u32::from_le_bytes(buf) as u64) % (POLL_JITTER_MAX_SECS + 1);
-        std::time::Duration::from_secs(secs)
-    } else {
-        std::time::Duration::ZERO
-    }
-}
-
-/// Cached state of a GitHub `README.md` lookup for `(repo, branch)`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReadmeState {
-    Loading,
-    Loaded(Option<String>),
-}
-
-/// Cached state of a decoded README image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ImageState {
-    Loading,
-    Loaded(Option<Arc<DecodedImage>>),
-}
-
-/// One rendered Markdown block inside [`Details`], with any resolved/decoded image attached.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReadmeBlock {
-    pub kind: &'static str,
-    pub text: String,
-    pub prefix: String,
-    pub indent: i32,
-    pub image: Option<Arc<DecodedImage>>,
-    pub image_loading: bool,
-}
-
-struct CachedCustomApiSpec {
-    path: PathBuf,
-    modified: Option<std::time::SystemTime>,
-    len: u64,
-    result: std::result::Result<Arc<addon_shared::api_check::ApiSpec>, String>,
-}
-
-/// Cached custom AAC `api.lua` spec and per-folder advisory check results (populated lazily when enabled).
-#[derive(Default)]
-struct AacApiCache {
-    custom_spec: Option<CachedCustomApiSpec>,
-    dir_results: HashMap<PathBuf, String>,
-}
 
 const MAX_TRUST_CACHE_PER_SOURCE: usize = 16_384;
 
@@ -531,7 +316,7 @@ pub struct PendingUpdate {
 }
 
 /// One line of the addon list, ready to display.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Row {
     pub source_url: String,
     pub id: String,
@@ -615,7 +400,7 @@ pub enum Item {
     Addon(Arc<Row>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SourceHeading {
     /// Source URL, [`LOCAL_SECTION`], or [`OTHER_SECTION`].
     pub key: String,
@@ -646,23 +431,7 @@ impl SourceHeading {
         SourceHeading {
             key: key.into(),
             name: name.into(),
-            address: String::new(),
-            note: String::new(),
-            error: false,
-            insecure: false,
-            collapsed: false,
-            count: 0,
-            installed: 0,
-            updates: 0,
-            auth_enabled: false,
-            auth_required: false,
-            auth_user: String::new(),
-            auth_status: String::new(),
-            auth_message: String::new(),
-            key_mismatch_count: 0,
-            is_classic: false,
-            icon: None,
-            icon_source: None,
+            ..SourceHeading::default()
         }
     }
 }
@@ -675,7 +444,7 @@ pub const GITHUB_SECTION: &str = "github";
 pub const DETECTED_SECTION: &str = "detected";
 
 /// One entry in the Addons page's left Sources sidebar.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarSource {
     pub key: String,
     pub name: String,
@@ -693,8 +462,9 @@ pub struct SidebarSource {
 }
 
 /// How a row's status should be coloured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tone {
+    #[default]
     Muted,
     Ok,
     Attention,
@@ -870,25 +640,8 @@ impl App {
         Self::open_with_bundled_inner(settings_path, bundled_path, false)
     }
 
-    /// Creates a clean, isolated preview [`App`] inside `preview_dir` with no saved config,
-    /// no bundled config, no sources, no addons, and no real-disk detection.
-    pub fn open_preview(preview_dir: &Path) -> App {
-        let addons_dir = preview_dir.join("AddOns");
-        let _ = std::fs::create_dir_all(&addons_dir);
-        let settings_path = preview_dir.join("settings.kdl");
+    fn base(settings: Settings, settings_path: PathBuf) -> App {
         let credentials = crate::credentials::CredentialStore::for_settings(&settings_path);
-        let settings = Settings {
-            default_install_dir: Some(addons_dir),
-            auto_detect_install_dir: false,
-            autostart_prompted: true,
-            auto_update: false,
-            tray_notifications: false,
-            self_update: crate::settings::SelfUpdateSettings {
-                enabled: false,
-                ..crate::settings::SelfUpdateSettings::default()
-            },
-            ..Settings::default()
-        };
         App {
             settings,
             settings_path,
@@ -928,6 +681,26 @@ impl App {
             detected_cache: Arc::default(),
             local_zip_cache: Mutex::default(),
         }
+    }
+
+    /// Creates a clean, isolated preview [`App`] inside `preview_dir` with no saved config,
+    /// no bundled config, no sources, no addons, and no real-disk detection.
+    pub fn open_preview(preview_dir: &Path) -> App {
+        let addons_dir = preview_dir.join("AddOns");
+        let _ = std::fs::create_dir_all(&addons_dir);
+        let settings = Settings {
+            default_install_dir: Some(addons_dir),
+            auto_detect_install_dir: false,
+            autostart_prompted: true,
+            auto_update: false,
+            tray_notifications: false,
+            self_update: crate::settings::SelfUpdateSettings {
+                enabled: false,
+                ..crate::settings::SelfUpdateSettings::default()
+            },
+            ..Settings::default()
+        };
+        App::base(settings, preview_dir.join("settings.kdl"))
     }
 
     fn open_with_bundled_inner(
@@ -1022,46 +795,12 @@ impl App {
                 }
             }
         }
-        let credentials = crate::credentials::CredentialStore::for_settings(&settings_path);
-        let mut app = App {
-            settings,
-            settings_path,
-            credentials,
-            source_auth: HashMap::new(),
-            publish_status: HashMap::new(),
-            remote: HashMap::new(),
-            expanded_sections: HashSet::new(),
-            busy: false,
-            save_blocked,
-            last_check: None,
-            source_last_fetched: HashMap::new(),
-            poll_jitter: random_poll_jitter(),
-            query: String::new(),
-            filter: FilterBy::All,
-            local: HashMap::new(),
-            detected: Vec::new(),
-            cam_managed_path: detected::cam_managed_addons_path(),
-            available_app_update: None,
-            app_update_dismissed: false,
-            app_update_status: String::new(),
-            last_app_update_check: None,
-            media: Arc::default(),
-            github_raw_url: GITHUB_RAW_URL.into(),
-            github_web_url: GITHUB_WEB_URL.into(),
-            pre_sync_disabled: HashMap::new(),
-            pending_bundled,
-            baked_update_keys,
-            last_refreshed: None,
-            autostart_enabled_cached: crate::autostart::is_supported() && crate::autostart::is_enabled(),
-            expanded_key: None,
-            parsed_readmes: Mutex::default(),
-            canonical_dirs: Mutex::default(),
-            trust_cache: Mutex::default(),
-            source_trust_cache: Mutex::default(),
-            aac_api_cache: Mutex::default(),
-            detected_cache: Arc::default(),
-            local_zip_cache: Mutex::default(),
-        };
+        let mut app = App::base(settings, settings_path);
+        app.save_blocked = save_blocked;
+        app.cam_managed_path = detected::cam_managed_addons_path();
+        app.pending_bundled = pending_bundled;
+        app.baked_update_keys = baked_update_keys;
+        app.autostart_enabled_cached = crate::autostart::is_supported() && crate::autostart::is_enabled();
         // Auto-detect ArcheAge Classic's addon folder when enabled, or preselect a default.
         if app.settings.auto_detect_install_dir {
             if let Some(detected) = detect_aac_addon_dir() {
@@ -1098,13 +837,16 @@ impl App {
             return Ok(String::new());
         };
         let added = pending.items.len();
-        self.settings.apply_bundled(&pending.config, pending.is_first_run);
-        self.settings.mark_bundled_reviewed(&pending.sha256);
-        self.save()?;
-        Ok(format!(
-            "Applied bundled config ({added} change{}).",
-            if added == 1 { "" } else { "s" }
-        ))
+        self.update_setting(
+            |s| {
+                s.apply_bundled(&pending.config, pending.is_first_run);
+                s.mark_bundled_reviewed(&pending.sha256);
+            },
+            format!(
+                "Applied bundled config ({added} change{}).",
+                if added == 1 { "" } else { "s" }
+            ),
+        )
     }
 
     /// Ignores `pending_bundled` and records its SHA-256 until the file changes.
@@ -1112,9 +854,7 @@ impl App {
         let Some(pending) = self.pending_bundled.take() else {
             return Ok(String::new());
         };
-        self.settings.mark_bundled_reviewed(&pending.sha256);
-        self.save()?;
-        Ok("Ignored bundled config.".into())
+        self.update_setting(|s| s.mark_bundled_reviewed(&pending.sha256), "Ignored bundled config.")
     }
 
     pub fn respond_autostart_prompt(&mut self, enable: bool) -> Result<String> {
@@ -1122,25 +862,27 @@ impl App {
             crate::autostart::set_enabled(true)?;
             self.autostart_enabled_cached = true;
         }
-        self.settings.autostart_prompted = true;
-        self.save()?;
-        Ok(if enable {
-            "add on me will start in the system tray at login.".into()
-        } else {
-            "Start at login left off (you can turn it on anytime in Settings).".into()
-        })
+        self.update_setting(
+            |s| s.autostart_prompted = true,
+            if enable {
+                "add on me will start in the system tray at login."
+            } else {
+                "Start at login left off (you can turn it on anytime in Settings)."
+            },
+        )
     }
 
     pub fn set_autostart(&mut self, enable: bool) -> Result<String> {
         crate::autostart::set_enabled(enable)?;
         self.autostart_enabled_cached = enable;
-        self.settings.autostart_prompted = true;
-        self.save()?;
-        Ok(if enable {
-            "add on me will start in the system tray at login.".into()
-        } else {
-            "Start at login turned off.".into()
-        })
+        self.update_setting(
+            |s| s.autostart_prompted = true,
+            if enable {
+                "add on me will start in the system tray at login."
+            } else {
+                "Start at login turned off."
+            },
+        )
     }
 
     pub fn export_profile(&self, path: &Path) -> Result<String> {
@@ -1205,6 +947,16 @@ impl App {
         self.settings
             .save(&self.settings_path)
             .context("could not save the settings")
+    }
+
+    fn save_msg(&self, msg: impl Into<String>) -> Result<String> {
+        self.save()?;
+        Ok(msg.into())
+    }
+
+    fn update_setting(&mut self, update: impl FnOnce(&mut Settings), msg: impl Into<String>) -> Result<String> {
+        update(&mut self.settings);
+        self.save_msg(msg)
     }
 
     pub fn source_by_url(&self, url: &str) -> Option<&Source> {
@@ -1281,40 +1033,47 @@ impl App {
             .unwrap_or_else(|| recorded.clone())
     }
 
+    fn trust_classic(info: &AddonInfo) -> Trust {
+        if info.path.is_empty() {
+            Trust::Rejected("not trusted: it has no folder (path)".into())
+        } else {
+            Trust::Catalog
+        }
+    }
+
+    fn trust_unsigned(&self, source: &Source) -> Trust {
+        if self.settings.allow_unsigned {
+            Trust::Unsigned
+        } else {
+            Trust::Rejected(format!(
+                "{} has no publisher key, so its addons can't be checked",
+                source.name
+            ))
+        }
+    }
+
+    fn cached_trust_valid(hit: &CachedTrust, fingerprint: (u64, u64), info: &AddonInfo, now_unix: i64) -> bool {
+        let expired = info
+            .data_expires_at
+            .as_deref()
+            .and_then(addon_shared::parse_utc_timestamp_secs)
+            .is_some_and(|exp| now_unix >= exp);
+        (!expired || matches!(hit.trust, Trust::Rejected(_))) && hit.fingerprint == fingerprint
+    }
+
     /// Cached trust check for UI snapshots; installs/updates call [`App::trust_uncached`] directly.
     pub fn trust(&self, source: &Source, info: &AddonInfo) -> Trust {
         if source.kind == SourceKind::Classic {
-            return if info.path.is_empty() {
-                Trust::Rejected("not trusted: it has no folder (path)".into())
-            } else {
-                Trust::Catalog
-            };
+            return Self::trust_classic(info);
         }
         let Some(key_text) = source.key.as_deref() else {
-            return if self.settings.allow_unsigned {
-                Trust::Unsigned
-            } else {
-                Trust::Rejected(format!(
-                    "{} has no publisher key, so its addons can't be checked",
-                    source.name
-                ))
-            };
+            return self.trust_unsigned(source);
         };
         let fingerprint = trust_cache_fingerprint(&source.name, key_text, info);
         {
             let cache = self.trust_cache.lock_or_recover();
             if let Some(hit) = cache.get(&source.url).and_then(|m| m.get(&info.id)) {
-                let expired = info
-                    .data_expires_at
-                    .as_deref()
-                    .and_then(addon_shared::parse_utc_timestamp_secs)
-                    .is_some_and(|exp| {
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_secs() as i64)
-                            >= exp
-                    });
-                if (!expired || matches!(hit.trust, Trust::Rejected(_))) && hit.fingerprint == fingerprint {
+                if Self::cached_trust_valid(hit, fingerprint, info, addon_shared::now_unix_secs()) {
                     return hit.trust.clone();
                 }
             }
@@ -1341,9 +1100,7 @@ impl App {
         if list.is_empty() {
             return Arc::from([]);
         }
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
+        let now_unix = addon_shared::now_unix_secs();
         let key_str = source.key.as_deref().unwrap_or("");
         let list_ptr = list.as_ptr() as usize;
         let list_len = list.len();
@@ -1379,13 +1136,7 @@ impl App {
 
         let trusts: Arc<[Trust]> = if source.kind == SourceKind::Classic {
             list.iter()
-                .map(|r| {
-                    if r.info.path.is_empty() {
-                        Trust::Rejected("not trusted: it has no folder (path)".into())
-                    } else {
-                        Trust::Catalog
-                    }
-                })
+                .map(|r| Self::trust_classic(&r.info))
                 .collect::<Vec<_>>()
                 .into()
         } else if let Some(key_text) = source.key.as_deref() {
@@ -1397,14 +1148,9 @@ impl App {
                 for (idx, remote) in list.iter().enumerate() {
                     let info = &remote.info;
                     let fp = trust_cache_fingerprint(&source.name, key_text, info);
-                    let hit = source_map.and_then(|m| m.get(&info.id)).filter(|h| {
-                        let expired = info
-                            .data_expires_at
-                            .as_deref()
-                            .and_then(addon_shared::parse_utc_timestamp_secs)
-                            .is_some_and(|exp| now_unix >= exp);
-                        (!expired || matches!(h.trust, Trust::Rejected(_))) && h.fingerprint == fp
-                    });
+                    let hit = source_map
+                        .and_then(|m| m.get(&info.id))
+                        .filter(|h| Self::cached_trust_valid(h, fp, info, now_unix));
                     if let Some(h) = hit {
                         results.push(Some(h.trust.clone()));
                     } else {
@@ -1463,15 +1209,7 @@ impl App {
                 .collect::<Vec<_>>()
                 .into()
         } else {
-            let t = if self.settings.allow_unsigned {
-                Trust::Unsigned
-            } else {
-                Trust::Rejected(format!(
-                    "{} has no publisher key, so its addons can't be checked",
-                    source.name
-                ))
-            };
-            vec![t; list.len()].into()
+            vec![self.trust_unsigned(source); list.len()].into()
         };
 
         let earliest_expiry = list
@@ -1506,28 +1244,13 @@ impl App {
     /// Live, uncached Ed25519 trust verification used at install/update time.
     pub fn trust_uncached(&self, source: &Source, info: &AddonInfo) -> Trust {
         if source.kind == SourceKind::Classic {
-            return if info.path.is_empty() {
-                Trust::Rejected("not trusted: it has no folder (path)".into())
-            } else {
-                Trust::Catalog
-            };
+            return Self::trust_classic(info);
         }
-        let allow_unsigned = self.settings.allow_unsigned;
-        let Some(key_text) = &source.key else {
-            return if allow_unsigned {
-                Trust::Unsigned
-            } else {
-                Trust::Rejected(format!(
-                    "{} has no publisher key, so its addons can't be checked",
-                    source.name
-                ))
-            };
+        let Some(key_text) = source.key.as_deref() else {
+            return self.trust_unsigned(source);
         };
         let parsed_key = parse_public_key(key_text);
-        let now_unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        trust_with_parsed_key(source, info, parsed_key.as_ref(), now_unix)
+        trust_with_parsed_key(source, info, parsed_key.as_ref(), addon_shared::now_unix_secs())
     }
 
     /// Adds a source, pinning the publisher key for signed sources (Classic catalogs use HTTPS + SHA-256).
@@ -1572,8 +1295,7 @@ impl App {
         } else {
             self.settings.sources.push(new_source);
         }
-        self.save()?;
-        Ok(message)
+        self.save_msg(message)
     }
 
     pub fn set_source_auto_update(&mut self, index: usize, enabled: bool) -> Result<String> {
@@ -1588,8 +1310,7 @@ impl App {
                 addon.source.auto_update = enabled;
             }
         }
-        self.save()?;
-        Ok(if enabled {
+        self.save_msg(if enabled {
             format!("Automatic addon updates enabled for {name:?}.")
         } else {
             format!("Automatic addon updates disabled for {name:?} (synced files still update automatically).")
@@ -1611,8 +1332,7 @@ impl App {
         if self.settings.selected_source.as_deref() == Some(removed.url.as_str()) {
             self.settings.selected_source = None;
         }
-        self.save()?;
-        Ok(format!("Removed the source {:?}.", removed.name))
+        self.save_msg(format!("Removed the source {:?}.", removed.name))
     }
 
     pub fn move_source(&mut self, index: usize, delta: isize) -> Result<String> {
@@ -1627,8 +1347,7 @@ impl App {
         let target = target as usize;
         self.settings.sources.swap(index, target);
         let name = self.settings.sources[target].name.clone();
-        self.save()?;
-        Ok(format!("Moved {name} {}.", if delta < 0 { "up" } else { "down" }))
+        self.save_msg(format!("Moved {name} {}.", if delta < 0 { "up" } else { "down" }))
     }
 
     pub fn rename_source(&mut self, index: usize, new_name: &str) -> Result<String> {
@@ -1655,8 +1374,7 @@ impl App {
                 addon.source.name = trimmed.to_string();
             }
         }
-        self.save()?;
-        Ok(format!("Renamed {old:?} to {trimmed:?}."))
+        self.save_msg(format!("Renamed {old:?} to {trimmed:?}."))
     }
 
     pub fn set_sidebar_open(&mut self, open: bool) -> Result<()> {
@@ -1749,24 +1467,28 @@ impl App {
 
     pub fn set_auto_update(&mut self, on: bool, minutes: u32) -> Result<String> {
         let minutes = minutes.clamp(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES);
-        self.settings.auto_update = on;
-        self.settings.update_interval_minutes = minutes;
-        self.save()?;
-        Ok(if on {
-            format!("Background update checks and file syncing will run every {minutes} minutes.")
-        } else {
-            "Scheduled background checks are off.".into()
-        })
+        self.update_setting(
+            |s| {
+                s.auto_update = on;
+                s.update_interval_minutes = minutes;
+            },
+            if on {
+                format!("Background update checks and file syncing will run every {minutes} minutes.")
+            } else {
+                "Scheduled background checks are off.".into()
+            },
+        )
     }
 
     pub fn set_tray_notifications(&mut self, on: bool) -> Result<String> {
-        self.settings.tray_notifications = on;
-        self.save()?;
-        Ok(if on {
-            "Desktop update notifications are on.".into()
-        } else {
-            "Desktop update notifications are off.".into()
-        })
+        self.update_setting(
+            |s| s.tray_notifications = on,
+            if on {
+                "Desktop update notifications are on."
+            } else {
+                "Desktop update notifications are off."
+            },
+        )
     }
 
     pub fn saved_window_size(&self) -> (u32, u32) {
@@ -1802,48 +1524,44 @@ impl App {
     pub fn set_accent(&mut self, text: &str) -> Result<String> {
         let color =
             normalize_color(text).ok_or_else(|| anyhow!("{:?} is not a colour; use the form #60cdff", text.trim()))?;
-        self.settings.accent = color.clone();
-        self.save()?;
-        Ok(format!("Accent colour set to {color}."))
+        self.update_setting(|s| s.accent = color.clone(), format!("Accent colour set to {color}."))
     }
 
     pub fn set_theme(&mut self, key: &str) -> Result<String> {
         let preset = ThemePreset::from_key(key).ok_or_else(|| {
             anyhow!("unknown theme {key:?}; use dark, midnight, light, high-contrast, nord, catppuccin, rose or custom")
         })?;
-        self.settings.theme = preset;
-        if preset != ThemePreset::Custom {
-            self.settings.custom_theme = CustomThemeColors::default();
-        }
-        self.save()?;
-        Ok(format!("Theme set to {}.", preset.label()))
+        self.update_setting(
+            |s| {
+                s.theme = preset;
+                if preset != ThemePreset::Custom {
+                    s.custom_theme = CustomThemeColors::default();
+                }
+            },
+            format!("Theme set to {}.", preset.label()),
+        )
     }
 
     /// Exports the currently active palette and accent colour as a compact shareable code.
     pub fn export_theme_code(&self) -> String {
         let (bw, bb, bc, bt) = self.settings.theme.base_hexes();
-        let use_custom = self.settings.theme == ThemePreset::Custom;
-        let w = if use_custom {
-            self.settings.custom_theme.window.as_deref().unwrap_or(bw)
-        } else {
-            bw
-        };
-        let b = if use_custom {
-            self.settings.custom_theme.bar.as_deref().unwrap_or(bb)
-        } else {
-            bb
-        };
-        let c = if use_custom {
-            self.settings.custom_theme.card.as_deref().unwrap_or(bc)
-        } else {
-            bc
-        };
-        let t = if use_custom {
-            self.settings.custom_theme.text.as_deref().unwrap_or(bt)
-        } else {
-            bt
-        };
-        format!("add-on-me-theme:{w},{b},{c},{t},{}", self.settings.accent)
+        let ct = &self.settings.custom_theme;
+        fn slot<'a>(is_custom: bool, custom: &'a Option<String>, base: &'static str) -> &'a str {
+            if is_custom {
+                custom.as_deref().unwrap_or(base)
+            } else {
+                base
+            }
+        }
+        let is_custom = self.settings.theme == ThemePreset::Custom;
+        format!(
+            "add-on-me-theme:{},{},{},{},{}",
+            slot(is_custom, &ct.window, bw),
+            slot(is_custom, &ct.bar, bb),
+            slot(is_custom, &ct.card, bc),
+            slot(is_custom, &ct.text, bt),
+            self.settings.accent
+        )
     }
 
     /// Parses and applies a shareable theme code (`add-on-me-theme:#window,#bar,#card,#text[,#accent]`).
@@ -1882,8 +1600,7 @@ impl App {
         if let Some(accent) = parsed.get(4) {
             self.settings.accent = accent.clone();
         }
-        self.save()?;
-        Ok("Applied shared theme.".into())
+        self.save_msg("Applied shared theme.")
     }
 
     pub fn set_custom_theme_color(&mut self, slot: &str, text: &str) -> Result<String> {
@@ -1918,8 +1635,7 @@ impl App {
         } else if self.settings.theme == ThemePreset::Custom {
             self.settings.theme = ThemePreset::Dark;
         }
-        self.save()?;
-        Ok(match value {
+        self.save_msg(match value {
             Some(c) => format!("Updated custom {slot} colour to {c}."),
             None => format!("Reset custom {slot} colour."),
         })
@@ -1945,42 +1661,46 @@ impl App {
         }
         self.trust_cache.lock_or_recover().remove(url);
         self.source_trust_cache.lock_or_recover().remove(url);
-        self.save()?;
-        Ok(format!("Updated pinned publisher key for {name}."))
+        self.save_msg(format!("Updated pinned publisher key for {name}."))
     }
 
     /// Chooses how the window is drawn. The choice is read at start-up.
     pub fn set_renderer(&mut self, renderer: Renderer) -> Result<String> {
-        self.settings.renderer = renderer;
-        self.save()?;
-        Ok(match renderer {
-            Renderer::Software => "The window will be drawn by the CPU the next time the app starts.".into(),
-            Renderer::OpenGl => "The window will be drawn with the graphics card the next time the app starts.".into(),
-        })
+        self.update_setting(
+            |s| s.renderer = renderer,
+            match renderer {
+                Renderer::Software => "The window will be drawn by the CPU the next time the app starts.",
+                Renderer::OpenGl => "The window will be drawn with the graphics card the next time the app starts.",
+            },
+        )
     }
 
     pub fn set_development(&mut self, allow_http: bool, allow_unsigned: bool) -> Result<String> {
-        self.settings.allow_http = allow_http;
-        self.settings.allow_unsigned = allow_unsigned;
         self.source_trust_cache.lock_or_recover().clear();
-        self.save()?;
-        Ok(match (allow_http, allow_unsigned) {
-            (false, false) => "Development mode is off: https and signed addons are required.".into(),
-            (true, false) => "Plain http is allowed (development only).".into(),
-            (false, true) => "Unsigned addons are allowed (development only).".into(),
-            (true, true) => "Plain http and unsigned addons are allowed (development only).".into(),
-        })
+        self.update_setting(
+            |s| {
+                s.allow_http = allow_http;
+                s.allow_unsigned = allow_unsigned;
+            },
+            match (allow_http, allow_unsigned) {
+                (false, false) => "Development mode is off: https and signed addons are required.",
+                (true, false) => "Plain http is allowed (development only).",
+                (false, true) => "Unsigned addons are allowed (development only).",
+                (true, true) => "Plain http and unsigned addons are allowed (development only).",
+            },
+        )
     }
 
     pub fn set_check_aac_api(&mut self, enabled: bool) -> Result<String> {
-        self.settings.check_aac_api = enabled;
         self.aac_api_cache.lock_or_recover().dir_results.clear();
-        self.save()?;
-        Ok(if enabled {
-            "AAC api.lua check enabled (advisory notes only).".into()
-        } else {
-            "AAC api.lua check disabled.".into()
-        })
+        self.update_setting(
+            |s| s.check_aac_api = enabled,
+            if enabled {
+                "AAC api.lua check enabled (advisory notes only)."
+            } else {
+                "AAC api.lua check disabled."
+            },
+        )
     }
 
     pub fn set_aac_api_spec_path(&mut self, raw: &str) -> Result<String> {
@@ -1990,8 +1710,7 @@ impl App {
             let mut cache = self.aac_api_cache.lock_or_recover();
             cache.custom_spec = None;
             cache.dir_results.clear();
-            self.save()?;
-            return Ok("Using the bundled AAC api.lua specification.".into());
+            return self.save_msg("Using the bundled AAC api.lua specification.");
         }
         let path = expand_tilde(trimmed)?;
         let spec = addon_shared::api_check::ApiSpec::load_file(&path)
@@ -2011,8 +1730,7 @@ impl App {
             });
             cache.dir_results.clear();
         }
-        self.save()?;
-        Ok(format!("Loaded custom api.lua ({summary})."))
+        self.save_msg(format!("Loaded custom api.lua ({summary})."))
     }
 
     /// Resolves the active `ApiSpec` (custom path if configured, otherwise bundled default).
@@ -2187,13 +1905,14 @@ impl App {
     }
 
     pub fn set_self_update_enabled(&mut self, enabled: bool) -> Result<String> {
-        self.settings.self_update.enabled = enabled;
-        self.save()?;
-        Ok(if enabled {
-            "Automatic app update checks are on.".into()
-        } else {
-            "Automatic app update checks are off.".into()
-        })
+        self.update_setting(
+            |s| s.self_update.enabled = enabled,
+            if enabled {
+                "Automatic app update checks are on."
+            } else {
+                "Automatic app update checks are off."
+            },
+        )
     }
 
     pub fn dismiss_app_update(&mut self) {
@@ -2319,33 +2038,18 @@ impl App {
 
     /// Drops UI/browsing caches when the window is closed to the system tray.
     pub fn trim_for_idle(&mut self) {
+        fn clear_map<K: Eq + std::hash::Hash, V>(m: &Mutex<HashMap<K, V>>) {
+            let mut g = m.lock_or_recover();
+            g.clear();
+            g.shrink_to_fit();
+        }
         self.expanded_key = Some(String::new());
         self.media.write_or_recover().clear_for_idle();
-        {
-            let mut pr = self.parsed_readmes.lock_or_recover();
-            pr.clear();
-            pr.shrink_to_fit();
-        }
-        {
-            let mut tc = self.trust_cache.lock_or_recover();
-            tc.clear();
-            tc.shrink_to_fit();
-        }
-        {
-            let mut stc = self.source_trust_cache.lock_or_recover();
-            stc.clear();
-            stc.shrink_to_fit();
-        }
-        {
-            let mut cd = self.canonical_dirs.lock_or_recover();
-            cd.clear();
-            cd.shrink_to_fit();
-        }
-        {
-            let mut lc = self.local_zip_cache.lock_or_recover();
-            lc.clear();
-            lc.shrink_to_fit();
-        }
+        clear_map(&self.parsed_readmes);
+        clear_map(&self.trust_cache);
+        clear_map(&self.source_trust_cache);
+        clear_map(&self.canonical_dirs);
+        clear_map(&self.local_zip_cache);
         self.publish_status.clear();
         self.publish_status.shrink_to_fit();
     }

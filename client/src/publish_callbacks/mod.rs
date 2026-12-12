@@ -17,6 +17,7 @@ use std::future::Future;
 use crate::*;
 
 pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
+    let ps = ui.global::<PublishState>();
     // ---- Per-server Addon Publishing Studio & Moderator Review Queue
     ui.on_open_publish({
         let ctx = ctx.clone();
@@ -46,7 +47,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<PublishState>().on_select_server({
+    ps.on_select_server({
         let ctx = ctx.clone();
         move |url| {
             let url = url.to_string();
@@ -57,30 +58,30 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
             PUBLISH_INSPECT_SUB_GEN.fetch_add(1, Ordering::SeqCst);
             PUBLISH_HISTORY_GEN.fetch_add(1, Ordering::SeqCst);
             ctx.with_ui(|ui| {
-                ui.global::<PublishState>().set_collab_addon_id("".into());
-                ui.global::<PublishState>().set_collab_discord_id("".into());
-                ui.global::<PublishState>().set_collab_name("".into());
-                ui.global::<PublishState>().set_sync_addon_id("".into());
-                ui.global::<PublishState>().set_sync_file_path("".into());
-                ui.global::<PublishState>().set_sync_target_path("".into());
-                ui.global::<PublishState>().set_sync_live(false);
-                ui.global::<PublishState>().set_review_note("".into());
-                ui.global::<PublishState>().set_reject_confirm_id("".into());
+                let ps = ui.global::<PublishState>();
+                ps.set_collab_addon_id("".into());
+                ps.set_collab_discord_id("".into());
+                ps.set_collab_name("".into());
+                ps.set_sync_addon_id("".into());
+                ps.set_sync_file_path("".into());
+                ps.set_sync_target_path("".into());
+                ps.set_sync_live(false);
+                ps.set_review_note("".into());
+                ps.set_reject_confirm_id("".into());
                 clear_inspect_state(&ui);
-                ui.global::<PublishState>().set_history_addon_id("".into());
-                ui.global::<PublishState>()
-                    .set_history_entries(ModelRc::new(VecModel::<PublishHistoryItem>::default()));
-                ui.global::<PublishState>().set_history_loading(false);
-                ui.global::<PublishState>().set_manage_addon_id("".into());
-                ui.global::<PublishState>().set_transfer_user_id("".into());
-                ui.global::<PublishState>().set_manage_reason("".into());
-                ui.global::<PublishState>().set_unpublish_confirm_id("".into());
-                ui.global::<PublishState>().set_policy_addon_id("".into());
-                ui.global::<PublishState>().set_policy_require_auth(false);
-                ui.global::<PublishState>().set_policy_roles_csv("".into());
-                ui.global::<PublishState>().set_policy_warning("".into());
-                if ui.global::<PublishState>().get_draft_is_update() {
-                    ui.global::<PublishState>().set_draft_is_update(false);
+                ps.set_history_addon_id("".into());
+                ps.set_history_entries(ModelRc::default());
+                ps.set_history_loading(false);
+                ps.set_manage_addon_id("".into());
+                ps.set_transfer_user_id("".into());
+                ps.set_manage_reason("".into());
+                ps.set_unpublish_confirm_id("".into());
+                ps.set_policy_addon_id("".into());
+                ps.set_policy_require_auth(false);
+                ps.set_policy_roles_csv("".into());
+                ps.set_policy_warning("".into());
+                if ps.get_draft_is_update() {
+                    ps.set_draft_is_update(false);
                     clear_publish_draft(&ui);
                 }
             });
@@ -91,7 +92,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<PublishState>().on_refresh_publish({
+    ps.on_refresh_publish({
         let ctx = ctx.clone();
         move || {
             let url = resolve_publish_server(&ctx);
@@ -101,7 +102,7 @@ pub(crate) fn wire_publish_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<PublishState>().on_link_author_key({
+    ps.on_link_author_key({
         let ctx = ctx.clone();
         move |replace| {
             let label = if replace {
@@ -148,32 +149,17 @@ pub(super) fn resolve_publish_server(ctx: &Ctx) -> String {
     {
         return current;
     }
+    // Pick the first signed server in the highest-priority tier (note: min_by_key keeps the first tie).
     let chosen = app
         .settings
         .sources
         .iter()
-        .find(|s| {
-            s.kind == settings::SourceKind::Signed
-                && app
-                    .source_auth
-                    .get(&s.url)
-                    .is_some_and(|a| a.is_reviewer && a.pending_reviews > 0)
-        })
-        .or_else(|| {
-            app.settings.sources.iter().find(|s| {
-                s.kind == settings::SourceKind::Signed && app.source_auth.get(&s.url).is_some_and(|a| a.is_reviewer)
-            })
-        })
-        .or_else(|| {
-            app.settings.sources.iter().find(|s| {
-                s.kind == settings::SourceKind::Signed && app.source_auth.get(&s.url).is_some_and(|a| a.publish_enabled)
-            })
-        })
-        .or_else(|| {
-            app.settings
-                .sources
-                .iter()
-                .find(|s| s.kind == settings::SourceKind::Signed)
+        .filter(|s| s.kind == settings::SourceKind::Signed)
+        .min_by_key(|s| match app.source_auth.get(&s.url) {
+            Some(a) if a.is_reviewer && a.pending_reviews > 0 => 0u8,
+            Some(a) if a.is_reviewer => 1,
+            Some(a) if a.publish_enabled => 2,
+            _ => 3,
         })
         .map(|s| s.url.clone())
         .unwrap_or_default();

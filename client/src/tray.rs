@@ -11,8 +11,6 @@ pub enum TrayEvent {
     Open,
     CheckNow,
     Quit,
-    /// The icon appeared in (true) or left (false) a system tray.
-    Available(bool),
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -200,10 +198,8 @@ mod linux {
                             match x11::TrayIcon::new(accent) {
                                 Ok(mut icon) => {
                                     available.store(true, Ordering::Relaxed);
-                                    on_event(TrayEvent::Available(true));
                                     let result = icon.run(on_event.as_ref());
                                     available.store(false, Ordering::Relaxed);
-                                    on_event(TrayEvent::Available(false));
                                     if let Err(e) = result {
                                         eprintln!("tray icon stopped: {e:#}");
                                     }
@@ -510,7 +506,6 @@ mod linux {
                 .context("registering StatusNotifierItem")?;
 
             available.store(true, Ordering::Relaxed);
-            on_event(TrayEvent::Available(true));
 
             // Keep the connection alive while the watcher stays up. `zbus`'s
             // internal thread dispatches Activate / DBusMenu calls immediately.
@@ -520,7 +515,6 @@ mod linux {
                     Ok(owner) if owner == initial_owner => {}
                     _ => {
                         available.store(false, Ordering::Relaxed);
-                        on_event(TrayEvent::Available(false));
                         bail!("StatusNotifierWatcher went away or restarted");
                     }
                 }
@@ -1283,7 +1277,6 @@ mod win {
         hwnd_slot.store(hwnd as usize, Ordering::SeqCst);
         if icon_added {
             available.store(true, Ordering::Relaxed);
-            on_event(TrayEvent::Available(true));
         }
 
         if !closing.load(Ordering::SeqCst) {
@@ -1303,7 +1296,6 @@ mod win {
             DestroyIcon(hicon);
         }
         available.store(false, Ordering::Relaxed);
-        on_event(TrayEvent::Available(false));
         STATE.with(|s| *s.borrow_mut() = None);
     }
 
@@ -1387,16 +1379,12 @@ mod win {
         });
         if let Some(nid) = re_add {
             if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
-                let notify_avail = STATE.with(|s| {
-                    let mut borrow = s.borrow_mut();
-                    let st = borrow.as_mut()?;
-                    st.icon_added = true;
-                    let was_avail = st.available.swap(true, Ordering::Relaxed);
-                    (!was_avail).then(|| st.on_event.clone())
+                STATE.with(|s| {
+                    if let Some(st) = s.borrow_mut().as_mut() {
+                        st.icon_added = true;
+                        st.available.store(true, Ordering::Relaxed);
+                    }
                 });
-                if let Some(on_event) = notify_avail {
-                    on_event(TrayEvent::Available(true));
-                }
             }
             return 0;
         }

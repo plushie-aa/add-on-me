@@ -3,7 +3,7 @@
 import { Theme, Colors } from "theme.slint";
 import { SettingsState } from "state.slint";
 import { IconButton, SidebarToggleButton, WindowControlButton } from "icons.slint";
-import { LineEdit, SoftButton } from "controls.slint";
+import { LineEdit, SoftButton, VCenter } from "controls.slint";
 
 export component AppTitleBar inherits Rectangle {
     in property <bool> show-settings;
@@ -30,6 +30,8 @@ export component AppTitleBar inherits Rectangle {
     public function focus-search() {
         search-box.focus();
     }
+
+    property <bool> on-addons-page: !root.show-settings && !root.show-publish;
 
     vertical-stretch: 0;
     background: Colors.bar;
@@ -64,8 +66,7 @@ export component AppTitleBar inherits Rectangle {
         padding-left: 14px;
         padding-right: 10px;
         spacing: 8px;
-        VerticalLayout {
-            alignment: center;
+        VCenter {
             Image {
                 source: @image-url("../../client/assets/icon.png");
                 width: 28px;
@@ -80,8 +81,7 @@ export component AppTitleBar inherits Rectangle {
             color: Colors.text;
             vertical-alignment: center;
         }
-        if !root.show-settings && !root.show-publish: VerticalLayout {
-            alignment: center;
+        if root.on-addons-page: VCenter {
             SidebarToggleButton {
                 open: root.sidebar-open;
                 changed hovered => {
@@ -100,7 +100,7 @@ export component AppTitleBar inherits Rectangle {
             horizontal-stretch: 1;
             min-width: 110px;
             search-box := LineEdit {
-                visible: !root.show-settings && !root.show-publish;
+                visible: root.on-addons-page;
                 width: 100%;
                 height: 100%;
                 pad-right: root.search != "" ? 32px : 10px;
@@ -109,7 +109,7 @@ export component AppTitleBar inherits Rectangle {
                 edited(text) => { root.search-changed(text); }
             }
             Rectangle {
-                visible: !root.show-settings && !root.show-publish && root.search != "";
+                visible: root.on-addons-page && root.search != "";
                 x: parent.width - self.width - 6px;
                 y: (parent.height - self.height) / 2;
                 width: 22px;
@@ -124,7 +124,7 @@ export component AppTitleBar inherits Rectangle {
                     vertical-alignment: center;
                 }
                 clear-search := TouchArea {
-                    enabled: !root.show-settings && !root.show-publish && root.search != "";
+                    enabled: root.on-addons-page && root.search != "";
                     mouse-cursor: pointer;
                     clicked => {
                         root.search = "";
@@ -134,8 +134,7 @@ export component AppTitleBar inherits Rectangle {
                 }
             }
         }
-        if !root.show-settings && !root.show-publish && root.pending-update-count > 0: VerticalLayout {
-            alignment: center;
+        if root.on-addons-page && root.pending-update-count > 0: VCenter {
             Rectangle {
                 height: 32px;
                 border-radius: 6px;
@@ -188,7 +187,7 @@ export component AppTitleBar inherits Rectangle {
                 }
             }
         }
-        if !root.show-settings && !root.show-publish: IconButton {
+        if root.on-addons-page: IconButton {
             icon: "refresh";
             label: "Refresh addons";
             enabled: !root.busy;
@@ -198,14 +197,14 @@ export component AppTitleBar inherits Rectangle {
                 root.refresh();
             }
         }
-        if root.show-settings || root.show-publish: SoftButton {
+        if !root.on-addons-page: SoftButton {
             text: "← Back to addons";
             clicked => {
                 root.hover-tip = "";
                 root.close-subpage();
             }
         }
-        if !root.show-publish && !root.show-settings: IconButton {
+        if root.on-addons-page: IconButton {
             icon: "settings";
             label: "Settings";
             changed hovered => { root.hover-tip = self.hovered ? "Settings" : ""; }
@@ -217,32 +216,28 @@ export component AppTitleBar inherits Rectangle {
                 }
             }
         }
-        VerticalLayout {
-            alignment: center;
+        VCenter {
             padding-left: 2px;
             padding-right: 2px;
             Rectangle { width: 1px; height: 18px; background: Colors.border; }
         }
         HorizontalLayout {
             spacing: 2px;
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 WindowControlButton {
                     icon: "minimize";
                     label: "Minimize";
                     clicked => { root.window-minimize(); }
                 }
             }
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 WindowControlButton {
                     icon: root.window-maximized ? "restore" : "maximize";
                     label: root.window-maximized ? "Restore window" : "Maximize window";
                     clicked => { root.window-toggle-maximize(); }
                 }
             }
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 WindowControlButton {
                     icon: "close";
                     label: "Close";
@@ -253,6 +248,16 @@ export component AppTitleBar inherits Rectangle {
         }
     }
     Rectangle { y: parent.height - 1px; height: 1px; background: Theme.accent.with-alpha(0.55); }
+}
+
+component ResizeEdge inherits TouchArea {
+    in property <string> edge;
+    callback resize(string);
+    pointer-event(ev) => {
+        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+            root.resize(root.edge);
+        }
+    }
 }
 
 // Single-conditional frameless window border + 8 invisible resize touch areas.
@@ -267,44 +272,12 @@ export component WindowResizeHandles inherits Rectangle {
     border-width: 1px;
     border-color: Colors.border;
 
-    TouchArea {
-        x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 4px;
-        mouse-cursor: ns-resize;
-        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("n"); } }
-    }
-    TouchArea {
-        x: 8px; y: parent.height - 5px; width: max(0px, parent.width - 16px); height: 5px;
-        mouse-cursor: ns-resize;
-        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("s"); } }
-    }
-    TouchArea {
-        x: 0px; y: 8px; width: 5px; height: max(0px, parent.height - 16px);
-        mouse-cursor: ew-resize;
-        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("w"); } }
-    }
-    TouchArea {
-        x: parent.width - 5px; y: 8px; width: 5px; height: max(0px, parent.height - 16px);
-        mouse-cursor: ew-resize;
-        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("e"); } }
-    }
-    TouchArea {
-        x: 0px; y: 0px; width: 8px; height: 8px;
-        mouse-cursor: nwse-resize;
-        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("nw"); } }
-    }
-    TouchArea {
-        x: parent.width - 8px; y: 0px; width: 8px; height: 8px;
-        mouse-cursor: nesw-resize;
-        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("ne"); } }
-    }
-    TouchArea {
-        x: 0px; y: parent.height - 8px; width: 8px; height: 8px;
-        mouse-cursor: nesw-resize;
-        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("sw"); } }
-    }
-    TouchArea {
-        x: parent.width - 8px; y: parent.height - 8px; width: 8px; height: 8px;
-        mouse-cursor: nwse-resize;
-        pointer-event(ev) => { if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left { root.window-resize("se"); } }
-    }
+    ResizeEdge { edge: "n"; x: 8px; y: 0px; width: max(0px, parent.width - 16px); height: 4px; mouse-cursor: ns-resize; resize(e) => { root.window-resize(e); } }
+    ResizeEdge { edge: "s"; x: 8px; y: parent.height - 5px; width: max(0px, parent.width - 16px); height: 5px; mouse-cursor: ns-resize; resize(e) => { root.window-resize(e); } }
+    ResizeEdge { edge: "w"; x: 0px; y: 8px; width: 5px; height: max(0px, parent.height - 16px); mouse-cursor: ew-resize; resize(e) => { root.window-resize(e); } }
+    ResizeEdge { edge: "e"; x: parent.width - 5px; y: 8px; width: 5px; height: max(0px, parent.height - 16px); mouse-cursor: ew-resize; resize(e) => { root.window-resize(e); } }
+    ResizeEdge { edge: "nw"; x: 0px; y: 0px; width: 8px; height: 8px; mouse-cursor: nwse-resize; resize(e) => { root.window-resize(e); } }
+    ResizeEdge { edge: "ne"; x: parent.width - 8px; y: 0px; width: 8px; height: 8px; mouse-cursor: nesw-resize; resize(e) => { root.window-resize(e); } }
+    ResizeEdge { edge: "sw"; x: 0px; y: parent.height - 8px; width: 8px; height: 8px; mouse-cursor: nesw-resize; resize(e) => { root.window-resize(e); } }
+    ResizeEdge { edge: "se"; x: parent.width - 8px; y: parent.height - 8px; width: 8px; height: 8px; mouse-cursor: nwse-resize; resize(e) => { root.window-resize(e); } }
 }

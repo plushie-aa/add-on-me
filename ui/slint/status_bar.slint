@@ -2,7 +2,7 @@
 
 import { Theme, Colors } from "theme.slint";
 import { SettingsState } from "state.slint";
-import { ScrollView, Spinner, SoftButton } from "controls.slint";
+import { ScrollView, Spinner, SoftButton, CopyButton, VCenter } from "controls.slint";
 
 export component AppStatusFooter inherits Rectangle {
     in property <bool> busy;
@@ -43,10 +43,7 @@ export component AppStatusFooter inherits Rectangle {
             padding-right: 14px;
             spacing: 8px;
             min-height: 34px;
-            if root.busy: VerticalLayout {
-                alignment: center;
-                Spinner { indeterminate: true; width: 16px; height: 16px; }
-            }
+            if root.busy: VCenter { Spinner { indeterminate: true; width: 16px; height: 16px; } }
             Rectangle {
                 horizontal-stretch: 1;
                 HorizontalLayout {
@@ -70,18 +67,15 @@ export component AppStatusFooter inherits Rectangle {
             }
             if root.status-is-error && root.status != "": HorizontalLayout {
                 spacing: 6px;
-                VerticalLayout {
-                    alignment: center;
+                VCenter {
                     SoftButton {
                         text: root.show-status-popover ? "Hide details" : "Details";
+                        size: "xs";
                         height: 22px;
-                        text-size: 11px;
-                        pad-x: 8px;
                         clicked => { root.show-status-popover = !root.show-status-popover; }
                     }
                 }
-                VerticalLayout {
-                    alignment: center;
+                VCenter {
                     Rectangle {
                         width: 22px;
                         height: 22px;
@@ -110,8 +104,7 @@ export component AppStatusFooter inherits Rectangle {
                 font-size: 11px;
                 vertical-alignment: center;
             }
-            if SettingsState.saved-install-dir != "": VerticalLayout {
-                alignment: center;
+            if SettingsState.saved-install-dir != "": VCenter {
                 Rectangle {
                     border-radius: 4px;
                     background: folder-link-ta.has-hover ? Colors.subtle-hover : transparent;
@@ -133,8 +126,7 @@ export component AppStatusFooter inherits Rectangle {
                     }
                 }
             }
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 Rectangle {
                     border-radius: 4px;
                     background: shortcuts-link-ta.has-hover ? Colors.subtle-hover : transparent;
@@ -188,18 +180,17 @@ export component StatusPopover inherits Rectangle {
                 font-weight: 700;
                 vertical-alignment: center;
             }
-            SoftButton {
-                text: SettingsState.copied-tag == "status-msg" ? "Copied" : "Copy";
+            CopyButton {
+                size: "xs";
                 height: 22px;
-                text-size: 11px;
-                pad-x: 8px;
-                clicked => { root.copy-text(root.status, "status-msg"); }
+                value: root.status;
+                tag: "status-msg";
+                copy-text(v, t) => { root.copy-text(v, t); }
             }
             SoftButton {
                 text: "Close";
+                size: "xs";
                 height: 22px;
-                text-size: 11px;
-                pad-x: 8px;
                 clicked => { root.close-requested(); }
             }
         }
@@ -250,8 +241,7 @@ export component ToastBanner inherits Rectangle {
             wrap: word-wrap;
             vertical-alignment: center;
         }
-        VerticalLayout {
-            alignment: center;
+        VCenter {
             Rectangle {
                 width: 20px;
                 height: 20px;

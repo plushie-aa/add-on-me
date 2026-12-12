@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use kdl::KdlDocument;
 
-use super::kdl_codec::{describe_kdl_error, parse_source};
+use super::kdl_codec::{
+    describe_kdl_error, parse_accent, parse_bool_arg, parse_bool_prop, parse_interval_minutes, parse_order,
+    parse_renderer, parse_sort, parse_source, parse_view,
+};
 use super::*;
 
 pub const BUNDLED_CONFIG_FILE: &str = "add-on-me.kdl";
@@ -77,67 +80,36 @@ impl BundledConfig {
                     cfg.sources.push(src);
                 }
                 "include-classic-catalog" => {
-                    cfg.include_classic_catalog = Some(
-                        node.get(0)
-                            .and_then(|v| v.as_bool())
-                            .context("include-classic-catalog needs #true or #false")?,
-                    );
+                    cfg.include_classic_catalog = Some(parse_bool_arg(node, "include-classic-catalog")?);
                 }
                 "auto-update" => {
-                    if let Some(v) = node.get(0) {
-                        cfg.auto_update = Some(v.as_bool().context("auto-update needs #true or #false")?);
+                    if node.get(0).is_some() {
+                        cfg.auto_update = Some(parse_bool_arg(node, "auto-update")?);
                     }
-                    if let Some(v) = node.get("interval-minutes") {
-                        let minutes = v
-                            .as_integer()
-                            .context("interval-minutes needs a whole number")?;
-                        if !(MIN_INTERVAL_MINUTES as i128..=MAX_INTERVAL_MINUTES as i128).contains(&minutes) {
-                            bail!(
-                                "interval-minutes must be between {MIN_INTERVAL_MINUTES} and {MAX_INTERVAL_MINUTES}"
-                            );
-                        }
-                        cfg.update_interval_minutes = Some(minutes as u32);
+                    if let Some(m) = parse_interval_minutes(node)? {
+                        cfg.update_interval_minutes = Some(m);
                     }
                 }
                 "appearance" => {
-                    if let Some(v) = node.get("accent") {
-                        let text = v.as_string().context("accent needs a colour like \"#60cdff\"")?;
-                        cfg.accent = Some(
-                            normalize_color(text)
-                                .with_context(|| format!("accent {text:?} is not a colour like #60cdff"))?,
-                        );
+                    if let Some(c) = parse_accent(node)? {
+                        cfg.accent = Some(c);
                     }
-                    if let Some(v) = node.get("renderer") {
-                        let text = v.as_string().context("renderer needs a word like \"software\"")?;
-                        cfg.renderer = Some(
-                            Renderer::from_key(text)
-                                .with_context(|| format!("renderer {text:?} must be software or opengl"))?,
-                        );
+                    if let Some(r) = parse_renderer(node)? {
+                        cfg.renderer = Some(r);
                     }
                 }
                 "list" => {
-                    if let Some(v) = node.get("sort") {
-                        let text = v.as_string().context("sort needs a word like \"name\"")?;
-                        cfg.sort = Some(SortBy::from_key(text).with_context(|| {
-                            format!("sort {text:?} must be name, tag, status, size, downloads, rating or added")
-                        })?);
+                    if let Some(s) = parse_sort(node)? {
+                        cfg.sort = Some(s);
                     }
-                    if let Some(v) = node.get("order") {
-                        cfg.descending = Some(match v.as_string() {
-                            Some("ascending") => false,
-                            Some("descending") => true,
-                            _ => bail!("order must be \"ascending\" or \"descending\""),
-                        });
+                    if let Some(d) = parse_order(node)? {
+                        cfg.descending = Some(d);
                     }
-                    if let Some(v) = node.get("installed-first") {
-                        cfg.installed_first = Some(v.as_bool().context("installed-first needs #true or #false")?);
+                    if let Some(v) = parse_bool_prop(node, "installed-first")? {
+                        cfg.installed_first = Some(v);
                     }
-                    if let Some(v) = node.get("view") {
-                        let text = v.as_string().context("view needs \"list\" or \"grid\"")?;
-                        cfg.view_mode = Some(
-                            ViewMode::from_key(text)
-                                .with_context(|| format!("view {text:?} must be list or grid"))?,
-                        );
+                    if let Some(vm) = parse_view(node)? {
+                        cfg.view_mode = Some(vm);
                     }
                 }
                 "self-update" => bail!(

@@ -107,59 +107,29 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                     return;
                 }
                 const MAX_CONCURRENT_MEDIA: usize = 4;
-                let mut tasks = tokio::task::JoinSet::new();
-                let mut in_flight: std::collections::HashSet<markdown::ImageSource> = std::collections::HashSet::new();
-                if let Some(icon_src) = icon_job {
-                    in_flight.insert(icon_src.clone());
-                    let shared = ctx.shared.clone();
-                    let api = ctx.api.clone();
-                    tasks.spawn(async move {
-                        app::finish_icon_fetch(&shared, &api, icon_src.clone()).await;
-                        icon_src
-                    });
-                }
-                let mut pending = image_jobs.into_iter();
-                loop {
-                    if *gen_rx.borrow() != my_gen || ctx.ui.lock_or_recover().is_none() {
-                        tasks.abort_all();
-                        let mut cancelled: Vec<markdown::ImageSource> = in_flight.drain().collect();
-                        cancelled.extend(pending);
-                        app::cancel_image_fetches(&ctx.shared, &cancelled);
-                        return;
-                    }
-                    while tasks.len() < MAX_CONCURRENT_MEDIA {
-                        let Some(src) = pending.next() else {
-                            break;
-                        };
-                        in_flight.insert(src.clone());
-                        let shared = ctx.shared.clone();
-                        let api = ctx.api.clone();
-                        tasks.spawn(async move {
-                            app::finish_image_fetch(&shared, &api, src.clone()).await;
-                            src
-                        });
-                    }
-                    if tasks.is_empty() {
-                        break;
-                    }
-                    let next_res = tokio::select! {
-                        _ = gen_rx.changed() => {
-                            tasks.abort_all();
-                            let mut cancelled: Vec<markdown::ImageSource> = in_flight.drain().collect();
-                            cancelled.extend(pending);
-                            app::cancel_image_fetches(&ctx.shared, &cancelled);
-                            return;
-                        }
-                        res = tasks.join_next() => res,
-                    };
-                    let Some(res) = next_res else {
-                        break;
-                    };
-                    if let Ok(done_src) = res {
-                        in_flight.remove(&done_src);
-                    }
-                    refresh_view_coalesced(&ctx);
-                }
+                let mut first_is_icon = icon_job.is_some();
+                let jobs = icon_job.into_iter().chain(image_jobs);
+                run_bounded_media_fetches(
+                    &ctx,
+                    &mut gen_rx,
+                    my_gen,
+                    MAX_CONCURRENT_MEDIA,
+                    jobs,
+                    true,
+                    |src| {
+                        let is_icon = std::mem::take(&mut first_is_icon);
+                        let (shared, api) = (ctx.shared.clone(), ctx.api.clone());
+                        Some(async move {
+                            if is_icon {
+                                app::finish_icon_fetch(&shared, &api, src).await;
+                            } else {
+                                app::finish_image_fetch(&shared, &api, src).await;
+                            }
+                        })
+                    },
+                    |_, _| refresh_view_coalesced(&ctx),
+                )
+                .await;
             });
         }
     });

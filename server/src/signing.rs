@@ -9,8 +9,8 @@ use std::{
 
 use addon_shared::config::{format_data_signature_file_with_expiry, parse_client_release_config, parse_config};
 use addon_shared::{
-    has_live_sync, is_valid_id, kdl_quote, parse_public_key, parse_utc_timestamp_secs, verify, verify_client_release,
-    verify_client_release_at, verify_data, verify_data_at, AddonInfo, ClientRelease,
+    has_live_sync, is_valid_id, kdl_quote, now_unix_secs, parse_public_key, parse_utc_timestamp_secs, verify,
+    verify_client_release, verify_client_release_at, verify_data, verify_data_at, AddonInfo, ClientRelease,
 };
 use anyhow::Context;
 
@@ -280,6 +280,23 @@ pub async fn sign_addons(
     Ok(report.signed)
 }
 
+async fn load_named_addons(dir: &Path, ids: &[String]) -> Vec<(String, anyhow::Result<AddonInfo>)> {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let res = match read_addon(dir, id).await {
+            Ok(Some(info)) => Ok(info),
+            Ok(None) => Err(anyhow::anyhow!("there is no {id}.zip in {}", dir.display())),
+            Err(e) => Err(e),
+        };
+        out.push((id.clone(), res));
+    }
+    out
+}
+
 /// Signs addons with release bumping, change filtering, and version updates.
 pub async fn sign_addons_with_options(
     dir: &Path,
@@ -294,28 +311,19 @@ pub async fn sign_addons_with_options(
     let key_path = dir.join(PUBLISHER_KEY_FILE);
     let same_key = check_publisher_key_file(dir, key, opts.replace_key)?;
 
-    let mut candidates: Vec<(String, anyhow::Result<AddonInfo>)> = Vec::new();
-    if ids.is_empty() {
-        for (path, result) in read_addons(dir).await? {
-            candidates.push((path.display().to_string(), result));
-        }
-        if candidates.is_empty() {
+    let candidates: Vec<(String, anyhow::Result<AddonInfo>)> = if ids.is_empty() {
+        let all: Vec<_> = read_addons(dir)
+            .await?
+            .into_iter()
+            .map(|(path, result)| (path.display().to_string(), result))
+            .collect();
+        if all.is_empty() {
             anyhow::bail!("there are no addon .zip files in {}", dir.display());
         }
+        all
     } else {
-        let mut seen_ids = std::collections::HashSet::with_capacity(ids.len());
-        for id in ids {
-            if !seen_ids.insert(id.clone()) {
-                continue;
-            }
-            let result = match read_addon(dir, id).await {
-                Ok(Some(info)) => Ok(info),
-                Ok(None) => Err(anyhow::anyhow!("there is no {id}.zip in {}", dir.display())),
-                Err(e) => Err(e),
-            };
-            candidates.push((id.clone(), result));
-        }
-    }
+        load_named_addons(dir, ids).await
+    };
 
     let verifying = key.verifying_key();
     let skip_unchanged = opts.only_changed || (opts.bump && ids.is_empty() && opts.version.is_none());
@@ -523,18 +531,13 @@ pub async fn sign_data_addons_with_rolling_expiry(
             }
         }
     } else {
-        let mut seen_ids = std::collections::HashSet::with_capacity(ids.len());
-        for id in ids {
-            if !seen_ids.insert(id.clone()) {
-                continue;
-            }
-            let result = match read_addon(dir, id).await {
-                Ok(Some(info)) if has_live_sync(&info) => Ok(info),
-                Ok(Some(_)) => Err(anyhow::anyhow!("addon {id} has no live=#true synced files")),
-                Ok(None) => Err(anyhow::anyhow!("there is no {id}.zip in {}", dir.display())),
+        for (id, res) in load_named_addons(dir, ids).await {
+            let result = match res {
+                Ok(info) if has_live_sync(&info) => Ok(info),
+                Ok(_) => Err(anyhow::anyhow!("addon {id} has no live=#true synced files")),
                 Err(e) => Err(e),
             };
-            candidates.push((id.clone(), result));
+            candidates.push((id, result));
         }
     }
 
@@ -689,10 +692,6 @@ fn acquire_data_sign_lock(dir: &Path) -> anyhow::Result<std::fs::File> {
     Ok(file)
 }
 
-fn now_unix_secs() -> i64 {
-    addon_shared::now_unix_secs()
-}
-
 /// Snapshots `(size, mtime)` of `live=#true` files to detect active writes.
 pub async fn snapshot_live_files(dir: &Path) -> BTreeMap<PathBuf, (u64, Option<SystemTime>)> {
     let mut out = BTreeMap::new();
@@ -820,6 +819,24 @@ pub async fn sign_client_release_with_options(
     Ok(Some(release))
 }
 
+fn update_kdl_nodes(
+    kdl_path: &Path,
+    allow_missing: bool,
+    updates: &[(&str, String)],
+    validate: impl FnOnce(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut updated = match std::fs::read_to_string(kdl_path) {
+        Ok(text) => text,
+        Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", kdl_path.display())),
+    };
+    for (key, replacement) in updates {
+        updated = set_top_level_kdl_node(&updated, key, replacement);
+    }
+    validate(&updated).with_context(|| format!("validating updated {}", kdl_path.display()))?;
+    write_replacing(kdl_path, updated.as_bytes())
+}
+
 fn update_addon_kdl(
     kdl_path: &Path,
     id: &str,
@@ -827,24 +844,17 @@ fn update_addon_kdl(
     new_version: Option<&str>,
     new_min_data_release: Option<u64>,
 ) -> anyhow::Result<()> {
-    let existing = match std::fs::read_to_string(kdl_path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", kdl_path.display())),
-    };
-    let mut updated = existing;
+    let mut updates = Vec::new();
     if let Some(ver) = new_version {
-        let escaped = kdl_quote(ver);
-        updated = set_top_level_kdl_node(&updated, "version", &format!("version {escaped}"));
+        updates.push(("version", format!("version {}", kdl_quote(ver))));
     }
     if let Some(rel) = new_release {
-        updated = set_top_level_kdl_node(&updated, "release", &format!("release {rel}"));
+        updates.push(("release", format!("release {rel}")));
     }
     if let Some(min_dr) = new_min_data_release.filter(|&r| r > 0) {
-        updated = set_top_level_kdl_node(&updated, "min-data-release", &format!("min-data-release {min_dr}"));
+        updates.push(("min-data-release", format!("min-data-release {min_dr}")));
     }
-    parse_config(&updated, id).with_context(|| format!("validating updated {}", kdl_path.display()))?;
-    write_replacing(kdl_path, updated.as_bytes())
+    update_kdl_nodes(kdl_path, true, &updates, |s| parse_config(s, id).map(|_| ()))
 }
 
 fn update_client_release_kdl(
@@ -853,21 +863,19 @@ fn update_client_release_kdl(
     new_version: Option<&str>,
     new_expires_at: Option<&str>,
 ) -> anyhow::Result<()> {
-    let existing = std::fs::read_to_string(kdl_path).with_context(|| format!("reading {}", kdl_path.display()))?;
-    let mut updated = existing;
+    let mut updates = Vec::new();
     if let Some(ver) = new_version {
-        let escaped = kdl_quote(ver);
-        updated = set_top_level_kdl_node(&updated, "version", &format!("version {escaped}"));
+        updates.push(("version", format!("version {}", kdl_quote(ver))));
     }
     if let Some(rel) = new_release {
-        updated = set_top_level_kdl_node(&updated, "release", &format!("release {rel}"));
+        updates.push(("release", format!("release {rel}")));
     }
     if let Some(exp) = new_expires_at {
-        let escaped = kdl_quote(exp);
-        updated = set_top_level_kdl_node(&updated, "expires-at", &format!("expires-at {escaped}"));
+        updates.push(("expires-at", format!("expires-at {}", kdl_quote(exp))));
     }
-    parse_client_release_config(&updated).with_context(|| format!("validating updated {}", kdl_path.display()))?;
-    write_replacing(kdl_path, updated.as_bytes())
+    update_kdl_nodes(kdl_path, false, &updates, |s| {
+        parse_client_release_config(s).map(|_| ())
+    })
 }
 
 /// Replaces the first top-level `key` node (preserving comments/formatting) or appends `replacement`.
@@ -882,15 +890,22 @@ pub(crate) fn set_top_level_kdl_sync_block(text: &str, entries: &[addon_shared::
 
 /// Atomically writes `path` via a unique sibling temp file (`sync_all` + `persist`), refusing symlinks.
 pub(crate) fn write_replacing(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    write_atomic_with_mode(path, contents, false)
+}
+
+/// Atomically writes `path` (creating missing parent dirs and refusing symlinks), using mode `0o600`
+/// when `private_mode` is true and `0o644` otherwise on Unix.
+pub(crate) fn write_atomic_with_mode(path: &Path, contents: &[u8], private_mode: bool) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             anyhow::bail!("refusing to overwrite symlink {}", path.display());
         }
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let mut tmp = tempfile::Builder::new()
         .prefix(".addon-server-")
         .tempfile_in(parent)
@@ -898,10 +913,13 @@ pub(crate) fn write_replacing(path: &Path, contents: &[u8]) -> anyhow::Result<()
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mode = if private_mode { 0o600 } else { 0o644 };
         tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .set_permissions(std::fs::Permissions::from_mode(mode))
             .with_context(|| format!("setting permissions for {}", path.display()))?;
     }
+    #[cfg(not(unix))]
+    let _ = private_mode;
     tmp.write_all(contents)
         .with_context(|| format!("writing temp file for {}", path.display()))?;
     tmp.as_file()

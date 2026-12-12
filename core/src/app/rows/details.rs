@@ -106,6 +106,13 @@ impl ParsedSourceBase {
 }
 
 impl App {
+    fn cached_image(&self, src: &ImageSource) -> Option<Arc<DecodedImage>> {
+        match self.media.read_or_recover().images.get(src) {
+            Some(ImageState::Loaded(img)) => img.clone(),
+            _ => None,
+        }
+    }
+
     pub(super) fn resolve_server_icon(
         &self,
         source_url: &str,
@@ -130,30 +137,25 @@ impl App {
         {
             return (None, None);
         }
-        let base = source_url.trim();
-        let Ok(base_u) = reqwest::Url::parse(base) else {
+        let Some(base) = ParsedSourceBase::parse(source_url, allowed_origins, allow_http) else {
             return (None, None);
         };
-        let Some(base_origin) = AllowedOrigin::from_url(base) else {
+        let Ok(joined) = base.base_with_slash.join(raw.trim_start_matches('/')) else {
             return (None, None);
         };
-        let base_path = base_u.path().trim_end_matches('/');
-        let with_slash = format!("{}/", base.trim_end_matches('/'));
-        let Ok(joined) = reqwest::Url::parse(&with_slash).and_then(|u| u.join(raw.trim_start_matches('/'))) else {
-            return (None, None);
-        };
-        if !base_origin.matches(&joined)
-            || joined.path() != format!("{base_path}{}", addon_shared::SERVER_ICON_PATH)
+        let expected_path = format!(
+            "{}{}",
+            base.expected_prefix,
+            addon_shared::SERVER_ICON_PATH.trim_start_matches('/')
+        );
+        if !base.base_origin.matches(&joined)
+            || joined.path() != expected_path
             || !markdown::is_safe_image_url(&joined, allowed_origins, allow_http)
         {
             return (None, None);
         }
         let src = ImageSource::Remote(joined.into());
-        let img = match self.media.read_or_recover().images.get(&src) {
-            Some(ImageState::Loaded(img)) => img.clone(),
-            _ => None,
-        };
-        (img, Some(src))
+        (self.cached_image(&src), Some(src))
     }
 
     pub(super) fn resolve_icon_source_with(
@@ -188,11 +190,29 @@ impl App {
         let Some(src) = self.resolve_icon_source_with(q, None) else {
             return (None, None);
         };
-        let img = match self.media.read_or_recover().images.get(&src) {
-            Some(ImageState::Loaded(img)) => img.clone(),
-            _ => None,
-        };
-        (img, Some(src))
+        (self.cached_image(&src), Some(src))
+    }
+
+    fn push_lua_diagnostic_facts(
+        &self,
+        facts: &mut Vec<FactItem>,
+        detected: Option<&DetectedAddon>,
+        is_library: bool,
+        folder: &Path,
+    ) {
+        if let Some(problem) = detected.and_then(|d| d.main_lua_problem()) {
+            let label = if problem.starts_with("Invalid Lua in ") {
+                "Lua"
+            } else {
+                "main.lua"
+            };
+            facts.push(FactItem::plain(label, problem));
+        } else if let Some(warnings) = detected.and_then(|d| d.lua_warnings(is_library)) {
+            facts.push(FactItem::plain("Lua check", warnings));
+        }
+        if let Some(api_text) = self.check_dir_against_aac_api(folder) {
+            facts.push(FactItem::plain("API notes (advisory)", api_text));
+        }
     }
 
     pub(super) fn detected_details(
@@ -216,19 +236,7 @@ impl App {
             FactItem::plain("Source", source),
             FactItem::plain("addons.txt", if d.in_addons_txt { "Listed" } else { "Not listed" }),
         ];
-        if let Some(problem) = d.main_lua_problem() {
-            let label = if problem.starts_with("Invalid Lua in ") {
-                "Lua"
-            } else {
-                "main.lua"
-            };
-            facts.push(FactItem::plain(label, problem));
-        } else if let Some(warnings) = d.lua_warnings(remote.is_some_and(|r| r.info.library)) {
-            facts.push(FactItem::plain("Lua check", warnings));
-        }
-        if let Some(api_text) = self.check_dir_against_aac_api(&folder) {
-            facts.push(FactItem::plain("API notes (advisory)", api_text));
-        }
+        self.push_lua_diagnostic_facts(&mut facts, Some(d), remote.is_some_and(|r| r.info.library), &folder);
         let lua = d.lua_meta();
         if let Some(r) = remote {
             push_metadata_facts(&mut facts, MetadataView::from_info(&r.info));
@@ -398,7 +406,7 @@ impl App {
         details.readme_blocks.clear();
         details.readme_images.clear();
         for b in parsed.iter() {
-            if b.kind == "image" {
+            let (image, image_loading) = if b.kind == "image" {
                 let resolved = markdown::resolve_image_source_with_origins(
                     &b.image_url,
                     &self.github_raw_url,
@@ -408,7 +416,7 @@ impl App {
                     q.allowed_hosts,
                     q.allow_http,
                 );
-                let (image, image_loading) = match resolved {
+                match resolved {
                     Some(src) => {
                         if !details.readme_images.contains(&src) {
                             details.readme_images.push(src.clone());
@@ -420,25 +428,18 @@ impl App {
                         }
                     }
                     None => (None, false),
-                };
-                details.readme_blocks.push(ReadmeBlock {
-                    kind: b.kind,
-                    text: b.text.clone(),
-                    prefix: b.prefix.clone(),
-                    indent: b.indent,
-                    image,
-                    image_loading,
-                });
+                }
             } else {
-                details.readme_blocks.push(ReadmeBlock {
-                    kind: b.kind,
-                    text: b.text.clone(),
-                    prefix: b.prefix.clone(),
-                    indent: b.indent,
-                    image: None,
-                    image_loading: false,
-                });
-            }
+                (None, false)
+            };
+            details.readme_blocks.push(ReadmeBlock {
+                kind: b.kind,
+                text: b.text.clone(),
+                prefix: b.prefix.clone(),
+                indent: b.indent,
+                image,
+                image_loading,
+            });
         }
     }
 
@@ -522,19 +523,7 @@ impl App {
         };
         let mut facts = vec![FactItem::plain("Folder", folder.display().to_string()), source_fact];
         let is_lib = remote_meta.map(|i| i.library).unwrap_or(m.library);
-        if let Some(problem) = detected.and_then(|d| d.main_lua_problem()) {
-            let label = if problem.starts_with("Invalid Lua in ") {
-                "Lua"
-            } else {
-                "main.lua"
-            };
-            facts.push(FactItem::plain(label, problem));
-        } else if let Some(warnings) = detected.and_then(|d| d.lua_warnings(is_lib)) {
-            facts.push(FactItem::plain("Lua check", warnings));
-        }
-        if let Some(api_text) = self.check_dir_against_aac_api(&folder) {
-            facts.push(FactItem::plain("API notes (advisory)", api_text));
-        }
+        self.push_lua_diagnostic_facts(&mut facts, detected, is_lib, &folder);
         if let Some(release) = m.release {
             facts.push(FactItem::plain("Release", release.to_string()));
         }

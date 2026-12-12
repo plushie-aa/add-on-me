@@ -455,15 +455,17 @@ impl Api {
         })
     }
 
-    /// GETs `url` (no redirects, capped at `opts.limit`/`opts.deadline`); sends Bearer token only over HTTPS or loopback HTTP.
-    async fn fetch_authed(&self, url: reqwest::Url, opts: &FetchOpts<'_>) -> Result<Vec<u8>> {
-        let cache_key =
-            (!opts.report_progress && opts.expected_sha256.is_none()).then(|| conditional_cache_key(&url, opts.token));
+    async fn send_authed_get(
+        &self,
+        url: &reqwest::Url,
+        opts: &FetchOpts<'_>,
+        cache_key: Option<&str>,
+    ) -> Result<AuthedGetOutcome> {
         let mut req = self.http.get(url.clone()).timeout(opts.deadline);
         if let Some(tok) = opts.token {
-            req = apply_bearer(req, &url, tok, opts.allow_http)?;
+            req = apply_bearer(req, url, tok, opts.allow_http)?;
         }
-        let cached_body = if let Some(ref key) = cache_key {
+        let cached_body = if let Some(key) = cache_key {
             let (r, body) = self.apply_conditional_headers(req, key);
             req = r;
             body
@@ -474,9 +476,9 @@ impl Api {
             .send()
             .await
             .with_context(|| format!("could not reach {}", opts.base_url))?;
-        if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if cache_key.is_some() && response.status() == reqwest::StatusCode::NOT_MODIFIED {
             if let Some(body) = cached_body {
-                return Ok(body.to_vec());
+                return Ok(AuthedGetOutcome::Cached(body));
             }
             bail!(
                 "{} returned 304 Not Modified without a cached {}",
@@ -492,7 +494,7 @@ impl Api {
                 .unwrap_or("another address");
             bail!("{} redirected to {to}; addon servers must not redirect (if the server moved, use its new address as the source)", opts.base_url);
         }
-        if let Some(delay) = self.record_backoff_if_rate_limited(&url, &response) {
+        if let Some(delay) = self.record_backoff_if_rate_limited(url, &response) {
             bail!(
                 "{} asked us to slow down (HTTP {}); waiting {} before polling again",
                 opts.base_url,
@@ -500,28 +502,31 @@ impl Api {
                 format_backoff(delay)
             );
         }
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            bail!("Sign in with Discord to access {}.", opts.base_url);
-        }
-        if response.status() == reqwest::StatusCode::FORBIDDEN {
-            bail!(
+        match response.status() {
+            reqwest::StatusCode::UNAUTHORIZED => bail!("Sign in with Discord to access {}.", opts.base_url),
+            reqwest::StatusCode::FORBIDDEN => bail!(
                 "Your Discord account does not have permission to access {} on {}.",
                 opts.what,
                 opts.base_url
-            );
-        }
-        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            bail!(
+            ),
+            reqwest::StatusCode::SERVICE_UNAVAILABLE => bail!(
                 "{} is temporarily unable to verify Discord membership; try again shortly.",
                 opts.base_url
-            );
+            ),
+            _ => Ok(AuthedGetOutcome::Response(response)),
         }
-        let resp_headers = cache_key.is_some().then(|| response.headers().clone());
-        let cb = if opts.report_progress {
-            self.progress.as_deref()
-        } else {
-            None
+    }
+
+    /// GETs `url` (no redirects, capped at `opts.limit`/`opts.deadline`); sends Bearer token only over HTTPS or loopback HTTP.
+    async fn fetch_authed(&self, url: reqwest::Url, opts: &FetchOpts<'_>) -> Result<Vec<u8>> {
+        let cache_key =
+            (!opts.report_progress && opts.expected_sha256.is_none()).then(|| conditional_cache_key(&url, opts.token));
+        let response = match self.send_authed_get(&url, opts, cache_key.as_deref()).await? {
+            AuthedGetOutcome::Cached(body) => return Ok(body.to_vec()),
+            AuthedGetOutcome::Response(resp) => resp,
         };
+        let resp_headers = cache_key.is_some().then(|| response.headers().clone());
+        let cb = self.progress.as_deref().filter(|_| opts.report_progress);
         let body = read_bounded_with_progress(response, opts.base_url, opts.what, opts.limit, cb, opts.expected_sha256)
             .await?;
         if let (Some(key), Some(headers)) = (cache_key, resp_headers) {
@@ -532,51 +537,10 @@ impl Api {
 
     /// Streaming variant of [`Self::fetch_authed`] for large payloads (spills to disk past 60 MiB).
     async fn fetch_authed_spool(&self, url: reqwest::Url, opts: &FetchOpts<'_>) -> Result<crate::spool::Spool> {
-        let mut req = self.http.get(url.clone()).timeout(opts.deadline);
-        if let Some(tok) = opts.token {
-            req = apply_bearer(req, &url, tok, opts.allow_http)?;
-        }
-        let response = req
-            .send()
-            .await
-            .with_context(|| format!("could not reach {}", opts.base_url))?;
-        if response.status().is_redirection() {
-            let to = response
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("another address");
-            bail!("{} redirected to {to}; addon servers must not redirect (if the server moved, use its new address as the source)", opts.base_url);
-        }
-        if let Some(delay) = self.record_backoff_if_rate_limited(&url, &response) {
-            bail!(
-                "{} asked us to slow down (HTTP {}); waiting {} before polling again",
-                opts.base_url,
-                response.status().as_u16(),
-                format_backoff(delay)
-            );
-        }
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            bail!("Sign in with Discord to access {}.", opts.base_url);
-        }
-        if response.status() == reqwest::StatusCode::FORBIDDEN {
-            bail!(
-                "Your Discord account does not have permission to access {} on {}.",
-                opts.what,
-                opts.base_url
-            );
-        }
-        if response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            bail!(
-                "{} is temporarily unable to verify Discord membership; try again shortly.",
-                opts.base_url
-            );
-        }
-        let cb = if opts.report_progress {
-            self.progress.as_deref()
-        } else {
-            None
+        let AuthedGetOutcome::Response(response) = self.send_authed_get(&url, opts, None).await? else {
+            unreachable!("uncached GET cannot return Cached")
         };
+        let cb = self.progress.as_deref().filter(|_| opts.report_progress);
         read_bounded_spool_with_progress(response, opts.base_url, opts.what, opts.limit, cb, opts.expected_sha256).await
     }
 
@@ -603,6 +567,109 @@ impl Api {
         )
         .await
     }
+}
+
+enum AuthedGetOutcome {
+    Cached(Arc<[u8]>),
+    Response(reqwest::Response),
+}
+
+enum RedirectPolicy<'a> {
+    GitHubDownload {
+        base: &'a reqwest::Url,
+        is_test_loopback: bool,
+    },
+    GitHubReadme {
+        base: &'a reqwest::Url,
+    },
+    Image {
+        base_scheme: &'a str,
+        allowed_origins: &'a [crate::markdown::AllowedOrigin],
+        allow_http: bool,
+    },
+    ClassicDownload {
+        base: &'a reqwest::Url,
+        allow_http: bool,
+    },
+}
+
+fn resolve_redirect(
+    current: &reqwest::Url,
+    headers: &reqwest::header::HeaderMap,
+    what: &str,
+    policy: &RedirectPolicy<'_>,
+) -> Result<reqwest::Url> {
+    let Some(loc) = headers.get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+        bail!("redirect without a Location header for {what}");
+    };
+    let next = current
+        .join(loc)
+        .with_context(|| format!("invalid redirect {loc:?} while fetching {what}"))?;
+    if !next.username().is_empty() || next.password().is_some() {
+        bail!("redirect for {what} contained embedded credentials");
+    }
+    match policy {
+        RedirectPolicy::GitHubDownload { base, is_test_loopback } => {
+            if *is_test_loopback {
+                if !same_origin(&next, base) {
+                    bail!("test GitHub download redirected off-origin to {next}");
+                }
+            } else {
+                if next.scheme() != "https" {
+                    bail!("GitHub download for {what} redirected to non-https URL ({next})");
+                }
+                let next_host = next.host_str().unwrap_or_default();
+                if !is_allowed_github_download_host(next_host) {
+                    bail!("GitHub download for {what} redirected to disallowed host {next_host:?}");
+                }
+            }
+        }
+        RedirectPolicy::GitHubReadme { base } => {
+            if base.scheme() == "https" && next.scheme() != "https" {
+                bail!("refusing insecure redirect while fetching {what}");
+            }
+            let host = next.host_str().unwrap_or("").to_ascii_lowercase();
+            let allowed = same_origin(&next, base)
+                || matches!(
+                    host.as_str(),
+                    "raw.githubusercontent.com" | "github.com" | "www.github.com"
+                );
+            if !allowed {
+                bail!("refusing README redirect for {what} to disallowed host {host:?}");
+            }
+        }
+        RedirectPolicy::Image {
+            base_scheme,
+            allowed_origins,
+            allow_http,
+        } => {
+            if *base_scheme == "https" && next.scheme() != "https" {
+                bail!("refusing insecure redirect while fetching {what}");
+            }
+            if !crate::markdown::is_safe_image_url(&next, allowed_origins, *allow_http) {
+                bail!("refusing image redirect to untrusted origin: {next}");
+            }
+        }
+        RedirectPolicy::ClassicDownload { base, allow_http } => {
+            match next.scheme() {
+                "https" => {}
+                "http" if *allow_http && current.scheme() != "https" => {}
+                "http" => bail!("download for {what} redirected to plain http:// ({next}), which is not allowed"),
+                other => bail!("download for {what} redirected to unsupported scheme {other:?}"),
+            }
+            let next_host = next.host_str().unwrap_or("");
+            let base_host = base.host_str().unwrap_or("");
+            let is_test_loopback = cfg!(test) && is_loopback_host(base_host) && is_loopback_host(next_host);
+            if !same_origin(&next, base)
+                && !is_allowed_github_download_host(next_host)
+                && !classic::is_allowed_classic_asset_host(base_host, next_host)
+                && !is_test_loopback
+            {
+                bail!("download for {what} redirected to disallowed host {next_host:?}");
+            }
+        }
+    }
+    Ok(next)
 }
 
 struct FetchOpts<'a> {
@@ -682,89 +749,48 @@ async fn read_bounded(response: reqwest::Response, base_url: &str, what: &str, l
     read_bounded_with_progress(response, base_url, what, limit, None, None).await
 }
 
-async fn read_bounded_with_progress(
-    response: reqwest::Response,
-    base_url: &str,
-    what: &str,
-    limit: u64,
-    progress: Option<&ProgressFn>,
-    expected_sha256: Option<&str>,
-) -> Result<Vec<u8>> {
-    let mut response = response
-        .error_for_status()
-        .with_context(|| format!("{base_url} refused to send {what}"))?;
-    let total = response.content_length();
-    if total.is_some_and(|len| len > limit) {
-        bail!(
-            "{what} from {base_url} is larger than the {} allowed",
-            human_limit(limit)
-        );
-    }
-    let initial_cap = total.unwrap_or(0).min(16 * 1024 * 1024) as usize;
-    let mut body = Vec::with_capacity(initial_cap);
-    let mut hasher = expected_sha256.map(|_| Sha256::new());
-    let started = Instant::now();
-    let mut last_report: Option<Instant> = None;
-    let report_threshold = total.is_some_and(|t| t >= 64 * 1024);
-    if let Some(cb) = progress {
-        if report_threshold {
-            cb(what, 0, total);
-            last_report = Some(started);
-        }
-    }
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .with_context(|| format!("downloading {what} from {base_url}"))?
-    {
-        if body.len() as u64 + chunk.len() as u64 > limit {
-            bail!(
-                "{what} from {base_url} is larger than the {} allowed",
-                human_limit(limit)
-            );
-        }
-        if let Some(h) = hasher.as_mut() {
-            h.update(&chunk);
-        }
-        body.extend_from_slice(&chunk);
-        if let Some(cb) = progress {
-            let now = Instant::now();
-            let should_report = match last_report {
-                Some(prev) => now.duration_since(prev) >= Duration::from_millis(90),
-                None => body.len() >= 64 * 1024 || now.duration_since(started) >= Duration::from_millis(150),
-            };
-            if should_report {
-                cb(what, body.len() as u64, total);
-                last_report = Some(now);
-            }
-        }
-    }
-    if let Some(cb) = progress {
-        if last_report.is_some() {
-            cb(what, body.len() as u64, total.or(Some(body.len() as u64)));
-        }
-    }
-    if let (Some(expected), Some(h)) = (expected_sha256, hasher) {
-        let actual = hex::encode(h.finalize());
-        if !actual.eq_ignore_ascii_case(expected) {
-            bail!(
-                "the download of {what} does not match the checksum the server listed \
-                 (it may have changed on the server; try again)"
-            );
-        }
-    }
-    Ok(body)
+trait BoundedSink {
+    type Output;
+    fn with_capacity(initial_cap: usize) -> Self;
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<()>;
+    fn finish(self) -> Result<Self::Output>;
 }
 
-/// Streams an HTTP response into a [`crate::spool::Spool`] (stays in RAM up to 60 MiB, spills to disk above).
-pub(super) async fn read_bounded_spool_with_progress(
+impl BoundedSink for Vec<u8> {
+    type Output = Vec<u8>;
+    fn with_capacity(initial_cap: usize) -> Self {
+        Vec::with_capacity(initial_cap)
+    }
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        self.extend_from_slice(chunk);
+        Ok(())
+    }
+    fn finish(self) -> Result<Self::Output> {
+        Ok(self)
+    }
+}
+
+impl BoundedSink for crate::spool::SpoolWriter {
+    type Output = crate::spool::Spool;
+    fn with_capacity(initial_cap: usize) -> Self {
+        Self::with_default_threshold(initial_cap)
+    }
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        crate::spool::SpoolWriter::write_chunk(self, chunk)
+    }
+    fn finish(self) -> Result<Self::Output> {
+        crate::spool::SpoolWriter::finish(self)
+    }
+}
+
+async fn read_bounded_into<S: BoundedSink>(
     response: reqwest::Response,
     base_url: &str,
     what: &str,
     limit: u64,
     progress: Option<&ProgressFn>,
     expected_sha256: Option<&str>,
-) -> Result<crate::spool::Spool> {
+) -> Result<S::Output> {
     let mut response = response
         .error_for_status()
         .with_context(|| format!("{base_url} refused to send {what}"))?;
@@ -776,13 +802,13 @@ pub(super) async fn read_bounded_spool_with_progress(
         );
     }
     let initial_cap = total.unwrap_or(0).min(16 * 1024 * 1024) as usize;
-    let mut writer = crate::spool::SpoolWriter::with_default_threshold(initial_cap);
+    let mut sink = S::with_capacity(initial_cap);
+    let mut written: u64 = 0;
     let mut hasher = expected_sha256.map(|_| Sha256::new());
     let started = Instant::now();
     let mut last_report: Option<Instant> = None;
-    let report_threshold = total.is_some_and(|t| t >= 64 * 1024);
     if let Some(cb) = progress {
-        if report_threshold {
+        if total.is_some_and(|t| t >= 64 * 1024) {
             cb(what, 0, total);
             last_report = Some(started);
         }
@@ -792,7 +818,8 @@ pub(super) async fn read_bounded_spool_with_progress(
         .await
         .with_context(|| format!("downloading {what} from {base_url}"))?
     {
-        if writer.written().saturating_add(chunk.len() as u64) > limit {
+        written = written.saturating_add(chunk.len() as u64);
+        if written > limit {
             bail!(
                 "{what} from {base_url} is larger than the {} allowed",
                 human_limit(limit)
@@ -801,10 +828,9 @@ pub(super) async fn read_bounded_spool_with_progress(
         if let Some(h) = hasher.as_mut() {
             h.update(&chunk);
         }
-        writer.write_chunk(&chunk)?;
+        sink.write_chunk(&chunk)?;
         if let Some(cb) = progress {
             let now = Instant::now();
-            let written = writer.written();
             let should_report = match last_report {
                 Some(prev) => now.duration_since(prev) >= Duration::from_millis(90),
                 None => written >= 64 * 1024 || now.duration_since(started) >= Duration::from_millis(150),
@@ -815,7 +841,6 @@ pub(super) async fn read_bounded_spool_with_progress(
             }
         }
     }
-    let written = writer.written();
     if let Some(cb) = progress {
         if last_report.is_some() {
             cb(what, written, total.or(Some(written)));
@@ -830,7 +855,30 @@ pub(super) async fn read_bounded_spool_with_progress(
             );
         }
     }
-    writer.finish()
+    sink.finish()
+}
+
+async fn read_bounded_with_progress(
+    response: reqwest::Response,
+    base_url: &str,
+    what: &str,
+    limit: u64,
+    progress: Option<&ProgressFn>,
+    expected_sha256: Option<&str>,
+) -> Result<Vec<u8>> {
+    read_bounded_into::<Vec<u8>>(response, base_url, what, limit, progress, expected_sha256).await
+}
+
+/// Streams an HTTP response into a [`crate::spool::Spool`] (stays in RAM up to 60 MiB, spills to disk above).
+pub(super) async fn read_bounded_spool_with_progress(
+    response: reqwest::Response,
+    base_url: &str,
+    what: &str,
+    limit: u64,
+    progress: Option<&ProgressFn>,
+    expected_sha256: Option<&str>,
+) -> Result<crate::spool::Spool> {
+    read_bounded_into::<crate::spool::SpoolWriter>(response, base_url, what, limit, progress, expected_sha256).await
 }
 
 fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
@@ -1101,9 +1149,7 @@ fn classic_to_remote(m: ClassicManifest, release: Option<&ClassicRelease>) -> Re
             name: display_name,
             alias,
             version,
-            release: None,
             description: m.description,
-            long_description: String::new(),
             release_notes,
             path: m.name,
             tags,
@@ -1124,14 +1170,7 @@ fn classic_to_remote(m: ClassicManifest, release: Option<&ClassicRelease>) -> Re
             votes: m.votes.and_then(|v| u64::try_from(v).ok()),
             size,
             sha256,
-            sync: Vec::new(),
-            data_key: None,
-            min_data_release: None,
-            data_release: None,
-            data_expires_at: None,
-            data_signature: None,
-            restricted: false,
-            signature: None,
+            ..AddonInfo::default()
         },
         has_release,
     }

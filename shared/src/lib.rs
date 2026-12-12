@@ -39,6 +39,55 @@ fn decode_ed25519_sig(encoded: &str) -> Result<Signature, SignatureProblem> {
     Signature::from_slice(&buf[..64]).map_err(|_| SignatureProblem::Malformed)
 }
 
+#[inline]
+pub(crate) fn domain_json_payload<T: Serialize>(prefix: &[u8], payload: &T, cap: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + cap);
+    out.extend_from_slice(prefix);
+    serde_json::to_writer(&mut out, payload).expect("serialising plain data cannot fail");
+    out
+}
+
+#[inline]
+pub(crate) fn sign_ed25519(payload: &[u8], key: &SigningKey) -> String {
+    B64.encode(key.sign(payload).to_bytes())
+}
+
+#[inline]
+pub(crate) fn verify_ed25519(payload: &[u8], signature_b64: &str, key: &VerifyingKey) -> Result<(), SignatureProblem> {
+    let sig = decode_ed25519_sig(signature_b64)?;
+    key.verify_strict(payload, &sig).map_err(|_| SignatureProblem::Invalid)
+}
+
+fn check_expiry(raw_exp: Option<&str>, now_unix_secs: Option<i64>) -> Result<(), SignatureProblem> {
+    if let Some(raw_exp) = raw_exp.filter(|s| !s.is_empty()) {
+        let Some(exp_ts) = parse_utc_timestamp_secs(raw_exp) else {
+            return Err(SignatureProblem::Malformed);
+        };
+        if now_unix_secs.is_some_and(|now| now >= exp_ts) {
+            return Err(SignatureProblem::Expired);
+        }
+    }
+    Ok(())
+}
+
+fn sorted_unique_strs(items: &[String]) -> Vec<&str> {
+    let mut out: Vec<&str> = items.iter().map(String::as_str).collect();
+    if out.len() > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    out
+}
+
+fn check_live_sync_paths(info: &AddonInfo) -> Result<(), SignatureProblem> {
+    for f in info.sync.iter().filter(|f| f.live) {
+        if !is_safe_live_data_path(&f.path) || !is_safe_live_data_path(&f.target) {
+            return Err(SignatureProblem::Invalid);
+        }
+    }
+    Ok(())
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -291,11 +340,7 @@ pub fn client_signing_payload(info: &ClientRelease) -> Vec<u8> {
         expires_at: info.expires_at.as_deref(),
         targets,
     };
-    const PREFIX: &[u8] = b"addon-manager client-release v1\n";
-    let mut out = Vec::with_capacity(PREFIX.len() + 256);
-    out.extend_from_slice(PREFIX);
-    serde_json::to_writer(&mut out, &payload).expect("serialising plain data cannot fail");
-    out
+    domain_json_payload(b"addon-manager client-release v1\n", &payload, 256)
 }
 
 /// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.frac]Z`) into Unix seconds.
@@ -389,7 +434,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 pub fn sign_client_release(info: &ClientRelease, key: &SigningKey) -> String {
-    B64.encode(key.sign(&client_signing_payload(info)).to_bytes())
+    sign_ed25519(&client_signing_payload(info), key)
 }
 
 pub fn verify_client_release(info: &ClientRelease, key: &VerifyingKey) -> Result<(), SignatureProblem> {
@@ -411,23 +456,11 @@ fn verify_client_release_inner(
     now_unix_secs: Option<i64>,
 ) -> Result<(), SignatureProblem> {
     let encoded = info.signature.as_deref().ok_or(SignatureProblem::Missing)?;
-    let signature = decode_ed25519_sig(encoded)?;
-    key.verify_strict(&client_signing_payload(info), &signature)
-        .map_err(|_| SignatureProblem::Invalid)?;
+    verify_ed25519(&client_signing_payload(info), encoded, key)?;
     if info.release == 0 {
         return Err(SignatureProblem::NoRelease);
     }
-    if let Some(raw_exp) = info.expires_at.as_deref().filter(|s| !s.is_empty()) {
-        let Some(exp_ts) = parse_utc_timestamp_secs(raw_exp) else {
-            return Err(SignatureProblem::Malformed);
-        };
-        if let Some(now) = now_unix_secs {
-            if now >= exp_ts {
-                return Err(SignatureProblem::Expired);
-            }
-        }
-    }
-    Ok(())
+    check_expiry(info.expires_at.as_deref(), now_unix_secs)
 }
 
 /// Compares two SemVer 2.0 strings (optional leading `v`); returns `None` if invalid.
@@ -558,31 +591,9 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         #[serde(skip_serializing_if = "Option::is_none")]
         release_notes: Option<&'a str>,
     }
-    let tags: Vec<&str> = if info.tags.is_empty() {
-        Vec::new()
-    } else {
-        let mut t: Vec<&str> = info.tags.iter().map(String::as_str).collect();
-        if t.len() > 1 {
-            t.sort_unstable();
-            t.dedup();
-        }
-        t
-    };
-    let keywords: Vec<&str> = if info.keywords.is_empty() {
-        Vec::new()
-    } else {
-        let mut k: Vec<&str> = info.keywords.iter().map(String::as_str).collect();
-        if k.len() > 1 {
-            k.sort_unstable();
-            k.dedup();
-        }
-        k
-    };
-    let dependencies: Vec<&str> = if info.dependencies.is_empty() {
-        Vec::new()
-    } else {
-        info.dependencies.iter().map(String::as_str).collect()
-    };
+    let tags = sorted_unique_strs(&info.tags);
+    let keywords = sorted_unique_strs(&info.keywords);
+    let dependencies: Vec<&str> = info.dependencies.iter().map(String::as_str).collect();
     let mut live_sync: Vec<(&str, &str)> = Vec::new();
     let mut static_sync: Vec<(&str, &str, u64, Cow<'_, str>)> = Vec::new();
     for f in &info.sync {
@@ -628,11 +639,7 @@ pub fn signing_payload(info: &AddonInfo) -> Vec<u8> {
         live_sync,
         release_notes: info.release_notes.as_deref().filter(|s| !s.is_empty()),
     };
-    const PREFIX: &[u8] = b"addon-manager release v1\n";
-    let mut out = Vec::with_capacity(PREFIX.len() + 384);
-    out.extend_from_slice(PREFIX);
-    serde_json::to_writer(&mut out, &payload).expect("serialising plain data cannot fail");
-    out
+    domain_json_payload(b"addon-manager release v1\n", &payload, 384)
 }
 
 pub fn has_live_sync(info: &AddonInfo) -> bool {
@@ -839,14 +846,10 @@ fn has_disallowed_executable_header(bytes: &[u8]) -> bool {
     while let Some(rest) = after_bom.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         after_bom = rest;
     }
-    if bytes.starts_with(b"\x1bLua")
-        || bytes.starts_with(b"\x1bLJ")
-        || bytes.starts_with(b"\x7fELF")
-        || bytes.starts_with(b"#!")
-        || after_bom.starts_with(b"\x1bLua")
-        || after_bom.starts_with(b"\x1bLJ")
-        || after_bom.starts_with(b"\x7fELF")
-        || after_bom.starts_with(b"#!")
+    const PREFIXES: &[&[u8]] = &[b"\x1bLua", b"\x1bLJ", b"\x7fELF", b"#!"];
+    if [bytes, after_bom]
+        .into_iter()
+        .any(|slice| PREFIXES.iter().any(|p| slice.starts_with(p)))
     {
         return true;
     }
@@ -916,15 +919,11 @@ pub fn data_signing_payload(info: &AddonInfo) -> Vec<u8> {
         data_expires_at: info.data_expires_at.as_deref().filter(|s| !s.is_empty()),
         files,
     };
-    const PREFIX: &[u8] = b"addon-manager data v1\n";
-    let mut out = Vec::with_capacity(PREFIX.len() + 256);
-    out.extend_from_slice(PREFIX);
-    serde_json::to_writer(&mut out, &payload).expect("serialising plain data cannot fail");
-    out
+    domain_json_payload(b"addon-manager data v1\n", &payload, 256)
 }
 
 pub fn sign_data(info: &AddonInfo, data_key: &SigningKey) -> String {
-    B64.encode(data_key.sign(&data_signing_payload(info)).to_bytes())
+    sign_ed25519(&data_signing_payload(info), data_key)
 }
 
 pub fn verify_data(info: &AddonInfo, data_key: &VerifyingKey) -> Result<(), SignatureProblem> {
@@ -944,16 +943,9 @@ fn verify_data_inner(
     if !has_live_sync(info) {
         return Ok(());
     }
-    for f in info.sync.iter().filter(|f| f.live) {
-        if !is_safe_live_data_path(&f.path) || !is_safe_live_data_path(&f.target) {
-            return Err(SignatureProblem::Invalid);
-        }
-    }
+    check_live_sync_paths(info)?;
     let encoded = info.data_signature.as_deref().ok_or(SignatureProblem::Missing)?;
-    let signature = decode_ed25519_sig(encoded)?;
-    data_key
-        .verify_strict(&data_signing_payload(info), &signature)
-        .map_err(|_| SignatureProblem::Invalid)?;
+    verify_ed25519(&data_signing_payload(info), encoded, data_key)?;
     let Some(data_release) = info.data_release.filter(|&r| r > 0) else {
         return Err(SignatureProblem::NoRelease);
     };
@@ -962,21 +954,11 @@ fn verify_data_inner(
             return Err(SignatureProblem::Invalid);
         }
     }
-    if let Some(raw_exp) = info.data_expires_at.as_deref().filter(|s| !s.is_empty()) {
-        let Some(exp_ts) = parse_utc_timestamp_secs(raw_exp) else {
-            return Err(SignatureProblem::Malformed);
-        };
-        if let Some(now) = now_unix_secs {
-            if now >= exp_ts {
-                return Err(SignatureProblem::Expired);
-            }
-        }
-    }
-    Ok(())
+    check_expiry(info.data_expires_at.as_deref(), now_unix_secs)
 }
 
 pub fn sign(info: &AddonInfo, key: &SigningKey) -> String {
-    B64.encode(key.sign(&signing_payload(info)).to_bytes())
+    sign_ed25519(&signing_payload(info), key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1002,20 +984,11 @@ impl std::fmt::Display for SignatureProblem {
 
 pub fn verify(info: &AddonInfo, key: &VerifyingKey) -> Result<(), SignatureProblem> {
     let encoded = info.signature.as_deref().ok_or(SignatureProblem::Missing)?;
-    let signature = decode_ed25519_sig(encoded)?;
-    key.verify_strict(&signing_payload(info), &signature)
-        .map_err(|_| SignatureProblem::Invalid)?;
+    verify_ed25519(&signing_payload(info), encoded, key)?;
     if info.release.is_none() {
         return Err(SignatureProblem::NoRelease);
     }
-    if has_live_sync(info) {
-        for f in info.sync.iter().filter(|f| f.live) {
-            if !is_safe_live_data_path(&f.path) || !is_safe_live_data_path(&f.target) {
-                return Err(SignatureProblem::Invalid);
-            }
-        }
-    }
-    Ok(())
+    check_live_sync_paths(info)
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
@@ -1324,24 +1297,19 @@ mod tests {
     #[test]
     fn ids() {
         assert!(is_valid_id("cool-addon_2.1"));
-        assert!(!is_valid_id(""));
-        assert!(!is_valid_id(".hidden"));
-        assert!(!is_valid_id("../etc"));
-        assert!(!is_valid_id("a/b"));
-        assert!(!is_valid_id("spaces are bad"));
+        for bad in ["", ".hidden", "../etc", "a/b", "spaces are bad"] {
+            assert!(!is_valid_id(bad), "{bad:?}");
+        }
     }
 
     #[test]
     fn loopback_and_kdl_quote_helpers() {
-        assert!(is_loopback_host("localhost"));
-        assert!(is_loopback_host("LOCALHOST."));
-        assert!(is_loopback_host("127.0.0.1"));
-        assert!(is_loopback_host("127.42.0.9"));
-        assert!(is_loopback_host("::1"));
-        assert!(is_loopback_host("[::1]"));
-        assert!(!is_loopback_host("127.example.com"));
-        assert!(!is_loopback_host("addons.example.org"));
-
+        for ok in ["localhost", "LOCALHOST.", "127.0.0.1", "127.42.0.9", "::1", "[::1]"] {
+            assert!(is_loopback_host(ok), "{ok}");
+        }
+        for bad in ["127.example.com", "addons.example.org"] {
+            assert!(!is_loopback_host(bad), "{bad}");
+        }
         assert_eq!(kdl_quote("hello"), "\"hello\"");
         assert_eq!(kdl_quote("a\"b\\c\n\r\t"), "\"a\\\"b\\\\c\\n\\r\\t\"");
     }
@@ -1354,7 +1322,6 @@ mod tests {
             version: "1.0".into(),
             release: Some(3),
             description: "Says hi".into(),
-            long_description: String::new(),
             path: "Hello".into(),
             tags: vec!["ui".into(), "fun".into()],
             size: 10,
@@ -1366,8 +1333,29 @@ mod tests {
                 sha256: "cd".repeat(32),
                 live: false,
             }],
-            signature: None,
             ..AddonInfo::default()
+        }
+    }
+
+    fn sample_client_release(version: &str, release: u64, expires_at: &str) -> ClientRelease {
+        ClientRelease {
+            version: version.into(),
+            release,
+            notes: "Self update".into(),
+            expires_at: Some(expires_at.into()),
+            targets: vec![
+                ClientTarget {
+                    target: "windows-x86_64".into(),
+                    size: 200,
+                    sha256: "cd".repeat(32),
+                },
+                ClientTarget {
+                    target: "linux-x86_64".into(),
+                    size: 100,
+                    sha256: "ab".repeat(32),
+                },
+            ],
+            signature: None,
         }
     }
 
@@ -1385,10 +1373,11 @@ mod tests {
         info.signature = Some(sign(&info, &key));
         assert_eq!(verify(&info, &public), Ok(()));
 
-        let payload_str = std::str::from_utf8(&signing_payload(&info)).unwrap().to_string();
-        assert!(!payload_str.contains("\"author\""));
-        assert!(!payload_str.contains("\"library\""));
-        assert!(!payload_str.contains("\"dependencies\""));
+        let payload_bytes = signing_payload(&info);
+        let payload_str = std::str::from_utf8(&payload_bytes).unwrap();
+        for omitted in ["\"author\"", "\"library\"", "\"dependencies\""] {
+            assert!(!payload_str.contains(omitted), "unexpected {omitted}");
+        }
 
         let mut same = info.clone();
         same.tags.reverse();
@@ -1423,22 +1412,24 @@ mod tests {
             assert_eq!(verify(&t, &public), Err(SignatureProblem::Invalid));
         }
 
-        let mut rich = sample();
-        rich.author = "Alice".into();
-        rich.repo = "alice/hello".into();
-        rich.branch = "dev".into();
-        rich.icon = Some("https://example.org/icon.png".into());
-        rich.dependencies = vec!["CoreLib".into()];
-        rich.keywords = vec!["beta".into(), "alpha".into()];
-        rich.warning = Some("Requires CoreLib".into());
-        rich.library = true;
-        rich.kofi = Some("alice".into());
-        rich.added_at = Some("2026-01-01T00:00:00Z".into());
-        rich.published_at = Some("2026-02-01T00:00:00Z".into());
-        rich.commit = Some("abcdef12".into());
-        rich.downloads = Some(1234);
-        rich.like_percentage = Some(96);
-        rich.votes = Some(42);
+        let mut rich = AddonInfo {
+            author: "Alice".into(),
+            repo: "alice/hello".into(),
+            branch: "dev".into(),
+            icon: Some("https://example.org/icon.png".into()),
+            dependencies: vec!["CoreLib".into()],
+            keywords: vec!["beta".into(), "alpha".into()],
+            warning: Some("Requires CoreLib".into()),
+            library: true,
+            kofi: Some("alice".into()),
+            added_at: Some("2026-01-01T00:00:00Z".into()),
+            published_at: Some("2026-02-01T00:00:00Z".into()),
+            commit: Some("abcdef12".into()),
+            downloads: Some(1234),
+            like_percentage: Some(96),
+            votes: Some(42),
+            ..sample()
+        };
         rich.signature = Some(sign(&rich, &key));
         assert_eq!(verify(&rich, &public), Ok(()));
         let mut rich_same = rich.clone();
@@ -1447,8 +1438,10 @@ mod tests {
 
         let other = SigningKey::from_bytes(&[8u8; 32]).verifying_key();
         assert_eq!(verify(&info, &other), Err(SignatureProblem::Invalid));
-        let mut unreleased = sample();
-        unreleased.release = None;
+        let mut unreleased = AddonInfo {
+            release: None,
+            ..sample()
+        };
         unreleased.signature = Some(sign(&unreleased, &key));
         assert_eq!(verify(&unreleased, &public), Err(SignatureProblem::NoRelease));
         assert!(parse_public_key("ed25519:nope").is_none());
@@ -1467,25 +1460,7 @@ mod tests {
     fn client_release_signing_and_versions() {
         let key = SigningKey::from_bytes(&[9u8; 32]);
         let public = key.verifying_key();
-        let mut rel = ClientRelease {
-            version: "0.2.0".into(),
-            release: 2,
-            notes: "Self update".into(),
-            expires_at: Some("2028-01-01T00:00:00Z".into()),
-            targets: vec![
-                ClientTarget {
-                    target: "windows-x86_64".into(),
-                    size: 200,
-                    sha256: "cd".repeat(32),
-                },
-                ClientTarget {
-                    target: "linux-x86_64".into(),
-                    size: 100,
-                    sha256: "ab".repeat(32),
-                },
-            ],
-            signature: None,
-        };
+        let mut rel = sample_client_release("0.2.0", 2, "2028-01-01T00:00:00Z");
         assert_eq!(verify_client_release(&rel, &public), Err(SignatureProblem::Missing));
         rel.signature = Some(sign_client_release(&rel, &key));
         assert_eq!(verify_client_release(&rel, &public), Ok(()));
@@ -1509,30 +1484,38 @@ mod tests {
             assert_eq!(verify_client_release(&t, &public), Err(SignatureProblem::Invalid));
         }
 
-        assert_eq!(parse_utc_timestamp_secs("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(parse_utc_timestamp_secs("2024-02-29T12:34:56Z"), Some(1_709_210_096));
+        for (raw, expected) in [
+            ("1970-01-01T00:00:00Z", Some(0)),
+            ("2024-02-29T12:34:56Z", Some(1_709_210_096)),
+            ("2025-02-29T00:00:00Z", None),
+            ("2026-12-02T00:00:00+02:00", None),
+        ] {
+            assert_eq!(parse_utc_timestamp_secs(raw), expected, "{raw}");
+        }
         assert_eq!(format_utc_timestamp_secs(1_709_210_096), "2024-02-29T12:34:56Z");
-        assert_eq!(parse_utc_timestamp_secs("2025-02-29T00:00:00Z"), None);
-        assert_eq!(parse_utc_timestamp_secs("2026-12-02T00:00:00+02:00"), None);
 
-        let mut zero = rel.clone();
-        zero.release = 0;
+        let mut zero = ClientRelease { release: 0, ..rel };
         zero.signature = Some(sign_client_release(&zero, &key));
         assert_eq!(verify_client_release(&zero, &public), Err(SignatureProblem::NoRelease));
 
-        assert!(is_valid_target("linux-x86_64"));
-        assert!(is_valid_target("windows-x86_64"));
-        assert!(!is_valid_target("linux"));
-        assert!(!is_valid_target("../linux-x86_64"));
-        assert!(!is_valid_target("Linux-x86_64"));
+        for ok in ["linux-x86_64", "windows-x86_64"] {
+            assert!(is_valid_target(ok), "{ok}");
+        }
+        for bad in ["linux", "../linux-x86_64", "Linux-x86_64"] {
+            assert!(!is_valid_target(bad), "{bad}");
+        }
 
         use std::cmp::Ordering;
-        assert_eq!(compare_versions("0.2.0", "0.1.0"), Some(Ordering::Greater));
-        assert_eq!(compare_versions("v0.2.0", "0.2.0"), Some(Ordering::Equal));
-        assert_eq!(compare_versions("0.2.0-beta.2", "0.2.0-beta.10"), Some(Ordering::Less));
-        assert_eq!(compare_versions("0.2.0", "0.2.0-rc.1"), Some(Ordering::Greater));
-        assert_eq!(compare_versions("0.10.0", "0.2.9"), Some(Ordering::Greater));
-        assert_eq!(compare_versions("not-a-version", "0.1.0"), None);
+        for (a, b, expected) in [
+            ("0.2.0", "0.1.0", Some(Ordering::Greater)),
+            ("v0.2.0", "0.2.0", Some(Ordering::Equal)),
+            ("0.2.0-beta.2", "0.2.0-beta.10", Some(Ordering::Less)),
+            ("0.2.0", "0.2.0-rc.1", Some(Ordering::Greater)),
+            ("0.10.0", "0.2.9", Some(Ordering::Greater)),
+            ("not-a-version", "0.1.0", None),
+        ] {
+            assert_eq!(compare_versions(a, b), expected, "{a} vs {b}");
+        }
     }
 
     #[test]
@@ -1570,20 +1553,27 @@ mod tests {
         assert_eq!(verify(&info, &main_key.verifying_key()), Ok(()));
         assert_eq!(verify_data(&info, &data_key.verifying_key()), Ok(()));
 
-        let mut swapped = info.clone();
-        swapped.data_key = Some(format_public_key(&main_key.verifying_key()));
+        let swapped = AddonInfo {
+            data_key: Some(format_public_key(&main_key.verifying_key())),
+            ..info.clone()
+        };
         assert_eq!(
             verify(&swapped, &main_key.verifying_key()),
             Err(SignatureProblem::Invalid)
         );
 
-        assert!(!is_safe_live_data_path("Hello/main.lua"));
-        assert!(!is_safe_live_data_path("Hello/MAIN.LUA"));
-        assert!(!is_safe_live_data_path("Hello/payload.DLL"));
-        assert!(!is_safe_live_data_path("Hello/Foo.app/prices.json"));
-        assert!(!is_safe_live_data_path("Hello/CON.json"));
-        assert!(is_safe_live_data_path("Hello/prices.json"));
-        assert!(is_safe_live_data_path("Hello/away.lua"));
+        for bad in [
+            "Hello/main.lua",
+            "Hello/MAIN.LUA",
+            "Hello/payload.DLL",
+            "Hello/Foo.app/prices.json",
+            "Hello/CON.json",
+        ] {
+            assert!(!is_safe_live_data_path(bad), "{bad}");
+        }
+        for ok in ["Hello/prices.json", "Hello/away.lua"] {
+            assert!(is_safe_live_data_path(ok), "{ok}");
+        }
 
         let cfg = config::parse_config(
             &format!(
@@ -1592,39 +1582,26 @@ mod tests {
             "hello",
         )
         .unwrap();
-        assert!(cfg.require_auth);
+        assert!(cfg.require_auth && cfg.sync[0].live && cfg.sync[1].live);
         assert_eq!(cfg.require_roles, vec!["123456789012345678"]);
-        assert!(cfg.sync[0].live);
-        assert!(cfg.sync[1].live);
-        assert!(config::parse_config(
-            "path \"Hello\"\nsync {\n  file \"main.lua\" to=\"Hello/main.lua\" live=#true\n}\n",
-            "hello"
-        )
-        .is_err());
-        assert!(config::parse_config(
-            "path \"Hello\"\nsync {\n  file \"evil.exe\" to=\"Hello/evil.exe\" live=#true\n}\n",
-            "hello"
-        )
-        .is_err());
-        assert!(config::parse_config(
-            "path \"Hello\"\nsync {\n  file \"evil.ps1\" to=\"Hello/evil.ps1\" live=#true\n}\n",
-            "hello"
-        )
-        .is_err());
-        assert!(config::parse_config(
-            "path \"Hello\"\nsync {\n  file \"a.json\" to=\"Hello/Prices.json\" live=#true\n  file \"b.json\" to=\"Hello/prices.json\" live=#true\n}\n",
-            "hello"
-        )
-        .is_err());
-        assert!(config::parse_config("require-roles \"not-a-snowflake\"\n", "hello").is_err());
+        for bad_cfg in [
+            "path \"Hello\"\nsync { file \"main.lua\" to=\"Hello/main.lua\" live=#true; }",
+            "path \"Hello\"\nsync { file \"evil.exe\" to=\"Hello/evil.exe\" live=#true; }",
+            "path \"Hello\"\nsync { file \"evil.ps1\" to=\"Hello/evil.ps1\" live=#true; }",
+            "path \"Hello\"\nsync { file \"a.json\" to=\"Hello/Prices.json\" live=#true; file \"b.json\" to=\"Hello/prices.json\" live=#true; }",
+            "require-roles \"not-a-snowflake\"\n",
+        ] {
+            assert!(config::parse_config(bad_cfg, "hello").is_err(), "{bad_cfg}");
+        }
 
         // `min_data_release` prevents pairing a newer release with older live data,
         // and `data_expires_at` prevents freezing clients on stale live data.
-        let mut floored = info.clone();
-        floored.min_data_release = Some(5);
+        let mut floored = AddonInfo {
+            min_data_release: Some(5),
+            ..info
+        };
         floored.signature = Some(sign(&floored, &main_key));
         assert_eq!(verify(&floored, &main_key.verifying_key()), Ok(()));
-        // data_release is 2 < min_data_release (5) -> rejected!
         assert_eq!(
             verify_data(&floored, &data_key.verifying_key()),
             Err(SignatureProblem::Invalid)
@@ -1640,8 +1617,10 @@ mod tests {
             verify_data_at(&floored, &data_key.verifying_key(), after),
             Err(SignatureProblem::Expired)
         );
-        let mut tampered_exp = floored.clone();
-        tampered_exp.data_expires_at = Some("2099-01-01T00:00:00Z".into());
+        let tampered_exp = AddonInfo {
+            data_expires_at: Some("2099-01-01T00:00:00Z".into()),
+            ..floored.clone()
+        };
         assert_eq!(
             verify_data_at(&tampered_exp, &data_key.verifying_key(), after),
             Err(SignatureProblem::Invalid)
@@ -1653,61 +1632,48 @@ mod tests {
             Some("2026-01-01T00:00:00Z"),
         );
         let parsed_sig = config::parse_data_signature_file(&sig_kdl).unwrap();
-        assert_eq!(parsed_sig.release, 5);
-        assert_eq!(parsed_sig.expires_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        assert_eq!(
+            (parsed_sig.release, parsed_sig.expires_at.as_deref()),
+            (5, Some("2026-01-01T00:00:00Z"))
+        );
     }
 
     #[test]
     fn live_data_literal_lua_and_binary_validation() {
-        // Bare Lua table expression (like Notify's away.lua) and `return { ... }` pure literals.
-        assert!(validate_live_data_bytes(
-            "Notify/away.lua",
-            br#"{ enabled = true, cooldown = -5, ratio = 2.5, ["afk msg"] = "BRB", [1] = false, [2] = nil, nested = { "a", "b" } }"#
-        )
-        .is_ok());
-        assert!(validate_live_data_bytes(
-            "Notify/data.lua",
-            b"return { version = 1, items = { { id = 100, price = 42.5 } } }"
-        )
-        .is_ok());
-        // Valid UTF-8 BOM followed by pure literal table is accepted.
-        assert!(validate_live_data_bytes("Notify/bom.lua", b"\xEF\xBB\xBF{ ok = true }").is_ok());
+        for (path, bytes) in [
+            ("Notify/away.lua", br#"{ enabled = true, cooldown = -5, ratio = 2.5, ["afk msg"] = "BRB", [1] = false, [2] = nil, nested = { "a", "b" } }"#.as_slice()),
+            ("Notify/data.lua", b"return { version = 1, items = { { id = 100, price = 42.5 } } }".as_slice()),
+            ("Notify/bom.lua", b"\xEF\xBB\xBF{ ok = true }".as_slice()),
+            ("Notify/prices.json", br#"{"gold":100}"#.as_slice()),
+            ("Notify/notes.txt", b"hello world\n".as_slice()),
+            ("Notify/icon.png", b"\x89PNG\r\n\x1a\nfake".as_slice()),
+        ] {
+            assert!(validate_live_data_bytes(path, bytes).is_ok(), "rejected {path}");
+        }
 
-        // `main.lua` is never allowed as a live data file even if it's a pure literal table.
-        assert!(validate_live_data_bytes("Notify/main.lua", b"return {}").is_err());
-        assert!(validate_live_data_bytes("Notify/MAIN.LUA", b"{}").is_err());
-
-        // Executable Lua constructs, variables, calls, expressions, statements, shebangs,
-        // BOM-prefixed bytecode, invalid UTF-8, and bytecode must fail.
         for bad in [
             b"return { OnLoad = function() end }".as_slice(),
-            b"os.execute('calc')\nreturn {}".as_slice(),
-            b"local x = 1\nreturn { x = x }".as_slice(),
-            b"return { a = some_global }".as_slice(),
-            b"return { a = 'x' .. 'y' }".as_slice(),
-            b"return { [foo()] = 1 }".as_slice(),
-            b"return { a = 1 + 2 }".as_slice(),
-            b"\x1bLuaQ\x00".as_slice(),
-            b"\x1bLJ\x01\x02".as_slice(),
-            b"\xEF\xBB\xBF\x1bLJ\x01\x02".as_slice(),
-            b"#!/usr/bin/env lua\nreturn {}".as_slice(),
-            b"\xEF\xBB\xBF#!/bin/sh\nreturn {}".as_slice(),
-            b"return { bad = \"\xff\" }".as_slice(),
-            b"".as_slice(),
-            b"   -- just a comment".as_slice(),
+            b"os.execute('calc')\nreturn {}",
+            b"local x = 1\nreturn { x = x }",
+            b"return { a = some_global }",
+            b"return { a = 'x' .. 'y' }",
+            b"return { [foo()] = 1 }",
+            b"return { a = 1 + 2 }",
+            b"\x1bLuaQ\x00",
+            b"\x1bLJ\x01\x02",
+            b"\xEF\xBB\xBF\x1bLJ\x01\x02",
+            b"#!/usr/bin/env lua\nreturn {}",
+            b"\xEF\xBB\xBF#!/bin/sh\nreturn {}",
+            b"return { bad = \"\xff\" }",
+            b"",
+            b"   -- just a comment",
         ] {
             assert!(
                 validate_live_data_bytes("Notify/away.lua", bad).is_err(),
-                "expected rejection for {:?}",
+                "accepted {:?}",
                 String::from_utf8_lossy(bad)
             );
         }
-
-        // Strict extension allowlist and executable magic headers inside data files.
-        assert!(validate_live_data_bytes("Notify/prices.json", br#"{"gold":100}"#).is_ok());
-        assert!(validate_live_data_bytes("Notify/notes.txt", b"hello world\n").is_ok());
-        assert!(validate_live_data_bytes("Notify/icon.png", b"\x89PNG\r\n\x1a\nfake").is_ok());
-        assert!(validate_live_data_bytes("Notify/icon.png", b"not a png").is_err());
 
         let mut pe_sample = vec![0u8; 68];
         pe_sample[0..2].copy_from_slice(b"MZ");
@@ -1716,12 +1682,12 @@ mod tests {
 
         for bad_magic in [
             b"\x7fELF\x02\x01\x01\x00".as_slice(),
-            b"#!/bin/sh\necho hi".as_slice(),
-            b"\xEF\xBB\xBF#!/bin/sh\necho hi".as_slice(),
-            b"\x1bLJ\x01\x02".as_slice(),
-            b"\xEF\xBB\xBF\x1bLJ\x01\x02".as_slice(),
-            b"\x1bLuaQ\x00".as_slice(),
-            b"\xcf\xfa\xed\xfe\x07\x00\x00\x01".as_slice(),
+            b"#!/bin/sh\necho hi",
+            b"\xEF\xBB\xBF#!/bin/sh\necho hi",
+            b"\x1bLJ\x01\x02",
+            b"\xEF\xBB\xBF\x1bLJ\x01\x02",
+            b"\x1bLuaQ\x00",
+            b"\xcf\xfa\xed\xfe\x07\x00\x00\x01",
             pe_sample.as_slice(),
         ] {
             assert!(
@@ -1729,31 +1695,27 @@ mod tests {
                 "expected magic-header rejection"
             );
         }
-        assert!(validate_live_data_bytes("Notify/script.ps1", b"Write-Host hi").is_err());
-        assert!(validate_live_data_bytes("Notify/page.html", b"<html></html>").is_err());
-        assert!(validate_live_data_bytes("Notify/Evil.app/prices.json", b"{}").is_err());
-        // Trailing slashes must normalize before extension matching so `.lua/` cannot bypass Lua AST checks.
-        assert!(validate_live_data_bytes("Notify/away.lua/", b"os.execute('calc')\nreturn {}").is_err());
-        assert!(validate_live_data_bytes("Notify/icon.png/", b"not a png").is_err());
-        assert!(validate_live_data_bytes("Notify/evil.exe/", b"hi").is_err());
+
+        for (path, bytes) in [
+            ("Notify/main.lua", b"return {}".as_slice()),
+            ("Notify/MAIN.LUA", b"{}".as_slice()),
+            ("Notify/icon.png", b"not a png".as_slice()),
+            ("Notify/script.ps1", b"Write-Host hi".as_slice()),
+            ("Notify/page.html", b"<html></html>".as_slice()),
+            ("Notify/Evil.app/prices.json", b"{}".as_slice()),
+            ("Notify/away.lua/", b"os.execute('calc')\nreturn {}".as_slice()),
+            ("Notify/icon.png/", b"not a png".as_slice()),
+            ("Notify/evil.exe/", b"hi".as_slice()),
+        ] {
+            assert!(validate_live_data_bytes(path, bytes).is_err(), "accepted {path}");
+        }
     }
 
     #[test]
     fn verify_client_release_at_enforces_expiry() {
         let key = SigningKey::from_bytes(&[19u8; 32]);
         let public = key.verifying_key();
-        let mut rel = ClientRelease {
-            version: "0.4.0".into(),
-            release: 4,
-            notes: "Release".into(),
-            expires_at: Some("2026-06-01T00:00:00Z".into()),
-            targets: vec![ClientTarget {
-                target: "linux-x86_64".into(),
-                size: 100,
-                sha256: "ab".repeat(32),
-            }],
-            signature: None,
-        };
+        let mut rel = sample_client_release("0.4.0", 4, "2026-06-01T00:00:00Z");
         rel.signature = Some(sign_client_release(&rel, &key));
         let before = parse_utc_timestamp_secs("2026-05-31T23:59:59Z").unwrap();
         let at_exp = parse_utc_timestamp_secs("2026-06-01T00:00:00Z").unwrap();

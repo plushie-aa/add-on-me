@@ -154,12 +154,13 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
             };
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let picked = os_dialogs::choose_save_file(
-                    "Save submission .zip for offline review",
-                    "Addon zips",
-                    &["zip"],
-                    &default_name,
-                );
+                let picked = os_dialogs::choose_file(os_dialogs::FileDialogSpec {
+                    title: "Save submission .zip for offline review",
+                    filter_name: "Addon zips",
+                    extensions: &["zip"],
+                    default_name: &default_name,
+                    save: true,
+                });
                 ctx.file_dialog_open.store(false, Ordering::SeqCst);
                 let Some(dest_str) = picked else { return };
                 let dest_path = std::path::PathBuf::from(dest_str);

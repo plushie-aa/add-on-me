@@ -2,10 +2,86 @@
 
 import { Theme, Colors, SourceItem } from "theme.slint";
 import { PublishState } from "state.slint";
-import { ScrollView, Spinner, AccentButton, SoftButton, Badge, SettingsTab, Card } from "components.slint";
+import { ScrollView, Spinner, AccentButton, SoftButton, Badge, SettingsTab, Card, VCenter, SubCard, AlertBanner } from "components.slint";
 import { PublishSubmitTab } from "publish_submit.slint";
 import { PublishAddonsTab } from "publish_addons.slint";
 import { PublishKeyTab, PublishReviewTab } from "publish_review.slint";
+
+component ServerNavItem inherits Rectangle {
+    in property <SourceItem> src;
+    in property <bool> selected;
+    callback clicked();
+
+    height: 44px;
+    border-radius: 8px;
+    background: root.selected
+        ? Theme.accent.with-alpha(0.16)
+        : (ta.has-hover ? Colors.subtle-fill : transparent);
+    border-width: root.selected ? 1px : 0px;
+    border-color: Theme.accent.with-alpha(0.45);
+    animate background { duration: 90ms; }
+    accessible-role: tab;
+    accessible-label: root.src.name;
+    accessible-action-default => { root.clicked(); }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 10px;
+        spacing: 8px;
+        VCenter {
+            Rectangle {
+                width: 3px;
+                height: 22px;
+                border-radius: 1.5px;
+                background: root.selected ? Theme.accent : transparent;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.src.name;
+                color: root.selected ? Colors.text : Colors.text-soft;
+                font-size: 13px;
+                font-weight: root.selected ? 600 : 500;
+                overflow: elide;
+            }
+            HorizontalLayout {
+                spacing: 5px;
+                alignment: start;
+                VCenter {
+                    Rectangle {
+                        width: 6px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: !root.src.auth-enabled ? Colors.muted
+                            : root.src.auth-user == "" ? Colors.attention
+                            : root.src.pending-reviews > 0 ? Colors.attention
+                            : root.src.publish-enabled ? Colors.ok
+                            : Colors.muted;
+                    }
+                }
+                Text {
+                    text: !root.src.auth-enabled ? "No Discord auth"
+                        : root.src.auth-user == "" ? "Sign in required"
+                        : !root.src.publish-enabled ? "Publishing off"
+                        : root.src.pending-reviews > 0 ? "@" + root.src.auth-user + " · " + root.src.pending-reviews + " to review"
+                        : root.src.is-reviewer ? "@" + root.src.auth-user + " · Reviewer"
+                        : "@" + root.src.auth-user;
+                    color: root.src.pending-reviews > 0 ? Colors.attention
+                        : (root.src.auth-user != "" && root.src.publish-enabled ? Colors.ok : Colors.muted);
+                    font-size: 11px;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
 
 export component PublishPage inherits Rectangle {
     in property <bool> busy;
@@ -47,74 +123,10 @@ export component PublishPage inherits Rectangle {
                         spacing: 0px;
                         for src in root.sources: VerticalLayout {
                             padding-bottom: src.kind == "signed" ? 6px : 0px;
-                            if src.kind == "signed": Rectangle {
-                                height: 44px;
-                                border-radius: 8px;
-                                background: src.url == PublishState.selected-server-url
-                                    ? Theme.accent.with-alpha(0.16)
-                                    : (srv-ta.has-hover ? Colors.subtle-fill : transparent);
-                                border-width: src.url == PublishState.selected-server-url ? 1px : 0px;
-                                border-color: Theme.accent.with-alpha(0.45);
-                                animate background { duration: 90ms; }
-                                HorizontalLayout {
-                                    padding-left: 8px;
-                                    padding-right: 10px;
-                                    spacing: 8px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: 3px;
-                                            height: 22px;
-                                            border-radius: 1.5px;
-                                            background: src.url == PublishState.selected-server-url ? Theme.accent : transparent;
-                                        }
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        horizontal-stretch: 1;
-                                        spacing: 2px;
-                                        Text {
-                                            text: src.name;
-                                            color: src.url == PublishState.selected-server-url ? Colors.text : Colors.text-soft;
-                                            font-size: 13px;
-                                            font-weight: src.url == PublishState.selected-server-url ? 600 : 500;
-                                            overflow: elide;
-                                        }
-                                        HorizontalLayout {
-                                            spacing: 5px;
-                                            alignment: start;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    width: 6px;
-                                                    height: 6px;
-                                                    border-radius: 3px;
-                                                    background: !src.auth-enabled ? Colors.muted
-                                                        : src.auth-user == "" ? Colors.attention
-                                                        : src.pending-reviews > 0 ? Colors.attention
-                                                        : src.publish-enabled ? Colors.ok
-                                                        : Colors.muted;
-                                                }
-                                            }
-                                            Text {
-                                                text: !src.auth-enabled ? "No Discord auth"
-                                                    : src.auth-user == "" ? "Sign in required"
-                                                    : !src.publish-enabled ? "Publishing off"
-                                                    : src.pending-reviews > 0 ? "@" + src.auth-user + " · " + src.pending-reviews + " to review"
-                                                    : src.is-reviewer ? "@" + src.auth-user + " · Reviewer"
-                                                    : "@" + src.auth-user;
-                                                color: src.pending-reviews > 0 ? Colors.attention
-                                                    : (src.auth-user != "" && src.publish-enabled ? Colors.ok : Colors.muted);
-                                                font-size: 11px;
-                                                overflow: elide;
-                                            }
-                                        }
-                                    }
-                                }
-                                srv-ta := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { PublishState.select-server(src.url); }
-                                }
+                            if src.kind == "signed": ServerNavItem {
+                                src: src;
+                                selected: src.url == PublishState.selected-server-url;
+                                clicked => { PublishState.select-server(src.url); }
                             }
                         }
                     }
@@ -194,15 +206,8 @@ export component PublishPage inherits Rectangle {
                                 font-weight: 700;
                                 vertical-alignment: center;
                             }
-                            if root.publish-ready: VerticalLayout {
-                                alignment: center;
-                                Badge {
-                                    text: "Publishing enabled";
-                                    tint: Colors.ok;
-                                }
-                            }
-                            if root.publish-ready && PublishState.is-reviewer: VerticalLayout {
-                                alignment: center;
+                            if root.publish-ready: VCenter { Badge { text: "Publishing enabled"; tint: Colors.ok; } }
+                            if root.publish-ready && PublishState.is-reviewer: VCenter {
                                 Badge {
                                     text: PublishState.pending-review-total > 0
                                         ? "Reviewer · " + PublishState.pending-review-total + " pending"
@@ -210,12 +215,8 @@ export component PublishPage inherits Rectangle {
                                     tint: PublishState.pending-review-total > 0 ? Colors.attention : Colors.members;
                                 }
                             }
-                            if PublishState.selected-server-url != "" && PublishState.server-signed-in && !PublishState.server-publish-enabled: VerticalLayout {
-                                alignment: center;
-                                Badge {
-                                    text: "Publishing disabled";
-                                    tint: Colors.muted;
-                                }
+                            if PublishState.selected-server-url != "" && PublishState.server-signed-in && !PublishState.server-publish-enabled: VCenter {
+                                Badge { text: "Publishing disabled"; tint: Colors.muted; }
                             }
                         }
                         Text {
@@ -229,12 +230,10 @@ export component PublishPage inherits Rectangle {
                             overflow: elide;
                         }
                     }
-                    if PublishState.selected-server-url != "": VerticalLayout {
-                        alignment: center;
+                    if PublishState.selected-server-url != "": VCenter {
                         SoftButton {
                             text: "Refresh";
                             height: 30px;
-                            pad-x: 12px;
                             enabled: !root.busy;
                             clicked => { PublishState.refresh-publish(); }
                         }
@@ -242,16 +241,10 @@ export component PublishPage inherits Rectangle {
                 }
 
                 // Pending review callout banner when a reviewer is viewing another tab
-                if root.publish-ready && PublishState.is-reviewer && PublishState.pending-review-total > 0 && PublishState.publish-tab != 3: Rectangle {
-                    background: Colors.attention.with-alpha(0.12);
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: Colors.attention.with-alpha(0.4);
+                if root.publish-ready && PublishState.is-reviewer && PublishState.pending-review-total > 0 && PublishState.publish-tab != 3: AlertBanner {
+                    pad: 12px;
+                    stroke-alpha: 0.4;
                     HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 12px;
-                        padding-top: 10px;
-                        padding-bottom: 10px;
                         spacing: 12px;
                         Text {
                             horizontal-stretch: 1;
@@ -309,10 +302,7 @@ export component PublishPage inherits Rectangle {
                                 }
                                 if src.signing-in: HorizontalLayout {
                                     spacing: 8px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Spinner { indeterminate: true; width: 14px; height: 14px; }
-                                    }
+                                    VCenter { Spinner { indeterminate: true; width: 14px; height: 14px; } }
                                     Text {
                                         text: "Waiting for Discord sign-in in browser…";
                                         color: Colors.text-soft;
@@ -334,43 +324,31 @@ export component PublishPage inherits Rectangle {
                     title: "Publishing isn't enabled on this server";
                     hint: PublishState.selected-server-name + " isn't accepting in-client addon submissions right now.";
 
-                    Rectangle {
-                        background: Colors.inset;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Colors.border;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 6px;
+                    SubCard {
+                        gap: 6px;
+                        Text {
+                            text: "For server admins";
+                            color: Colors.text;
+                            font-size: 12px;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "Start addon-server with a signing key and reviewer role to enable author uploads and moderator reviews:";
+                            color: Colors.text-soft;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                        }
+                        SubCard {
+                            fill: Colors.window;
+                            radius: 6px;
+                            pad: 8px;
+                            gap: 0px;
                             Text {
-                                text: "For server admins";
-                                color: Colors.text;
-                                font-size: 12px;
-                                font-weight: 600;
-                            }
-                            Text {
-                                text: "Start addon-server with a signing key and reviewer role to enable author uploads and moderator reviews:";
-                                color: Colors.text-soft;
+                                text: "--publish-key <signing.key> --publish-reviewer-role <role-id>";
+                                color: Theme.accent;
+                                font-family: "monospace";
                                 font-size: 12px;
                                 wrap: word-wrap;
-                            }
-                            Rectangle {
-                                background: Colors.window;
-                                border-radius: 6px;
-                                border-width: 1px;
-                                border-color: Colors.border;
-                                HorizontalLayout {
-                                    padding: 8px;
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    Text {
-                                        text: "--publish-key <signing.key> --publish-reviewer-role <role-id>";
-                                        color: Theme.accent;
-                                        font-family: "monospace";
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                    }
-                                }
                             }
                         }
                     }
@@ -391,13 +369,11 @@ export component PublishPage inherits Rectangle {
                     spacing: 14px;
 
                     // Compact key mismatch alert banner
-                    if PublishState.author-key-mismatch: Rectangle {
-                        background: Colors.attention.with-alpha(0.11);
-                        border-radius: 10px;
-                        border-width: 1px;
-                        border-color: Colors.attention.with-alpha(0.45);
+                    if PublishState.author-key-mismatch: AlertBanner {
+                        radius: 10px;
+                        pad: 14px;
+                        fill-alpha: 0.11;
                         HorizontalLayout {
-                            padding: 14px;
                             spacing: 12px;
                             VerticalLayout {
                                 horizontal-stretch: 1;
@@ -415,8 +391,7 @@ export component PublishPage inherits Rectangle {
                                     wrap: word-wrap;
                                 }
                             }
-                            VerticalLayout {
-                                alignment: center;
+                            VCenter {
                                 AccentButton {
                                     text: "Rotate & replace key";
                                     height: 30px;

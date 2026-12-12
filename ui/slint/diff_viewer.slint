@@ -2,7 +2,153 @@
 
 import { Theme, Colors } from "theme.slint";
 import { PublishState } from "state.slint";
-import { ScrollView } from "controls.slint";
+import { ScrollView, SoftButton, CopyButton } from "controls.slint";
+import { FieldLabel } from "layout.slint";
+
+// Diff / Full-file mode toggle + Copy button for the currently selected submission file.
+export component SubmissionDiffControls inherits HorizontalLayout {
+    in property <string> copy-tag;
+    callback copy-text(string, string);
+    property <bool> valid-sel: PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length;
+    spacing: 4px;
+
+    if root.valid-sel && PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-files[PublishState.inspect-selected].has-preview: HorizontalLayout {
+        spacing: 4px;
+        SoftButton {
+            text: "Diff";
+            size: "xs";
+            enabled: !PublishState.inspect-show-diff;
+            clicked => { PublishState.inspect-show-diff = true; }
+        }
+        SoftButton {
+            text: "Full file";
+            size: "xs";
+            enabled: PublishState.inspect-show-diff;
+            clicked => { PublishState.inspect-show-diff = false; }
+        }
+    }
+    if root.valid-sel && PublishState.inspect-files[PublishState.inspect-selected].has-preview: CopyButton {
+        size: "xs";
+        value: PublishState.inspect-files[PublishState.inspect-selected].preview;
+        tag: root.copy-tag;
+        copy-text(v, t) => { root.copy-text(v, t); }
+    }
+}
+
+// Top toolbar for inline and modal submission inspection: prev/next, Changed/All, and Expand or Diff controls.
+export component SubmissionInspectBar inherits HorizontalLayout {
+    in property <bool> modal: false;
+    callback copy-text(string, string);
+    spacing: 8px;
+
+    if !root.modal: FieldLabel {
+        text: "Staged Archive Files (" + PublishState.inspect-files.length + ")";
+        vertical-alignment: center;
+    }
+    if !root.modal && PublishState.inspect-diff-summary != "": Rectangle {
+        background: Theme.accent.with-alpha(0.12);
+        border-radius: 4px;
+        HorizontalLayout {
+            padding-left: 7px;
+            padding-right: 7px;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            Text {
+                text: PublishState.inspect-diff-summary;
+                color: Colors.text-soft;
+                font-size: 11px;
+                vertical-alignment: center;
+            }
+        }
+    }
+    if !root.modal: Rectangle { horizontal-stretch: 1; }
+    if root.modal || PublishState.inspect-files.length > 1: HorizontalLayout {
+        spacing: root.modal ? 8px : 4px;
+        SoftButton {
+            text: root.modal ? "← Prev file" : "↑ Prev";
+            size: root.modal ? "sm" : "xs";
+            enabled: PublishState.inspect-files.length > 1;
+            clicked => { PublishState.step-inspect-file(-1); }
+        }
+        SoftButton {
+            text: root.modal ? "Next file →" : "↓ Next";
+            size: root.modal ? "sm" : "xs";
+            enabled: PublishState.inspect-files.length > 1;
+            clicked => { PublishState.step-inspect-file(1); }
+        }
+    }
+    if !root.modal: SoftButton {
+        text: "Expand";
+        size: "xs";
+        clicked => { PublishState.inspect-modal-open = true; }
+    }
+    if PublishState.inspect-is-update && PublishState.inspect-changed-count > 0: HorizontalLayout {
+        spacing: 4px;
+        SoftButton {
+            text: "Changed (" + PublishState.inspect-changed-count + ")";
+            size: "xs";
+            enabled: !PublishState.inspect-changed-only;
+            clicked => {
+                PublishState.inspect-changed-only = true;
+                PublishState.step-inspect-file(0);
+            }
+        }
+        SoftButton {
+            text: "All (" + PublishState.inspect-files.length + ")";
+            size: "xs";
+            enabled: PublishState.inspect-changed-only;
+            clicked => { PublishState.inspect-changed-only = false; }
+        }
+    }
+    if root.modal: Rectangle { horizontal-stretch: 1; }
+    if root.modal: SubmissionDiffControls {
+        copy-tag: "inspect-modal";
+        copy-text(v, t) => { root.copy-text(v, t); }
+    }
+}
+
+// Selected-file metadata header + removed notice (+ inline Diff/Full/Copy controls when not modal).
+export component SubmissionFileHeader inherits VerticalLayout {
+    in property <bool> modal: false;
+    callback copy-text(string, string);
+    property <bool> valid-sel: PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length;
+    spacing: 4px;
+
+    if root.valid-sel: HorizontalLayout {
+        padding: root.modal ? 8px : 0px;
+        padding-bottom: root.modal ? 4px : 0px;
+        spacing: root.modal ? 6px : 8px;
+        Text {
+            horizontal-stretch: 1;
+            text: (PublishState.inspect-files[PublishState.inspect-selected].change != ""
+                    ? "[" + PublishState.inspect-files[PublishState.inspect-selected].change + "]  "
+                    : "")
+                + PublishState.inspect-files[PublishState.inspect-selected].path
+                + (root.modal ? "  ·  " + PublishState.inspect-files[PublishState.inspect-selected].size : "")
+                + "  ·  sha256: " + PublishState.inspect-files[PublishState.inspect-selected].sha256;
+            color: Colors.muted;
+            font-family: "monospace";
+            font-size: 11px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if !root.modal: SubmissionDiffControls {
+            copy-tag: "inspect-inline";
+            copy-text(v, t) => { root.copy-text(v, t); }
+        }
+    }
+    if root.valid-sel && PublishState.inspect-files[PublishState.inspect-selected].change == "removed"
+        && (root.modal || PublishState.inspect-files[PublishState.inspect-selected].has-preview): HorizontalLayout {
+        padding-left: root.modal ? 8px : 0px;
+        padding-right: root.modal ? 8px : 0px;
+        padding-bottom: root.modal ? 4px : 0px;
+        Text {
+            text: root.modal ? "Removed in this update." : "Removed in this update (showing previous live file):";
+            color: Colors.error;
+            font-size: 11px;
+        }
+    }
+}
 
 export component SubmissionFileList inherits ScrollView {
     in property <bool> show-meta: true;

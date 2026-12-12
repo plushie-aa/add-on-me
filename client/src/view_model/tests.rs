@@ -1,4 +1,4 @@
-use super::list::{addon_monogram, empty_list_item, format_compact_metrics};
+use super::list::{addon_monogram, format_compact_metrics};
 use super::*;
 use crate::AddonRow;
 
@@ -95,61 +95,56 @@ fn app_window_renders_list_grid_and_expanded_without_recursion() {
             card_key: format!("https://example.test|{id}").into(),
             name: format!("Addon {id}").into(),
             description: "Sample addon".into(),
-            ..AddonRow::default()
+            ..Default::default()
+        };
+        let heading = ListItem {
+            kind: "source".into(),
+            title: "Test Server".into(),
+            key: "https://example.test".into(),
+            section: "server".into(),
+            section_has_body: true,
+            count: 2,
+            ..Default::default()
+        };
+        let addon_item = |id: &str| ListItem {
+            kind: "addon".into(),
+            addon: sample_addon(id),
+            ..Default::default()
         };
         let list_items = vec![
+            heading.clone(),
             ListItem {
-                kind: "source".into(),
-                title: "Test Server".into(),
-                key: "https://example.test".into(),
-                section: "server".into(),
-                section_has_body: true,
-                count: 2,
-                ..empty_list_item()
-            },
-            ListItem {
-                kind: "addon".into(),
-                addon: sample_addon("a1"),
                 section_first: true,
-                ..empty_list_item()
+                ..addon_item("a1")
             },
             ListItem {
-                kind: "addon".into(),
-                addon: sample_addon("a2"),
                 section_last: true,
-                ..empty_list_item()
+                ..addon_item("a2")
             },
         ];
         sync_list_items(&ui, list_items.clone());
         render();
 
+        let notes = "## Changes\n- Added feature\n- Fixed bug";
         ui.set_expanded_key("https://example.test|a1".into());
         ui.set_expanded_details(AddonDetails {
-            release_notes: "## Changes\n- Added feature\n- Fixed bug".into(),
-            release_notes_blocks: markdown_text_blocks("## Changes\n- Added feature\n- Fixed bug"),
-            ..AddonDetails::default()
+            release_notes: notes.into(),
+            release_notes_blocks: markdown_text_blocks(notes),
+            ..Default::default()
         });
         sync_list_items(&ui, list_items);
         render();
 
         // 3. Grid mode with expanded card.
         let grid_items = vec![
-            ListItem {
-                kind: "source".into(),
-                title: "Test Server".into(),
-                key: "https://example.test".into(),
-                section: "server".into(),
-                section_has_body: true,
-                count: 2,
-                ..empty_list_item()
-            },
+            heading,
             ListItem {
                 kind: "addon-grid-row".into(),
                 grid_cols: 2,
                 section_first: true,
                 section_last: true,
-                grid_cards: ModelRc::from(Rc::new(VecModel::from(vec![sample_addon("a1"), sample_addon("a2")]))),
-                ..empty_list_item()
+                grid_cards: model_rc(vec![sample_addon("a1"), sample_addon("a2")]),
+                ..Default::default()
             },
         ];
         ui.set_grid_view(true);
@@ -158,26 +153,23 @@ fn app_window_renders_list_grid_and_expanded_without_recursion() {
 
         // 4. Sliding-window pagination (3-page cap, load-more, load-prev, and reset).
         reset_list_pagination();
-        let big_list: Vec<ListItem> = (0..250)
-            .map(|i| ListItem {
-                kind: "addon".into(),
-                addon: sample_addon(&format!("a{i}")),
-                ..empty_list_item()
-            })
-            .collect();
-        sync_list_items(&ui, big_list);
-        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE + 1);
-        assert_eq!(ui.get_items().row_data(list::LIST_PAGE_SIZE).unwrap().kind, "load-more");
+        sync_list_items(&ui, (0..250).map(|i| addon_item(&format!("a{i}"))).collect());
+        let p = list::LIST_PAGE_SIZE;
+        assert_eq!(ui.get_items().row_count(), p + 1);
+        assert_eq!(ui.get_items().row_data(p).unwrap().kind, "load-more");
 
-        assert!(load_more_list_items(&ui)); // 0..120 + load-more
-        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE * 2 + 1);
-        assert!(load_more_list_items(&ui)); // 0..180 + load-more
-        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE * 3 + 1);
-        assert!(load_more_list_items(&ui)); // slides to 60..240 -> load-prev + 180 + load-more
-        assert_eq!(ui.get_items().row_data(0).unwrap().kind, "load-prev");
-        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE * 3 + 2);
-        assert!(load_more_list_items(&ui)); // slides to 70..250 -> load-prev + 180
-        assert_eq!(ui.get_items().row_count(), list::LIST_PAGE_SIZE * 3 + 1);
+        for (expected_len, has_prev) in [
+            (p * 2 + 1, false),
+            (p * 3 + 1, false),
+            (p * 3 + 2, true),
+            (p * 3 + 1, true),
+        ] {
+            assert!(load_more_list_items(&ui));
+            assert_eq!(ui.get_items().row_count(), expected_len);
+            if has_prev {
+                assert_eq!(ui.get_items().row_data(0).unwrap().kind, "load-prev");
+            }
+        }
         assert!(!load_more_list_items(&ui)); // reached end
         assert!(load_prev_list_items(&ui)); // slides back
         assert_eq!(ui.get_items().row_data(0).unwrap().kind, "load-prev");

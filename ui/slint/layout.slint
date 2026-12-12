@@ -1,7 +1,51 @@
 // Structural layout containers: tabs, cards, form sections, labeled inputs, and modal dialog shell.
 
 import { Theme, Colors } from "theme.slint";
-import { LineEdit } from "controls.slint";
+import { LineEdit, Switch, VCenter } from "controls.slint";
+
+export { VCenter }
+
+// Bordered inset/nested card container used inside Cards, FormSections, and dialogs.
+export component SubCard inherits Rectangle {
+    in property <color> fill: Colors.inset;
+    in property <color> stroke: Colors.border;
+    in property <length> stroke-width: 1px;
+    in property <length> radius: 8px;
+    in property <length> pad: 12px;
+    in property <length> gap: 8px;
+
+    background: root.fill;
+    border-radius: root.radius;
+    border-width: root.stroke-width;
+    border-color: root.stroke;
+
+    VerticalLayout {
+        padding: root.pad;
+        spacing: root.gap;
+        @children
+    }
+}
+
+// Tinted alert / callout banner with matching border.
+export component AlertBanner inherits Rectangle {
+    in property <color> tone: Colors.attention;
+    in property <length> radius: 8px;
+    in property <length> pad: 10px;
+    in property <length> gap: 4px;
+    in property <float> fill-alpha: 0.12;
+    in property <float> stroke-alpha: 0.45;
+
+    background: root.tone.with-alpha(root.fill-alpha);
+    border-radius: root.radius;
+    border-width: 1px;
+    border-color: root.tone.with-alpha(root.stroke-alpha);
+
+    VerticalLayout {
+        padding: root.pad;
+        spacing: root.gap;
+        @children
+    }
+}
 
 // One tab of the settings page's side bar.
 export component SettingsTab inherits Rectangle {
@@ -137,29 +181,115 @@ export component FormSection inherits VerticalLayout {
     }
 }
 
-// Standard labeled LineEdit field with optional helper hint and inline validation error.
-export component LabeledInput inherits VerticalLayout {
+// Labeled form field container with FieldLabel, custom @children, and optional error/hint text.
+export component FormField inherits VerticalLayout {
     in property <string> label;
-    in property <string> placeholder;
     in property <string> hint;
     in property <string> error;
-    in-out property <string> text;
-    callback edited(string);
     spacing: 6px;
 
     FieldLabel { text: root.label; }
-    LineEdit {
-        placeholder-text: root.placeholder;
-        text <=> root.text;
-        edited(val) => { root.edited(val); }
-    }
-    Text {
-        visible: root.error != "" || root.hint != "";
-        max-height: (root.error != "" || root.hint != "") ? 10000px : 0px;
+    @children
+    if root.error != "" || root.hint != "": Text {
         text: root.error != "" ? root.error : root.hint;
         color: root.error != "" ? Colors.error : Colors.muted;
         font-size: 11px;
         wrap: word-wrap;
+    }
+}
+
+// Standard labeled LineEdit field with optional helper hint and inline validation error.
+export component LabeledInput inherits FormField {
+    in property <string> placeholder;
+    in-out property <string> text;
+    callback edited(string);
+    callback accepted(string);
+
+    LineEdit {
+        placeholder-text: root.placeholder;
+        text <=> root.text;
+        edited(val) => { root.edited(val); }
+        accepted(val) => { root.accepted(val); }
+    }
+}
+
+// Accent hoverable clickable link text.
+export component LinkText inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 12px;
+    in property <bool> align-end: false;
+    in property <bool> wrap: false;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+
+    HorizontalLayout {
+        alignment: root.align-end ? end : start;
+        Text {
+            text: root.text;
+            color: ta.has-hover ? Theme.accent.brighter(0.2) : Theme.accent;
+            font-size: root.font-size;
+            vertical-alignment: center;
+            wrap: root.wrap ? word-wrap : no-wrap;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Fixed-width muted key label beside value content.
+export component KeyValueRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <length> label-width: 90px;
+    in property <length> font-size: 12px;
+    in property <bool> center-label: true;
+    spacing: 10px;
+
+    Text {
+        width: root.label-width;
+        text: root.label;
+        color: Colors.muted;
+        font-size: root.font-size;
+        vertical-alignment: root.center-label ? center : top;
+    }
+    @children
+}
+
+// Switch control with optional helper hint underneath and optional trailing content.
+export component ToggleRow inherits VerticalLayout {
+    in property <string> title;
+    in property <string> hint;
+    in property <color> hint-color: Colors.muted;
+    in property <length> hint-size: 11px;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <bool> controlled: false;
+    callback toggled();
+
+    spacing: root.hint != "" ? 4px : 0px;
+
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        VCenter {
+            Switch {
+                text: root.title;
+                checked <=> root.checked;
+                enabled: root.enabled;
+                controlled: root.controlled;
+                toggled => { root.toggled(); }
+            }
+        }
+        @children
+    }
+    if root.hint != "": FieldHint {
+        text: root.hint;
+        color: root.hint-color;
+        font-size: root.hint-size;
     }
 }
 
@@ -175,12 +305,17 @@ export component ModalDialog inherits Rectangle {
     in property <color> card-border-color: Colors.border;
     in property <length> card-border-width: 1px;
     callback close-requested();
+    callback key-pressed(KeyEvent) -> EventResult;
 
     x: 0;
     y: 0;
     width: 100%;
     height: 100%;
     background: #000000a8;
+
+    init => {
+        dialog-focus.focus();
+    }
 
     TouchArea {
         clicked => { if root.closable { root.close-requested(); } }
@@ -203,53 +338,62 @@ export component ModalDialog inherits Rectangle {
         drop-shadow-offset-y: 8px;
         drop-shadow-color: #00000099;
         TouchArea { }
-        body := VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
-            HorizontalLayout {
-                vertical-stretch: 0;
-                spacing: 10px;
-                Rectangle { width: 4px; border-radius: 2px; background: root.accent-color; }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    spacing: root.subtitle != "" ? 2px : 0px;
-                    Text {
-                        text: root.title;
-                        font-size: 17px;
-                        font-weight: 700;
-                        color: root.accent-color == Colors.attention ? Colors.attention : Colors.text;
-                        overflow: elide;
-                    }
-                    Text {
-                        visible: root.subtitle != "";
-                        max-height: root.subtitle != "" ? 10000px : 0px;
-                        text: root.subtitle;
-                        font-size: 12px;
-                        color: Colors.muted;
-                        overflow: elide;
-                    }
+        dialog-focus := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape && root.closable {
+                    root.close-requested();
+                    return accept;
                 }
-                Rectangle {
-                    visible: root.closable;
-                    width: root.closable ? 28px : 0px;
-                    height: 28px;
-                    border-radius: 14px;
-                    background: close-touch.has-hover ? Colors.card-hover : transparent;
-                    Text {
-                        text: "×";
-                        color: Colors.muted;
-                        font-size: 18px;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    close-touch := TouchArea {
-                        enabled: root.closable;
-                        mouse-cursor: pointer;
-                        clicked => { root.close-requested(); }
-                    }
-                }
+                root.key-pressed(event)
             }
-            @children
+            body := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                HorizontalLayout {
+                    vertical-stretch: 0;
+                    spacing: 10px;
+                    Rectangle { width: 4px; border-radius: 2px; background: root.accent-color; }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: root.subtitle != "" ? 2px : 0px;
+                        Text {
+                            text: root.title;
+                            font-size: 17px;
+                            font-weight: 700;
+                            color: root.accent-color == Colors.attention ? Colors.attention : Colors.text;
+                            overflow: elide;
+                        }
+                        Text {
+                            visible: root.subtitle != "";
+                            max-height: root.subtitle != "" ? 10000px : 0px;
+                            text: root.subtitle;
+                            font-size: 12px;
+                            color: Colors.muted;
+                            overflow: elide;
+                        }
+                    }
+                    Rectangle {
+                        visible: root.closable;
+                        width: root.closable ? 28px : 0px;
+                        height: 28px;
+                        border-radius: 14px;
+                        background: close-touch.has-hover ? Colors.card-hover : transparent;
+                        Text {
+                            text: "×";
+                            color: Colors.muted;
+                            font-size: 18px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        close-touch := TouchArea {
+                            enabled: root.closable;
+                            mouse-cursor: pointer;
+                            clicked => { root.close-requested(); }
+                        }
+                    }
+                }
+                @children
+            }
         }
     }
 }

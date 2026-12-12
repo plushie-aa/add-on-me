@@ -1,8 +1,10 @@
 //! Publish Studio and Moderator Review Queue view-model mapping.
 
-use std::{collections::HashSet, rc::Rc};
+use std::collections::HashSet;
 
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, SharedString};
+
+use super::model_rc;
 
 use crate::{
     app, AppWindow, PublishAddonItem, PublishCollabRequestItem, PublishCollaboratorItem, PublishGuildRoleItem,
@@ -93,9 +95,9 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
                 require_roles_csv: require_roles_csv.into(),
                 require_roles_count,
                 warning: a.warning.into(),
-                collaborators: ModelRc::from(Rc::new(VecModel::from(collaborators))),
-                pending_collaborators: ModelRc::from(Rc::new(VecModel::from(pending_collaborators))),
-                sync_files: ModelRc::from(Rc::new(VecModel::from(sync_files))),
+                collaborators: model_rc(collaborators),
+                pending_collaborators: model_rc(pending_collaborators),
+                sync_files: model_rc(sync_files),
             }
         })
         .collect();
@@ -131,13 +133,13 @@ pub fn apply_publish(ui: &AppWindow, data: PublishViewData) {
         .filter(|a| a.is_owner || a.is_collaborator)
         .map(|a| format!("{} ({}) — v{}", a.name, a.id, a.version).into())
         .collect();
-    ps.set_my_addons(ModelRc::from(Rc::new(VecModel::from(my_addons))));
-    ps.set_my_updatable_addon_labels(ModelRc::from(Rc::new(VecModel::from(my_updatable_labels))));
-    ps.set_my_submissions(ModelRc::from(Rc::new(VecModel::from(my_submissions))));
-    ps.set_pending_reviews(ModelRc::from(Rc::new(VecModel::from(pending_reviews))));
-    ps.set_pending_collab_reviews(ModelRc::from(Rc::new(VecModel::from(pending_collabs))));
+    ps.set_my_addons(model_rc(my_addons));
+    ps.set_my_updatable_addon_labels(model_rc(my_updatable_labels));
+    ps.set_my_submissions(model_rc(my_submissions));
+    ps.set_pending_reviews(model_rc(pending_reviews));
+    ps.set_pending_collab_reviews(model_rc(pending_collabs));
     ps.set_pending_review_total(total_reviews);
-    ps.set_guild_roles(ModelRc::from(Rc::new(VecModel::from(guild_roles))));
+    ps.set_guild_roles(model_rc(guild_roles));
 }
 
 fn map_collab_req(r: addon_shared::publish::CollaboratorRequestInfo) -> PublishCollabRequestItem {
@@ -172,7 +174,7 @@ fn map_submission(s: addon_shared::publish::SubmissionSummary) -> PublishSubmiss
         size: app::human_size(s.zip_size).into(),
         sync_count: s.sync_files.len() as i32,
         warnings: warnings.into(),
-        warning_lines: ModelRc::from(Rc::new(VecModel::from(warning_lines))),
+        warning_lines: model_rc(warning_lines),
         notes: s.notes.into(),
         created_at: s.created_at.into(),
         review_note: s.review_note.into(),

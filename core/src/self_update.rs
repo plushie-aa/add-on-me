@@ -85,10 +85,6 @@ pub enum CheckOutcome {
     NoTargetForPlatform { version: String, target: String },
 }
 
-fn now_unix_secs() -> i64 {
-    addon_shared::now_unix_secs()
-}
-
 /// Verifies Ed25519 signature, expiry, and monotonic version/release, selecting the target binary.
 pub fn evaluate_release(
     release: &ClientRelease,
@@ -98,7 +94,14 @@ pub fn evaluate_release(
     target: &str,
 ) -> Result<CheckOutcome> {
     let keys = parse_key_list(pinned_keys);
-    evaluate_release_at(release, &keys, current_version, min_release, target, now_unix_secs())
+    evaluate_release_at(
+        release,
+        &keys,
+        current_version,
+        min_release,
+        target,
+        addon_shared::now_unix_secs(),
+    )
 }
 
 pub fn evaluate_release_at(
@@ -592,125 +595,58 @@ mod tests {
 
     #[test]
     fn evaluates_signatures_versions_expiry_rotation_and_rollbacks() {
-        let key1 = SigningKey::from_bytes(&[11u8; 32]);
-        let key2 = SigningKey::from_bytes(&[12u8; 32]);
-        let key3 = SigningKey::from_bytes(&[13u8; 32]);
-        let pub1 = format_public_key(&key1.verifying_key());
-        let pub2 = format_public_key(&key2.verifying_key());
-        let pub3 = format_public_key(&key3.verifying_key());
-
+        let (key1, key2, key3) = (
+            SigningKey::from_bytes(&[11u8; 32]),
+            SigningKey::from_bytes(&[12u8; 32]),
+            SigningKey::from_bytes(&[13u8; 32]),
+        );
+        let (pub1, pub2, pub3) = (
+            format_public_key(&key1.verifying_key()),
+            format_public_key(&key2.verifying_key()),
+            format_public_key(&key3.verifying_key()),
+        );
         let rel = sample_release("0.2.0", 2, Some("2028-01-01T00:00:00Z"), &key1);
         let before_exp = addon_shared::parse_utc_timestamp_secs("2027-06-01T00:00:00Z").unwrap();
         let after_exp = addon_shared::parse_utc_timestamp_secs("2028-02-01T00:00:00Z").unwrap();
 
-        let outcome = evaluate_release_at(
-            &rel,
-            std::slice::from_ref(&pub1),
-            "0.1.0",
-            0,
-            "windows-x86_64",
-            before_exp,
-        )
-        .unwrap();
-        assert!(matches!(outcome, CheckOutcome::Available(u) if u.version == "0.2.0" && u.release == 2));
+        let eval = |r: &ClientRelease, keys: &[String], cur: &str, min_rel: u64, tgt: &str, now: i64| {
+            evaluate_release_at(r, keys, cur, min_rel, tgt, now)
+        };
+
+        assert!(
+            matches!(eval(&rel, std::slice::from_ref(&pub1), "0.1.0", 0, "windows-x86_64", before_exp).unwrap(), CheckOutcome::Available(u) if u.version == "0.2.0" && u.release == 2)
+        );
 
         let rel_k2 = sample_release("0.2.0", 2, Some("2028-01-01T00:00:00Z"), &key2);
-        let rot = evaluate_release_at(
-            &rel_k2,
-            &[pub1.clone(), pub2.clone()],
-            "0.1.0",
-            0,
-            "windows-x86_64",
-            before_exp,
-        )
-        .unwrap();
-        assert!(matches!(rot, CheckOutcome::Available(_)));
+        assert!(matches!(
+            eval(&rel_k2, &[pub1.clone(), pub2], "0.1.0", 0, "windows-x86_64", before_exp).unwrap(),
+            CheckOutcome::Available(_)
+        ));
 
-        let exp_err = evaluate_release_at(
-            &rel,
-            std::slice::from_ref(&pub1),
-            "0.2.0",
-            1,
-            "windows-x86_64",
-            after_exp,
-        )
-        .unwrap_err();
-        assert!(exp_err.to_string().contains("expired"), "{exp_err}");
+        for cur in ["0.2.0", "0.3.0"] {
+            assert_eq!(
+                eval(&rel, std::slice::from_ref(&pub1), cur, 1, "windows-x86_64", before_exp).unwrap(),
+                CheckOutcome::UpToDate
+            );
+        }
 
-        assert_eq!(
-            evaluate_release_at(
-                &rel,
-                std::slice::from_ref(&pub1),
-                "0.2.0",
-                1,
-                "windows-x86_64",
-                before_exp
-            )
-            .unwrap(),
-            CheckOutcome::UpToDate
-        );
-        assert_eq!(
-            evaluate_release_at(
-                &rel,
-                std::slice::from_ref(&pub1),
-                "0.3.0",
-                1,
-                "windows-x86_64",
-                before_exp
-            )
-            .unwrap(),
-            CheckOutcome::UpToDate
-        );
-
-        let err = evaluate_release_at(
-            &rel,
-            std::slice::from_ref(&pub1),
-            "0.1.0",
-            2,
-            "windows-x86_64",
-            before_exp,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("rollback"), "{err}");
-
-        // Monotonic release rollback must be flagged even when `version <= current` (not silently UpToDate).
-        let err_rollback_same_ver = evaluate_release_at(
-            &rel,
-            std::slice::from_ref(&pub1),
-            "0.2.0",
-            3,
-            "windows-x86_64",
-            before_exp,
-        )
-        .unwrap_err();
-        assert!(
-            err_rollback_same_ver.to_string().contains("rollback"),
-            "{err_rollback_same_ver}"
-        );
-
-        assert!(evaluate_release_at(
-            &rel,
-            std::slice::from_ref(&pub3),
-            "0.1.0",
-            0,
-            "windows-x86_64",
-            before_exp
-        )
-        .is_err());
         let mut unsigned = rel.clone();
         unsigned.signature = None;
-        assert!(evaluate_release_at(
-            &unsigned,
-            std::slice::from_ref(&pub1),
-            "0.1.0",
-            0,
-            "windows-x86_64",
-            before_exp
-        )
-        .is_err());
+        for (r, key, cur, min_rel, now, needle) in [
+            (&rel, &pub1, "0.2.0", 1, after_exp, "expired"),
+            (&rel, &pub1, "0.1.0", 2, before_exp, "rollback"),
+            (&rel, &pub1, "0.2.0", 3, before_exp, "rollback"),
+            (&rel, &pub3, "0.1.0", 0, before_exp, ""),
+            (&unsigned, &pub1, "0.1.0", 0, before_exp, ""),
+        ] {
+            let err = eval(r, std::slice::from_ref(key), cur, min_rel, "windows-x86_64", now)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(needle), "expected {needle:?} in {err}");
+        }
 
         assert_eq!(
-            evaluate_release_at(
+            eval(
                 &rel,
                 std::slice::from_ref(&pub1),
                 "0.1.0",
@@ -732,17 +668,20 @@ mod tests {
         let lin_bin = minimal_valid_binary("linux-x86_64", b"v1");
         verify_executable_format(&win_bin, "windows-x86_64").unwrap();
         verify_executable_format(&lin_bin, "linux-x86_64").unwrap();
-        assert!(verify_executable_format(&win_bin, "linux-x86_64").is_err());
-        assert!(verify_executable_format(&lin_bin, "windows-x86_64").is_err());
-        assert!(verify_executable_format(&win_bin, "windows-aarch64").is_err());
-        assert!(verify_executable_format(b"PK\x03\x04not-an-exe", "windows-x86_64").is_err());
-        assert!(verify_executable_format(b"<html>error</html>", "linux-x86_64").is_err());
+        for (bytes, target) in [
+            (win_bin.as_slice(), "linux-x86_64"),
+            (lin_bin.as_slice(), "windows-x86_64"),
+            (win_bin.as_slice(), "windows-aarch64"),
+            (b"PK\x03\x04not-an-exe".as_slice(), "windows-x86_64"),
+            (b"<html>error</html>".as_slice(), "linux-x86_64"),
+        ] {
+            assert!(verify_executable_format(bytes, target).is_err(), "{target}");
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("bin");
         std::fs::write(&p, &lin_bin).unwrap();
-        let sha = hex::encode(Sha256::digest(&lin_bin));
-        verify_on_disk_sha256(&p, &sha).unwrap();
+        verify_on_disk_sha256(&p, &hex::encode(Sha256::digest(&lin_bin))).unwrap();
         assert!(verify_on_disk_sha256(&p, &"00".repeat(32)).is_err());
     }
 
@@ -750,21 +689,24 @@ mod tests {
     fn atomic_replace_backup_swap_symlinks_and_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("addon-manager.exe");
-        let old_bin = minimal_valid_binary(&addon_shared::current_target(), b"old");
-        let new_bin = minimal_valid_binary(&addon_shared::current_target(), b"new");
-        let v3_bin = minimal_valid_binary(&addon_shared::current_target(), b"v3");
+        let target = addon_shared::current_target();
+        let (old_bin, new_bin, v3_bin) = (
+            minimal_valid_binary(&target, b"old"),
+            minimal_valid_binary(&target, b"new"),
+            minimal_valid_binary(&target, b"v3"),
+        );
         std::fs::write(&exe, &old_bin).unwrap();
 
         let backup = replace_via_backup(&exe, &new_bin).unwrap();
-        assert_eq!(std::fs::read(&exe).unwrap(), new_bin);
-        assert_eq!(std::fs::read(&backup).unwrap(), old_bin);
+        assert_eq!(
+            (std::fs::read(&exe).unwrap(), std::fs::read(&backup).unwrap()),
+            (new_bin, old_bin)
+        );
 
         let extra = dir.path().join("addon-manager.exe.old-999");
         std::fs::write(&extra, b"older").unwrap();
         cleanup_old_binaries_for(&exe);
-        assert!(exe.is_file());
-        assert!(!backup.exists());
-        assert!(!extra.exists());
+        assert!(exe.is_file() && !backup.exists() && !extra.exists());
 
         assert!(replace_executable(&exe, b"not-a-valid-binary").is_err());
         replace_executable(&exe, &v3_bin).unwrap();
@@ -774,8 +716,10 @@ mod tests {
         {
             let link = dir.path().join("link-exe");
             std::os::unix::fs::symlink(&exe, &link).unwrap();
-            let err = replace_executable(&link, &v3_bin).unwrap_err().to_string();
-            assert!(err.contains("symlink"), "{err}");
+            assert!(replace_executable(&link, &v3_bin)
+                .unwrap_err()
+                .to_string()
+                .contains("symlink"));
             assert!(verify_on_disk_sha256(&link, &hex::encode(Sha256::digest(&v3_bin))).is_err());
         }
     }

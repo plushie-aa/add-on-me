@@ -41,14 +41,8 @@ impl PublishService {
                     )));
                 }
                 require_exact_disk_addon_async((*app_state.dir).clone(), &addon_id).await?;
-                let kdl_path = app_state.dir.join(format!("{addon_id}.kdl"));
-                let (name, rel) = match read_no_symlink(&kdl_path)
-                    .ok()
-                    .flatten()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .and_then(|t| addon_shared::config::parse_config(&t, &addon_id).ok())
-                {
-                    Some(cfg) => (cfg.name.unwrap_or_else(|| addon_id.clone()), cfg.release.unwrap_or(0)),
+                let (name, rel) = match read_catalog_kdl(&app_state.dir, &addon_id).ok().flatten() {
+                    Some((_, cfg)) => (cfg.name.unwrap_or_else(|| addon_id.clone()), cfg.release.unwrap_or(0)),
                     None => (addon_id.clone(), 0),
                 };
                 (name, rel, None)
@@ -61,7 +55,7 @@ impl PublishService {
         let unpublished_root = self.unpublished_quarantine_dir();
         let id_io = addon_id.clone();
         let ts_quarantine = now_unix_secs();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        run_blocking_io(move || {
             let _ = archive_live_release(&dir, &history_dir, &id_io, fallback_rel);
             // Move archived history out of `history/<id>` so a future owner of the same ID
             // cannot inherit or roll back into the previous owner's releases.
@@ -91,9 +85,7 @@ impl PublishService {
             }
             Ok(())
         })
-        .await
-        .map_err(|e| PublishError::internal(e.into()))?
-        .map_err(PublishError::internal)?;
+        .await?;
 
         st.addons.remove(&addon_id);
         let mut cleanup_paths = Vec::new();
@@ -139,16 +131,14 @@ impl PublishService {
         app_state.invalidate_catalog_cache_with_prefix(&invalidated, Some(&sync_prefix));
         drop(_listing_guard);
         remove_files_best_effort(cleanup_paths).await;
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: "addon_unpublished",
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(addon_id.clone()),
-            target_id: None,
-            outcome: "unpublished",
-            detail: reason,
-        })
+        self.audit(
+            "addon_unpublished",
+            member,
+            Some(&addon_id),
+            None,
+            "unpublished",
+            reason,
+        )
         .await;
 
         Ok(AddonManageResponse {
@@ -156,6 +146,32 @@ impl PublishService {
             release: None,
             message: format!("Unpublished addon {addon_name} ({addon_id})."),
         })
+    }
+
+    fn verify_tracked_transfer(
+        &self,
+        st: &PersistedState,
+        member: &VerifiedMember,
+        addon: &PublishedAddonRecord,
+        addon_id: &str,
+        new_owner_id: &str,
+        req: &TransferOwnerRequest,
+    ) -> Result<Option<String>, PublishError> {
+        if addon.owner_id == new_owner_id {
+            return Err(PublishError::bad_request("That user already owns this addon."));
+        }
+        self.verify_owner_or_reviewer_manage_action(
+            st,
+            member,
+            addon,
+            &SignedAction {
+                action: "transfer",
+                addon_id,
+                target: new_owner_id,
+                timestamp: req.timestamp,
+                signature: &req.signature,
+            },
+        )
     }
 
     /// Transfers addon ownership to another guild member (owner or reviewer), or lets a reviewer
@@ -188,21 +204,7 @@ impl PublishService {
             let st_pre = self.state.read().await;
             match require_exact_tracked_addon(&st_pre, &addon_id)? {
                 Some(addon_snapshot) => {
-                    if addon_snapshot.owner_id == new_owner_id {
-                        return Err(PublishError::bad_request("That user already owns this addon."));
-                    }
-                    self.verify_owner_or_reviewer_manage_action(
-                        &st_pre,
-                        member,
-                        &addon_snapshot,
-                        &SignedAction {
-                            action: "transfer",
-                            addon_id: &addon_id,
-                            target: &new_owner_id,
-                            timestamp: req.timestamp,
-                            signature: &req.signature,
-                        },
-                    )?;
+                    self.verify_tracked_transfer(&st_pre, member, &addon_snapshot, &addon_id, &new_owner_id, &req)?;
                 }
                 None => {
                     if !self.is_reviewer(member) {
@@ -215,23 +217,12 @@ impl PublishService {
             }
         }
 
-        let verified_name = if let Some(auth) = auth {
-            match auth.lookup_guild_member_username(&new_owner_id).await {
-                Ok(Some(name)) => Some(name),
-                Ok(None) => {
-                    return Err(PublishError::bad_request(
-                        "Target Discord user is not a member of this server's Discord guild.",
-                    ));
-                }
-                Err(_) => {
-                    return Err(PublishError::service_unavailable(
-                        "Could not verify Discord guild membership right now; please retry shortly.",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+        let verified_name = lookup_guild_username(
+            auth,
+            &new_owner_id,
+            "Target Discord user is not a member of this server's Discord guild.",
+        )
+        .await?;
 
         let _guard = self.write_lock.lock().await;
         let mut st = self.snapshot_state().await;
@@ -244,21 +235,8 @@ impl PublishService {
         let tracked_snapshot = require_exact_tracked_addon(&st, &addon_id)?;
         let (addon_name, prev_owner, adopted, addon_for_db, sig_key) = match tracked_snapshot {
             Some(addon_snapshot) => {
-                if addon_snapshot.owner_id == new_owner_id {
-                    return Err(PublishError::bad_request("That user already owns this addon."));
-                }
-                let sig_key = self.verify_owner_or_reviewer_manage_action(
-                    &st,
-                    member,
-                    &addon_snapshot,
-                    &SignedAction {
-                        action: "transfer",
-                        addon_id: &addon_id,
-                        target: &new_owner_id,
-                        timestamp: req.timestamp,
-                        signature: &req.signature,
-                    },
-                )?;
+                let sig_key =
+                    self.verify_tracked_transfer(&st, member, &addon_snapshot, &addon_id, &new_owner_id, &req)?;
                 let addon_mut = st.addons.get_mut(&addon_id).expect("checked above");
                 let prev_owner = addon_mut.owner_id.clone();
                 addon_mut.owner_id = new_owner_id.clone();
@@ -274,22 +252,21 @@ impl PublishService {
                 }
                 let dir = (*app_state.dir).clone();
                 let id_io = addon_id.clone();
-                let (cfg, detected_root) = tokio::task::spawn_blocking(move || -> Result<_, PublishError> {
+                let (mut cfg, detected_root) = run_blocking(move || {
                     require_exact_disk_addon(&dir, &id_io)?;
                     let zip_path = dir.join(format!("{id_io}.zip"));
-                    let zip_exists = open_regular_no_symlink(&zip_path)
+                    if open_regular_no_symlink(&zip_path)
                         .map_err(PublishError::internal)?
-                        .is_some();
-                    if !zip_exists {
+                        .is_none()
+                    {
                         return Err(PublishError::not_found(format!("Catalog addon {id_io:?} not found.")));
                     }
-                    let kdl_path = dir.join(format!("{id_io}.kdl"));
-                    let kdl_text = match read_no_symlink(&kdl_path).map_err(PublishError::internal)? {
-                        Some(b) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b).unwrap_or_default(),
-                        _ => String::new(),
+                    let cfg = match read_catalog_kdl(&dir, &id_io) {
+                        Ok(Some((_, cfg))) => cfg,
+                        Ok(None) => addon_shared::config::parse_config("", &id_io)
+                            .map_err(|e| PublishError::not_found(format!("{e:#}")))?,
+                        Err(e) => return Err(PublishError::not_found(format!("{e:#}"))),
                     };
-                    let cfg = addon_shared::config::parse_config(&kdl_text, &id_io)
-                        .map_err(|e| PublishError::not_found(format!("{e:#}")))?;
                     let root = if cfg.path.is_empty() {
                         let zip_bytes = read_no_symlink(&zip_path)
                             .map_err(PublishError::internal)?
@@ -302,8 +279,7 @@ impl PublishService {
                     };
                     Ok((cfg, root))
                 })
-                .await
-                .map_err(|e| PublishError::internal(e.into()))??;
+                .await?;
 
                 let release = cfg.release.filter(|&r| r > 0).ok_or_else(|| {
                     PublishError::bad_request(format!(
@@ -312,21 +288,11 @@ impl PublishService {
                 })?;
                 let record = PublishedAddonRecord {
                     id: addon_id.clone(),
-                    name: cfg.name.unwrap_or_else(|| addon_id.clone()),
-                    version: cfg.version.unwrap_or_else(|| "0.0.0".into()),
+                    name: cfg.name.take().unwrap_or_else(|| addon_id.clone()),
+                    version: cfg.version.take().unwrap_or_else(|| "0.0.0".into()),
                     release,
                     path: detected_root,
-                    description: cfg.description.unwrap_or_default(),
-                    long_description: cfg.long_description.unwrap_or_default(),
-                    release_notes: cfg.release_notes.unwrap_or_default(),
-                    author: cfg.author.unwrap_or_else(|| new_owner_name.clone()),
-                    repo: cfg.repo.unwrap_or_default(),
-                    branch: cfg.branch.unwrap_or_default(),
-                    tags: cfg.tags,
-                    dependencies: cfg.dependencies,
-                    keywords: cfg.keywords,
-                    library: cfg.library,
-                    kofi: cfg.kofi,
+                    meta: meta_from_config(&mut cfg, new_owner_name.clone()),
                     owner_id: new_owner_id.clone(),
                     owner_name: new_owner_name,
                     collaborators: Vec::new(),
@@ -362,16 +328,14 @@ impl PublishService {
         })
         .await
         .map_err(PublishError::internal)?;
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: if adopted { "addon_adopted" } else { "addon_transferred" },
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(addon_id),
-            target_id: Some(new_owner_id.clone()),
-            outcome: if adopted { "adopted" } else { "transferred" },
-            detail: format!("from={prev_owner}"),
-        })
+        self.audit(
+            if adopted { "addon_adopted" } else { "addon_transferred" },
+            member,
+            Some(&addon_id),
+            Some(&new_owner_id),
+            if adopted { "adopted" } else { "transferred" },
+            format!("from={prev_owner}"),
+        )
         .await;
 
         Ok(AddonManageResponse {
@@ -433,52 +397,47 @@ impl PublishService {
         let roles_io = roles.clone();
         let warning_io = warning.clone();
         let expected_vk = self.config.signing_key.verifying_key();
-        let (warning_changed, snapshot) =
-            tokio::task::spawn_blocking(move || -> Result<(bool, CatalogRollbackSnapshot), PublishError> {
-                require_exact_disk_addon(&dir, &id_io)?;
-                let kdl_path = dir.join(format!("{id_io}.kdl"));
-                let sig_path = dir.join(format!("{id_io}.sig"));
-                let existing_kdl = match read_no_symlink(&kdl_path).map_err(PublishError::internal)? {
-                    Some(b) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b)
-                        .map_err(|_| PublishError::bad_request("Addon .kdl file is not valid UTF-8."))?,
-                    Some(_) => {
-                        return Err(PublishError::bad_request("Addon .kdl file exceeds maximum size."));
-                    }
-                    None => String::new(),
-                };
-                let prev_cfg = addon_shared::config::parse_config(&existing_kdl, &id_io)
-                    .map_err(|e| PublishError::internal(e.context("parsing existing addon .kdl")))?;
-                let prev_warning = prev_cfg.warning.unwrap_or_default();
-                let warning_changed = prev_warning != warning_io;
-                if warning_changed && sig_path.is_file() {
-                    verify_publisher_key_matches(&dir, expected_vk)?;
-                }
+        let (warning_changed, snapshot) = run_blocking(move || {
+            require_exact_disk_addon(&dir, &id_io)?;
+            let kdl_path = dir.join(format!("{id_io}.kdl"));
+            let sig_path = dir.join(format!("{id_io}.sig"));
+            let (existing_kdl, prev_cfg) = match read_catalog_kdl(&dir, &id_io).map_err(PublishError::internal)? {
+                Some(pair) => pair,
+                None => (
+                    String::new(),
+                    addon_shared::config::parse_config("", &id_io)
+                        .map_err(|e| PublishError::internal(e.context("parsing default addon .kdl")))?,
+                ),
+            };
+            let prev_warning = prev_cfg.warning.unwrap_or_default();
+            let warning_changed = prev_warning != warning_io;
+            if warning_changed && sig_path.is_file() {
+                verify_publisher_key_matches(&dir, expected_vk)?;
+            }
 
-                let mut updated = addon_shared::config::remove_kdl_top_level_nodes(&existing_kdl, "require-auth");
-                updated = addon_shared::config::remove_kdl_top_level_nodes(&updated, "require-roles");
-                updated = addon_shared::config::remove_kdl_top_level_nodes(&updated, "warning");
+            let mut updated = addon_shared::config::remove_kdl_top_level_nodes(&existing_kdl, "require-auth");
+            updated = addon_shared::config::remove_kdl_top_level_nodes(&updated, "require-roles");
+            updated = addon_shared::config::remove_kdl_top_level_nodes(&updated, "warning");
 
-                if require_auth {
-                    updated = set_top_level_kdl_node(&updated, "require-auth", "require-auth #true");
-                }
-                if !roles_io.is_empty() {
-                    let role_args = roles_io.iter().map(|r| kdl_quote(r)).collect::<Vec<_>>().join(" ");
-                    updated = set_top_level_kdl_node(&updated, "require-roles", &format!("require-roles {role_args}"));
-                }
-                if !warning_io.is_empty() {
-                    updated =
-                        set_top_level_kdl_node(&updated, "warning", &format!("warning {}", kdl_quote(&warning_io)));
-                }
+            if require_auth {
+                updated = set_top_level_kdl_node(&updated, "require-auth", "require-auth #true");
+            }
+            if !roles_io.is_empty() {
+                let role_args = roles_io.iter().map(|r| kdl_quote(r)).collect::<Vec<_>>().join(" ");
+                updated = set_top_level_kdl_node(&updated, "require-roles", &format!("require-roles {role_args}"));
+            }
+            if !warning_io.is_empty() {
+                updated = set_top_level_kdl_node(&updated, "warning", &format!("warning {}", kdl_quote(&warning_io)));
+            }
 
-                addon_shared::config::parse_config(&updated, &id_io)
-                    .map_err(|e| PublishError::internal(e.context("validating updated addon .kdl")))?;
-                let snapshot = CatalogRollbackSnapshot::capture(&[kdl_path.clone(), sig_path], dir.join(&id_io), &[])
-                    .map_err(PublishError::internal)?;
-                crate::signing::write_replacing(&kdl_path, updated.as_bytes()).map_err(PublishError::internal)?;
-                Ok((warning_changed, snapshot))
-            })
-            .await
-            .map_err(|e| PublishError::internal(e.into()))??;
+            addon_shared::config::parse_config(&updated, &id_io)
+                .map_err(|e| PublishError::internal(e.context("validating updated addon .kdl")))?;
+            let snapshot = CatalogRollbackSnapshot::capture(&[kdl_path.clone(), sig_path], dir.join(&id_io), &[])
+                .map_err(PublishError::internal)?;
+            crate::signing::write_replacing(&kdl_path, updated.as_bytes()).map_err(PublishError::internal)?;
+            Ok((warning_changed, snapshot))
+        })
+        .await?;
 
         let dir_sign = (*app_state.dir).clone();
         let invalidated = vec![
@@ -507,20 +466,18 @@ impl PublishService {
         } else {
             "Public".into()
         };
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: "addon_policy_updated",
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(addon_id.clone()),
-            target_id: None,
-            outcome: "ok",
-            detail: format!(
+        self.audit(
+            "addon_policy_updated",
+            member,
+            Some(&addon_id),
+            None,
+            "ok",
+            format!(
                 "require_auth={require_auth} roles={} warning_set={}",
                 roles.len(),
                 !warning.is_empty()
             ),
-        })
+        )
         .await;
 
         Ok(AddonManageResponse {
@@ -563,10 +520,7 @@ impl PublishService {
         };
         let hist_dir = self.history_addon_dir(id);
         let id_owned = id.to_string();
-        let entries = tokio::task::spawn_blocking(move || read_history_entries(&hist_dir, &id_owned))
-            .await
-            .map_err(|e| PublishError::internal(e.into()))?
-            .map_err(PublishError::internal)?;
+        let entries = run_blocking_io(move || read_history_entries(&hist_dir, &id_owned)).await?;
 
         Ok(AddonHistoryResponse {
             addon_id: id.to_string(),
@@ -625,7 +579,7 @@ impl PublishService {
         let hist_dir = self.history_addon_dir(&addon_id);
         let target_rel = req.target_release;
         let id_io = addon_id.clone();
-        let (archived_zip, archived_cfg) = tokio::task::spawn_blocking(move || -> Result<_, PublishError> {
+        let (archived_zip, archived_cfg) = run_blocking(move || {
             let zip_path = hist_dir.join(format!("r{target_rel}.zip"));
             let kdl_path = hist_dir.join(format!("r{target_rel}.kdl"));
             let zip_bytes = read_no_symlink(&zip_path)
@@ -633,43 +587,29 @@ impl PublishService {
                 .ok_or_else(|| {
                     PublishError::not_found(format!("Archived release {target_rel} not found for addon {id_io:?}."))
                 })?;
-            let kdl_cfg = match read_no_symlink(&kdl_path).map_err(PublishError::internal)? {
-                Some(b) => {
-                    let text = std::str::from_utf8(&b)
-                        .map_err(|_| PublishError::internal(anyhow::anyhow!("archived KDL is not UTF-8")))?;
-                    Some(addon_shared::config::parse_config(text, &id_io).map_err(PublishError::internal)?)
-                }
-                None => None,
-            };
+            let kdl_cfg = read_kdl_file(&kdl_path, &id_io)
+                .map_err(PublishError::internal)?
+                .map(|(_, cfg)| cfg);
             Ok((Arc::new(zip_bytes), kdl_cfg))
         })
-        .await
-        .map_err(|e| PublishError::internal(e.into()))??;
+        .await?;
 
         let mut rolled = addon.clone();
-        if let Some(cfg) = archived_cfg {
+        if let Some(mut cfg) = archived_cfg {
             if !cfg.path.is_empty() && cfg.path != addon.path {
                 return Err(PublishError::bad_request(format!(
                     "Archived release folder ({:?}) does not match current addon folder ({:?}).",
                     cfg.path, addon.path
                 )));
             }
-            if let Some(n) = cfg.name {
+            if let Some(n) = cfg.name.take() {
                 rolled.name = n;
             }
-            if let Some(v) = cfg.version {
+            if let Some(v) = cfg.version.take() {
                 rolled.version = v;
             }
-            rolled.description = cfg.description.unwrap_or_default();
-            rolled.long_description = cfg.long_description.unwrap_or_default();
-            rolled.author = cfg.author.unwrap_or(rolled.author);
-            rolled.repo = cfg.repo.unwrap_or_default();
-            rolled.branch = cfg.branch.unwrap_or_default();
-            rolled.tags = cfg.tags;
-            rolled.dependencies = cfg.dependencies;
-            rolled.keywords = cfg.keywords;
-            rolled.library = cfg.library;
-            rolled.kofi = cfg.kofi;
+            let prev_author = std::mem::take(&mut rolled.meta.author);
+            rolled.meta = meta_from_config(&mut cfg, prev_author);
         }
         rolled.release_notes = if reason.is_empty() {
             format!("Rolled back to release {target_rel}.")
@@ -697,16 +637,14 @@ impl PublishService {
         })
         .await
         .map_err(PublishError::internal)?;
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: "addon_rolled_back",
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(addon_id.clone()),
-            target_id: Some(target_str),
-            outcome: "rolled_back",
-            detail: format!("new_release={next_release} reason={reason}"),
-        })
+        self.audit(
+            "addon_rolled_back",
+            member,
+            Some(&addon_id),
+            Some(&target_str),
+            "rolled_back",
+            format!("new_release={next_release} reason={reason}"),
+        )
         .await;
 
         Ok(AddonManageResponse {

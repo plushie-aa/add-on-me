@@ -6,10 +6,7 @@ use std::{
     collections::VecDeque,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     rc::Rc,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize},
-        mpsc, Arc, Mutex, OnceLock, RwLock,
-    },
+    sync::{mpsc, Arc, Mutex, OnceLock, RwLock},
 };
 
 use addon_shared::{
@@ -24,7 +21,7 @@ use slint::{
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel},
         EventLoopProxy, Platform, WindowAdapter,
     },
-    ComponentHandle, Model,
+    ComponentHandle, Model, ModelRc,
 };
 
 use crate::{
@@ -171,36 +168,15 @@ impl HeadlessHarness {
         let api = SHARED_API.get_or_init(|| Api::new().expect("Api::new")).clone();
 
         let shared = Arc::new(RwLock::new(app));
-        let ctx = Ctx {
-            shared: shared.clone(),
+        let ctx = Ctx::new(
+            shared.clone(),
             api,
-            runtime: runtime.handle().clone(),
-            ui: Arc::new(Mutex::new(Some(ui.as_weak()))),
-            tray: Arc::new(Tray::noop()),
-            drawing: Drawing {
-                gpu: false,
-                forced: false,
-            },
-            restart_exe: Arc::default(),
-            checking_app_update: Arc::new(AtomicBool::new(false)),
-            file_dialog_open: Arc::new(AtomicBool::new(false)),
-            discord_logins: Arc::default(),
-            signing_in: Arc::default(),
-            pending_updates: Arc::default(),
-            pending_profile_import: Arc::default(),
-            grid_columns: Arc::new(AtomicUsize::new(2)),
-            window_size: Arc::default(),
-            notified_updates: Arc::default(),
-            publish_server: Arc::default(),
-            publish_inspect_seq: Arc::new(AtomicU64::new(0)),
-            changelog_cache: Arc::default(),
-            loading_changelog: Arc::new(AtomicBool::new(false)),
-            refresh_pending: Arc::new(AtomicBool::new(false)),
-            snapshot_seq: Arc::new(AtomicU64::new(0)),
-            window_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
-            auto_collapsed_sidebar: Arc::new(AtomicBool::new(false)),
+            runtime.handle().clone(),
+            Some(ui.as_weak()),
+            Tray::noop(),
+            Drawing::default(),
             preview,
-        };
+        );
 
         init_static_models(&ui);
         let first = shared.read_or_recover().snapshot();
@@ -243,6 +219,164 @@ impl HeadlessHarness {
         });
         ran
     }
+
+    fn set_scale_and_size(&self, scale_factor: f32, w: u32, h: u32) {
+        self.win
+            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor });
+        self.win.set_size(slint::PhysicalSize::new(w, h));
+    }
+}
+
+fn model_rows<T: 'static>(model: &ModelRc<T>) -> Vec<T> {
+    (0..model.row_count()).filter_map(|i| model.row_data(i)).collect()
+}
+
+fn find_row<T: 'static>(model: &ModelRc<T>, pred: impl Fn(&T) -> bool) -> Option<T> {
+    (0..model.row_count()).filter_map(|i| model.row_data(i)).find(pred)
+}
+
+fn signed_source(name: &str, url: &str, auto_update: bool) -> Source {
+    Source {
+        name: name.into(),
+        url: url.into(),
+        auto_update,
+        ..Source::default()
+    }
+}
+
+fn auth_info(username: &str, is_reviewer: bool, pending_reviews: usize) -> AuthInfo {
+    AuthInfo {
+        enabled: true,
+        publish_enabled: true,
+        is_reviewer,
+        pending_reviews,
+        user: Some(AuthUser {
+            id: "123456789012345678".into(),
+            username: username.into(),
+        }),
+        ..AuthInfo::default()
+    }
+}
+
+fn publish_status(review_updates: bool, is_reviewer: bool, key: Option<&str>) -> PublishStatus {
+    PublishStatus {
+        enabled: true,
+        review_updates,
+        is_reviewer,
+        registered_key: key.map(Into::into),
+        ..PublishStatus::default()
+    }
+}
+
+fn publish_view(url: &str, name: &str, auth_user: &str, status: PublishStatus) -> PublishViewData {
+    let key = status.registered_key.clone().unwrap_or_default();
+    PublishViewData {
+        server_url: url.into(),
+        server_name: name.into(),
+        server_publish_enabled: status.enabled,
+        server_review_updates: status.review_updates,
+        signed_in: true,
+        auth_user: auth_user.into(),
+        is_reviewer: status.is_reviewer,
+        local_key: key.clone(),
+        registered_key: key,
+        status: Some(status),
+    }
+}
+
+fn published_addon(id: &str, name: &str, version: &str, path: &str, author: &str) -> PublishedAddonSummary {
+    PublishedAddonSummary {
+        id: id.into(),
+        name: name.into(),
+        version: version.into(),
+        release: 1,
+        path: path.into(),
+        description: format!("{name} description"),
+        author: author.into(),
+        repo: String::new(),
+        branch: String::new(),
+        tags: Vec::new(),
+        dependencies: Vec::new(),
+        keywords: Vec::new(),
+        library: false,
+        kofi: String::new(),
+        owner_id: "123456789012345678".into(),
+        owner_name: author.into(),
+        is_owner: true,
+        is_collaborator: false,
+        collaborators: Vec::new(),
+        pending_collaborators: Vec::new(),
+        sync_files: Vec::new(),
+        require_auth: false,
+        require_roles: Vec::new(),
+        warning: String::new(),
+    }
+}
+
+fn submission_summary(sub_id: &str, addon_id: &str, name: &str, version: &str, author: &str) -> SubmissionSummary {
+    SubmissionSummary {
+        submission_id: sub_id.into(),
+        addon_id: addon_id.into(),
+        name: name.into(),
+        version: version.into(),
+        path: addon_id.into(),
+        description: "Update".into(),
+        author: author.into(),
+        repo: String::new(),
+        tags: Vec::new(),
+        submitter_id: "111".into(),
+        submitter_name: author.into(),
+        is_update: true,
+        status: "pending".into(),
+        notes: String::new(),
+        review_note: String::new(),
+        zip_size: 2048,
+        zip_sha256: "abc123".into(),
+        lua_warnings: Vec::new(),
+        sync_files: Vec::new(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+    }
+}
+
+fn diff_line(kind: &str, old_line: Option<u32>, new_line: Option<u32>, text: &str) -> SubmissionDiffLine {
+    SubmissionDiffLine {
+        kind: kind.into(),
+        old_line,
+        new_line,
+        text: text.into(),
+    }
+}
+
+fn file_entry(path: &str, change: &str, preview: &str, diff: Vec<SubmissionDiffLine>) -> SubmissionFileEntry {
+    SubmissionFileEntry {
+        path: path.into(),
+        size: preview.len().max(10) as u64,
+        sha256: format!("sha_{path}"),
+        preview: Some(preview.into()),
+        truncated: false,
+        change: change.into(),
+        diff,
+        diff_truncated: false,
+    }
+}
+
+fn update_files_response(
+    sub_id: &str,
+    addon_id: &str,
+    prev_ver: &str,
+    diff_summary: SubmissionDiffSummary,
+    files: Vec<SubmissionFileEntry>,
+) -> SubmissionFilesResponse {
+    SubmissionFilesResponse {
+        submission_id: sub_id.into(),
+        addon_id: addon_id.into(),
+        zip_sha256: "abc123".into(),
+        is_update: true,
+        previous_version: Some(prev_ver.into()),
+        previous_release: Some(1),
+        diff_summary: Some(diff_summary),
+        files,
+    }
 }
 
 fn sample_remote(id: &str, name: &str, version: &str, release: u64, sha: &str) -> RemoteAddon {
@@ -251,7 +385,6 @@ fn sample_remote(id: &str, name: &str, version: &str, release: u64, sha: &str) -
         name: name.into(),
         version: version.into(),
         description: format!("Description for {name}"),
-        long_description: String::new(),
         path: id.into(),
         sha256: sha.into(),
         size: 1024,
@@ -271,37 +404,16 @@ fn sample_managed(
     let name = format!("{}{}", id[..1].to_ascii_uppercase(), &id[1..]);
     ManagedAddon {
         id: id.into(),
-        name: name.clone(),
-        alias: String::new(),
-        version: version.into(),
         description: format!("Installed {name}"),
-        long_description: String::new(),
+        name,
+        version: version.into(),
         path: id.into(),
-        author: String::new(),
-        repo: String::new(),
-        branch: String::new(),
-        icon: None,
-        warning: None,
-        tags: Vec::new(),
-        dependencies: Vec::new(),
-        keywords: Vec::new(),
-        library: false,
-        kofi: None,
-        downloads: None,
-        like_percentage: None,
-        votes: None,
-        disabled: false,
         install_dir,
         source,
         files: vec![format!("{id}/main.lua")],
         sha256: sha.into(),
         release: Some(release),
-        data_release: None,
-        published_at: None,
-        added_at: None,
-        commit: None,
-        synced: Vec::new(),
-        sync_disabled: Vec::new(),
+        ..ManagedAddon::default()
     }
 }
 
@@ -312,13 +424,7 @@ fn addons_page_callbacks_filter_sort_grid_and_expand() {
         let h = HeadlessHarness::new(|app| {
             app.settings.sources.clear();
             app.settings.allow_unsigned = true;
-            let src = Source {
-                name: "Guild Addons".into(),
-                url: source_url.clone(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: true,
-            };
+            let src = signed_source("Guild Addons", &source_url, true);
             app.settings.sources.push(src.clone());
             let dir = app.settings_path.parent().unwrap().to_path_buf();
             app.settings
@@ -377,13 +483,9 @@ fn settings_state_callbacks_update_accent_dev_mode_and_sources() {
     run_on_ui_thread(|| {
         let h = HeadlessHarness::new(|app| {
             app.settings.sources.clear();
-            app.settings.sources.push(Source {
-                name: "Guild".into(),
-                url: "https://guild.example".into(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: true,
-            });
+            app.settings
+                .sources
+                .push(signed_source("Guild", "https://guild.example", true));
         });
         h.ui.set_show_settings(true);
         h.pump_and_render();
@@ -422,27 +524,10 @@ fn publish_studio_tabs_tags_and_server_switch_reset() {
         let server_b = "https://b.example".to_string();
         let h = HeadlessHarness::new(|app| {
             for (name, url) in [("Server A", &server_a), ("Server B", &server_b)] {
-                app.settings.sources.push(Source {
-                    name: name.into(),
-                    url: url.clone(),
-                    key: None,
-                    kind: SourceKind::Signed,
-                    auto_update: true,
-                });
-                app.source_auth.insert(
-                    url.clone(),
-                    AuthInfo {
-                        enabled: true,
-                        publish_enabled: true,
-                        is_reviewer: url == &server_b,
-                        pending_reviews: usize::from(url == &server_b) * 2,
-                        user: Some(AuthUser {
-                            id: "123456789012345678".into(),
-                            username: "Tester".into(),
-                        }),
-                        ..AuthInfo::default()
-                    },
-                );
+                let is_b = url == &server_b;
+                app.settings.sources.push(signed_source(name, url, true));
+                app.source_auth
+                    .insert(url.clone(), auth_info("Tester", is_b, usize::from(is_b) * 2));
             }
         });
 
@@ -457,74 +542,24 @@ fn publish_studio_tabs_tags_and_server_switch_reset() {
         assert_eq!(h.ui.global::<PublishState>().get_publish_tab(), 3);
         apply_publish(
             &h.ui,
-            PublishViewData {
-                server_url: server_a.clone(),
-                server_name: "Server A".into(),
-                server_publish_enabled: true,
-                server_review_updates: true,
-                signed_in: true,
-                auth_user: "Tester".into(),
-                is_reviewer: true,
-                local_key: "ed25519:localkey".into(),
-                registered_key: "ed25519:localkey".into(),
-                status: Some(PublishStatus {
-                    enabled: true,
-                    review_updates: true,
-                    is_reviewer: true,
-                    registered_key: Some("ed25519:localkey".into()),
+            publish_view(
+                &server_a,
+                "Server A",
+                "Tester",
+                PublishStatus {
                     my_addons: vec![PublishedAddonSummary {
-                        id: "my_addon".into(),
-                        name: "My Addon".into(),
-                        version: "1.0.0".into(),
-                        release: 1,
-                        path: "my_addon".into(),
                         description: "Owned addon".into(),
-                        author: "Tester".into(),
-                        repo: String::new(),
-                        branch: String::new(),
                         tags: vec!["ui".into()],
-                        dependencies: Vec::new(),
-                        keywords: Vec::new(),
-                        library: false,
-                        kofi: String::new(),
-                        owner_id: "123456789012345678".into(),
-                        owner_name: "Tester".into(),
-                        is_owner: true,
-                        is_collaborator: false,
-                        collaborators: Vec::new(),
-                        pending_collaborators: Vec::new(),
-                        sync_files: Vec::new(),
-                        require_auth: false,
-                        require_roles: Vec::new(),
-                        warning: String::new(),
+                        ..published_addon("my_addon", "My Addon", "1.0.0", "my_addon", "Tester")
                     }],
-                    my_submissions: Vec::new(),
                     pending_reviews: vec![SubmissionSummary {
-                        submission_id: "sub123".into(),
-                        addon_id: "my_addon".into(),
-                        name: "My Addon".into(),
-                        version: "1.1.0".into(),
-                        path: "my_addon".into(),
-                        description: "Update".into(),
-                        author: "Tester".into(),
-                        repo: String::new(),
-                        tags: Vec::new(),
                         submitter_id: "123456789012345678".into(),
-                        submitter_name: "Tester".into(),
-                        is_update: true,
-                        status: "pending".into(),
                         notes: "Fixed timer".into(),
-                        review_note: String::new(),
-                        zip_size: 2048,
-                        zip_sha256: "abc123".into(),
-                        lua_warnings: Vec::new(),
-                        sync_files: Vec::new(),
-                        created_at: "2026-01-01T00:00:00Z".into(),
+                        ..submission_summary("sub123", "my_addon", "My Addon", "1.1.0", "Tester")
                     }],
-                    pending_collaborator_reviews: Vec::new(),
-                    guild_roles: Vec::new(),
-                }),
-            },
+                    ..publish_status(true, true, Some("ed25519:localkey"))
+                },
+            ),
         );
 
         let ps = h.ui.global::<PublishState>();
@@ -562,52 +597,16 @@ fn review_queue_diff_viewer_renders_update_and_toggles() {
     run_on_ui_thread(|| {
         let h = HeadlessHarness::new(|_| {});
         h.ui.set_show_publish(true);
-        apply_publish(
-            &h.ui,
-            PublishViewData {
-                server_url: "https://guild.example".into(),
-                server_name: "Guild".into(),
-                server_publish_enabled: true,
-                server_review_updates: true,
-                signed_in: true,
-                auth_user: "Mod".into(),
-                is_reviewer: true,
-                local_key: "ed25519:modkey".into(),
-                registered_key: "ed25519:modkey".into(),
-                status: Some(PublishStatus {
-                    enabled: true,
-                    review_updates: true,
-                    is_reviewer: true,
-                    registered_key: Some("ed25519:modkey".into()),
-                    my_addons: Vec::new(),
-                    my_submissions: Vec::new(),
-                    pending_reviews: vec![SubmissionSummary {
-                        submission_id: "deadbeef".into(),
-                        addon_id: "raid_hud".into(),
-                        name: "Raid HUD".into(),
-                        version: "1.1.0".into(),
-                        path: "raid_hud".into(),
-                        description: "HUD update".into(),
-                        author: "Author".into(),
-                        repo: String::new(),
-                        tags: Vec::new(),
-                        submitter_id: "111".into(),
-                        submitter_name: "Author".into(),
-                        is_update: true,
-                        status: "pending".into(),
-                        notes: "Tweaked colors".into(),
-                        review_note: String::new(),
-                        zip_size: 4096,
-                        zip_sha256: "abc123".into(),
-                        lua_warnings: Vec::new(),
-                        sync_files: Vec::new(),
-                        created_at: "2026-01-01T00:00:00Z".into(),
-                    }],
-                    pending_collaborator_reviews: Vec::new(),
-                    guild_roles: Vec::new(),
-                }),
-            },
-        );
+        let status = PublishStatus {
+            pending_reviews: vec![SubmissionSummary {
+                description: "HUD update".into(),
+                notes: "Tweaked colors".into(),
+                zip_size: 4096,
+                ..submission_summary("deadbeef", "raid_hud", "Raid HUD", "1.1.0", "Author")
+            }],
+            ..publish_status(true, true, Some("ed25519:modkey"))
+        };
+        apply_publish(&h.ui, publish_view("https://guild.example", "Guild", "Mod", status));
 
         let ps = h.ui.global::<PublishState>();
         ps.set_publish_tab(3);
@@ -615,89 +614,35 @@ fn review_queue_diff_viewer_renders_update_and_toggles() {
 
         apply_submission_files_to_ui(
             &h.ui,
-            SubmissionFilesResponse {
-                submission_id: "deadbeef".into(),
-                addon_id: "raid_hud".into(),
-                zip_sha256: "abc123".into(),
-                is_update: true,
-                previous_version: Some("1.0.0".into()),
-                previous_release: Some(1),
-                diff_summary: Some(SubmissionDiffSummary {
+            update_files_response(
+                "deadbeef",
+                "raid_hud",
+                "1.0.0",
+                SubmissionDiffSummary {
                     files_added: 1,
                     files_modified: 1,
                     files_removed: 1,
                     files_unchanged: 1,
                     lines_added: 2,
                     lines_removed: 1,
-                }),
-                files: vec![
-                    SubmissionFileEntry {
-                        path: "raid_hud/main.lua".into(),
-                        size: 120,
-                        sha256: "sha_main".into(),
-                        preview: Some("local a = 1\nlocal b = 42\n".into()),
-                        truncated: false,
-                        change: "modified".into(),
-                        diff: vec![
-                            SubmissionDiffLine {
-                                kind: "hunk".into(),
-                                old_line: None,
-                                new_line: None,
-                                text: "@@ -1,2 +1,3 @@".into(),
-                            },
-                            SubmissionDiffLine {
-                                kind: "ctx".into(),
-                                old_line: Some(1),
-                                new_line: Some(1),
-                                text: "local a = 1".into(),
-                            },
-                            SubmissionDiffLine {
-                                kind: "del".into(),
-                                old_line: Some(2),
-                                new_line: None,
-                                text: "local b = 2".into(),
-                            },
-                            SubmissionDiffLine {
-                                kind: "add".into(),
-                                old_line: None,
-                                new_line: Some(2),
-                                text: "local b = 42".into(),
-                            },
+                },
+                vec![
+                    file_entry(
+                        "raid_hud/main.lua",
+                        "modified",
+                        "local a = 1\nlocal b = 42\n",
+                        vec![
+                            diff_line("hunk", None, None, "@@ -1,2 +1,3 @@"),
+                            diff_line("ctx", Some(1), Some(1), "local a = 1"),
+                            diff_line("del", Some(2), None, "local b = 2"),
+                            diff_line("add", None, Some(2), "local b = 42"),
                         ],
-                        diff_truncated: false,
-                    },
-                    SubmissionFileEntry {
-                        path: "raid_hud/new.lua".into(),
-                        size: 32,
-                        sha256: "sha_new".into(),
-                        preview: Some("-- new file\n".into()),
-                        truncated: false,
-                        change: "added".into(),
-                        diff: Vec::new(),
-                        diff_truncated: false,
-                    },
-                    SubmissionFileEntry {
-                        path: "raid_hud/old.lua".into(),
-                        size: 20,
-                        sha256: "sha_old".into(),
-                        preview: Some("-- old file\n".into()),
-                        truncated: false,
-                        change: "removed".into(),
-                        diff: Vec::new(),
-                        diff_truncated: false,
-                    },
-                    SubmissionFileEntry {
-                        path: "raid_hud/same.lua".into(),
-                        size: 10,
-                        sha256: "sha_same".into(),
-                        preview: Some("-- same\n".into()),
-                        truncated: false,
-                        change: "unchanged".into(),
-                        diff: Vec::new(),
-                        diff_truncated: false,
-                    },
+                    ),
+                    file_entry("raid_hud/new.lua", "added", "-- new file\n", vec![]),
+                    file_entry("raid_hud/old.lua", "removed", "-- old file\n", vec![]),
+                    file_entry("raid_hud/same.lua", "unchanged", "-- same\n", vec![]),
                 ],
-            },
+            ),
         );
 
         assert!(ps.get_inspect_is_update());
@@ -705,11 +650,15 @@ fn review_queue_diff_viewer_renders_update_and_toggles() {
         assert!(ps.get_inspect_changed_only());
         assert!(ps.get_inspect_show_diff());
         let summary = ps.get_inspect_diff_summary().to_string();
-        assert!(summary.contains("vs v1.0.0 (r1)"), "summary was: {summary}");
-        assert!(summary.contains("~1 modified"), "summary was: {summary}");
-        assert!(summary.contains("+1 added"), "summary was: {summary}");
-        assert!(summary.contains("−1 removed"), "summary was: {summary}");
-        assert!(summary.contains("(+2 / −1 lines)"), "summary was: {summary}");
+        for expected in [
+            "vs v1.0.0 (r1)",
+            "~1 modified",
+            "+1 added",
+            "−1 removed",
+            "(+2 / −1 lines)",
+        ] {
+            assert!(summary.contains(expected), "summary was: {summary}");
+        }
 
         // Render in Diff mode, Full-file mode, All-files filter, and Removed file selected.
         h.pump_and_render();
@@ -722,49 +671,27 @@ fn review_queue_diff_viewer_renders_update_and_toggles() {
         // When index 0 is unchanged and index 1 is modified, auto-enabling Changed filter selects index 1.
         apply_submission_files_to_ui(
             &h.ui,
-            SubmissionFilesResponse {
-                submission_id: "sub-auto".into(),
-                addon_id: "hud".into(),
-                zip_sha256: "sha".into(),
-                is_update: true,
-                previous_version: Some("1.0".into()),
-                previous_release: Some(1),
-                diff_summary: Some(SubmissionDiffSummary {
-                    files_added: 0,
+            update_files_response(
+                "sub-auto",
+                "hud",
+                "1.0",
+                SubmissionDiffSummary {
                     files_modified: 1,
-                    files_removed: 0,
                     files_unchanged: 1,
                     lines_added: 2,
                     lines_removed: 1,
-                }),
-                files: vec![
-                    SubmissionFileEntry {
-                        path: "HUD/readme.txt".into(),
-                        size: 10,
-                        sha256: "s0".into(),
-                        preview: Some("same".into()),
-                        truncated: false,
-                        change: "unchanged".into(),
-                        diff: vec![],
-                        diff_truncated: false,
-                    },
-                    SubmissionFileEntry {
-                        path: "HUD/main.lua".into(),
-                        size: 20,
-                        sha256: "s1".into(),
-                        preview: Some("return {}".into()),
-                        truncated: false,
-                        change: "modified".into(),
-                        diff: vec![SubmissionDiffLine {
-                            kind: "add".into(),
-                            old_line: None,
-                            new_line: Some(1),
-                            text: "return {}".into(),
-                        }],
-                        diff_truncated: false,
-                    },
+                    ..Default::default()
+                },
+                vec![
+                    file_entry("HUD/readme.txt", "unchanged", "same", vec![]),
+                    file_entry(
+                        "HUD/main.lua",
+                        "modified",
+                        "return {}",
+                        vec![diff_line("add", None, Some(1), "return {}")],
+                    ),
                 ],
-            },
+            ),
         );
         assert!(ps.get_inspect_changed_only());
         assert_eq!(ps.get_inspect_selected(), 1);
@@ -779,13 +706,7 @@ fn coalesced_refresh_batches_rapid_background_updates() {
         let h = HeadlessHarness::new(|app| {
             app.settings.sources.clear();
             app.settings.allow_unsigned = true;
-            app.settings.sources.push(Source {
-                name: "Guild".into(),
-                url: source_url.clone(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: true,
-            });
+            app.settings.sources.push(signed_source("Guild", &source_url, true));
             app.remote.insert(
                 source_url.clone(),
                 Ok(vec![
@@ -824,69 +745,28 @@ fn publish_access_policy_panel_and_role_picker_work() {
         let server_a = "https://guild-a.example".to_string();
         let server_b = "https://guild-b.example".to_string();
         let h = HeadlessHarness::new(|app| {
-            app.settings.sources.push(Source {
-                name: "Guild A".into(),
-                url: server_a.clone(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: true,
-            });
-            app.settings.sources.push(Source {
-                name: "Guild B".into(),
-                url: server_b.clone(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: true,
-            });
+            app.settings.sources.push(signed_source("Guild A", &server_a, true));
+            app.settings.sources.push(signed_source("Guild B", &server_b, true));
         });
 
         h.ui.set_show_publish(true);
         apply_publish(
             &h.ui,
-            PublishViewData {
-                server_url: server_a.clone(),
-                server_name: "Guild A".into(),
-                server_publish_enabled: true,
-                server_review_updates: false,
-                signed_in: true,
-                auth_user: "Officer".into(),
-                is_reviewer: true,
-                local_key: String::new(),
-                registered_key: String::new(),
-                status: Some(PublishStatus {
-                    enabled: true,
-                    review_updates: false,
-                    is_reviewer: true,
-                    registered_key: None,
+            publish_view(
+                &server_a,
+                "Guild A",
+                "Officer",
+                PublishStatus {
                     my_addons: vec![PublishedAddonSummary {
-                        id: "disk_addon".into(),
-                        name: "Disk Addon".into(),
-                        version: "2.0.0".into(),
-                        release: 1,
-                        path: "DiskAddon".into(),
                         description: "Pre-existing addon".into(),
-                        author: "Guild".into(),
-                        repo: String::new(),
-                        branch: String::new(),
-                        tags: Vec::new(),
-                        dependencies: Vec::new(),
-                        keywords: Vec::new(),
-                        library: false,
-                        kofi: String::new(),
                         owner_id: String::new(),
                         owner_name: "Server catalog".into(),
                         is_owner: false,
-                        is_collaborator: false,
-                        collaborators: Vec::new(),
-                        pending_collaborators: Vec::new(),
-                        sync_files: Vec::new(),
                         require_auth: true,
                         require_roles: vec!["111111111111111111".into()],
                         warning: "Officers only".into(),
+                        ..published_addon("disk_addon", "Disk Addon", "2.0.0", "DiskAddon", "Guild")
                     }],
-                    my_submissions: Vec::new(),
-                    pending_reviews: Vec::new(),
-                    pending_collaborator_reviews: Vec::new(),
                     guild_roles: vec![
                         GuildRoleInfo {
                             id: "111111111111111111".into(),
@@ -897,8 +777,9 @@ fn publish_access_policy_panel_and_role_picker_work() {
                             name: "Raider".into(),
                         },
                     ],
-                }),
-            },
+                    ..publish_status(false, true, None)
+                },
+            ),
         );
 
         let ps = h.ui.global::<PublishState>();
@@ -955,39 +836,17 @@ fn publish_draft_sync_files_add_toggle_and_remove() {
     run_on_ui_thread(|| {
         let server_url = "https://guild.example".to_string();
         let h = HeadlessHarness::new(|app| {
-            app.settings.sources.push(Source {
-                name: "Guild".into(),
-                url: server_url.clone(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: false,
-            });
+            app.settings.sources.push(signed_source("Guild", &server_url, false));
         });
         h.ui.set_show_publish(true);
         apply_publish(
             &h.ui,
-            PublishViewData {
-                server_url: server_url.clone(),
-                server_name: "Guild".into(),
-                server_publish_enabled: true,
-                server_review_updates: true,
-                signed_in: true,
-                auth_user: "Author".into(),
-                is_reviewer: false,
-                local_key: "ed25519:authorkey".into(),
-                registered_key: "ed25519:authorkey".into(),
-                status: Some(PublishStatus {
-                    enabled: true,
-                    review_updates: true,
-                    is_reviewer: false,
-                    registered_key: Some("ed25519:authorkey".into()),
-                    my_addons: Vec::new(),
-                    my_submissions: Vec::new(),
-                    pending_reviews: Vec::new(),
-                    pending_collaborator_reviews: Vec::new(),
-                    guild_roles: Vec::new(),
-                }),
-            },
+            publish_view(
+                &server_url,
+                "Guild",
+                "Author",
+                publish_status(true, false, Some("ed25519:authorkey")),
+            ),
         );
 
         let ps = h.ui.global::<PublishState>();
@@ -1047,6 +906,8 @@ fn theme_presets_custom_palette_and_color_picker() {
         let h = HeadlessHarness::new(|_| {});
         h.ui.set_show_settings(true);
         let ss = h.ui.global::<SettingsState>();
+        let colors = h.ui.global::<Colors>();
+        let rgb = slint::Color::from_rgb_u8;
         ss.set_settings_tab(3);
         h.pump();
 
@@ -1054,16 +915,16 @@ fn theme_presets_custom_palette_and_color_picker() {
         ss.invoke_set_theme("light".into());
         h.pump();
         assert_eq!(ss.get_theme_preset().as_str(), "light");
-        assert_eq!(h.ui.global::<Colors>().get_window().red(), 0xf4);
-        assert_eq!(h.ui.global::<Colors>().get_text().red(), 0x18);
+        assert_eq!(colors.get_window().red(), 0xf4);
+        assert_eq!(colors.get_text().red(), 0x18);
 
         // High Contrast -> black canvas, white text, border alpha 0x68.
         ss.invoke_set_theme("high-contrast".into());
         h.pump();
         assert_eq!(ss.get_theme_preset().as_str(), "high-contrast");
-        assert_eq!(h.ui.global::<Colors>().get_window().red(), 0x00);
-        assert_eq!(h.ui.global::<Colors>().get_text().red(), 0xff);
-        assert_eq!(h.ui.global::<Colors>().get_border().alpha(), 0x68);
+        assert_eq!(colors.get_window().red(), 0x00);
+        assert_eq!(colors.get_text().red(), 0xff);
+        assert_eq!(colors.get_border().alpha(), 0x68);
 
         // Regression: dragging High Contrast window color to #000000 (which flips live preview to Custom,
         // lowering border alpha to 0x17) and cancelling must restore High Contrast's 0x68 border alpha.
@@ -1071,12 +932,12 @@ fn theme_presets_custom_palette_and_color_picker() {
         ss.invoke_picker_set_wheel(1.0, 0.0);
         ss.invoke_picker_set_value(0.0);
         assert_eq!(ss.get_color_picker_hex().as_str(), "#000000");
-        assert_eq!(h.ui.global::<Colors>().get_border().alpha(), 0x17);
+        assert_eq!(colors.get_border().alpha(), 0x17);
         ss.invoke_picker_cancel();
         h.pump();
         assert_eq!(ss.get_theme_preset().as_str(), "high-contrast");
         assert_eq!(
-            h.ui.global::<Colors>().get_border().alpha(),
+            colors.get_border().alpha(),
             0x68,
             "cancelling color picker in High Contrast must restore High Contrast border alpha"
         );
@@ -1088,54 +949,40 @@ fn theme_presets_custom_palette_and_color_picker() {
         assert_eq!(ss.get_theme_preset().as_str(), "custom");
         assert_eq!(ss.get_custom_window_hex().as_str(), "#102030");
         assert_eq!(ss.get_custom_bar_hex().as_str(), "#223344");
-        assert_eq!(h.ui.global::<Colors>().get_text().red(), 0xff);
+        assert_eq!(colors.get_text().red(), 0xff);
 
         ss.invoke_set_custom_theme_color("bar".into(), "#223344".into());
         h.pump();
         ss.invoke_set_custom_theme_color("window".into(), "".into());
         h.pump();
-        assert_eq!(h.ui.global::<Colors>().get_window().red(), 0x17);
-        let b3 = h.ui.global::<Colors>().get_bar();
+        assert_eq!(colors.get_window().red(), 0x17);
+        let b3 = colors.get_bar();
         assert_eq!((b3.red(), b3.green(), b3.blue()), (0x22, 0x33, 0x44));
 
         // Curated presets + shareable theme code import.
-        ss.invoke_set_theme("nord".into());
-        h.pump();
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x24, 0x29, 0x33)
-        );
-        assert!(ss
-            .get_theme_export_code()
-            .as_str()
-            .starts_with("add-on-me-theme:#242933,"));
-
-        ss.invoke_set_theme("catppuccin".into());
-        h.pump();
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x18, 0x18, 0x25)
-        );
-        ss.invoke_set_theme("rose".into());
-        h.pump();
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x19, 0x17, 0x24)
-        );
+        for (preset, expected) in [
+            ("nord", rgb(0x24, 0x29, 0x33)),
+            ("catppuccin", rgb(0x18, 0x18, 0x25)),
+            ("rose", rgb(0x19, 0x17, 0x24)),
+        ] {
+            ss.invoke_set_theme(preset.into());
+            h.pump();
+            assert_eq!(colors.get_window(), expected);
+            if preset == "nord" {
+                assert!(ss
+                    .get_theme_export_code()
+                    .as_str()
+                    .starts_with("add-on-me-theme:#242933,"));
+            }
+        }
 
         ss.set_theme_import_draft("add-on-me-theme:#121314,#1a1b1c,#222324,#f0f1f2,#ff7eb6".into());
         ss.invoke_import_theme_code(ss.get_theme_import_draft());
         h.pump();
         assert_eq!(ss.get_theme_preset().as_str(), "custom");
         assert_eq!(ss.get_theme_import_draft().as_str(), "");
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x12, 0x13, 0x14)
-        );
-        assert_eq!(
-            h.ui.global::<crate::Theme>().get_accent(),
-            slint::Color::from_rgb_u8(0xff, 0x7e, 0xb6)
-        );
+        assert_eq!(colors.get_window(), rgb(0x12, 0x13, 0x14));
+        assert_eq!(h.ui.global::<crate::Theme>().get_accent(), rgb(0xff, 0x7e, 0xb6));
 
         // Color wheel picker: live preview survives `apply()`, invalid hex sets inline error, cancel reverts, apply persists.
         ss.invoke_open_color_picker("window".into());
@@ -1144,16 +991,13 @@ fn theme_presets_custom_palette_and_color_picker() {
         ss.invoke_picker_set_wheel(1.0, 0.0);
         ss.invoke_picker_set_value(1.0);
         assert_eq!(ss.get_color_picker_hex().as_str(), "#ff0000");
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0xff, 0x00, 0x00)
-        );
+        assert_eq!(colors.get_window(), rgb(0xff, 0x00, 0x00));
 
         let snap = h.ctx.shared.read_or_recover().snapshot();
         apply(&h.ui, snap, 2, &Default::default());
         assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0xff, 0x00, 0x00),
+            colors.get_window(),
+            rgb(0xff, 0x00, 0x00),
             "view_model::apply must not clobber live color picker preview"
         );
 
@@ -1166,10 +1010,7 @@ fn theme_presets_custom_palette_and_color_picker() {
         h.pump();
         assert!(!ss.get_color_picker_open());
         assert!(ss.get_color_picker_error().is_empty());
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x12, 0x13, 0x14)
-        );
+        assert_eq!(colors.get_window(), rgb(0x12, 0x13, 0x14));
 
         ss.invoke_open_color_picker("window".into());
         ss.invoke_picker_set_wheel(1.0, 0.0);
@@ -1179,10 +1020,7 @@ fn theme_presets_custom_palette_and_color_picker() {
         ss.invoke_picker_set_hex("#1e2430".into());
         ss.invoke_picker_apply();
         h.pump();
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x1e, 0x24, 0x30)
-        );
+        assert_eq!(colors.get_window(), rgb(0x1e, 0x24, 0x30));
 
         ss.invoke_open_color_picker("accent".into());
         ss.invoke_picker_set_wheel(0.0, 1.0);
@@ -1190,10 +1028,7 @@ fn theme_presets_custom_palette_and_color_picker() {
         ss.invoke_picker_apply();
         h.pump_and_render();
         assert!(!ss.get_color_picker_open());
-        assert_eq!(
-            h.ui.global::<crate::Theme>().get_accent(),
-            slint::Color::from_rgb_u8(0x80, 0xff, 0x00)
-        );
+        assert_eq!(h.ui.global::<crate::Theme>().get_accent(), rgb(0x80, 0xff, 0x00));
     });
 }
 
@@ -1204,53 +1039,23 @@ fn publish_draft_live_validation_quick_pick_and_diff_stepping() {
         h.ui.set_show_publish(true);
         apply_publish(
             &h.ui,
-            PublishViewData {
-                server_url: "https://guild.example".into(),
-                server_name: "Guild".into(),
-                server_publish_enabled: true,
-                server_review_updates: true,
-                signed_in: true,
-                auth_user: "Author".into(),
-                is_reviewer: true,
-                local_key: "ed25519:key".into(),
-                registered_key: "ed25519:key".into(),
-                status: Some(PublishStatus {
-                    enabled: true,
-                    review_updates: true,
-                    is_reviewer: true,
-                    registered_key: Some("ed25519:key".into()),
+            publish_view(
+                "https://guild.example",
+                "Guild",
+                "Author",
+                PublishStatus {
                     my_addons: vec![PublishedAddonSummary {
-                        id: "raid_hud".into(),
-                        name: "Raid HUD".into(),
-                        version: "1.0.0".into(),
-                        release: 1,
-                        path: "RaidHUD".into(),
                         description: "Raid HUD overlay".into(),
-                        author: "Author".into(),
                         repo: "https://github.com/test/raid-hud".into(),
                         branch: "main".into(),
                         tags: vec!["raid".into(), "ui".into()],
-                        dependencies: Vec::new(),
                         keywords: vec!["hud".into()],
-                        library: false,
-                        kofi: String::new(),
                         owner_id: "111".into(),
-                        owner_name: "Author".into(),
-                        is_owner: true,
-                        is_collaborator: false,
-                        collaborators: Vec::new(),
-                        pending_collaborators: Vec::new(),
-                        sync_files: Vec::new(),
-                        require_auth: false,
-                        require_roles: Vec::new(),
-                        warning: String::new(),
+                        ..published_addon("raid_hud", "Raid HUD", "1.0.0", "RaidHUD", "Author")
                     }],
-                    my_submissions: Vec::new(),
-                    pending_reviews: Vec::new(),
-                    pending_collaborator_reviews: Vec::new(),
-                    guild_roles: Vec::new(),
-                }),
-            },
+                    ..publish_status(true, true, Some("ed25519:key"))
+                },
+            ),
         );
 
         let ps = h.ui.global::<PublishState>();
@@ -1279,59 +1084,28 @@ fn publish_draft_live_validation_quick_pick_and_diff_stepping() {
         // Diff file stepping skips unchanged files when changed_only is active.
         apply_submission_files_to_ui(
             &h.ui,
-            SubmissionFilesResponse {
-                submission_id: "sub1".into(),
-                addon_id: "raid_hud".into(),
-                zip_sha256: "sha".into(),
-                is_update: true,
-                previous_version: Some("1.0.0".into()),
-                previous_release: Some(1),
-                diff_summary: Some(SubmissionDiffSummary {
+            update_files_response(
+                "sub1",
+                "raid_hud",
+                "1.0.0",
+                SubmissionDiffSummary {
                     files_added: 1,
                     files_modified: 1,
-                    files_removed: 0,
                     files_unchanged: 1,
                     lines_added: 1,
-                    lines_removed: 0,
-                }),
-                files: vec![
-                    SubmissionFileEntry {
-                        path: "RaidHUD/main.lua".into(),
-                        size: 50,
-                        sha256: "s1".into(),
-                        preview: Some("a".into()),
-                        truncated: false,
-                        change: "modified".into(),
-                        diff: vec![SubmissionDiffLine {
-                            kind: "add".into(),
-                            old_line: None,
-                            new_line: Some(1),
-                            text: "a".into(),
-                        }],
-                        diff_truncated: false,
-                    },
-                    SubmissionFileEntry {
-                        path: "RaidHUD/unchanged.lua".into(),
-                        size: 20,
-                        sha256: "s2".into(),
-                        preview: Some("b".into()),
-                        truncated: false,
-                        change: "unchanged".into(),
-                        diff: Vec::new(),
-                        diff_truncated: false,
-                    },
-                    SubmissionFileEntry {
-                        path: "RaidHUD/new.lua".into(),
-                        size: 30,
-                        sha256: "s3".into(),
-                        preview: Some("c".into()),
-                        truncated: false,
-                        change: "added".into(),
-                        diff: Vec::new(),
-                        diff_truncated: false,
-                    },
+                    ..Default::default()
+                },
+                vec![
+                    file_entry(
+                        "RaidHUD/main.lua",
+                        "modified",
+                        "a",
+                        vec![diff_line("add", None, Some(1), "a")],
+                    ),
+                    file_entry("RaidHUD/unchanged.lua", "unchanged", "b", vec![]),
+                    file_entry("RaidHUD/new.lua", "added", "c", vec![]),
                 ],
-            },
+            ),
         );
         assert_eq!(ps.get_inspect_selected(), 0);
         ps.invoke_step_inspect_file(1);
@@ -1354,9 +1128,7 @@ fn publish_draft_live_validation_quick_pick_and_diff_stepping() {
         );
 
         // Render toast, error status popover, and InstallLocalDialog (both tabs) at 1.25x scale.
-        h.win
-            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.25 });
-        h.win.set_size(slint::PhysicalSize::new(1200, 850));
+        h.set_scale_and_size(1.25, 1200, 850);
         h.ui.set_status("Long status message that wraps across multiple lines to verify popover layout.".into());
         h.ui.set_status_is_error(true);
         h.ui.set_toast_message("Installed addon successfully.".into());
@@ -1384,13 +1156,7 @@ fn dashboard_tags_github_section_updates_and_drop_overlay() {
             app.settings.sources.clear();
             app.settings.allow_unsigned = true;
             app.settings.default_install_dir = Some(fake_addons_dir.clone());
-            app.settings.sources.push(Source {
-                name: "Guild".into(),
-                url: source_url.clone(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: false,
-            });
+            app.settings.sources.push(signed_source("Guild", &source_url, false));
             let mut a1 = sample_remote("raid_hud", "Raid HUD", "2.0.0", 2, "sha1_new");
             a1.info.tags = vec!["raid".into(), "ui".into()];
             let mut a2 = sample_remote("ui_bar", "UI Bar", "1.0.0", 1, "sha2");
@@ -1430,10 +1196,10 @@ fn dashboard_tags_github_section_updates_and_drop_overlay() {
         let heading_item = items.row_data(0).unwrap();
         assert_eq!(heading_item.kind.as_str(), "source");
         assert_eq!(heading_item.updates, 1);
-        let gh_heading = (0..items.row_count())
-            .filter_map(|i| items.row_data(i))
-            .find(|it| it.kind == "source" && it.key.as_str() == crate::app::GITHUB_SECTION)
-            .expect("GitHub heading should be present");
+        let gh_heading = find_row(&items, |it| {
+            it.kind == "source" && it.key.as_str() == crate::app::GITHUB_SECTION
+        })
+        .expect("GitHub heading should be present");
         assert_eq!(gh_heading.section.as_str(), "github");
 
         // Dashboard shows only installed addons across all sources.
@@ -1478,9 +1244,7 @@ fn dashboard_tags_github_section_updates_and_drop_overlay() {
         let card_key = format!("{source_url}|raid_hud");
         h.ui.set_expanded_key(card_key.clone().into());
         h.ui.invoke_expanded_changed(card_key.into());
-        h.win
-            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.25 });
-        h.win.set_size(slint::PhysicalSize::new(1200, 850));
+        h.set_scale_and_size(1.25, 1200, 850);
         h.ui.set_pending_update_count(3);
         h.pump_and_render();
         h.ui.set_dragging_file(true);
@@ -1496,23 +1260,18 @@ fn source_icons_render_in_sidebar_headings_and_settings() {
     run_on_ui_thread(|| {
         let h = HeadlessHarness::new(|app| {
             app.settings.sources.clear();
-            app.settings.sources.push(crate::settings::Source {
+            app.settings.sources.push(Source {
                 name: "ArcheAge Classic".into(),
                 url: crate::api::CLASSIC_CATALOG_URL.into(),
-                key: None,
-                kind: crate::settings::SourceKind::Classic,
-                auto_update: false,
+                kind: SourceKind::Classic,
+                ..Source::default()
             });
-            app.settings.sources.push(crate::settings::Source {
-                name: "House of Mantis".into(),
-                url: "https://mantis.example".into(),
-                key: None,
-                kind: crate::settings::SourceKind::Signed,
-                auto_update: false,
-            });
+            app.settings
+                .sources
+                .push(signed_source("House of Mantis", "https://mantis.example", false));
             app.source_auth.insert(
                 "https://mantis.example".into(),
-                addon_shared::AuthInfo {
+                AuthInfo {
                     server_icon: Some("/api/icon?v=deadbeef0001".into()),
                     ..Default::default()
                 },
@@ -1522,9 +1281,7 @@ fn source_icons_render_in_sidebar_headings_and_settings() {
             let decoded = Arc::new(crate::markdown::DecodedImage::from_rgba(
                 2,
                 2,
-                vec![
-                    0x20, 0x90, 0xf0, 0xff, 0x20, 0x90, 0xf0, 0xff, 0x20, 0x90, 0xf0, 0xff, 0x20, 0x90, 0xf0, 0xff,
-                ],
+                [0x20u8, 0x90, 0xf0, 0xff].repeat(4),
             ));
             app.media
                 .write()
@@ -1533,47 +1290,37 @@ fn source_icons_render_in_sidebar_headings_and_settings() {
                 .insert(icon_src, crate::app::ImageState::Loaded(Some(decoded)));
         });
 
-        h.win
-            .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.25 });
-        h.win.set_size(slint::PhysicalSize::new(1200, 850));
+        h.set_scale_and_size(1.25, 1200, 850);
         h.pump_and_render();
 
         let sidebar = h.ui.get_sidebar_sources();
-        let classic_sb = (0..sidebar.row_count())
-            .filter_map(|i| sidebar.row_data(i))
-            .find(|s| s.key.as_str() == crate::api::CLASSIC_CATALOG_URL)
-            .expect("classic sidebar row");
+        let classic_sb =
+            find_row(&sidebar, |s| s.key.as_str() == crate::api::CLASSIC_CATALOG_URL).expect("classic sidebar row");
         assert!(classic_sb.is_classic);
         assert!(!classic_sb.has_icon);
 
-        let mantis_sb = (0..sidebar.row_count())
-            .filter_map(|i| sidebar.row_data(i))
-            .find(|s| s.key.as_str() == "https://mantis.example")
-            .expect("mantis sidebar row");
+        let mantis_sb = find_row(&sidebar, |s| s.key.as_str() == "https://mantis.example").expect("mantis sidebar row");
         assert!(!mantis_sb.is_classic);
         assert!(mantis_sb.has_icon);
 
         let items = h.ui.get_items();
-        let classic_hd = (0..items.row_count())
-            .filter_map(|i| items.row_data(i))
-            .find(|it| it.kind == "source" && it.key.as_str() == crate::api::CLASSIC_CATALOG_URL)
-            .expect("classic heading");
+        let classic_hd = find_row(&items, |it| {
+            it.kind == "source" && it.key.as_str() == crate::api::CLASSIC_CATALOG_URL
+        })
+        .expect("classic heading");
         assert!(classic_hd.is_classic);
 
-        let mantis_hd = (0..items.row_count())
-            .filter_map(|i| items.row_data(i))
-            .find(|it| it.kind == "source" && it.key.as_str() == "https://mantis.example")
-            .expect("mantis heading");
+        let mantis_hd = find_row(&items, |it| {
+            it.kind == "source" && it.key.as_str() == "https://mantis.example"
+        })
+        .expect("mantis heading");
         assert!(mantis_hd.has_source_icon);
 
         // Open Settings -> Sources tab and verify both server cards render with their icons.
         h.ui.set_show_settings(true);
         h.ui.global::<SettingsState>().set_settings_tab(0);
         h.pump_and_render();
-        let sources = h.ui.get_sources();
-        let mantis_src = (0..sources.row_count())
-            .filter_map(|i| sources.row_data(i))
-            .find(|s| s.url.as_str() == "https://mantis.example")
+        let mantis_src = find_row(&h.ui.get_sources(), |s| s.url.as_str() == "https://mantis.example")
             .expect("mantis settings source");
         assert!(mantis_src.has_icon);
         assert_eq!(mantis_src.initial.as_str(), "H");
@@ -1589,13 +1336,7 @@ fn pagination_row_179_expand_grid_icon_patch_and_preview_isolation() {
         let h = HeadlessHarness::new(|app| {
             app.settings.sources.clear();
             app.settings.allow_unsigned = true;
-            app.settings.sources.push(Source {
-                name: "Big".into(),
-                url: source_url.clone(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: false,
-            });
+            app.settings.sources.push(signed_source("Big", &source_url, false));
             let remotes: Vec<RemoteAddon> = (0..240)
                 .map(|i| {
                     let mut r = sample_remote(
@@ -1628,10 +1369,10 @@ fn pagination_row_179_expand_grid_icon_patch_and_preview_isolation() {
         h.ui.set_expanded_key(expand_key.clone().into());
         h.ui.invoke_expanded_changed(expand_key.into());
         h.pump();
-        let items = h.ui.get_items();
-        let has_details = (0..items.row_count())
-            .filter_map(|i| items.row_data(i))
-            .any(|it| it.kind.as_str() == "addon-details" && it.addon.id.as_str() == last_visible_id);
+        let has_details = find_row(&h.ui.get_items(), |it| {
+            it.kind.as_str() == "addon-details" && it.addon.id.as_str() == last_visible_id
+        })
+        .is_some();
         assert!(
             has_details,
             "expanding the last visible row in a 3-page window must keep its addon-details row mounted"
@@ -1650,29 +1391,22 @@ fn pagination_row_179_expand_grid_icon_patch_and_preview_isolation() {
         crate::view_model::reset_list_pagination();
         h.ui.invoke_set_view_mode(true);
         h.pump();
-        let snap1 = h.ctx.shared.read_or_recover().snapshot();
-        apply(&h.ui, snap1, 2, &Default::default());
-        let snap2 = h.ctx.shared.read_or_recover().snapshot();
-        apply(&h.ui, snap2, 2, &Default::default());
+        for _ in 0..2 {
+            let snap = h.ctx.shared.read_or_recover().snapshot();
+            apply(&h.ui, snap, 2, &Default::default());
+        }
 
         let decoded = Arc::new(crate::markdown::DecodedImage::from_rgba(2, 2, vec![0xff; 16]));
-        let grid_icon_in_window = crate::markdown::ImageSource::SourceIcon {
+        let grid_icon = |id: &str| crate::markdown::ImageSource::SourceIcon {
             source_url: source_url.clone(),
-            url: format!("{source_url}/api/addons/mod_000/icon"),
-        };
-        let grid_icon_off_window = crate::markdown::ImageSource::SourceIcon {
-            source_url: source_url.clone(),
-            url: format!("{source_url}/api/addons/mod_200/icon"),
+            url: format!("{source_url}/api/addons/{id}/icon"),
         };
         crate::view_model::patch_icons(
             &h.ui,
-            vec![(grid_icon_in_window, decoded.clone()), (grid_icon_off_window, decoded)],
+            vec![(grid_icon("mod_000"), decoded.clone()), (grid_icon("mod_200"), decoded)],
         );
-        let grid_items = h.ui.get_items();
-        let first_grid_row = (0..grid_items.row_count())
-            .filter_map(|i| grid_items.row_data(i))
-            .find(|it| it.kind.as_str() == "addon-grid-row")
-            .expect("grid row present");
+        let first_grid_row =
+            find_row(&h.ui.get_items(), |it| it.kind.as_str() == "addon-grid-row").expect("grid row present");
         let card0 = first_grid_row.grid_cards.row_data(0).unwrap();
         assert_eq!(card0.id.as_str(), "mod_000");
         assert!(
@@ -1681,11 +1415,10 @@ fn pagination_row_179_expand_grid_icon_patch_and_preview_isolation() {
         );
         // Load page containing `mod_200` and confirm off-window patched icon is preserved.
         while crate::view_model::load_more_list_items(&h.ui) {}
-        let tail_items = h.ui.get_items();
-        let mod_200 = (0..tail_items.row_count())
-            .filter_map(|i| tail_items.row_data(i))
+        let mod_200 = model_rows(&h.ui.get_items())
+            .into_iter()
             .filter(|it| it.kind.as_str() == "addon-grid-row")
-            .flat_map(|it| (0..it.grid_cards.row_count()).filter_map(move |c| it.grid_cards.row_data(c)))
+            .flat_map(|it| model_rows(&it.grid_cards))
             .find(|c| c.id.as_str() == "mod_200")
             .expect("mod_200 present after loading tail page");
         assert!(
@@ -1701,27 +1434,24 @@ fn preview_mode_blocks_os_mutating_settings() {
         let h = HeadlessHarness::new_preview(|_| {});
         let ss = h.ui.global::<SettingsState>();
         let orig_dir = ss.get_install_dir().to_string();
+        let assert_blocked = || {
+            h.pump();
+            assert!(h.ui.get_status_is_error());
+            assert!(h.ui.get_status().as_str().contains("--preview"));
+        };
 
         ss.invoke_set_auto_detect_install_dir(true);
-        h.pump();
-        assert!(h.ui.get_status_is_error());
-        assert!(h.ui.get_status().as_str().contains("--preview"));
+        assert_blocked();
         assert_eq!(ss.get_install_dir().as_str(), orig_dir);
 
         ss.invoke_set_autostart(true);
-        h.pump();
-        assert!(h.ui.get_status_is_error());
-        assert!(h.ui.get_status().as_str().contains("--preview"));
+        assert_blocked();
 
         h.ui.invoke_respond_autostart_prompt(true);
-        h.pump();
-        assert!(h.ui.get_status_is_error());
-        assert!(h.ui.get_status().as_str().contains("--preview"));
+        assert_blocked();
 
         ss.invoke_apply_app_update();
-        h.pump();
-        assert!(h.ui.get_status_is_error());
-        assert!(h.ui.get_status().as_str().contains("--preview"));
+        assert_blocked();
     });
 }
 
@@ -1734,16 +1464,10 @@ fn ram_optimizations_lazy_wheel_modal_cleanup_readme_slice_and_in_place_icon_pat
         let h = HeadlessHarness::new(|app| {
             app.settings.sources.clear();
             app.settings.allow_unsigned = true;
-            app.settings.sources.push(Source {
-                name: "Guild".into(),
-                url: source_url.clone(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: false,
-            });
+            app.settings.sources.push(signed_source("Guild", &source_url, false));
             app.source_auth.insert(
                 source_url.clone(),
-                addon_shared::AuthInfo {
+                AuthInfo {
                     server_icon: Some("/api/icon?v=1234567890ab".into()),
                     ..Default::default()
                 },
@@ -1776,10 +1500,7 @@ fn ram_optimizations_lazy_wheel_modal_cleanup_readme_slice_and_in_place_icon_pat
         h.ui.set_expanded_key(card_key.clone().into());
         h.ui.invoke_expanded_changed(card_key.into());
         h.pump_and_render();
-        let items = h.ui.get_items();
-        let row = (0..items.row_count())
-            .filter_map(|i| items.row_data(i))
-            .find(|it| it.kind == "addon" && it.addon.id == "alpha")
+        let row = find_row(&h.ui.get_items(), |it| it.kind == "addon" && it.addon.id == "alpha")
             .expect("alpha addon row present");
         let expanded = h.ui.get_expanded_details();
         assert_eq!(expanded.readme_blocks.row_count(), 8);
@@ -1809,24 +1530,23 @@ fn ram_optimizations_lazy_wheel_modal_cleanup_readme_slice_and_in_place_icon_pat
             vec![(addon_icon_src, decoded.clone()), (server_icon_src, decoded)],
         );
         let items = h.ui.get_items();
-        let patched_addon = (0..items.row_count())
-            .filter_map(|i| items.row_data(i))
-            .find(|it| it.kind == "addon" && it.addon.id == "alpha")
-            .unwrap();
-        assert!(patched_addon.addon.has_icon);
-        let patched_heading = (0..items.row_count())
-            .filter_map(|i| items.row_data(i))
-            .find(|it| it.kind == "source" && it.key == source_url)
-            .unwrap();
-        assert!(patched_heading.has_source_icon);
-        let sidebar = h.ui.get_sidebar_sources();
-        let patched_sidebar = (0..sidebar.row_count())
-            .filter_map(|i| sidebar.row_data(i))
-            .find(|s| s.key == source_url)
-            .unwrap();
-        assert!(patched_sidebar.has_icon);
-        let sources = h.ui.get_sources();
-        assert!(sources.row_data(0).unwrap().has_icon);
+        assert!(
+            find_row(&items, |it| it.kind == "addon" && it.addon.id == "alpha")
+                .unwrap()
+                .addon
+                .has_icon
+        );
+        assert!(
+            find_row(&items, |it| it.kind == "source" && it.key == source_url)
+                .unwrap()
+                .has_source_icon
+        );
+        assert!(
+            find_row(&h.ui.get_sidebar_sources(), |s| s.key == source_url)
+                .unwrap()
+                .has_icon
+        );
+        assert!(h.ui.get_sources().row_data(0).unwrap().has_icon);
 
         // 4. Closing Settings and Publish clears heavy models (changelog_items, inspect_files).
         h.ui.set_show_settings(true);
@@ -1912,13 +1632,9 @@ fn bench_large_addon_list_ram() {
         let h = HeadlessHarness::new(|app| {
             app.settings.sources.clear();
             app.settings.allow_unsigned = true;
-            app.settings.sources.push(Source {
-                name: "Benchmark Catalog".into(),
-                url: source_url.clone(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: false,
-            });
+            app.settings
+                .sources
+                .push(signed_source("Benchmark Catalog", &source_url, false));
             app.settings.view_mode = crate::settings::ViewMode::List;
             app.remote.insert(source_url.clone(), Ok(Vec::new()));
         });

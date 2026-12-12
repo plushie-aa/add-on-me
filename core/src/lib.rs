@@ -18,6 +18,8 @@ pub mod markdown;
 pub mod self_update;
 pub mod settings;
 pub mod spool;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 pub use reqwest::Url;
 

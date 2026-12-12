@@ -28,14 +28,14 @@ use addon_shared::{
     publish::{
         verify_addon_manage_action, verify_collaborator_action, verify_key_registration, verify_submit_with_sync,
         verify_sync_file_remove, verify_sync_file_upsert, AddonHistoryEntry, AddonHistoryResponse, AddonManageResponse,
-        CollaboratorActionRequest, CollaboratorActionResponse, CollaboratorInfo, CollaboratorRequestInfo,
-        KeyChallengeResponse, PublishStatus, PublishSubmitRequest, PublishSubmitResponse, PublishSyncFileRemoveRequest,
-        PublishSyncFileUpsertRequest, PublishedAddonSummary, PublishedSyncFileSummary, RegisterKeyRequest,
-        RegisterKeyResponse, ReviewDecisionRequest, ReviewDecisionResponse, RollbackAddonRequest, SubmissionDiffLine,
-        SubmissionDiffSummary, SubmissionFileEntry, SubmissionFilesResponse, SubmissionSummary, SubmitSyncDigestEntry,
-        SubmitVerifyInput, SyncFileUpsertVerifyInput, TransferOwnerRequest, UnpublishAddonRequest,
-        UpdateAddonPolicyRequest, MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES,
-        PUBLISH_TIMESTAMP_WINDOW_SECS,
+        AddonPublishMeta, CollaboratorActionRequest, CollaboratorActionResponse, CollaboratorInfo,
+        CollaboratorRequestInfo, KeyChallengeResponse, PublishStatus, PublishSubmitRequest, PublishSubmitResponse,
+        PublishSyncFileRemoveRequest, PublishSyncFileUpsertRequest, PublishedAddonSummary, PublishedSyncFileSummary,
+        RegisterKeyRequest, RegisterKeyResponse, ReviewDecisionRequest, ReviewDecisionResponse, RollbackAddonRequest,
+        SubmissionDiffLine, SubmissionDiffSummary, SubmissionFileEntry, SubmissionFilesResponse, SubmissionSummary,
+        SubmitSyncDigestEntry, SubmitVerifyInput, SyncFileUpsertVerifyInput, TransferOwnerRequest,
+        UnpublishAddonRequest, UpdateAddonPolicyRequest, MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES,
+        MAX_PUBLISH_ZIP_BYTES, PUBLISH_TIMESTAMP_WINDOW_SECS,
     },
 };
 use anyhow::{bail, Context};
@@ -61,8 +61,46 @@ use crate::{
 use catalog_write::*;
 pub(crate) use catalog_write::{is_reserved_addon_id, read_no_symlink, read_no_symlink_bounded};
 use sync_files::*;
-pub(crate) use zip_inspect::is_disallowed_native_executable;
 use zip_inspect::*;
+pub(crate) use zip_inspect::{format_executable_warning, is_disallowed_native_executable};
+
+pub(super) async fn run_blocking<F, T>(f: F) -> Result<T, PublishError>
+where
+    F: FnOnce() -> Result<T, PublishError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| PublishError::internal(e.into()))?
+}
+
+pub(super) async fn run_blocking_io<F, T>(f: F) -> Result<T, PublishError>
+where
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| PublishError::internal(e.into()))?
+        .map_err(PublishError::internal)
+}
+
+pub(super) async fn lookup_guild_username(
+    auth: Option<&DiscordAuth>,
+    user_id: &str,
+    not_member_msg: &str,
+) -> Result<Option<String>, PublishError> {
+    let Some(auth) = auth else {
+        return Ok(None);
+    };
+    match auth.lookup_guild_member_username(user_id).await {
+        Ok(Some(name)) => Ok(Some(name)),
+        Ok(None) => Err(PublishError::bad_request(not_member_msg)),
+        Err(_) => Err(PublishError::service_unavailable(
+            "Could not verify Discord guild membership right now; please retry shortly.",
+        )),
+    }
+}
 const MAX_SYNC_FILES_PER_ADDON: usize = 32;
 
 const MAX_CHALLENGES: usize = 512;
@@ -254,32 +292,62 @@ pub(crate) struct PublishedAddonRecord {
     pub(crate) version: String,
     pub(crate) release: u64,
     pub(crate) path: String,
-    #[serde(default)]
-    pub(crate) description: String,
-    #[serde(default)]
-    pub(crate) long_description: String,
-    #[serde(default)]
-    pub(crate) release_notes: String,
-    #[serde(default)]
-    pub(crate) author: String,
-    #[serde(default)]
-    pub(crate) repo: String,
-    #[serde(default)]
-    pub(crate) branch: String,
-    #[serde(default)]
-    pub(crate) tags: Vec<String>,
-    #[serde(default)]
-    pub(crate) dependencies: Vec<String>,
-    #[serde(default)]
-    pub(crate) keywords: Vec<String>,
-    #[serde(default)]
-    pub(crate) library: bool,
-    #[serde(default)]
-    pub(crate) kofi: Option<String>,
+    #[serde(flatten)]
+    pub(crate) meta: AddonPublishMeta,
     pub(crate) owner_id: String,
     pub(crate) owner_name: String,
     #[serde(default)]
     pub(crate) collaborators: Vec<CollaboratorInfo>,
+}
+
+impl PublishedAddonRecord {
+    pub(super) fn to_summary(
+        &self,
+        is_owner: bool,
+        is_collaborator: bool,
+        pending_collaborators: Vec<CollaboratorRequestInfo>,
+    ) -> PublishedAddonSummary {
+        let meta = self.meta.clone();
+        PublishedAddonSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            version: self.version.clone(),
+            release: self.release,
+            path: self.path.clone(),
+            author: meta.author,
+            description: meta.description,
+            repo: meta.repo,
+            branch: meta.branch,
+            tags: meta.tags,
+            keywords: meta.keywords,
+            dependencies: meta.dependencies,
+            library: meta.library,
+            kofi: meta.kofi.unwrap_or_default(),
+            owner_id: self.owner_id.clone(),
+            owner_name: self.owner_name.clone(),
+            is_owner,
+            is_collaborator,
+            collaborators: self.collaborators.clone(),
+            pending_collaborators,
+            sync_files: Vec::new(),
+            require_auth: false,
+            require_roles: Vec::new(),
+            warning: String::new(),
+        }
+    }
+}
+
+impl std::ops::Deref for PublishedAddonRecord {
+    type Target = AddonPublishMeta;
+    fn deref(&self) -> &Self::Target {
+        &self.meta
+    }
+}
+
+impl std::ops::DerefMut for PublishedAddonRecord {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.meta
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,26 +367,8 @@ pub(crate) struct StoredSubmission {
     pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) path: String,
-    #[serde(default)]
-    pub(crate) description: String,
-    #[serde(default)]
-    pub(crate) long_description: String,
-    #[serde(default)]
-    pub(crate) author: String,
-    #[serde(default)]
-    pub(crate) repo: String,
-    #[serde(default)]
-    pub(crate) branch: String,
-    #[serde(default)]
-    pub(crate) tags: Vec<String>,
-    #[serde(default)]
-    pub(crate) dependencies: Vec<String>,
-    #[serde(default)]
-    pub(crate) keywords: Vec<String>,
-    #[serde(default)]
-    pub(crate) library: bool,
-    #[serde(default)]
-    pub(crate) kofi: Option<String>,
+    #[serde(flatten)]
+    pub(crate) meta: AddonPublishMeta,
     #[serde(default)]
     pub(crate) notes: String,
     pub(crate) submitter_id: String,
@@ -343,8 +393,8 @@ pub(crate) struct StoredSubmission {
 impl StoredSubmission {
     pub(crate) fn mark_terminal(&mut self, status: &str) {
         self.status = status.into();
-        self.long_description.clear();
-        self.long_description.shrink_to_fit();
+        self.meta.long_description.clear();
+        self.meta.long_description.shrink_to_fit();
     }
 
     fn to_summary(&self) -> SubmissionSummary {
@@ -354,10 +404,10 @@ impl StoredSubmission {
             name: self.name.clone(),
             version: self.version.clone(),
             path: self.path.clone(),
-            description: self.description.clone(),
-            author: self.author.clone(),
-            repo: self.repo.clone(),
-            tags: self.tags.clone(),
+            description: self.meta.description.clone(),
+            author: self.meta.author.clone(),
+            repo: self.meta.repo.clone(),
+            tags: self.meta.tags.clone(),
             notes: self.notes.clone(),
             submitter_id: self.submitter_id.clone(),
             submitter_name: self.submitter_name.clone(),
@@ -555,9 +605,9 @@ impl PublishService {
         let db = Arc::new(PublishDb::open(&config.state_dir)?);
         let mut initial = db.load_all()?;
         for sub in &mut initial.submissions {
-            if sub.status != "pending" && !sub.long_description.is_empty() {
-                sub.long_description.clear();
-                sub.long_description.shrink_to_fit();
+            if sub.status != "pending" && !sub.meta.long_description.is_empty() {
+                sub.meta.long_description.clear();
+                sub.meta.long_description.shrink_to_fit();
             }
         }
         sweep_orphaned_staged_files(&config.state_dir.join("staged"), &initial.submissions);
@@ -813,6 +863,28 @@ impl PublishService {
         Ok(())
     }
 
+    pub(super) async fn audit(
+        &self,
+        action: &'static str,
+        actor: &VerifiedMember,
+        addon_id: Option<&str>,
+        target_id: Option<&str>,
+        outcome: &'static str,
+        detail: impl Into<String>,
+    ) {
+        self.append_audit_log(AuditEntry {
+            timestamp: format_utc_timestamp_secs(now_unix_secs()),
+            action,
+            actor_id: actor.user.id.clone(),
+            actor_name: actor.user.username.clone(),
+            addon_id: addon_id.map(str::to_string),
+            target_id: target_id.map(str::to_string),
+            outcome,
+            detail: detail.into(),
+        })
+        .await;
+    }
+
     async fn append_audit_log(&self, entry: AuditEntry) {
         tracing::info!(
             action = entry.action,
@@ -1063,32 +1135,7 @@ impl PublishService {
                     .cloned()
                     .collect();
                 included_ids.insert(addon.id.clone());
-                my_addons.push(PublishedAddonSummary {
-                    id: addon.id.clone(),
-                    name: addon.name.clone(),
-                    version: addon.version.clone(),
-                    release: addon.release,
-                    path: addon.path.clone(),
-                    author: addon.author.clone(),
-                    description: addon.description.clone(),
-                    repo: addon.repo.clone(),
-                    branch: addon.branch.clone(),
-                    tags: addon.tags.clone(),
-                    keywords: addon.keywords.clone(),
-                    dependencies: addon.dependencies.clone(),
-                    library: addon.library,
-                    kofi: addon.kofi.clone().unwrap_or_default(),
-                    owner_id: addon.owner_id.clone(),
-                    owner_name: addon.owner_name.clone(),
-                    is_owner,
-                    is_collaborator: is_collab,
-                    collaborators: addon.collaborators.clone(),
-                    pending_collaborators,
-                    sync_files: Vec::new(),
-                    require_auth: false,
-                    require_roles: Vec::new(),
-                    warning: String::new(),
-                });
+                my_addons.push(addon.to_summary(is_owner, is_collab, pending_collaborators));
             }
 
             let my_submissions: Vec<SubmissionSummary> = st
@@ -1133,7 +1180,7 @@ impl PublishService {
         if let Some(s) = app_state {
             let dir = (*s.dir).clone();
             let tracked_ids: Vec<String> = my_addons.iter().map(|a| a.id.clone()).collect();
-            if let Ok((meta_map, extra)) = tokio::task::spawn_blocking(move || {
+            if let Ok((mut meta_map, extra)) = tokio::task::spawn_blocking(move || {
                 let mut map: HashMap<String, CatalogAddonOverlay> = HashMap::new();
                 for aid in tracked_ids {
                     if let Some(overlay) = read_catalog_addon_overlay(&dir, &aid) {
@@ -1150,11 +1197,8 @@ impl PublishService {
             .await
             {
                 for addon in &mut my_addons {
-                    if let Some(overlay) = meta_map.get(&addon.id) {
-                        addon.sync_files = overlay.sync_files.clone();
-                        addon.require_auth = overlay.require_auth;
-                        addon.require_roles = overlay.require_roles.clone();
-                        addon.warning = overlay.warning.clone();
+                    if let Some(overlay) = meta_map.remove(&addon.id) {
+                        overlay.apply(addon);
                     }
                 }
                 my_addons.extend(extra);
@@ -1299,17 +1343,7 @@ impl PublishService {
         self.commit_tx(st, move |tx| tx.upsert_key(&uid_db, &key_record))
             .await
             .map_err(PublishError::internal)?;
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: audit_action,
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: None,
-            target_id: None,
-            outcome: "ok",
-            detail: audit_detail,
-        })
-        .await;
+        self.audit(audit_action, member, None, None, "ok", audit_detail).await;
         let message = if force_review_next {
             format!(
                 "Replaced author signing key for {} (recovery mode: your next update will require moderator review).",
@@ -1333,24 +1367,184 @@ struct SignedAction<'a> {
     signature: &'a str,
 }
 
+pub(super) struct StorageQuotaCheck<'a> {
+    pub(super) catalog_dir: &'a Path,
+    pub(super) owner_id: &'a str,
+    /// When `Some`, excludes this addon's live zip and pending submissions (replacing an existing release).
+    pub(super) replacing_addon_id: Option<&'a str>,
+    /// Sync targets inside `replacing_addon_id` being overwritten during a full submit.
+    pub(super) replacing_sync_targets: Vec<String>,
+    /// Single existing sync file being overwritten in place (used by sync upsert).
+    pub(super) replacing_single_file: Option<PathBuf>,
+    pub(super) is_update: bool,
+    pub(super) incoming_bytes: u64,
+    pub(super) label: &'static str,
+}
+
 impl PublishService {
+    pub(super) async fn check_storage_quotas(
+        &self,
+        st: &PersistedState,
+        req: StorageQuotaCheck<'_>,
+    ) -> Result<(), PublishError> {
+        if self.quotas.max_user_storage_bytes == 0 && self.quotas.max_total_storage_bytes == 0 {
+            return Ok(());
+        }
+        let owned_ids: Vec<String> = st
+            .addons
+            .values()
+            .filter(|a| a.owner_id == req.owner_id && req.replacing_addon_id != Some(a.id.as_str()))
+            .map(|a| a.id.clone())
+            .collect();
+        let user_pending_bytes: u64 = st
+            .submissions
+            .iter()
+            .filter(|s| {
+                if s.status != "pending" {
+                    return false;
+                }
+                if req
+                    .replacing_addon_id
+                    .is_some_and(|rid| s.addon_id.eq_ignore_ascii_case(rid))
+                {
+                    return false;
+                }
+                let sub_owner = st
+                    .addons
+                    .get(&s.addon_id)
+                    .map_or(s.submitter_id.as_str(), |a| a.owner_id.as_str());
+                sub_owner == req.owner_id
+            })
+            .map(|s| {
+                s.zip_size
+                    .saturating_add(s.sync_files.iter().map(|f| f.size).sum::<u64>())
+            })
+            .sum();
+        let catalog_dir = req.catalog_dir.to_path_buf();
+        let state_dir = self.config.state_dir.clone();
+        let staged_dir = self.config.state_dir.join("staged");
+        let history_dir = self.config.state_dir.join("history");
+        let current_id = req
+            .is_update
+            .then(|| req.replacing_addon_id.map(str::to_string))
+            .flatten();
+        let replacing_targets = req.replacing_sync_targets;
+        let replacing_single = req.replacing_single_file;
+        let (user_live_bytes, total_bytes, existing_bytes) = run_blocking(move || {
+            let mut user_live = 0u64;
+            for aid in &owned_ids {
+                if let Ok(m) = std::fs::symlink_metadata(catalog_dir.join(format!("{aid}.zip"))) {
+                    user_live = user_live.saturating_add(m.len());
+                }
+                user_live = user_live.saturating_add(dir_total_bytes(&catalog_dir.join(aid), None));
+            }
+            if let Some(ref cur_id) = current_id {
+                let sync_root = catalog_dir.join(cur_id);
+                let mut retained_sync = dir_total_bytes(&sync_root, None);
+                for target in &replacing_targets {
+                    if let Ok(m) = std::fs::symlink_metadata(sync_root.join(target)) {
+                        if !m.file_type().is_symlink() && m.is_file() {
+                            retained_sync = retained_sync.saturating_sub(m.len());
+                        }
+                    }
+                }
+                user_live = user_live.saturating_add(retained_sync);
+            }
+            let existing = replacing_single
+                .as_deref()
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                .map_or(0, |m| m.len());
+            let total = dir_total_bytes(&catalog_dir, Some(&state_dir))
+                .saturating_add(dir_total_bytes(&staged_dir, None))
+                .saturating_add(dir_total_bytes(&history_dir, None));
+            Ok((user_live, total, existing))
+        })
+        .await?;
+
+        let net_increase = req.incoming_bytes.saturating_sub(existing_bytes);
+        let user_projected = user_live_bytes
+            .saturating_add(user_pending_bytes)
+            .saturating_add(net_increase);
+        if self.quotas.max_user_storage_bytes > 0 && user_projected > self.quotas.max_user_storage_bytes {
+            return Err(PublishError::too_many_requests(format!(
+                "{} would exceed your per-account storage quota of {} MiB.",
+                req.label,
+                self.quotas.max_user_storage_bytes / (1024 * 1024)
+            )));
+        }
+        let total_projected = total_bytes.saturating_add(net_increase);
+        if self.quotas.max_total_storage_bytes > 0 && total_projected > self.quotas.max_total_storage_bytes {
+            return Err(PublishError::too_many_requests(format!(
+                "{} would exceed the server's storage quota of {} MiB.",
+                req.label,
+                self.quotas.max_total_storage_bytes / (1024 * 1024)
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_author_verifying_key(
+        &self,
+        st: &PersistedState,
+        member: &VerifiedMember,
+        action_desc: &str,
+    ) -> Result<ed25519_dalek::VerifyingKey, PublishError> {
+        let reg = st
+            .keys
+            .get(&member.user.id)
+            .ok_or_else(|| PublishError::forbidden(format!("Link an author signing key before {action_desc}.")))?;
+        if !self.is_reviewer(member) && reg.force_review_next {
+            return Err(PublishError::forbidden(format!(
+                "Your author key was recently rotated and requires a moderator-approved submission before {action_desc}."
+            )));
+        }
+        parse_public_key(&reg.public_key)
+            .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))
+    }
+
+    pub(super) async fn sign_live_and_pin_min_data_release(
+        &self,
+        dir: &Path,
+        addon_id: &str,
+        pin_in_kdl: bool,
+    ) -> Result<(), PublishError> {
+        let ids = [addon_id.to_string()];
+        sign_data_addons(dir, self.config.effective_data_signing_key(), &ids, false, true)
+            .await
+            .with_context(|| format!("signing live synced files for {addon_id}"))
+            .map_err(PublishError::internal)?;
+        if pin_in_kdl {
+            let dir_kdl = dir.to_path_buf();
+            let id_kdl = addon_id.to_string();
+            run_blocking_io(move || {
+                let signed_data_rel = read_current_data_sig_release(&dir_kdl, &id_kdl);
+                if signed_data_rel > 0 {
+                    let kdl_p = dir_kdl.join(format!("{id_kdl}.kdl"));
+                    if let Some((text, _)) = read_kdl_file(&kdl_p, &id_kdl)? {
+                        let updated = set_top_level_kdl_node(
+                            &text,
+                            "min-data-release",
+                            &format!("min-data-release {signed_data_rel}"),
+                        );
+                        addon_shared::config::parse_config(&updated, &id_kdl)?;
+                        write_atomic_file(&kdl_p, updated.as_bytes(), false)?;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     fn verify_owner_collab_signature(
         &self,
         st: &PersistedState,
         member: &VerifiedMember,
         act: &SignedAction<'_>,
     ) -> Result<String, PublishError> {
-        let reg = st
-            .keys
-            .get(&member.user.id)
-            .ok_or_else(|| PublishError::forbidden("Link an author signing key before managing collaborators."))?;
-        if !self.is_reviewer(member) && reg.force_review_next {
-            return Err(PublishError::forbidden(
-                "Your author key was recently rotated and requires a moderator-approved submission before managing collaborators.",
-            ));
-        }
-        let vk = parse_public_key(&reg.public_key)
-            .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
+        let vk = self.require_author_verifying_key(st, member, "managing collaborators")?;
         verify_collaborator_action(
             act.action,
             &member.user.id,
@@ -1382,17 +1576,7 @@ impl PublishService {
         if is_reviewer && act.signature.trim().is_empty() {
             return Ok(None);
         }
-        let reg = st
-            .keys
-            .get(&member.user.id)
-            .ok_or_else(|| PublishError::forbidden("Link an author signing key before managing published addons."))?;
-        if !is_reviewer && reg.force_review_next {
-            return Err(PublishError::forbidden(
-                "Your author key was recently rotated and requires a moderator-approved submission before managing published addons.",
-            ));
-        }
-        let vk = parse_public_key(&reg.public_key)
-            .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
+        let vk = self.require_author_verifying_key(st, member, "managing published addons")?;
         verify_addon_manage_action(
             act.action,
             &member.user.id,
@@ -1421,7 +1605,6 @@ impl PublishService {
         let dir = app_state.dir.clone();
         let zip_path = dir.join(format!("{}.zip", record.id));
         let kdl_path = dir.join(format!("{}.kdl", record.id));
-        let pub_path = dir.join(crate::PUBLISHER_KEY_FILE);
         let history_dir = self.history_addon_dir(&record.id);
         let expected_vk = self.config.signing_key.verifying_key();
         let expected_data_vk = self.config.effective_data_signing_key().verifying_key();
@@ -1434,102 +1617,15 @@ impl PublishService {
             .iter()
             .map(|(t, live, _)| (t.clone(), *live))
             .collect();
-        struct PreparedCatalogSync {
-            existing_cfg: Option<Config>,
-            merged_sync: Vec<SyncConfigEntry>,
-            case_rename_removals: Vec<String>,
-            old_paths_to_prune: Vec<String>,
-            touched_live: bool,
-            has_existing_data_sig: bool,
-            disk_release: u64,
-            min_data_release_floor: u64,
-        }
         let prepared = {
             let dir_check = (*dir).clone();
-            let kdl_check = kdl_path.clone();
-            let pub_check = pub_path.clone();
             let id_check = id.clone();
             let zip_check = Arc::clone(&zip_bytes);
-            tokio::task::spawn_blocking(
-                move || -> Result<PreparedCatalogSync, PublishError> {
-                    if let Some(pub_bytes) = read_no_symlink(&pub_check).map_err(PublishError::internal)? {
-                        let pub_text = std::str::from_utf8(&pub_bytes).map_err(|e| {
-                            PublishError::internal(anyhow::anyhow!("{} is not valid UTF-8: {e}", pub_check.display()))
-                        })?;
-                        if parse_public_key(pub_text) != Some(expected_vk) {
-                            return Err(PublishError::internal(anyhow::anyhow!(
-                                "{} does not match the configured --publish-key; refusing to write unsigned catalog files",
-                                pub_check.display()
-                            )));
-                        }
-                    }
-                    let existing_cfg = match read_no_symlink(&kdl_check).map_err(PublishError::internal)? {
-                        Some(bytes) if bytes.len() <= crate::MAX_KDL_BYTES as usize => {
-                            let text = std::str::from_utf8(&bytes).map_err(|e| {
-                                PublishError::internal(anyhow::anyhow!("{} is not valid UTF-8: {e}", kdl_check.display()))
-                            })?;
-                            Some(
-                                addon_shared::config::parse_config(text, &id_check)
-                                    .map_err(PublishError::internal)?,
-                            )
-                        }
-                        Some(_) => {
-                            return Err(PublishError::internal(anyhow::anyhow!(
-                                "{} exceeds maximum KDL size",
-                                kdl_check.display()
-                            )));
-                        }
-                        None => None,
-                    };
-                    let existing_sync = existing_cfg
-                        .as_ref()
-                        .map(|c| c.sync.as_slice())
-                        .unwrap_or(&[]);
-                    let plan = plan_sync_merge(existing_sync, &incoming_sync_meta)?;
-                    let any_live_after = plan.merged_sync.iter().any(|e| e.live);
-                    let has_existing_data_sig = read_no_symlink(&dir_check.join(format!("{id_check}.data.sig")))
-                        .map_err(PublishError::internal)?
-                        .is_some();
-                    let need_data_key_check =
-                        plan.touched_live || (!incoming_sync_meta.is_empty() && any_live_after && !has_existing_data_sig);
-                    if need_data_key_check {
-                        if let Some(ref cfg) = existing_cfg {
-                            verify_live_data_key_compatible(&dir_check, cfg, expected_data_vk)?;
-                        } else {
-                            let dummy_cfg = Config::default();
-                            verify_live_data_key_compatible(&dir_check, &dummy_cfg, expected_data_vk)?;
-                        }
-                    }
-                    if !plan.merged_sync.is_empty() {
-                        if let Some((zip_entry, sync_target)) =
-                            zip_bytes_conflicts_with_sync(&zip_check, &plan.merged_sync).map_err(PublishError::internal)?
-                        {
-                            return Err(PublishError::conflict(format!(
-                                "Archive entry {zip_entry:?} conflicts with synced file {sync_target:?}; remove the synced file or omit it from the zip."
-                            )));
-                        }
-                    }
-                    let disk_rel = existing_cfg.as_ref().and_then(|c| c.release).unwrap_or(0);
-                    let current_data_rel = read_current_data_sig_release(&dir_check, &id_check);
-                    let min_dr = existing_cfg
-                        .as_ref()
-                        .and_then(|c| c.min_data_release)
-                        .unwrap_or(0)
-                        .max(current_data_rel);
-                    Ok(PreparedCatalogSync {
-                        existing_cfg,
-                        merged_sync: plan.merged_sync,
-                        case_rename_removals: plan.case_rename_removals,
-                        old_paths_to_prune: plan.old_paths_to_prune,
-                        touched_live: plan.touched_live,
-                        has_existing_data_sig,
-                        disk_release: disk_rel,
-                        min_data_release_floor: min_dr,
-                    })
-                },
-            )
-            .await
-            .map_err(|e| PublishError::internal(anyhow::Error::from(e).context("inspecting existing catalog files failed")))??
+            run_blocking(move || {
+                verify_publisher_key_matches(&dir_check, expected_vk)?;
+                prepare_catalog_sync(&dir_check, &id_check, &incoming_sync_meta, &zip_check, expected_data_vk)
+            })
+            .await?
         };
         let PreparedCatalogSync {
             existing_cfg,
@@ -1549,11 +1645,7 @@ impl PublishService {
         let any_live = merged_sync.iter().any(|e| e.live);
         let has_new_sync_files = !staged_sync_files.is_empty();
         let should_sign_data = any_live && (touched_live || (has_new_sync_files && !has_existing_data_sig));
-        let data_key_override = if should_sign_data {
-            Some(our_data_pub.as_str())
-        } else {
-            None
-        };
+        let data_key_override = should_sign_data.then_some(our_data_pub.as_str());
         let kdl_text = build_addon_kdl(
             record,
             &BuildKdlOptions {
@@ -1571,13 +1663,13 @@ impl PublishService {
         let dir_for_io = (*dir).clone();
         let id_for_io = id.clone();
         let has_new_icon = icon_data.is_some();
-        let snapshot_res = tokio::task::spawn_blocking({
+        let snapshot_res = run_blocking_io({
             let dir_snap = dir_for_io.clone();
             let id_snap = id_for_io.clone();
             let sync_targets_snap: Vec<String> = staged_sync_files.iter().map(|(t, _, _)| t.clone()).collect();
             let case_renames_snap = case_rename_removals.clone();
             let prune_snap = old_sync_paths_to_prune.clone();
-            move || -> anyhow::Result<CatalogRollbackSnapshot> {
+            move || {
                 let mut top_paths = vec![
                     dir_snap.join(format!("{id_snap}.zip")),
                     dir_snap.join(format!("{id_snap}.kdl")),
@@ -1601,12 +1693,10 @@ impl PublishService {
                 CatalogRollbackSnapshot::capture(&top_paths, sync_root, &sync_rels)
             }
         })
-        .await
-        .map_err(|e| PublishError::internal(anyhow::Error::from(e).context("snapshotting live catalog failed")))?
-        .map_err(PublishError::internal)?;
+        .await?;
 
         let invalidate_paths = snapshot_res.all_paths();
-        let write_result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let write_result = run_blocking_io(move || {
             if prev_release > 0 {
                 let _ = archive_live_release(&dir_for_io, &history_dir, &id_for_io, prev_release);
             }
@@ -1640,9 +1730,7 @@ impl PublishService {
             }
             Ok(())
         })
-        .await
-        .map_err(|e| PublishError::internal(anyhow::Error::from(e).context("writing published addon files failed")))
-        .and_then(|inner| inner.map_err(PublishError::internal));
+        .await;
 
         let ids = vec![record.id.clone()];
         let publish_result: Result<(), PublishError> = match write_result {
@@ -1650,33 +1738,7 @@ impl PublishService {
             Ok(()) => {
                 async {
                     if should_sign_data {
-                        sign_data_addons(&dir, self.config.effective_data_signing_key(), &ids, false, true)
-                            .await
-                            .with_context(|| format!("signing live synced files for {}", record.id))
-                            .map_err(PublishError::internal)?;
-                        // Pin `min-data-release` to the newly signed `data_release` before counter-signing `<id>.kdl`.
-                        let dir_kdl = (*dir).clone();
-                        let id_kdl = record.id.clone();
-                        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                            let signed_data_rel = read_current_data_sig_release(&dir_kdl, &id_kdl);
-                            if signed_data_rel > 0 {
-                                let kdl_p = dir_kdl.join(format!("{id_kdl}.kdl"));
-                                if let Some(bytes) = read_no_symlink(&kdl_p)? {
-                                    let text = String::from_utf8(bytes)?;
-                                    let updated = set_top_level_kdl_node(
-                                        &text,
-                                        "min-data-release",
-                                        &format!("min-data-release {signed_data_rel}"),
-                                    );
-                                    addon_shared::config::parse_config(&updated, &id_kdl)?;
-                                    write_atomic_file(&kdl_p, updated.as_bytes(), false)?;
-                                }
-                            }
-                            Ok(())
-                        })
-                        .await
-                        .map_err(|e| PublishError::internal(e.into()))?
-                        .map_err(PublishError::internal)?;
+                        self.sign_live_and_pin_min_data_release(&dir, &record.id, true).await?;
                     }
                     sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
                         .await
@@ -1830,27 +1892,21 @@ pub fn verify_publish_consistency(catalog_dir: &Path, publish_dir: &Path) -> any
                 sig_path.display()
             ));
         }
-        match read_no_symlink(&kdl_path) {
-            Ok(Some(bytes)) => match std::str::from_utf8(&bytes)
-                .ok()
-                .and_then(|t| addon_shared::config::parse_config(t, id).ok())
-            {
-                Some(cfg) => {
-                    if cfg.release != Some(rec.release) {
-                        issues.push(format!(
-                            "published addon {id:?} release mismatch: DB has {}, live KDL has {:?}",
-                            rec.release, cfg.release
-                        ));
-                    }
-                    if cfg.path != rec.path {
-                        issues.push(format!(
-                            "published addon {id:?} path mismatch: DB has {:?}, live KDL has {:?}",
-                            rec.path, cfg.path
-                        ));
-                    }
+        match read_catalog_kdl(catalog_dir, id) {
+            Ok(Some((_, cfg))) => {
+                if cfg.release != Some(rec.release) {
+                    issues.push(format!(
+                        "published addon {id:?} release mismatch: DB has {}, live KDL has {:?}",
+                        rec.release, cfg.release
+                    ));
                 }
-                None => issues.push(format!("published addon {id:?} has unreadable/invalid live KDL")),
-            },
+                if cfg.path != rec.path {
+                    issues.push(format!(
+                        "published addon {id:?} path mismatch: DB has {:?}, live KDL has {:?}",
+                        rec.path, cfg.path
+                    ));
+                }
+            }
             Ok(None) => issues.push(format!(
                 "published addon {id:?} in DB is missing live {}",
                 kdl_path.display()

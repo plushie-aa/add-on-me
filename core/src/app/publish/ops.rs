@@ -6,7 +6,8 @@ use std::{
 };
 
 use addon_shared::{
-    clean_rel_path, is_safe_live_data_path, is_valid_discord_snowflake, main_lua, parse_role_tokens,
+    clean_rel_path, has_valid_image_magic, is_safe_live_data_path, is_valid_discord_snowflake, main_lua, now_unix_secs,
+    parse_role_tokens,
     publish::{
         key_registration_payload, sign_addon_manage_action, sign_collaborator_action, sign_key_registration,
         sign_submit_with_sync, sign_sync_file_remove, sign_sync_file_upsert, AddonHistoryResponse,
@@ -16,6 +17,7 @@ use addon_shared::{
         UnpublishAddonRequest, UpdateAddonPolicyRequest, MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES,
         MAX_PUBLISH_ZIP_BYTES,
     },
+    read_bounded_no_symlink,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -86,12 +88,7 @@ pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, repla
         let app = shared.read_or_recover();
         app.check_url_allowed(source_url)?;
         let token = resolve_publish_token(&app, source_url)?;
-        let discord_id = app
-            .source_auth
-            .get(source_url)
-            .and_then(|a| a.user.as_ref())
-            .map(|u| u.id.clone())
-            .ok_or_else(|| anyhow!("Sign in with Discord on this server first."))?;
+        let discord_id = authed_discord_id(&app, source_url)?;
         let prev_key = app.credentials.get_author_key(source_url);
         let (sk, pk, persist_after) = if replace {
             let (sk, pk) = crate::credentials::CredentialStore::generate_author_key()?;
@@ -114,35 +111,23 @@ pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, repla
         )
     };
 
-    let challenge = api.publish_key_challenge(source_url, &token, allow_http).await?;
-    let sig = sign_key_registration(&discord_id, &challenge.nonce, &signing_key);
-    let old_key_signature = old_key.map(|prev| {
-        use ed25519_dalek::Signer;
-        let payload = key_registration_payload(&discord_id, &challenge.nonce, &public_key);
-        B64.encode(prev.sign(&payload).to_bytes())
-    });
-    let resp = api
-        .publish_key_register(
-            source_url,
-            &token,
-            allow_http,
-            &RegisterKeyRequest {
-                challenge_id: challenge.challenge_id,
-                public_key,
-                signature: sig,
-                replace,
-                old_key_signature,
-            },
-        )
-        .await?;
+    let resp = register_key_challenge(
+        api,
+        PublishAuth(source_url, &token, allow_http),
+        &discord_id,
+        &signing_key,
+        public_key,
+        replace,
+        old_key.as_ref(),
+    )
+    .await?;
     if persist_after {
         shared
             .write_or_recover()
             .credentials
             .set_author_key(source_url, &signing_key)?;
     }
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    Ok(resp.message)
+    finish_publish_action(shared, api, source_url, false, resp.message).await
 }
 
 /// Validates, signs, and submits a new addon or update to `source_url`.
@@ -168,48 +153,32 @@ pub async fn submit_addon(
             .await
             .context("inspecting addon source failed")?
         {
-            if draft.id.trim().is_empty() {
-                draft.id = meta.suggested_id;
+            for (dst, src) in [
+                (&mut draft.id, meta.suggested_id),
+                (&mut draft.path, meta.path),
+                (&mut draft.name, meta.name),
+                (&mut draft.version, meta.version),
+                (&mut draft.author, meta.author),
+                (&mut draft.description, meta.description),
+                (&mut draft.repo, meta.repo),
+                (&mut draft.branch, meta.branch),
+                (&mut draft.kofi, meta.kofi),
+                (&mut draft.icon_path, meta.icon_path),
+            ] {
+                if dst.trim().is_empty() {
+                    *dst = src;
+                }
             }
-            if draft.path.trim().is_empty() {
-                draft.path = meta.path;
+            for (dst, src) in [
+                (&mut draft.tags, meta.tags),
+                (&mut draft.keywords, meta.keywords),
+                (&mut draft.dependencies, meta.dependencies),
+            ] {
+                if dst.is_empty() {
+                    *dst = src;
+                }
             }
-            if draft.name.trim().is_empty() {
-                draft.name = meta.name;
-            }
-            if draft.version.trim().is_empty() {
-                draft.version = meta.version;
-            }
-            if draft.author.trim().is_empty() {
-                draft.author = meta.author;
-            }
-            if draft.description.trim().is_empty() {
-                draft.description = meta.description;
-            }
-            if draft.repo.trim().is_empty() {
-                draft.repo = meta.repo;
-            }
-            if draft.branch.trim().is_empty() {
-                draft.branch = meta.branch;
-            }
-            if draft.tags.is_empty() {
-                draft.tags = meta.tags;
-            }
-            if draft.keywords.is_empty() {
-                draft.keywords = meta.keywords;
-            }
-            if draft.dependencies.is_empty() {
-                draft.dependencies = meta.dependencies;
-            }
-            if !draft.library && meta.library {
-                draft.library = true;
-            }
-            if draft.kofi.trim().is_empty() {
-                draft.kofi = meta.kofi;
-            }
-            if draft.icon_path.trim().is_empty() {
-                draft.icon_path = meta.icon_path;
-            }
+            draft.library |= meta.library;
             if draft.sync_files.is_empty() {
                 draft.sync_files = meta.sync_files;
             }
@@ -275,7 +244,7 @@ pub async fn submit_addon(
             if fp_path.starts_with(zp_base) && !check_no_symlinks_under(zp_base, fp_path) {
                 bail!("refusing to follow symlinked directory or file for synced file ({})", fp_path.display());
             }
-            let bytes = read_bounded_no_symlink(fp_path, MAX_PUBLISH_SYNC_FILE_BYTES, "synced file")?;
+            let bytes = read_bounded_no_symlink(fp_path, MAX_PUBLISH_SYNC_FILE_BYTES as u64, "synced file")?;
             if sf.live {
                 addon_shared::validate_live_data_bytes(&target, &bytes)
                     .map_err(|why| anyhow!("Live synced file {target:?} rejected: {why}"))?;
@@ -295,7 +264,7 @@ pub async fn submit_addon(
             pack_folder_to_zip_bytes_excluding(&zp, &expected_folder, &excluded_sync_targets)
                 .with_context(|| format!("zipping addon folder {}", zp.display()))?
         } else if src_meta.is_file() {
-            read_bounded_no_symlink(&zp, MAX_PUBLISH_ZIP_BYTES, "addon zip")?
+            read_bounded_no_symlink(&zp, MAX_PUBLISH_ZIP_BYTES as u64, "addon zip")?
         } else {
             bail!("{} is not a regular .zip file or folder", zp.display());
         };
@@ -356,7 +325,7 @@ pub async fn submit_addon(
             let ip = PathBuf::from(&icon_path_str);
             let ext = valid_icon_extension(&ip)
                 .ok_or_else(|| anyhow!("Icon must be a .png, .webp, .jpg, or .jpeg file."))?;
-            let bytes = read_bounded_no_symlink(&ip, MAX_PUBLISH_ICON_BYTES, "addon icon")?;
+            let bytes = read_bounded_no_symlink(&ip, MAX_PUBLISH_ICON_BYTES as u64, "addon icon")?;
             if !has_valid_image_magic(&ext, &bytes) {
                 bail!("Icon file {} does not match a valid .{ext} image header.", ip.display());
             }
@@ -441,11 +410,51 @@ pub async fn submit_addon(
     };
 
     let resp = api.publish_submit(source_url, &token, allow_http, &req).await?;
+    let _ = finish_publish_action(shared, api, source_url, resp.status == "published", String::new()).await;
+    Ok(resp)
+}
+
+async fn finish_publish_action(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    refresh_catalog: bool,
+    message: String,
+) -> Result<String> {
     let _ = fetch_publish_status(shared, api, source_url).await;
-    if resp.status == "published" {
+    if refresh_catalog {
         let _ = refresh_source(shared, api, source_url).await;
     }
-    Ok(resp)
+    Ok(message)
+}
+
+async fn collaborator_action(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    action: &str,
+    addon_id: &str,
+    collaborator_id: &str,
+    collaborator_name: &str,
+) -> Result<String> {
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
+    let timestamp = now_unix_secs();
+    let signature = sign_collaborator_action(action, &discord_id, addon_id, collaborator_id, timestamp, &signing_key);
+    let req = CollaboratorActionRequest {
+        addon_id: addon_id.to_string(),
+        collaborator_id: collaborator_id.to_string(),
+        collaborator_name: collaborator_name.trim().to_string(),
+        timestamp,
+        signature,
+    };
+    let resp = if action == "request" {
+        api.publish_request_collaborator(source_url, &token, allow_http, &req)
+            .await?
+    } else {
+        api.publish_remove_collaborator(source_url, &token, allow_http, &req)
+            .await?
+    };
+    finish_publish_action(shared, api, source_url, false, resp.message).await
 }
 
 /// Owner-signed request to add a collaborator (queued for moderator approval).
@@ -458,28 +467,19 @@ pub async fn request_collaborator(
     collaborator_name: &str,
 ) -> Result<String> {
     let collab_id = collaborator_id.trim();
-    if !addon_shared::is_valid_discord_snowflake(collab_id) {
+    if !is_valid_discord_snowflake(collab_id) {
         bail!("Enter a valid 15–22 digit Discord user ID for the collaborator.");
     }
-    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
-    let timestamp = now_unix_secs();
-    let signature = sign_collaborator_action("request", &discord_id, addon_id, collab_id, timestamp, &signing_key);
-    let resp = api
-        .publish_request_collaborator(
-            source_url,
-            &token,
-            allow_http,
-            &CollaboratorActionRequest {
-                addon_id: addon_id.to_string(),
-                collaborator_id: collab_id.to_string(),
-                collaborator_name: collaborator_name.trim().to_string(),
-                timestamp,
-                signature,
-            },
-        )
-        .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    Ok(resp.message)
+    collaborator_action(
+        shared,
+        api,
+        source_url,
+        "request",
+        addon_id,
+        collab_id,
+        collaborator_name,
+    )
+    .await
 }
 
 /// Owner-signed immediate removal of a collaborator or pending collaborator request.
@@ -490,32 +490,7 @@ pub async fn remove_collaborator(
     addon_id: &str,
     collaborator_id: &str,
 ) -> Result<String> {
-    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
-    let timestamp = now_unix_secs();
-    let signature = sign_collaborator_action(
-        "remove",
-        &discord_id,
-        addon_id,
-        collaborator_id,
-        timestamp,
-        &signing_key,
-    );
-    let resp = api
-        .publish_remove_collaborator(
-            source_url,
-            &token,
-            allow_http,
-            &CollaboratorActionRequest {
-                addon_id: addon_id.to_string(),
-                collaborator_id: collaborator_id.to_string(),
-                collaborator_name: String::new(),
-                timestamp,
-                signature,
-            },
-        )
-        .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    Ok(resp.message)
+    collaborator_action(shared, api, source_url, "remove", addon_id, collaborator_id, "").await
 }
 
 /// Parameters for uploading or updating a server-synced file on a catalog addon.
@@ -584,7 +559,11 @@ pub async fn upsert_sync_file(shared: &Shared, api: &Api, input: &SyncFileUpsert
     let file_path_owned = cleaned_file.clone();
     let target_for_check = target.clone();
     let (bytes, sha256) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String)> {
-        let bytes = read_bounded_no_symlink(Path::new(&file_path_owned), MAX_PUBLISH_SYNC_FILE_BYTES, "synced file")?;
+        let bytes = read_bounded_no_symlink(
+            Path::new(&file_path_owned),
+            MAX_PUBLISH_SYNC_FILE_BYTES as u64,
+            "synced file",
+        )?;
         if live {
             addon_shared::validate_live_data_bytes(&target_for_check, &bytes)
                 .map_err(|why| anyhow!("Live synced file {target_for_check} failed data validation: {why}"))?;
@@ -614,9 +593,7 @@ pub async fn upsert_sync_file(shared: &Shared, api: &Api, input: &SyncFileUpsert
             },
         )
         .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    let _ = refresh_source(shared, api, source_url).await;
-    Ok(resp.message)
+    finish_publish_action(shared, api, source_url, true, resp.message).await
 }
 
 /// Removes a server-synced file from an existing catalog addon.
@@ -646,9 +623,32 @@ pub async fn remove_sync_file(
             },
         )
         .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    let _ = refresh_source(shared, api, source_url).await;
-    Ok(resp.message)
+    finish_publish_action(shared, api, source_url, true, resp.message).await
+}
+
+async fn review_decision(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    is_submission: bool,
+    id: &str,
+    approve: bool,
+    note: &str,
+) -> Result<String> {
+    let (token, allow_http) = auth_context(shared, source_url)?;
+    let req = ReviewDecisionRequest {
+        id: id.to_string(),
+        approve,
+        note: note.trim().to_string(),
+    };
+    let resp = if is_submission {
+        api.publish_review_submission(source_url, &token, allow_http, &req)
+            .await?
+    } else {
+        api.publish_review_collaborator(source_url, &token, allow_http, &req)
+            .await?
+    };
+    finish_publish_action(shared, api, source_url, is_submission && approve, resp.message).await
 }
 
 /// Reviewer action: approve or reject a pending addon submission.
@@ -660,24 +660,7 @@ pub async fn review_submission(
     approve: bool,
     note: &str,
 ) -> Result<String> {
-    let (token, allow_http) = auth_context(shared, source_url)?;
-    let resp = api
-        .publish_review_submission(
-            source_url,
-            &token,
-            allow_http,
-            &ReviewDecisionRequest {
-                id: submission_id.to_string(),
-                approve,
-                note: note.trim().to_string(),
-            },
-        )
-        .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    if approve {
-        let _ = refresh_source(shared, api, source_url).await;
-    }
-    Ok(resp.message)
+    review_decision(shared, api, source_url, true, submission_id, approve, note).await
 }
 
 /// Reviewer action: approve or reject a pending collaborator request.
@@ -689,21 +672,7 @@ pub async fn review_collaborator(
     approve: bool,
     note: &str,
 ) -> Result<String> {
-    let (token, allow_http) = auth_context(shared, source_url)?;
-    let resp = api
-        .publish_review_collaborator(
-            source_url,
-            &token,
-            allow_http,
-            &ReviewDecisionRequest {
-                id: request_id.to_string(),
-                approve,
-                note: note.trim().to_string(),
-            },
-        )
-        .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    Ok(resp.message)
+    review_decision(shared, api, source_url, false, request_id, approve, note).await
 }
 
 /// Reviewer action: fetch the file list and safe text/Lua previews of a pending submission.
@@ -818,9 +787,7 @@ pub async fn rollback_addon(
             },
         )
         .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    let _ = refresh_source(shared, api, source_url).await;
-    Ok(resp.message)
+    finish_publish_action(shared, api, source_url, true, resp.message).await
 }
 
 /// Owner/reviewer action: transfer ownership of a published addon (or adopt a disk-only addon) to another Discord user.
@@ -850,8 +817,7 @@ pub async fn transfer_addon_owner(
             },
         )
         .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    Ok(resp.message)
+    finish_publish_action(shared, api, source_url, false, resp.message).await
 }
 
 /// Owner/reviewer action: unpublish (remove) a live addon from the server catalog.
@@ -877,9 +843,7 @@ pub async fn unpublish_addon(
             },
         )
         .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    let _ = refresh_source(shared, api, source_url).await;
-    Ok(resp.message)
+    finish_publish_action(shared, api, source_url, true, resp.message).await
 }
 
 /// Reviewer action: update per-addon access gating (`require-auth`, `require-roles`) and operator `warning`.
@@ -912,9 +876,7 @@ pub async fn update_addon_policy(
             },
         )
         .await?;
-    let _ = fetch_publish_status(shared, api, source_url).await;
-    let _ = refresh_source(shared, api, source_url).await;
-    Ok(resp.message)
+    finish_publish_action(shared, api, source_url, true, resp.message).await
 }
 
 fn auth_context(shared: &Shared, source_url: &str) -> Result<(String, bool)> {
@@ -922,6 +884,47 @@ fn auth_context(shared: &Shared, source_url: &str) -> Result<(String, bool)> {
     app.check_url_allowed(source_url)?;
     let token = resolve_publish_token(&app, source_url)?;
     Ok((token, app.settings.allow_http))
+}
+
+fn authed_discord_id(app: &App, source_url: &str) -> Result<String> {
+    app.source_auth
+        .get(source_url)
+        .and_then(|a| a.user.as_ref())
+        .map(|u| u.id.clone())
+        .ok_or_else(|| anyhow!("Sign in with Discord on this server first."))
+}
+
+struct PublishAuth<'a>(&'a str, &'a str, bool);
+
+async fn register_key_challenge(
+    api: &Api,
+    PublishAuth(source_url, token, allow_http): PublishAuth<'_>,
+    discord_id: &str,
+    signing_key: &ed25519_dalek::SigningKey,
+    public_key: String,
+    replace: bool,
+    old_key: Option<&ed25519_dalek::SigningKey>,
+) -> Result<addon_shared::publish::RegisterKeyResponse> {
+    let challenge = api.publish_key_challenge(source_url, token, allow_http).await?;
+    let signature = sign_key_registration(discord_id, &challenge.nonce, signing_key);
+    let old_key_signature = old_key.map(|prev| {
+        use ed25519_dalek::Signer;
+        let payload = key_registration_payload(discord_id, &challenge.nonce, &public_key);
+        B64.encode(prev.sign(&payload).to_bytes())
+    });
+    api.publish_key_register(
+        source_url,
+        token,
+        allow_http,
+        &RegisterKeyRequest {
+            challenge_id: challenge.challenge_id,
+            public_key,
+            signature,
+            replace,
+            old_key_signature,
+        },
+    )
+    .await
 }
 
 /// Links on first use; refuses silently overwriting a different key linked from another PC.
@@ -934,12 +937,7 @@ async fn ensure_ready_signing_key(
         let app = shared.read_or_recover();
         app.check_url_allowed(source_url)?;
         let token = resolve_publish_token(&app, source_url)?;
-        let discord_id = app
-            .source_auth
-            .get(source_url)
-            .and_then(|a| a.user.as_ref())
-            .map(|u| u.id.clone())
-            .ok_or_else(|| anyhow!("Sign in with Discord on this server first."))?;
+        let discord_id = authed_discord_id(&app, source_url)?;
         let (sk, pk, _) = app.credentials.ensure_author_key(source_url)?;
         let cached = app
             .publish_status
@@ -970,29 +968,20 @@ async fn ensure_ready_signing_key(
             );
         }
         None => {
-            let challenge = api.publish_key_challenge(source_url, &token, allow_http).await?;
-            let sig = sign_key_registration(&discord_id, &challenge.nonce, &signing_key);
-            api.publish_key_register(
-                source_url,
-                &token,
-                allow_http,
-                &RegisterKeyRequest {
-                    challenge_id: challenge.challenge_id,
-                    public_key: local_pub,
-                    signature: sig,
-                    replace: false,
-                    old_key_signature: None,
-                },
+            register_key_challenge(
+                api,
+                PublishAuth(source_url, &token, allow_http),
+                &discord_id,
+                &signing_key,
+                local_pub,
+                false,
+                None,
             )
             .await?;
         }
     }
 
     Ok((token, allow_http, discord_id, signing_key))
-}
-
-pub(super) fn read_bounded_no_symlink(path: &Path, max_bytes: usize, what: &str) -> Result<Vec<u8>> {
-    addon_shared::read_bounded_no_symlink(path, max_bytes as u64, what)
 }
 
 pub(super) fn sanitize_id(raw: &str) -> String {
@@ -1010,12 +999,4 @@ pub(super) fn sanitize_id(raw: &str) -> String {
     } else {
         trimmed.chars().take(64).collect()
     }
-}
-
-pub(super) fn has_valid_image_magic(ext: &str, bytes: &[u8]) -> bool {
-    addon_shared::has_valid_image_magic(ext, bytes)
-}
-
-fn now_unix_secs() -> i64 {
-    addon_shared::now_unix_secs()
 }

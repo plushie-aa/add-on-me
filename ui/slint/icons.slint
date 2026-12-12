@@ -359,9 +359,6 @@ export component SourceAvatar inherits Rectangle {
         border-radius: 3.25px;
         border-width: 1px;
         border-color: root.dot-border-color;
-        background: root.status-tone == "ok" ? Colors.ok
-            : root.status-tone == "auth" ? Colors.members
-            : root.status-tone == "attention" ? Colors.attention
-            : Colors.error;
+        background: root.status-tone == "error" ? Colors.error : Colors.tone(root.status-tone);
     }
 }

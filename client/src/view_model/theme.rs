@@ -161,41 +161,9 @@ pub fn theme_base_hexes(preset: settings::ThemePreset) -> (&'static str, &'stati
 
 /// Populates the Settings → Appearance custom colour text boxes with the active hex values.
 pub fn sync_custom_theme_inputs(ui: &AppWindow, preset: settings::ThemePreset, custom: &settings::CustomThemeColors) {
-    let (base_w, base_b, base_c, base_t) = theme_base_hexes(preset);
-    let ss = ui.global::<SettingsState>();
-    let use_custom = preset == settings::ThemePreset::Custom;
-    ss.set_custom_window_hex(
-        if use_custom {
-            custom.window.as_deref().unwrap_or(base_w)
-        } else {
-            base_w
-        }
-        .into(),
-    );
-    ss.set_custom_bar_hex(
-        if use_custom {
-            custom.bar.as_deref().unwrap_or(base_b)
-        } else {
-            base_b
-        }
-        .into(),
-    );
-    ss.set_custom_card_hex(
-        if use_custom {
-            custom.card.as_deref().unwrap_or(base_c)
-        } else {
-            base_c
-        }
-        .into(),
-    );
-    ss.set_custom_text_hex(
-        if use_custom {
-            custom.text.as_deref().unwrap_or(base_t)
-        } else {
-            base_t
-        }
-        .into(),
-    );
+    for slot in ["window", "bar", "card", "text"] {
+        sync_custom_theme_input_slot(ui, preset, custom, slot);
+    }
 }
 
 /// Updates only one Settings → Appearance custom colour text box so unsaved edits in other slots stay intact.

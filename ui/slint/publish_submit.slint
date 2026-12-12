@@ -3,73 +3,9 @@
 import { Theme, Colors } from "theme.slint";
 import { PublishState, SettingsState } from "state.slint";
 import {
-    AccentButton, SoftButton, LineEdit, SelectBox, Badge, Switch, Chevron, Checkmark,
-    FieldLabel, FieldHint, FormSection, LabeledInput, DropZone, PackageWarningsBox
+    AccentButton, SoftButton, LineEdit, SelectBox, SegmentedControl, CheckBox, Badge, Switch, Chevron,
+    FieldHint, FormSection, FormField, LabeledInput, ToggleRow, DropZone, PackageWarningsBox, VCenter, SubCard
 } from "components.slint";
-
-component ModeSegment inherits Rectangle {
-    in property <bool> is-update;
-    callback select(bool);
-
-    height: 30px;
-    border-radius: 7px;
-    border-width: 1px;
-    border-color: Colors.border;
-    background: Colors.inset;
-
-    HorizontalLayout {
-        padding: 2px;
-        spacing: 2px;
-
-        Rectangle {
-            border-radius: 5px;
-            background: !root.is-update ? Theme.accent.with-alpha(0.22)
-                : new-ta.has-hover ? Colors.subtle-fill : transparent;
-            border-width: !root.is-update ? 1px : 0px;
-            border-color: Theme.accent.with-alpha(0.5);
-            animate background { duration: 90ms; }
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                Text {
-                    text: "New addon";
-                    font-size: 12px;
-                    font-weight: !root.is-update ? 600 : 500;
-                    color: !root.is-update ? Colors.text : Colors.muted;
-                    vertical-alignment: center;
-                }
-            }
-            new-ta := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.select(false); }
-            }
-        }
-
-        Rectangle {
-            border-radius: 5px;
-            background: root.is-update ? Theme.accent.with-alpha(0.22)
-                : upd-ta.has-hover ? Colors.subtle-fill : transparent;
-            border-width: root.is-update ? 1px : 0px;
-            border-color: Theme.accent.with-alpha(0.5);
-            animate background { duration: 90ms; }
-            HorizontalLayout {
-                padding-left: 12px;
-                padding-right: 12px;
-                Text {
-                    text: "Push update";
-                    font-size: 12px;
-                    font-weight: root.is-update ? 600 : 500;
-                    color: root.is-update ? Colors.text : Colors.muted;
-                    vertical-alignment: center;
-                }
-            }
-            upd-ta := TouchArea {
-                mouse-cursor: pointer;
-                clicked => { root.select(true); }
-            }
-        }
-    }
-}
 
 component TagPill inherits Rectangle {
     in property <string> label;
@@ -116,9 +52,11 @@ export component PublishSubmitTab inherits VerticalLayout {
         spacing: 8px;
         HorizontalLayout {
             spacing: 10px;
-            ModeSegment {
-                is-update: PublishState.draft-is-update;
-                select(upd) => {
+            SegmentedControl {
+                options: ["New addon", "Push update"];
+                current-index: PublishState.draft-is-update ? 1 : 0;
+                selected(idx) => {
+                    let upd = idx == 1;
                     if !upd && PublishState.draft-is-update {
                         PublishState.reset-draft();
                     }
@@ -127,8 +65,7 @@ export component PublishSubmitTab inherits VerticalLayout {
                 }
             }
             Rectangle { horizontal-stretch: 1; }
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 if PublishState.author-key-linked: Badge {
                     text: "Author key linked";
                     tint: Colors.ok;
@@ -185,21 +122,18 @@ export component PublishSubmitTab inherits VerticalLayout {
 
         VerticalLayout {
             spacing: 6px;
-            FieldLabel { text: "Addon .zip or folder *"; }
-            LineEdit {
-                placeholder-text: "Path to addon .zip or folder (contains main.lua)";
-                text <=> PublishState.draft-zip;
-                edited(val) => {
-                    PublishState.source-path-changed(val, false);
-                    PublishState.draft-field-edited();
+            FormField {
+                label: "Addon .zip or folder *";
+                error: PublishState.draft-package-error;
+                LineEdit {
+                    placeholder-text: "Path to addon .zip or folder (contains main.lua)";
+                    text <=> PublishState.draft-zip;
+                    edited(val) => {
+                        PublishState.source-path-changed(val, false);
+                        PublishState.draft-field-edited();
+                    }
+                    accepted(val) => { PublishState.source-path-changed(val, true); }
                 }
-                accepted(val) => { PublishState.source-path-changed(val, true); }
-            }
-            if PublishState.draft-package-error != "": Text {
-                text: PublishState.draft-package-error;
-                color: Colors.error;
-                font-size: 11px;
-                wrap: word-wrap;
             }
             if root.can-browse: HorizontalLayout {
                 alignment: start;
@@ -220,14 +154,10 @@ export component PublishSubmitTab inherits VerticalLayout {
             FieldHint {
                 text: "Fields below auto-populate from main.lua, addon.kdl, manifest.json, and icon.png.";
             }
-            HorizontalLayout {
-                spacing: 12px;
-                alignment: start;
-                Switch {
-                    text: "Check Lua against AAC api.lua (advisory notes)";
-                    checked <=> SettingsState.check-aac-api;
-                    toggled => { SettingsState.set-check-aac-api(SettingsState.check-aac-api); }
-                }
+            ToggleRow {
+                title: "Check Lua against AAC api.lua (advisory notes)";
+                checked <=> SettingsState.check-aac-api;
+                toggled => { SettingsState.set-check-aac-api(SettingsState.check-aac-api); }
                 if SettingsState.check-aac-api: Text {
                     text: SettingsState.aac-api-spec-status;
                     color: Colors.muted;
@@ -299,9 +229,9 @@ export component PublishSubmitTab inherits VerticalLayout {
         }
 
         // Icon with live preview
-        VerticalLayout {
-            spacing: 6px;
-            FieldLabel { text: "Icon"; }
+        FormField {
+            label: "Icon";
+            hint: "PNG, WebP, or JPG · 1:1 recommended · max 2 MiB.";
             HorizontalLayout {
                 spacing: 12px;
                 Rectangle {
@@ -356,15 +286,17 @@ export component PublishSubmitTab inherits VerticalLayout {
                         spacing: 8px;
                         if root.can-browse: SoftButton {
                             text: PublishState.draft-icon != "" ? "Change icon" : "Choose icon…";
+                            size: "sm";
                             height: 28px;
-                            text-size: 12px;
+                            pad-x: 12px;
                             enabled: !root.busy;
                             clicked => { PublishState.browse-icon(); }
                         }
                         if PublishState.draft-icon != "": SoftButton {
                             text: "Clear";
+                            size: "sm";
                             height: 28px;
-                            text-size: 12px;
+                            pad-x: 12px;
                             enabled: !root.busy;
                             clicked => {
                                 PublishState.draft-icon = "";
@@ -374,7 +306,6 @@ export component PublishSubmitTab inherits VerticalLayout {
                     }
                 }
             }
-            FieldHint { text: "PNG, WebP, or JPG · 1:1 recommended · max 2 MiB."; }
         }
 
         // Description
@@ -412,76 +343,55 @@ export component PublishSubmitTab inherits VerticalLayout {
             text: "No synced files attached. Add a sync { ... } block in addon.kdl or add one below.";
         }
 
-        for sf[idx] in PublishState.draft-sync-files: Rectangle {
-            background: Colors.inset;
-            border-radius: 6px;
-            border-width: 1px;
-            border-color: sf.included ? Theme.accent.with-alpha(0.45) : Colors.border;
-            VerticalLayout {
-                padding: 8px;
-                spacing: 6px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Rectangle {
-                        width: 20px;
-                        height: 20px;
-                        border-radius: 4px;
-                        border-width: 1px;
-                        border-color: sf.included ? Theme.accent : Colors.border;
-                        background: sf.included ? Theme.accent.with-alpha(0.22) : transparent;
-                        if sf.included: Checkmark {
-                            x: 4px;
-                            y: 4px;
-                            width: 12px;
-                            height: 12px;
-                            stroke-color: Theme.accent;
-                        }
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { PublishState.toggle-draft-sync-included(idx); }
-                        }
-                    }
-                    Text {
-                        horizontal-stretch: 1;
-                        text: sf.target;
-                        color: sf.included ? Colors.text : Colors.muted;
-                        font-family: "monospace";
-                        font-size: 12px;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    SoftButton {
-                        text: sf.live ? "Live" : "Static";
-                        height: 24px;
-                        text-size: 11px;
-                        pad-x: 8px;
-                        clicked => { PublishState.toggle-draft-sync-live(idx); }
-                    }
-                    if root.can-browse: SoftButton {
-                        text: sf.file-path == "" ? "Browse…" : "Change…";
-                        height: 24px;
-                        text-size: 11px;
-                        pad-x: 8px;
-                        enabled: !root.busy;
-                        clicked => { PublishState.browse-draft-sync-file(idx); }
-                    }
-                    SoftButton {
-                        text: "×";
-                        danger: true;
-                        height: 24px;
-                        text-size: 12px;
-                        pad-x: 7px;
-                        clicked => { PublishState.remove-draft-sync-file(idx); }
+        for sf[idx] in PublishState.draft-sync-files: SubCard {
+            radius: 6px;
+            pad: 8px;
+            gap: 6px;
+            stroke: sf.included ? Theme.accent.with-alpha(0.45) : Colors.border;
+            HorizontalLayout {
+                spacing: 8px;
+                VCenter {
+                    CheckBox {
+                        checked: sf.included;
+                        toggled => { PublishState.toggle-draft-sync-included(idx); }
                     }
                 }
                 Text {
-                    text: sf.file-path == ""
-                        ? "Not found locally — click Browse… to pick a file (or leave unchecked to skip)"
-                        : sf.file-label + (sf.size != "" ? "  (" + sf.size + ")" : "");
-                    color: sf.file-path == "" ? Colors.attention : Colors.muted;
-                    font-size: 11px;
+                    horizontal-stretch: 1;
+                    text: sf.target;
+                    color: sf.included ? Colors.text : Colors.muted;
+                    font-family: "monospace";
+                    font-size: 12px;
+                    vertical-alignment: center;
                     overflow: elide;
                 }
+                SoftButton {
+                    text: sf.live ? "Live" : "Static";
+                    size: "xs";
+                    clicked => { PublishState.toggle-draft-sync-live(idx); }
+                }
+                if root.can-browse: SoftButton {
+                    text: sf.file-path == "" ? "Browse…" : "Change…";
+                    size: "xs";
+                    enabled: !root.busy;
+                    clicked => { PublishState.browse-draft-sync-file(idx); }
+                }
+                SoftButton {
+                    text: "×";
+                    danger: true;
+                    size: "xs";
+                    text-size: 12px;
+                    pad-x: 7px;
+                    clicked => { PublishState.remove-draft-sync-file(idx); }
+                }
+            }
+            Text {
+                text: sf.file-path == ""
+                    ? "Not found locally — click Browse… to pick a file (or leave unchecked to skip)"
+                    : sf.file-label + (sf.size != "" ? "  (" + sf.size + ")" : "");
+                color: sf.file-path == "" ? Colors.attention : Colors.muted;
+                font-size: 11px;
+                overflow: elide;
             }
         }
 
@@ -493,8 +403,7 @@ export component PublishSubmitTab inherits VerticalLayout {
                 text <=> PublishState.draft-sync-target-input;
                 accepted => { PublishState.add-draft-sync-file(); }
             }
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 Switch {
                     text: "Live";
                     checked <=> PublishState.draft-sync-live-input;
@@ -502,9 +411,8 @@ export component PublishSubmitTab inherits VerticalLayout {
             }
             SoftButton {
                 text: "+ Add";
+                size: "sm";
                 height: 30px;
-                text-size: 12px;
-                pad-x: 10px;
                 enabled: !root.busy && PublishState.draft-sync-target-input != "";
                 clicked => { PublishState.add-draft-sync-file(); }
             }
@@ -528,8 +436,7 @@ export component PublishSubmitTab inherits VerticalLayout {
             padding-left: 14px;
             padding-right: 14px;
             spacing: 10px;
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 Chevron {
                     width: 11px;
                     height: 11px;
@@ -553,8 +460,7 @@ export component PublishSubmitTab inherits VerticalLayout {
                     overflow: elide;
                 }
             }
-            if PublishState.draft-tags != "" || PublishState.draft-repo != "" || PublishState.draft-dependencies != "": VerticalLayout {
-                alignment: center;
+            if PublishState.draft-tags != "" || PublishState.draft-repo != "" || PublishState.draft-dependencies != "": VCenter {
                 Badge { text: "Metadata filled"; tint: Colors.ok; }
             }
         }
@@ -563,155 +469,149 @@ export component PublishSubmitTab inherits VerticalLayout {
     if root.show-optional: VerticalLayout {
         spacing: 20px;
 
-    // ---- Section 3: Repository
-    FormSection {
-        title: "Repository";
-        hint: "Optional GitHub user/repo and branch.";
+        // ---- Section 3: Repository
+        FormSection {
+            title: "Repository";
+            hint: "Optional GitHub user/repo and branch.";
 
-        HorizontalLayout {
-            spacing: 14px;
-            VerticalLayout {
-                horizontal-stretch: 2;
-                spacing: 6px;
-                FieldLabel { text: "Repository"; }
-                HorizontalLayout {
-                    spacing: 6px;
-                    Rectangle {
-                        horizontal-stretch: 0;
-                        background: Colors.inset;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: Colors.border;
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            Text {
-                                text: "github.com/";
-                                color: Colors.muted;
-                                font-size: 12px;
-                                vertical-alignment: center;
+            HorizontalLayout {
+                spacing: 14px;
+                FormField {
+                    horizontal-stretch: 2;
+                    label: "Repository";
+                    hint: "GitHub repository in user/repo form.";
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Rectangle {
+                            horizontal-stretch: 0;
+                            background: Colors.inset;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Colors.border;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text {
+                                    text: "github.com/";
+                                    color: Colors.muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
                             }
                         }
-                    }
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        placeholder-text: "user/repo";
-                        text <=> PublishState.draft-repo;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            placeholder-text: "user/repo";
+                            text <=> PublishState.draft-repo;
+                        }
                     }
                 }
-                FieldHint { text: "GitHub repository in user/repo form."; }
-            }
-            LabeledInput {
-                horizontal-stretch: 1;
-                label: "Branch";
-                placeholder: "main";
-                hint: "Optional branch name.";
-                text <=> PublishState.draft-branch;
+                LabeledInput {
+                    horizontal-stretch: 1;
+                    label: "Branch";
+                    placeholder: "main";
+                    hint: "Optional branch name.";
+                    text <=> PublishState.draft-branch;
+                }
             }
         }
-    }
 
-    // ---- Section 4: Discoverability
-    FormSection {
-        title: "Discoverability";
-        hint: "Help players find your addon in the catalog.";
+        // ---- Section 4: Discoverability
+        FormSection {
+            title: "Discoverability";
+            hint: "Help players find your addon in the catalog.";
 
-        // Tags (preset pills + editable comma-separated input)
-        VerticalLayout {
-            spacing: 8px;
-            FieldLabel { text: "Tags"; }
-            VerticalLayout {
-                spacing: 6px;
-                for row in [
-                    [
-                        { label: "Automation", key: "automation", idx: 0 },
-                        { label: "Chat", key: "chat", idx: 1 },
-                        { label: "Combat", key: "combat", idx: 2 },
-                        { label: "Economy", key: "economy", idx: 3 },
-                    ],
-                    [
-                        { label: "Fishing", key: "fishing", idx: 4 },
-                        { label: "Inventory", key: "inventory", idx: 5 },
-                        { label: "Library", key: "library", idx: 6 },
-                        { label: "Map", key: "map", idx: 7 },
-                        { label: "Other", key: "other", idx: 8 },
-                    ],
-                    [
-                        { label: "PvE", key: "pve", idx: 9 },
-                        { label: "PvP", key: "pvp", idx: 10 },
-                        { label: "QoL", key: "qol", idx: 11 },
-                        { label: "Raid", key: "raid", idx: 12 },
-                        { label: "Social", key: "social", idx: 13 },
-                        { label: "UI", key: "ui", idx: 14 },
-                    ],
-                ]: HorizontalLayout {
+            // Tags (preset pills + editable comma-separated input)
+            FormField {
+                spacing: 8px;
+                label: "Tags";
+                hint: "Click tags above or type comma-separated tags describing what your addon does.";
+                VerticalLayout {
                     spacing: 6px;
-                    alignment: start;
-                    for t in row: TagPill {
-                        label: t.label;
-                        active: PublishState.draft-tag-active[t.idx];
-                        clicked => { PublishState.toggle-tag(t.key); }
+                    for row in [
+                        [
+                            { label: "Automation", key: "automation", idx: 0 },
+                            { label: "Chat", key: "chat", idx: 1 },
+                            { label: "Combat", key: "combat", idx: 2 },
+                            { label: "Economy", key: "economy", idx: 3 },
+                        ],
+                        [
+                            { label: "Fishing", key: "fishing", idx: 4 },
+                            { label: "Inventory", key: "inventory", idx: 5 },
+                            { label: "Library", key: "library", idx: 6 },
+                            { label: "Map", key: "map", idx: 7 },
+                            { label: "Other", key: "other", idx: 8 },
+                        ],
+                        [
+                            { label: "PvE", key: "pve", idx: 9 },
+                            { label: "PvP", key: "pvp", idx: 10 },
+                            { label: "QoL", key: "qol", idx: 11 },
+                            { label: "Raid", key: "raid", idx: 12 },
+                            { label: "Social", key: "social", idx: 13 },
+                            { label: "UI", key: "ui", idx: 14 },
+                        ],
+                    ]: HorizontalLayout {
+                        spacing: 6px;
+                        alignment: start;
+                        for t in row: TagPill {
+                            label: t.label;
+                            active: PublishState.draft-tag-active[t.idx];
+                            clicked => { PublishState.toggle-tag(t.key); }
+                        }
                     }
                 }
+                LineEdit {
+                    placeholder-text: "Selected or custom tags (comma-separated, e.g. ui, combat, qol)";
+                    text <=> PublishState.draft-tags;
+                    edited(val) => { PublishState.tags-text-changed(val); }
+                }
             }
-            LineEdit {
-                placeholder-text: "Selected or custom tags (comma-separated, e.g. ui, combat, qol)";
-                text <=> PublishState.draft-tags;
-                edited(val) => { PublishState.tags-text-changed(val); }
+
+            // Keywords
+            LabeledInput {
+                label: "Keywords";
+                placeholder: "e.g. buff, timer, alert, dps";
+                hint: "Optional comma-separated search keywords.";
+                text <=> PublishState.draft-keywords;
             }
-            FieldHint { text: "Click tags above or type comma-separated tags describing what your addon does."; }
-        }
 
-        // Keywords
-        LabeledInput {
-            label: "Keywords";
-            placeholder: "e.g. buff, timer, alert, dps";
-            hint: "Optional comma-separated search keywords.";
-            text <=> PublishState.draft-keywords;
-        }
-
-        // Library toggle
-        VerticalLayout {
-            spacing: 4px;
-            Switch {
-                text: "Library";
+            // Library toggle
+            ToggleRow {
+                title: "Library";
+                hint: "This addon is a library other addons depend on, not a standalone addon.";
                 checked <=> PublishState.draft-library;
             }
-            FieldHint { text: "This addon is a library other addons depend on, not a standalone addon."; }
         }
-    }
 
-    // ---- Section 5: Dependencies & Support
-    FormSection {
-        title: "Dependencies & Support";
-        hint: "Addon dependencies and optional support link.";
+        // ---- Section 5: Dependencies & Support
+        FormSection {
+            title: "Dependencies & Support";
+            hint: "Addon dependencies and optional support link.";
 
-        HorizontalLayout {
-            spacing: 14px;
-            LabeledInput {
-                horizontal-stretch: 1;
-                label: "Dependencies";
-                placeholder: "e.g. core-lib, ui-utils";
-                hint: "Comma-separated addon IDs installed alongside your addon.";
-                text <=> PublishState.draft-dependencies;
-            }
-            LabeledInput {
-                horizontal-stretch: 1;
-                label: "Ko-fi username";
-                placeholder: "yourname";
-                hint: "Players can support you at ko-fi.com.";
-                text <=> PublishState.draft-kofi;
+            HorizontalLayout {
+                spacing: 14px;
+                LabeledInput {
+                    horizontal-stretch: 1;
+                    label: "Dependencies";
+                    placeholder: "e.g. core-lib, ui-utils";
+                    hint: "Comma-separated addon IDs installed alongside your addon.";
+                    text <=> PublishState.draft-dependencies;
+                }
+                LabeledInput {
+                    horizontal-stretch: 1;
+                    label: "Ko-fi username";
+                    placeholder: "yourname";
+                    hint: "Players can support you at ko-fi.com.";
+                    text <=> PublishState.draft-kofi;
+                }
             }
         }
-    }
-
     }
 
     // Submit footer with live readiness status
     HorizontalLayout {
         spacing: 10px;
-        VerticalLayout {
-            alignment: center;
+        VCenter {
             Badge {
                 text: PublishState.draft-ready ? "Ready to sign & submit" : "Fill required fields (*)";
                 tint: PublishState.draft-ready ? Colors.ok : Colors.muted;

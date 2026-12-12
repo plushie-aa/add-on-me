@@ -34,16 +34,14 @@ impl PublishService {
                 .await
                 .map_err(PublishError::internal)?;
             remove_files_best_effort(cleanup_paths).await;
-            self.append_audit_log(AuditEntry {
-                timestamp: format_utc_timestamp_secs(now_unix_secs()),
-                action: "review_submission_rejected",
-                actor_id: member.user.id.clone(),
-                actor_name: member.user.username.clone(),
-                addon_id: Some(sub.addon_id.clone()),
-                target_id: Some(sub.submission_id.clone()),
-                outcome: "rejected",
-                detail: note,
-            })
+            self.audit(
+                "review_submission_rejected",
+                member,
+                Some(&sub.addon_id),
+                Some(&sub.submission_id),
+                "rejected",
+                note,
+            )
             .await;
             return Ok(ReviewDecisionResponse {
                 status: "rejected".into(),
@@ -61,7 +59,7 @@ impl PublishService {
         let sync_dir = self.staged_sync_dir(&sub.submission_id);
         let sync_reqs = sub.sync_files.clone();
         let sub_id_for_err = sub.submission_id.clone();
-        let (zip_bytes, icon_data, staged_sync_files) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let (zip_bytes, icon_data, staged_sync_files) = run_blocking_io(move || {
             let zip_bytes = read_no_symlink(&zip_path)?
                 .ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
             let actual_sha256 = hex::encode(Sha256::digest(&zip_bytes));
@@ -92,9 +90,7 @@ impl PublishService {
             }
             Ok((Arc::new(zip_bytes), icon_data, staged_sync))
         })
-        .await
-        .map_err(|e| PublishError::internal(e.into()))?
-        .map_err(PublishError::internal)?;
+        .await?;
 
         let existing = st.addons.get(&sub.addon_id).cloned();
         if sub.is_update {
@@ -146,13 +142,9 @@ impl PublishService {
             let dir_check = (*app_state.dir).clone();
             let id_check = sub.addon_id.clone();
             let path_check = sub.path.clone();
-            let collision = tokio::task::spawn_blocking(move || {
-                catalog_has_id_or_path_collision(&dir_check, &id_check, &path_check)
-            })
-            .await
-            .map_err(|e| PublishError::internal(e.into()))?
-            .map_err(PublishError::internal)?;
-            if let Some(reason) = collision {
+            if let Some(reason) =
+                run_blocking_io(move || catalog_has_id_or_path_collision(&dir_check, &id_check, &path_check)).await?
+            {
                 return Err(PublishError::conflict(reason));
             }
         }
@@ -166,23 +158,17 @@ impl PublishService {
                 sub.path.clone(),
             ),
         };
+        let mut meta = sub.meta.clone();
+        if meta.release_notes.is_empty() {
+            meta.release_notes = sub.notes.clone();
+        }
         let mut record = PublishedAddonRecord {
             id: sub.addon_id.clone(),
             name: sub.name.clone(),
             version: sub.version.clone(),
             release: base_release,
             path: effective_path,
-            description: sub.description.clone(),
-            long_description: sub.long_description.clone(),
-            release_notes: sub.notes.clone(),
-            author: sub.author.clone(),
-            repo: sub.repo.clone(),
-            branch: sub.branch.clone(),
-            tags: sub.tags.clone(),
-            dependencies: sub.dependencies.clone(),
-            keywords: sub.keywords.clone(),
-            library: sub.library,
-            kofi: sub.kofi.clone(),
+            meta,
             owner_id,
             owner_name,
             collaborators,
@@ -220,16 +206,14 @@ impl PublishService {
         .await
         .map_err(PublishError::internal)?;
         remove_files_best_effort(cleanup_paths).await;
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: "review_submission_approved",
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(sub.addon_id.clone()),
-            target_id: Some(sub.submission_id.clone()),
-            outcome: "approved",
-            detail: format!("version={} release={next_release} note={note}", sub.version),
-        })
+        self.audit(
+            "review_submission_approved",
+            member,
+            Some(&sub.addon_id),
+            Some(&sub.submission_id),
+            "approved",
+            format!("version={} release={next_release} note={note}", sub.version),
+        )
         .await;
 
         Ok(ReviewDecisionResponse {
@@ -283,7 +267,7 @@ impl PublishService {
         let live_catalog_dir = is_update.then(|| ((*app_state.dir).clone(), sub.addon_id.clone()));
         let sync_dir = self.staged_sync_dir(&sub.submission_id);
         let sync_meta = sub.sync_files.clone();
-        let (files, diff_summary) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let (files, diff_summary) = run_blocking_io(move || {
             let live_cat_ref = live_catalog_dir.as_ref().map(|(d, id)| (d.as_path(), id.as_str()));
             inspect_submission_files_with_diff(
                 &zip_path,
@@ -294,20 +278,16 @@ impl PublishService {
                 live_cat_ref,
             )
         })
-        .await
-        .map_err(|e| PublishError::internal(e.into()))?
-        .map_err(PublishError::internal)?;
+        .await?;
 
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: "submission_inspected",
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(sub.addon_id.clone()),
-            target_id: Some(sub.submission_id.clone()),
-            outcome: "ok",
-            detail: format!("files={}", files.len()),
-        })
+        self.audit(
+            "submission_inspected",
+            member,
+            Some(&sub.addon_id),
+            Some(&sub.submission_id),
+            "ok",
+            format!("files={}", files.len()),
+        )
         .await;
 
         Ok(SubmissionFilesResponse {
@@ -328,8 +308,6 @@ impl PublishService {
         member: &VerifiedMember,
         submission_id: &str,
     ) -> Result<(String, tokio::fs::File, u64), PublishError> {
-        use std::io::{Seek, SeekFrom};
-
         if !self.is_reviewer(member) {
             return Err(PublishError::forbidden(
                 "Only server moderators with a reviewer role can download pending submissions.",
@@ -351,53 +329,17 @@ impl PublishService {
         let zip_path = self.staged_zip_path(&sub.submission_id);
         let expected_sha = sub.zip_sha256.clone();
         let expected_size = sub.zip_size;
-        let (file, len) = tokio::task::spawn_blocking(move || -> anyhow::Result<(std::fs::File, u64)> {
-            let (mut file, len) = open_regular_no_symlink(&zip_path)?
-                .ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
-            if len != expected_size || len > MAX_PUBLISH_READ_BYTES {
-                bail!("staged zip size mismatch or exceeds limit");
-            }
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 64 * 1024];
-            let mut hashed: u64 = 0;
-            loop {
-                let n = file
-                    .read(&mut buf)
-                    .with_context(|| format!("hashing {}", zip_path.display()))?;
-                if n == 0 {
-                    break;
-                }
-                hashed = hashed.saturating_add(n as u64);
-                if hashed > len {
-                    bail!("staged zip size changed during hash verification");
-                }
-                hasher.update(&buf[..n]);
-            }
-            if hashed != len {
-                bail!("staged zip size changed during hash verification");
-            }
-            let actual = hex::encode(hasher.finalize());
-            if !actual.eq_ignore_ascii_case(&expected_sha) {
-                bail!("staged zip hash mismatch");
-            }
-            file.seek(SeekFrom::Start(0))
-                .with_context(|| format!("rewinding {}", zip_path.display()))?;
-            Ok((file, len))
-        })
-        .await
-        .map_err(|e| PublishError::internal(e.into()))?
-        .map_err(PublishError::internal)?;
+        let (file, len) =
+            run_blocking_io(move || open_verified_staged_zip(&zip_path, &expected_sha, Some(expected_size))).await?;
 
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: "submission_downloaded",
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(sub.addon_id.clone()),
-            target_id: Some(sub.submission_id.clone()),
-            outcome: "ok",
-            detail: format!("bytes={len}"),
-        })
+        self.audit(
+            "submission_downloaded",
+            member,
+            Some(&sub.addon_id),
+            Some(&sub.submission_id),
+            "ok",
+            format!("bytes={len}"),
+        )
         .await;
 
         let filename = format!("{}-{}.zip", sub.addon_id, sub.submission_id);

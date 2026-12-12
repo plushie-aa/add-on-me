@@ -19,14 +19,24 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 pub const DEFAULT_CONFIG_FILE: &str = "addon-server.kdl";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 
+/// Wrapper whose `Debug` impl prints `[REDACTED]`.
+#[derive(Default, PartialEq, Eq, Zeroize)]
+pub struct Redacted<T>(pub T);
+
+impl<T> fmt::Debug for Redacted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 /// Inline secrets loaded from `addon-server.kdl`, automatically zeroized on drop and redacted in `Debug`.
-#[derive(Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[derive(Debug, Default, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct ConfigSecrets {
-    pub discord_client_secret: Option<String>,
-    pub discord_bot_token: Option<String>,
-    pub auth_session_secret: Option<String>,
-    pub metrics_token: Option<String>,
-    pub publish_webhook_url: Option<String>,
+    pub discord_client_secret: Option<Redacted<String>>,
+    pub discord_bot_token: Option<Redacted<String>>,
+    pub auth_session_secret: Option<Redacted<String>>,
+    pub metrics_token: Option<Redacted<String>>,
+    pub publish_webhook_url: Option<Redacted<String>>,
 }
 
 #[cfg(unix)]
@@ -40,31 +50,7 @@ impl ConfigSecrets {
     }
 }
 
-impl fmt::Debug for ConfigSecrets {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ConfigSecrets")
-            .field(
-                "discord_client_secret",
-                &self.discord_client_secret.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "discord_bot_token",
-                &self.discord_bot_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "auth_session_secret",
-                &self.auth_session_secret.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("metrics_token", &self.metrics_token.as_ref().map(|_| "[REDACTED]"))
-            .field(
-                "publish_webhook_url",
-                &self.publish_webhook_url.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
-    }
-}
-
-#[derive(Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct ServerFileConfig {
     pub source_path: Option<PathBuf>,
     pub dir: Option<PathBuf>,
@@ -98,22 +84,6 @@ pub struct ServerFileConfig {
     pub secrets: ConfigSecrets,
 }
 
-impl fmt::Debug for ServerFileConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServerFileConfig")
-            .field("source_path", &self.source_path)
-            .field("dir", &self.dir)
-            .field("bind", &self.bind)
-            .field("tls_cert", &self.tls_cert)
-            .field("tls_key", &self.tls_key)
-            .field("dev_http", &self.dev_http)
-            .field("discord_guild", &self.discord_guild)
-            .field("public_url", &self.public_url)
-            .field("secrets", &self.secrets)
-            .finish()
-    }
-}
-
 /// Returns `<exe_dir>/addon-server.kdl` if the running binary path can be resolved.
 pub fn default_config_path_next_to_binary() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -141,23 +111,16 @@ pub fn load_server_config(explicit: Option<&Path>, allow_auto_discover: bool) ->
 }
 
 pub fn load_from_path(path: &Path) -> Result<ServerFileConfig> {
-    let meta = std::fs::symlink_metadata(path).with_context(|| format!("reading server config {}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        bail!("refusing to load symlinked server config {}", path.display());
-    }
-    if !meta.is_file() {
-        bail!("server config {} is not a regular file", path.display());
-    }
-    if meta.len() > MAX_CONFIG_BYTES {
-        bail!(
-            "server config {} exceeds maximum size ({} KiB)",
-            path.display(),
-            MAX_CONFIG_BYTES / 1024
-        );
-    }
-    let text = Zeroizing::new(
-        std::fs::read_to_string(path).with_context(|| format!("reading server config {}", path.display()))?,
-    );
+    let mut raw = Zeroizing::new(addon_shared::read_bounded_no_symlink(
+        path,
+        MAX_CONFIG_BYTES,
+        "server config",
+    )?);
+    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|e| {
+        let mut bytes = e.into_bytes();
+        bytes.zeroize();
+        anyhow::anyhow!("server config {} is not valid UTF-8", path.display())
+    })?);
     let base_dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -169,14 +132,16 @@ pub fn load_from_path(path: &Path) -> Result<ServerFileConfig> {
     #[cfg(unix)]
     if cfg.secrets.has_any() {
         use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            eprintln!(
-                "WARNING: server config {} contains secrets and is group/world-accessible (mode {:04o}); run `chmod 600 {}`",
-                path.display(),
-                mode,
-                path.display()
-            );
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                eprintln!(
+                    "WARNING: server config {} contains secrets and is group/world-accessible (mode {:04o}); run `chmod 600 {}`",
+                    path.display(),
+                    mode,
+                    path.display()
+                );
+            }
         }
     }
     Ok(cfg)
@@ -306,9 +271,9 @@ pub fn parse_server_config(text: &str, base_dir: &Path) -> Result<ServerFileConf
                 cfg.discord_grace_secs = Some(n);
             }
             "discord-client-id" => cfg.discord_client_id = Some(req_str(node, name)?),
-            "discord-client-secret" => cfg.secrets.discord_client_secret = Some(req_str(node, name)?),
-            "discord-bot-token" => cfg.secrets.discord_bot_token = Some(req_str(node, name)?),
-            "auth-session-secret" => cfg.secrets.auth_session_secret = Some(req_str(node, name)?),
+            "discord-client-secret" => cfg.secrets.discord_client_secret = Some(Redacted(req_str(node, name)?)),
+            "discord-bot-token" => cfg.secrets.discord_bot_token = Some(Redacted(req_str(node, name)?)),
+            "auth-session-secret" => cfg.secrets.auth_session_secret = Some(Redacted(req_str(node, name)?)),
             "publish-key" => cfg.publish_key = Some(resolve_rel(base_dir, &req_str(node, name)?)),
             "publish-data-key" => cfg.publish_data_key = Some(resolve_rel(base_dir, &req_str(node, name)?)),
             "publish-reviewer-role" | "publish-reviewer-roles" => {
@@ -324,8 +289,8 @@ pub fn parse_server_config(text: &str, base_dir: &Path) -> Result<ServerFileConf
             "publish-max-user-storage-mib" => cfg.publish_max_user_storage_mib = Some(req_u64(node, name)?),
             "publish-max-total-storage-mib" => cfg.publish_max_total_storage_mib = Some(req_u64(node, name)?),
             "publish-pending-ttl-hours" => cfg.publish_pending_ttl_hours = Some(req_u64(node, name)?),
-            "publish-webhook-url" => cfg.secrets.publish_webhook_url = Some(req_str(node, name)?),
-            "metrics-token" => cfg.secrets.metrics_token = Some(req_str(node, name)?),
+            "publish-webhook-url" => cfg.secrets.publish_webhook_url = Some(Redacted(req_str(node, name)?)),
+            "metrics-token" => cfg.secrets.metrics_token = Some(Redacted(req_str(node, name)?)),
             "dev-auth" | "dev-user" | "dev-user-id" | "dev-no-reviewer" => {
                 bail!("{name} cannot be set in addon-server.kdl; pass --dev-auth flags on the command line for local development only");
             }

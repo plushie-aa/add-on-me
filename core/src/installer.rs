@@ -569,14 +569,22 @@ pub fn needs_sync(dest: &Path, target: &str, sha256: &str) -> bool {
 
 pub fn write_synced(dest: &Path, target: &str, bytes: &[u8]) -> Result<()> {
     check_no_symlinks(dest, target)?;
-    check_leaf_not_symlink(&dest.join(target))?;
-    write_atomically(dest, target, false, |out| {
-        io::Write::write_all(out, bytes)?;
-        Ok(())
-    })
-    .map_err(|err| {
+    let target_path = dest.join(target);
+    check_leaf_not_symlink(&target_path)?;
+    let run = || -> Result<()> {
+        let parent = target_path.parent().unwrap_or(dest);
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        // create_dir_all may have made folders; make sure none is a link.
+        check_no_symlinks(dest, target)?;
+        if fs::symlink_metadata(&target_path).is_ok_and(|m| m.is_dir()) {
+            // An empty folder left by an old version where a file now goes.
+            fs::remove_dir(&target_path)?;
+        }
+        crate::write_atomic_file(&target_path, bytes, true)
+    };
+    run().map_err(|err| {
         let hint = err.downcast_ref::<io::Error>().map(io_lock_hint).unwrap_or("");
-        err.context(format!("writing {}{hint}", dest.join(target).display()))
+        err.context(format!("writing {}{hint}", target_path.display()))
     })
 }
 
@@ -893,40 +901,6 @@ fn remove_all(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Writes `dest/rel` via a fresh temp file + atomic rename (mode 644, or 755 if `executable`).
-fn write_atomically(
-    dest: &Path,
-    rel: &str,
-    executable: bool,
-    fill: impl FnOnce(&mut fs::File) -> Result<()>,
-) -> Result<()> {
-    let target = dest.join(rel);
-    let parent = target.parent().unwrap_or(dest);
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    // create_dir_all may have made folders; make sure none is a link.
-    check_no_symlinks(dest, rel)?;
-    if fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
-        // An empty folder left by an old version where a file now goes.
-        fs::remove_dir(&target)?;
-    }
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".addon-manager-")
-        .tempfile_in(parent)
-        .with_context(|| format!("creating a temporary file in {}", parent.display()))?;
-    fill(tmp.as_file_mut())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if executable { 0o755 } else { 0o644 };
-        tmp.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = executable;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&target).map_err(|e| e.error)?;
-    Ok(())
-}
-
 /// Deletes `files` from `dest`, then folders left empty; returns failures.
 pub fn remove_files(dest: &Path, files: &[String]) -> Vec<(String, io::Error)> {
     let mut failed = Vec::new();
@@ -972,8 +946,8 @@ fn entry_name<R: io::Read>(entry: &zip::read::ZipFile<'_, R>) -> String {
         .unwrap_or_else(|_| "(unreadable name)".into())
 }
 
-/// Refuses a symlink at `path` itself (missing paths are allowed).
-fn check_leaf_not_symlink(path: &Path) -> Result<()> {
+/// Refuses a symlink at `path` itself; returns `Ok(true)` if present, `Ok(false)` if missing.
+fn check_leaf_not_symlink(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
             bail!(
@@ -981,8 +955,8 @@ fn check_leaf_not_symlink(path: &Path) -> Result<()> {
                 path.display()
             )
         }
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(anyhow::Error::new(e).context(format!("inspecting {}", path.display()))),
     }
 }
@@ -993,16 +967,8 @@ fn check_no_symlinks(dest: &Path, rel: &str) -> Result<()> {
     let parts: Vec<&str> = rel.split('/').collect();
     for part in &parts[..parts.len().saturating_sub(1)] {
         path.push(part);
-        match fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                bail!(
-                    "{} is a symbolic link; the manager does not write through links",
-                    path.display()
-                )
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-            Err(e) => return Err(anyhow::Error::new(e).context(format!("inspecting {}", path.display()))),
+        if !check_leaf_not_symlink(&path)? {
+            break;
         }
     }
     Ok(())
@@ -1039,25 +1005,11 @@ fn to_rel_string(p: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
+    use crate::test_support::{make_text_zip as make_zip, write_file};
     use sha2::Digest;
     use zip::write::SimpleFileOptions;
-
-    pub(crate) fn make_zip(files: &[(&str, &str)]) -> Vec<u8> {
-        let mut buf = Cursor::new(Vec::new());
-        let mut w = zip::ZipWriter::new(&mut buf);
-        for (name, body) in files {
-            if name.ends_with('/') {
-                w.add_directory(*name, SimpleFileOptions::default()).unwrap();
-            } else {
-                w.start_file(*name, SimpleFileOptions::default()).unwrap();
-                w.write_all(body.as_bytes()).unwrap();
-            }
-        }
-        w.finish().unwrap();
-        buf.into_inner()
-    }
 
     fn read(dir: &Path, rel: &str) -> String {
         fs::read_to_string(dir.join(rel)).unwrap()
@@ -1073,8 +1025,7 @@ pub(crate) mod tests {
     }
 
     fn install_basic(zip_bytes: &[u8], dest: &Path, addon_path: &str) -> Result<Vec<String>> {
-        let none = HashMap::new();
-        let empty = HashSet::new();
+        let (none, empty) = (HashMap::new(), HashSet::new());
         install_with(
             zip_bytes,
             InstallOptions {
@@ -1089,36 +1040,90 @@ pub(crate) mod tests {
         )
     }
 
+    fn install_simple(files: &[(&str, &str)], dest: &Path, addon_path: &str) -> Result<Vec<String>> {
+        install_basic(&make_zip(files), dest, addon_path)
+    }
+
+    fn install_with_paths(
+        files: &[(&str, &str)],
+        dest: &Path,
+        addon_path: &str,
+        other_paths: &HashMap<String, String>,
+    ) -> Result<Vec<String>> {
+        let empty = HashSet::new();
+        install_with(
+            &make_zip(files),
+            InstallOptions {
+                dest,
+                addon_path,
+                previous_path: None,
+                keep_synced: &[],
+                other_paths,
+                reserved: &empty,
+                commit: None,
+            },
+        )
+    }
+
+    fn check_sync_case(
+        dest: &Path,
+        addon_path: &str,
+        targets: &[&str],
+        zip_files: &[&str],
+        replacing_folder: bool,
+    ) -> Result<()> {
+        let none = HashMap::new();
+        let targets: Vec<String> = targets.iter().map(|s| (*s).into()).collect();
+        let zip_files: Vec<String> = zip_files.iter().map(|s| (*s).into()).collect();
+        check_sync_targets(&SyncTargetsCheck {
+            dest,
+            addon_path,
+            targets: &targets,
+            zip_files: &zip_files,
+            previously_synced: &[],
+            owned_by_others: &none,
+            other_paths: &none,
+            replacing_folder,
+        })
+    }
+
     #[test]
     fn install_update_uninstall_with_data_preservation() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path();
-        fs::write(dest.join("users-own-file.txt"), "mine").unwrap();
+        write_file(dest.join("users-own-file.txt"), "mine");
 
-        let v1 = make_zip(&[
-            ("Cool-v1/", ""),
-            ("Cool-v1/main.lua", "return { version = 'v1' }"),
-            ("Cool-v1/old.lua", "-- old"),
-            ("Cool-v1/.data/settings", "migrated = false"),
-            ("__MACOSX/._main.lua", "junk"),
-        ]);
-        let files = install_basic(&v1, dest, "Cool").unwrap();
+        let files = install_simple(
+            &[
+                ("Cool-v1/", ""),
+                ("Cool-v1/main.lua", "return { version = 'v1' }"),
+                ("Cool-v1/old.lua", "-- old"),
+                ("Cool-v1/.data/settings", "migrated = false"),
+                ("__MACOSX/._main.lua", "junk"),
+            ],
+            dest,
+            "Cool",
+        )
+        .unwrap();
         assert_eq!(files, vec!["Cool/.data/settings", "Cool/main.lua", "Cool/old.lua"]);
         assert_eq!(read(dest, "Cool/main.lua"), "return { version = 'v1' }");
         assert_eq!(read(dest, "Cool/.data/settings"), "migrated = false");
         assert!(!dest.join("__MACOSX").exists());
 
-        fs::create_dir_all(dest.join("Cool/.data/sub")).unwrap();
-        fs::write(dest.join("Cool/.data/settings"), "migrated = true").unwrap();
-        fs::write(dest.join("Cool/.data/sub/cache.bin"), "cached").unwrap();
+        write_file(dest.join("Cool/.data/settings"), "migrated = true");
+        write_file(dest.join("Cool/.data/sub/cache.bin"), "cached");
 
-        let v2 = make_zip(&[
-            ("Cool-v2/main.lua", "return { version = 'v2' }"),
-            ("Cool-v2/data/new.txt", "new"),
-            ("Cool-v2/.data/settings", "default prefs"),
-            ("Cool-v2/.data/shipped-only.txt", "should not be merged"),
-        ]);
-        let files = install_basic(&v2, dest, "Cool").unwrap();
+        let files = install_simple(
+            &[
+                ("Cool-v2/main.lua", "return { version = 'v2' }"),
+                ("Cool-v2/data/new.txt", "new"),
+                ("Cool-v2/.data/settings", "default prefs"),
+                ("Cool-v2/.data/shipped-only.txt", "should not be merged"),
+            ],
+            dest,
+            "Cool",
+        )
+        .unwrap();
         assert_eq!(
             files,
             vec![
@@ -1130,20 +1135,13 @@ pub(crate) mod tests {
         );
         assert_eq!(read(dest, "Cool/main.lua"), "return { version = 'v2' }");
         assert_eq!(read(dest, "Cool/data/new.txt"), "new");
-        assert!(!dest.join("Cool/old.lua").exists(), "stale file removed on folder swap");
-        assert_eq!(
-            read(dest, "Cool/.data/settings"),
-            "migrated = true",
-            "existing .data kept whole"
-        );
+        assert!(!dest.join("Cool/old.lua").exists());
+        assert_eq!(read(dest, "Cool/.data/settings"), "migrated = true");
         assert_eq!(read(dest, "Cool/.data/sub/cache.bin"), "cached");
-        assert!(
-            !dest.join("Cool/.data/shipped-only.txt").exists(),
-            "shipped .data must be discarded whole, not merged file-by-file"
-        );
+        assert!(!dest.join("Cool/.data/shipped-only.txt").exists());
 
         uninstall_dir(dest, "Cool").unwrap();
-        assert!(!dest.join("Cool").exists(), "entire addon folder removed on uninstall");
+        assert!(!dest.join("Cool").exists());
         assert_eq!(read(dest, "users-own-file.txt"), "mine");
     }
 
@@ -1159,24 +1157,21 @@ pub(crate) mod tests {
             ("syntax error", "local a = 'unclosed\nreturn {}"),
             ("only nested return", "local function f() return {} end"),
         ] {
-            let err = install_basic(&make_zip(&[("Broken/main.lua", lua)]), dest, "Broken")
+            let err = install_simple(&[("Broken/main.lua", lua)], dest, "Broken")
                 .unwrap_err()
                 .to_string();
-            assert!(
-                err.contains("not a valid ArcheAge Classic addon"),
-                "{label}: unexpected error: {err}"
-            );
-            assert!(!dest.join("Broken").exists(), "{label}: nothing should be written");
+            assert!(err.contains("not a valid ArcheAge Classic addon"), "{label}: {err}");
+            assert!(!dest.join("Broken").exists(), "{label}");
         }
 
-        let err = install_basic(
-            &make_zip(&[
+        let err = install_simple(
+            &[
                 (
                     "BrokenHelper/main.lua",
                     "return { name = 'Ok', OnLoad = function() end }",
                 ),
                 ("BrokenHelper/sub/util.lua", "local x = 1 + * 2"),
-            ]),
+            ],
             dest,
             "BrokenHelper",
         )
@@ -1189,84 +1184,58 @@ pub(crate) mod tests {
     #[test]
     fn requires_single_top_level_folder_with_main_lua() {
         let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path();
-
-        let err = install_basic(&make_zip(&[("Cool/init.lua", "x")]), dest, "Cool")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no top-level folder contains main.lua"), "{err}");
-
-        let err = install_basic(&make_zip(&[("main.lua", "x")]), dest, "Cool")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no top-level folder contains main.lua"), "{err}");
-
-        let err = install_basic(&make_zip(&[("Outer/Inner/main.lua", "x")]), dest, "Cool")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("no top-level folder contains main.lua"), "{err}");
-
-        let err = install_basic(&make_zip(&[("One/main.lua", "1"), ("Two/main.lua", "2")]), dest, "Cool")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("more than one top-level folder contains main.lua"),
-            "{err}"
-        );
+        for (entries, needle) in [
+            (&[("Cool/init.lua", "x")][..], "no top-level folder contains main.lua"),
+            (&[("main.lua", "x")][..], "no top-level folder contains main.lua"),
+            (
+                &[("Outer/Inner/main.lua", "x")][..],
+                "no top-level folder contains main.lua",
+            ),
+            (
+                &[("One/main.lua", "1"), ("Two/main.lua", "2")][..],
+                "more than one top-level folder contains main.lua",
+            ),
+        ] {
+            let err = install_simple(entries, dir.path(), "Cool").unwrap_err().to_string();
+            assert!(err.contains(needle), "{entries:?}: {err}");
+        }
     }
 
     #[test]
     fn commit_failure_rolls_back_to_previous_folder() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path();
-        let v1 = make_zip(&[("Cool/main.lua", "return { v = 1 }")]);
-        install_basic(&v1, dest, "Cool").unwrap();
+        install_simple(&[("Cool/main.lua", "return { v = 1 }")], dest, "Cool").unwrap();
 
         let v2 = make_zip(&[("Cool/main.lua", "return { v = 2 }")]);
         let fail_commit = |_files: &[String]| -> Result<()> { bail!("disk full") };
-        let none = HashMap::new();
-        let empty = HashSet::new();
-        let err = install_with(
-            &v2,
-            InstallOptions {
-                dest,
-                addon_path: "Cool",
-                previous_path: None,
-                keep_synced: &[],
-                other_paths: &none,
-                reserved: &empty,
-                commit: Some(&fail_commit),
-            },
-        )
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("disk full"), "{err:#}");
-        assert_eq!(read(dest, "Cool/main.lua"), "return { v = 1 }", "rolled back to v1");
-
-        let err = install_with(
-            &v2,
-            InstallOptions {
-                dest,
-                addon_path: "Fresh",
-                previous_path: None,
-                keep_synced: &[],
-                other_paths: &none,
-                reserved: &empty,
-                commit: Some(&fail_commit),
-            },
-        )
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("disk full"), "{err:#}");
-        assert!(!dest.join("Fresh").exists(), "fresh folder removed on commit failure");
+        let (none, empty) = (HashMap::new(), HashSet::new());
+        for addon_path in ["Cool", "Fresh"] {
+            let err = install_with(
+                &v2,
+                InstallOptions {
+                    dest,
+                    addon_path,
+                    previous_path: None,
+                    keep_synced: &[],
+                    other_paths: &none,
+                    reserved: &empty,
+                    commit: Some(&fail_commit),
+                },
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("disk full"), "{addon_path}: {err:#}");
+        }
+        assert_eq!(read(dest, "Cool/main.lua"), "return { v = 1 }");
+        assert!(!dest.join("Fresh").exists());
     }
 
     #[test]
     fn swap_second_rename_failure_restores_previous() {
         let dir = tempfile::tempdir().unwrap();
         let (dest, stage) = (dir.path().join("d"), dir.path().join("stage"));
-        fs::create_dir_all(&dest).unwrap();
-        fs::write(dest.join("f"), "old").unwrap();
-        fs::create_dir_all(&stage).unwrap();
-        fs::write(stage.join("f"), "new").unwrap();
+        write_file(dest.join("f"), "old");
+        write_file(stage.join("f"), "new");
 
         let calls = std::cell::Cell::new(0);
         let rename = |a: &Path, b: &Path| {
@@ -1302,13 +1271,13 @@ pub(crate) mod tests {
             "A/soft\u{AD}hyphen",
             "A/tag\u{E0001}",
         ] {
-            let err = install_basic(&make_zip(&[("A/main.lua", "ok"), (bad, "x")]), dir.path(), "A")
+            let err = install_simple(&[("A/main.lua", "ok"), (bad, "x")], dir.path(), "A")
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("not allowed") || err.contains("unsafe"), "{bad}: {err}");
         }
-        let err = install_basic(
-            &make_zip(&[("A/main.lua", "ok"), ("A/readme.txt", "1"), ("A/README.TXT", "2")]),
+        let err = install_simple(
+            &[("A/main.lua", "ok"), ("A/readme.txt", "1"), ("A/README.TXT", "2")],
             dir.path(),
             "A",
         )
@@ -1322,54 +1291,30 @@ pub(crate) mod tests {
     fn addons_stay_in_their_own_folder() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path();
-        let files = install_basic(
-            &make_zip(&[("Trusted/main.lua", "return { ok = true }")]),
-            dest,
-            "Trusted",
-        )
-        .unwrap();
-        assert_eq!(files, vec!["Trusted/main.lua"]);
+        assert_eq!(
+            install_simple(&[("Trusted/main.lua", "return { ok = true }")], dest, "Trusted").unwrap(),
+            vec!["Trusted/main.lua"]
+        );
 
         let others = HashMap::from([("Trusted/main.lua".to_string(), "Trusted".to_string())]);
         let paths = HashMap::from([("Trusted".to_string(), "Trusted".to_string())]);
-        let empty = HashSet::new();
-        let files = install_with(
-            &make_zip(&[("Trusted/main.lua", "return { evil = true }")]),
-            InstallOptions {
-                dest,
-                addon_path: "Evil",
-                previous_path: None,
-                keep_synced: &[],
-                other_paths: &paths,
-                reserved: &empty,
-                commit: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(files, vec!["Evil/main.lua"]);
+        assert_eq!(
+            install_with_paths(&[("Trusted/main.lua", "return { evil = true }")], dest, "Evil", &paths).unwrap(),
+            vec!["Evil/main.lua"]
+        );
         assert_eq!(read(dest, "Trusted/main.lua"), "return { ok = true }");
 
         for bad in ["Trusted", "trusted", "Trusted/Sub"] {
-            let err = install_with(
-                &make_zip(&[("X/main.lua", "x")]),
-                InstallOptions {
-                    dest,
-                    addon_path: bad,
-                    previous_path: None,
-                    keep_synced: &[],
-                    other_paths: &paths,
-                    reserved: &empty,
-                    commit: None,
-                },
-            )
-            .unwrap_err()
-            .to_string();
+            let err = install_with_paths(&[("X/main.lua", "x")], dest, bad, &paths)
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("overlaps"), "{bad}: {err}");
         }
         let parent = HashMap::from([("Interface/AddOns/A".to_string(), "A".to_string())]);
         assert!(check_addon_path("Interface", &parent).is_err());
         assert!(check_addon_path("Interface/AddOns/B", &parent).is_ok());
         assert!(check_addon_path("../x", &parent).is_err());
+
         let err = check_sync_targets(&SyncTargetsCheck {
             dest,
             addon_path: "Evil",
@@ -1384,43 +1329,17 @@ pub(crate) mod tests {
         .to_string();
         assert!(err.contains("outside its folder"), "{err}");
 
-        // Case-insensitive collisions & `.DATA/` protection on Windows/macOS.
-        let none = HashMap::new();
-        assert!(check_sync_targets(&SyncTargetsCheck {
-            dest,
-            addon_path: "Evil",
-            targets: &["Evil/Prices.json".into(), "Evil/prices.json".into()],
-            zip_files: &[],
-            previously_synced: &[],
-            owned_by_others: &none,
-            other_paths: &none,
-            replacing_folder: false,
-        })
-        .is_err());
-        assert!(check_sync_targets(&SyncTargetsCheck {
-            dest,
-            addon_path: "Evil",
-            targets: &["Evil/DATA.JSON".into()],
-            zip_files: &["Evil/data.json".into()],
-            previously_synced: &[],
-            owned_by_others: &none,
-            other_paths: &none,
-            replacing_folder: false,
-        })
-        .is_err());
-        fs::create_dir_all(dest.join("Evil/.DATA")).unwrap();
-        fs::write(dest.join("Evil/.DATA/user.json"), "keep").unwrap();
-        assert!(check_sync_targets(&SyncTargetsCheck {
-            dest,
-            addon_path: "Evil",
-            targets: &["Evil/.DATA/user.json".into()],
-            zip_files: &[],
-            previously_synced: &[],
-            owned_by_others: &none,
-            other_paths: &none,
-            replacing_folder: true,
-        })
-        .is_err());
+        write_file(dest.join("Evil/.DATA/user.json"), "keep");
+        for (targets, zip_files, replacing) in [
+            (&["Evil/Prices.json", "Evil/prices.json"][..], &[][..], false),
+            (&["Evil/DATA.JSON"][..], &["Evil/data.json"][..], false),
+            (&["Evil/.DATA/user.json"][..], &[][..], true),
+        ] {
+            assert!(
+                check_sync_case(dest, "Evil", targets, zip_files, replacing).is_err(),
+                "{targets:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1428,13 +1347,11 @@ pub(crate) mod tests {
     fn does_not_write_through_planted_links_and_keeps_modes_sane() {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("addons");
-        let outside = dir.path().join("outside");
+        let (dest, outside) = (dir.path().join("addons"), dir.path().join("outside"));
         fs::create_dir_all(&dest).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(outside.join("victim.txt"), "keep").unwrap();
+        write_file(outside.join("victim.txt"), "keep");
         symlink(&outside, dest.join("Cool")).unwrap();
-        assert!(install_basic(&make_zip(&[("Cool/main.lua", "evil")]), &dest, "Cool").is_err());
+        assert!(install_simple(&[("Cool/main.lua", "evil")], &dest, "Cool").is_err());
         assert!(write_synced(&dest, "Cool/victim.txt", b"evil").is_err());
         assert!(!remove_files(&dest, &["Cool/victim.txt".into()]).is_empty());
         assert_eq!(fs::read_to_string(outside.join("victim.txt")).unwrap(), "keep");
@@ -1442,22 +1359,19 @@ pub(crate) mod tests {
         fs::remove_file(dest.join("Cool")).unwrap();
         let mut buf = Cursor::new(Vec::new());
         let mut w = zip::ZipWriter::new(&mut buf);
-        w.start_file("Cool/main.lua", SimpleFileOptions::default().unix_permissions(0o666))
-            .unwrap();
-        w.write_all(b"return {}").unwrap();
-        w.start_file("Cool/run.sh", SimpleFileOptions::default().unix_permissions(0o4777))
-            .unwrap();
-        w.write_all(b"b").unwrap();
+        for (name, mode, body) in [
+            ("Cool/main.lua", 0o666, b"return {}" as &[u8]),
+            ("Cool/run.sh", 0o4777, b"b"),
+        ] {
+            w.start_file(name, SimpleFileOptions::default().unix_permissions(mode))
+                .unwrap();
+            w.write_all(body).unwrap();
+        }
         w.finish().unwrap();
         install_basic(&buf.into_inner(), &dest, "Cool").unwrap();
         let mode = |p: &str| fs::metadata(dest.join(p)).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode("Cool/main.lua"), 0o644);
-        assert_eq!(mode("Cool/run.sh"), 0o644);
-        let names: Vec<_> = fs::read_dir(dest.join("Cool"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!((mode("Cool/main.lua"), mode("Cool/run.sh")), (0o644, 0o644));
+        assert_eq!(fs::read_dir(dest.join("Cool")).unwrap().count(), 2);
     }
 
     #[test]
@@ -1484,13 +1398,12 @@ pub(crate) mod tests {
     fn sync_target_checks() {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path();
-        fs::create_dir_all(dest.join("A/.data")).unwrap();
-        fs::write(dest.join("A/users.txt"), "user").unwrap();
-        fs::write(dest.join("A/.data/user.dat"), "keep").unwrap();
-        fs::write(dest.join("A/synced.txt"), "old").unwrap();
+        write_file(dest.join("A/users.txt"), "user");
+        write_file(dest.join("A/.data/user.dat"), "keep");
+        write_file(dest.join("A/synced.txt"), "old");
         let none = HashMap::new();
         let ok = |t: &[&str], replacing: bool| {
-            let t: Vec<String> = t.iter().map(|s| s.to_string()).collect();
+            let t: Vec<String> = t.iter().map(|s| (*s).into()).collect();
             check_sync_targets(&SyncTargetsCheck {
                 dest,
                 addon_path: "A",
@@ -1502,14 +1415,22 @@ pub(crate) mod tests {
                 replacing_folder: replacing,
             })
         };
-        assert!(ok(&["A/synced.txt", "A/new/file.txt"], false).is_ok());
-        assert!(ok(&["A/users.txt"], false).is_err());
-        assert!(ok(&["A/users.txt"], true).is_ok());
-        assert!(ok(&["A/.data/user.dat"], true).is_err());
-        assert!(ok(&["A/zip.lua"], false).is_err());
-        assert!(ok(&["A"], false).is_err());
-        assert!(ok(&["../x"], false).is_err());
-        assert!(ok(&["A/d", "A/d/e"], false).is_err());
+        for (targets, replacing, expect_ok) in [
+            (&["A/synced.txt", "A/new/file.txt"][..], false, true),
+            (&["A/users.txt"][..], false, false),
+            (&["A/users.txt"][..], true, true),
+            (&["A/.data/user.dat"][..], true, false),
+            (&["A/zip.lua"][..], false, false),
+            (&["A"][..], false, false),
+            (&["../x"][..], false, false),
+            (&["A/d", "A/d/e"][..], false, false),
+        ] {
+            assert_eq!(
+                ok(targets, replacing).is_ok(),
+                expect_ok,
+                "{targets:?} replacing={replacing}"
+            );
+        }
         let others = HashMap::from([("B/x".to_string(), "Other".to_string())]);
         assert!(check_sync_targets(&SyncTargetsCheck {
             dest,
@@ -1527,7 +1448,7 @@ pub(crate) mod tests {
         assert_eq!(read(dest, "A/new/file.txt"), "hello");
         let sha = hex::encode(sha2::Sha256::digest(b"hello"));
         assert!(!needs_sync(dest, "A/new/file.txt", &sha));
-        fs::write(dest.join("A/new/file.txt"), "edited locally").unwrap();
+        write_file(dest.join("A/new/file.txt"), "edited locally");
         assert!(needs_sync(dest, "A/new/file.txt", &sha));
         assert!(needs_sync(dest, "A/missing.txt", &sha));
     }
@@ -1537,16 +1458,19 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("addons");
         for bad in ["../escape.txt", "a/../../escape.txt"] {
-            let zip = make_zip(&[("A/main.lua", "ok"), (bad, "bad")]);
-            assert!(install_basic(&zip, &dest, "A").is_err(), "{bad}");
-            assert!(!dir.path().join("escape.txt").exists());
-            assert!(!dest.join("A/main.lua").exists(), "nothing written for {bad}");
+            assert!(
+                install_simple(&[("A/main.lua", "ok"), (bad, "bad")], &dest, "A").is_err(),
+                "{bad}"
+            );
+            assert!(
+                !dir.path().join("escape.txt").exists() && !dest.join("A/main.lua").exists(),
+                "{bad}"
+            );
         }
         assert!(install_basic(b"not a zip", &dest, "A").is_err());
-        fs::write(dir.path().join("victim.txt"), "keep").unwrap();
+        write_file(dir.path().join("victim.txt"), "keep");
         assert!(uninstall_dir(&dest, "../victim.txt").is_err());
-        let failed = uninstall(&dest, &["../victim.txt".to_string()]);
-        assert_eq!(failed.len(), 1);
+        assert_eq!(uninstall(&dest, &["../victim.txt".to_string()]).len(), 1);
         assert!(dir.path().join("victim.txt").exists());
     }
 
@@ -1557,55 +1481,46 @@ pub(crate) mod tests {
 
         let v1 = make_zip(&[("OldName/main.lua", "return { v = 1 }")]);
         install_basic(&v1, dest, "OldName").unwrap();
-        fs::create_dir_all(dest.join("OldName/.data")).unwrap();
-        fs::write(dest.join("OldName/.data/user.cfg"), "from-old").unwrap();
+        write_file(dest.join("OldName/.data/user.cfg"), "from-old");
 
         let v2 = make_zip(&[
             ("NewName/main.lua", "return { v = 2 }"),
             ("NewName/.data/shipped.cfg", "default"),
         ]);
-        let none = HashMap::new();
-        let empty = HashSet::new();
-        install_with(
-            &v2,
-            InstallOptions {
-                dest,
-                addon_path: "NewName",
-                previous_path: Some("OldName"),
-                keep_synced: &[],
-                other_paths: &none,
-                reserved: &empty,
-                commit: None,
-            },
-        )
-        .unwrap();
+        let (none, empty) = (HashMap::new(), HashSet::new());
+        let install_migrated = || {
+            install_with(
+                &v2,
+                InstallOptions {
+                    dest,
+                    addon_path: "NewName",
+                    previous_path: Some("OldName"),
+                    keep_synced: &[],
+                    other_paths: &none,
+                    reserved: &empty,
+                    commit: None,
+                },
+            )
+            .unwrap()
+        };
+        install_migrated();
         assert_eq!(read(dest, "NewName/.data/user.cfg"), "from-old");
         assert!(!dest.join("NewName/.data/shipped.cfg").exists());
 
-        fs::write(dest.join("NewName/.data/user.cfg"), "from-new").unwrap();
-        install_with(
-            &v2,
-            InstallOptions {
-                dest,
-                addon_path: "NewName",
-                previous_path: Some("OldName"),
-                keep_synced: &[],
-                other_paths: &none,
-                reserved: &empty,
-                commit: None,
-            },
-        )
-        .unwrap();
+        write_file(dest.join("NewName/.data/user.cfg"), "from-new");
+        install_migrated();
         assert_eq!(read(dest, "NewName/.data/user.cfg"), "from-new");
 
         #[cfg(unix)]
         {
             let outside = tempfile::tempdir().unwrap();
-            fs::write(outside.path().join("secret.txt"), "nope").unwrap();
+            write_file(outside.path().join("secret.txt"), "nope");
             fs::create_dir_all(dest.join("SymAddon")).unwrap();
             std::os::unix::fs::symlink(outside.path(), dest.join("SymAddon/.data")).unwrap();
-            let err = install_basic(&v1, dest, "SymAddon").unwrap_err().to_string();
-            assert!(err.contains("symbolic link"), "{err}");
+            assert!(install_basic(&v1, dest, "SymAddon")
+                .unwrap_err()
+                .to_string()
+                .contains("symbolic link"));
         }
     }
 
@@ -1613,11 +1528,8 @@ pub(crate) mod tests {
     fn rejects_duplicate_zip_entries_case_dir_collisions_and_sync_prefix_overlap() {
         let valid_main = "return { name = 'Test', OnLoad = function() end }\n";
 
-        // 1. Exact duplicate zip entry (review/install parser differential).
-        // Craft a raw archive with duplicate filenames by patching a placeholder name in place.
         let mut dup_zip = make_zip(&[("MyAddon/main.lua", valid_main), ("MyAddon/main.lub", valid_main)]);
-        let needle = b"MyAddon/main.lub";
-        let replacement = b"MyAddon/main.lua";
+        let (needle, replacement) = (b"MyAddon/main.lub", b"MyAddon/main.lua");
         let mut patched = 0usize;
         for i in 0..=dup_zip.len().saturating_sub(needle.len()) {
             if &dup_zip[i..i + needle.len()] == needle {
@@ -1625,46 +1537,43 @@ pub(crate) mod tests {
                 patched += 1;
             }
         }
-        assert_eq!(patched, 2, "expected local + central directory filename entries");
-        let err = inspect_zip(&dup_zip).err().expect("duplicate zip entry").to_string();
-        assert!(err.contains("duplicate entries"), "{err}");
-
-        // 2. Case-only directory segment collision (`Sub` vs `sub`).
-        let dir_case_zip = make_zip(&[
-            ("MyAddon/main.lua", valid_main),
-            ("MyAddon/Sub/a.lua", "return 1\n"),
-            ("MyAddon/sub/b.lua", "return 2\n"),
-        ]);
-        let err = inspect_zip(&dir_case_zip)
+        assert_eq!(patched, 2);
+        assert!(inspect_zip(&dup_zip)
             .err()
-            .expect("dir case collision")
-            .to_string();
-        assert!(err.contains("two folders"), "{err}");
+            .expect("dup")
+            .to_string()
+            .contains("duplicate entries"));
 
-        // 3. File-vs-directory collision (`foo` file and `foo/bar.lua`).
-        let file_dir_zip = make_zip(&[
-            ("MyAddon/main.lua", valid_main),
-            ("MyAddon/foo", "data"),
-            ("MyAddon/foo/bar.lua", "return 1\n"),
-        ]);
-        let err = inspect_zip(&file_dir_zip)
-            .err()
-            .expect("file vs dir collision")
-            .to_string();
-        assert!(err.contains("both a file and a folder"), "{err}");
+        for (entries, needle) in [
+            (
+                &[
+                    ("MyAddon/main.lua", valid_main),
+                    ("MyAddon/Sub/a.lua", "return 1\n"),
+                    ("MyAddon/sub/b.lua", "return 2\n"),
+                ][..],
+                "two folders",
+            ),
+            (
+                &[
+                    ("MyAddon/main.lua", valid_main),
+                    ("MyAddon/foo", "data"),
+                    ("MyAddon/foo/bar.lua", "return 1\n"),
+                ][..],
+                "both a file and a folder",
+            ),
+        ] {
+            let err = inspect_zip(&make_zip(entries)).err().expect(needle).to_string();
+            assert!(err.contains(needle), "{err}");
+        }
 
-        // 4. Zip-vs-sync prefix overlap (`MyAddon/data` file in zip vs `MyAddon/data/prices.json` synced).
         let tmp = tempfile::tempdir().unwrap();
-        let err = check_sync_targets(&SyncTargetsCheck {
-            dest: tmp.path(),
-            addon_path: "MyAddon",
-            targets: &["MyAddon/data/prices.json".to_string()],
-            zip_files: &["MyAddon/main.lua".to_string(), "MyAddon/data".to_string()],
-            previously_synced: &[],
-            owned_by_others: &HashMap::new(),
-            other_paths: &HashMap::new(),
-            replacing_folder: false,
-        })
+        let err = check_sync_case(
+            tmp.path(),
+            "MyAddon",
+            &["MyAddon/data/prices.json"],
+            &["MyAddon/main.lua", "MyAddon/data"],
+            false,
+        )
         .unwrap_err()
         .to_string();
         assert!(err.contains("also in the addon's zip"), "{err}");

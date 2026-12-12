@@ -1,7 +1,14 @@
 // Core interactive UI controls: inputs, buttons, switches, badges, pills, and shared callouts.
 
 import { Theme, Colors } from "theme.slint";
+import { SettingsState } from "state.slint";
 import { Chevron, Checkmark } from "icons.slint";
+
+// Vertically centered single-child layout helper (re-exported by layout.slint & components.slint).
+export component VCenter inherits VerticalLayout {
+    alignment: center;
+    @children
+}
 
 // Lightweight themed loading spinner replacing std-widgets' Fluent Spinner.
 export component Spinner inherits Rectangle {
@@ -237,6 +244,30 @@ export component LineEdit inherits Rectangle {
     }
 }
 
+component StepperButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 28px;
+    background: !root.enabled ? transparent
+        : ta.pressed ? Colors.subtle-pressed
+        : ta.has-hover ? Colors.subtle-hover
+        : Colors.subtle-fill;
+    Text {
+        text: root.label;
+        color: root.enabled ? Colors.text : Colors.muted;
+        font-size: 14px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 // Fully themed numeric stepper replacing std-widgets' hardcoded Fluent SpinBox.
 export component NumberStepper inherits Rectangle {
     in property <int> minimum: 1;
@@ -257,34 +288,35 @@ export component NumberStepper inherits Rectangle {
         num-input.text = "" + root.value;
     }
 
+    function commit-text() {
+        if num-input.text.is-float() {
+            let next = clamp(round(num-input.text.to-float()), root.minimum, root.maximum);
+            if next != root.value {
+                root.value = next;
+                root.edited(root.value);
+            }
+        }
+        num-input.text = "" + root.value;
+    }
+
+    function step(dir: int) {
+        if num-input.text.is-float() {
+            root.value = clamp(round(num-input.text.to-float()), root.minimum, root.maximum);
+        }
+        let delta = dir < 0
+            ? (root.value > 60 ? 15 : root.value > 15 ? 5 : 1)
+            : (root.value >= 60 ? 15 : root.value >= 15 ? 5 : 1);
+        root.value = clamp(root.value + dir * delta, root.minimum, root.maximum);
+        num-input.text = "" + root.value;
+        root.edited(root.value);
+    }
+
     HorizontalLayout {
         spacing: 0px;
-        Rectangle {
-            width: 28px;
-            background: !root.enabled || root.value <= root.minimum ? transparent
-                : dec-ta.pressed ? Colors.subtle-pressed
-                : dec-ta.has-hover ? Colors.subtle-hover
-                : Colors.subtle-fill;
-            Text {
-                text: "−";
-                color: !root.enabled || root.value <= root.minimum ? Colors.muted : Colors.text;
-                font-size: 14px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            dec-ta := TouchArea {
-                enabled: root.enabled && root.value > root.minimum;
-                mouse-cursor: pointer;
-                clicked => {
-                    if num-input.text.is-float() {
-                        root.value = clamp(round(num-input.text.to-float()), root.minimum, root.maximum);
-                    }
-                    root.value = max(root.minimum, root.value - (root.value > 60 ? 15 : root.value > 15 ? 5 : 1));
-                    num-input.text = "" + root.value;
-                    root.edited(root.value);
-                }
-            }
+        StepperButton {
+            label: "−";
+            enabled: root.enabled && root.value > root.minimum;
+            clicked => { root.step(-1); }
         }
         Rectangle { width: 1px; background: Colors.border; }
         Rectangle {
@@ -303,57 +335,15 @@ export component NumberStepper inherits Rectangle {
                 font-size: 13px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
-                changed has-focus => {
-                    if !self.has-focus {
-                        if self.text.is-float() {
-                            let next = clamp(round(self.text.to-float()), root.minimum, root.maximum);
-                            if next != root.value {
-                                root.value = next;
-                                root.edited(root.value);
-                            }
-                        }
-                        self.text = "" + root.value;
-                    }
-                }
-                accepted => {
-                    if self.text.is-float() {
-                        let next = clamp(round(self.text.to-float()), root.minimum, root.maximum);
-                        if next != root.value {
-                            root.value = next;
-                            root.edited(root.value);
-                        }
-                    }
-                    self.text = "" + root.value;
-                }
+                changed has-focus => { if !self.has-focus { root.commit-text(); } }
+                accepted => { root.commit-text(); }
             }
         }
         Rectangle { width: 1px; background: Colors.border; }
-        Rectangle {
-            width: 28px;
-            background: !root.enabled || root.value >= root.maximum ? transparent
-                : inc-ta.pressed ? Colors.subtle-pressed
-                : inc-ta.has-hover ? Colors.subtle-hover
-                : Colors.subtle-fill;
-            Text {
-                text: "+";
-                color: !root.enabled || root.value >= root.maximum ? Colors.muted : Colors.text;
-                font-size: 14px;
-                font-weight: 700;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-            inc-ta := TouchArea {
-                enabled: root.enabled && root.value < root.maximum;
-                mouse-cursor: pointer;
-                clicked => {
-                    if num-input.text.is-float() {
-                        root.value = clamp(round(num-input.text.to-float()), root.minimum, root.maximum);
-                    }
-                    root.value = min(root.maximum, root.value + (root.value >= 60 ? 15 : root.value >= 15 ? 5 : 1));
-                    num-input.text = "" + root.value;
-                    root.edited(root.value);
-                }
-            }
+        StepperButton {
+            label: "+";
+            enabled: root.enabled && root.value < root.maximum;
+            clicked => { root.step(1); }
         }
     }
 }
@@ -364,10 +354,11 @@ export component SoftButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> accent: false;
     in property <bool> danger: false;
-    in property <length> text-size: 13px;
-    in property <length> pad-x: 12px;
+    in property <string> size: "md"; // "md" (32px/13px/12px), "sm" (26px/12px/10px), "xs" (24px/11px/8px)
+    in property <length> text-size: root.size == "xs" ? 11px : root.size == "sm" ? 12px : 13px;
+    in property <length> pad-x: root.size == "xs" ? 8px : root.size == "sm" ? 10px : 12px;
     callback clicked();
-    height: 32px;
+    height: root.size == "xs" ? 24px : root.size == "sm" ? 26px : 32px;
     border-radius: 6px;
     border-width: root.accent ? (fs.has-focus ? 1.5px : 0px) : 1px;
     border-color: root.accent ? Colors.text : (fs.has-focus ? Theme.accent : Colors.border);
@@ -419,7 +410,60 @@ export component SoftButton inherits Rectangle {
 // A button filled with the accent colour, for primary actions.
 export component AccentButton inherits SoftButton {
     accent: true;
-    pad-x: 14px;
+    pad-x: root.size == "xs" ? 8px : root.size == "sm" ? 10px : 14px;
+}
+
+// Copy-to-clipboard button with inline "Copied" feedback via SettingsState.copied-tag.
+export component CopyButton inherits SoftButton {
+    in property <string> label: "Copy";
+    in property <string> value;
+    in property <string> tag;
+    callback copy-text(string, string);
+    text: SettingsState.copied-tag == root.tag ? "Copied" : root.label;
+    clicked => { root.copy-text(root.value, root.tag); }
+}
+
+// Segmented single-choice pill selector.
+export component SegmentedControl inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current-index: 0;
+    in property <bool> enabled: true;
+    callback selected(int);
+
+    height: 30px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: Colors.border;
+    background: Colors.inset;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for opt[idx] in root.options: Rectangle {
+            border-radius: 5px;
+            background: root.current-index == idx ? Theme.accent.with-alpha(0.22)
+                : seg-ta.has-hover && root.enabled ? Colors.subtle-fill : transparent;
+            border-width: root.current-index == idx ? 1px : 0px;
+            border-color: Theme.accent.with-alpha(0.5);
+            animate background { duration: 90ms; }
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                Text {
+                    text: opt;
+                    font-size: 12px;
+                    font-weight: root.current-index == idx ? 600 : 500;
+                    color: root.current-index == idx ? Colors.text : Colors.muted;
+                    vertical-alignment: center;
+                }
+            }
+            seg-ta := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => { root.selected(idx); }
+            }
+        }
+    }
 }
 
 // Fully themed dropdown selector replacing std-widgets' hardcoded Fluent ComboBox.
@@ -491,8 +535,7 @@ export component SelectBox inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
-        VerticalLayout {
-            alignment: center;
+        VCenter {
             Chevron {
                 width: 10px;
                 height: 10px;
@@ -549,8 +592,7 @@ export component SelectBox inherits Rectangle {
                             padding-left: 8px;
                             padding-right: 8px;
                             spacing: 7px;
-                            VerticalLayout {
-                                alignment: center;
+                            VCenter {
                                 Rectangle {
                                     width: 3px;
                                     height: 14px;
@@ -567,8 +609,7 @@ export component SelectBox inherits Rectangle {
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
-                            VerticalLayout {
-                                alignment: center;
+                            VCenter {
                                 width: 11px;
                                 Checkmark {
                                     visible: idx == root.current-index;
@@ -763,8 +804,7 @@ export component Switch inherits Rectangle {
     HorizontalLayout {
         spacing: 10px;
         alignment: start;
-        VerticalLayout {
-            alignment: center;
+        VCenter {
             Rectangle {
                 width: 38px;
                 height: 20px;
@@ -918,36 +958,30 @@ export component DiscordAuthStrip inherits HorizontalLayout {
     spacing: root.compact ? 6px : 8px;
     alignment: start;
 
-    if root.auth-user == "" && !root.signing-in: VerticalLayout {
-        alignment: center;
+    if root.auth-user == "" && !root.signing-in: VCenter {
         AccentButton {
             text: root.sign-in-label;
+            size: root.compact ? "xs" : "sm";
             height: root.compact ? 22px : 26px;
-            text-size: root.compact ? 11px : 12px;
             pad-x: root.compact ? 9px : 10px;
             enabled: !root.busy;
             clicked => { root.sign-in(); }
         }
     }
-    if root.auth-user == "" && root.signing-in: VerticalLayout {
-        alignment: center;
+    if root.auth-user == "" && root.signing-in: VCenter {
         HorizontalLayout {
             spacing: 5px;
-            VerticalLayout {
-                alignment: center;
-                Spinner { indeterminate: true; width: 12px; height: 12px; }
-            }
+            VCenter { Spinner { indeterminate: true; width: 12px; height: 12px; } }
             SoftButton {
                 text: "Cancel";
+                size: root.compact ? "xs" : "sm";
                 height: root.compact ? 22px : 26px;
-                text-size: root.compact ? 11px : 12px;
                 pad-x: 8px;
                 clicked => { root.cancel-sign-in(); }
             }
         }
     }
-    if root.auth-user != "": VerticalLayout {
-        alignment: center;
+    if root.auth-user != "": VCenter {
         Badge {
             max-width: root.compact ? 160px : 200px;
             text: root.auth-status == "unavailable"
@@ -960,12 +994,11 @@ export component DiscordAuthStrip inherits HorizontalLayout {
                 : Colors.ok;
         }
     }
-    if root.auth-user != "" && root.show-sign-out: VerticalLayout {
-        alignment: center;
+    if root.auth-user != "" && root.show-sign-out: VCenter {
         SoftButton {
             text: "Sign out";
+            size: root.compact ? "xs" : "sm";
             height: root.compact ? 22px : 26px;
-            text-size: root.compact ? 11px : 12px;
             pad-x: 8px;
             enabled: !root.busy;
             clicked => { root.sign-out(); }

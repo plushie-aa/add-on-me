@@ -31,6 +31,16 @@ export global Colors {
     in-out property <color> error: #ff7070;
     in-out property <color> members: #9b87f5;
     in-out property <color> live: #3ec9b6;
+
+    pure public function tone(t: string) -> color {
+        if t == "ok" { return Colors.ok; }
+        if t == "attention" { return Colors.attention; }
+        if t == "error" { return Colors.error; }
+        if t == "accent" { return Theme.accent; }
+        if t == "members" || t == "auth" { return Colors.members; }
+        if t == "live" { return Colors.live; }
+        Colors.muted
+    }
 }
 
 export struct FileEntry {

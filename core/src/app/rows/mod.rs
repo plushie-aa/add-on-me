@@ -214,20 +214,31 @@ impl App {
                 r
             })
             .collect();
-        if !github_direct.is_empty() {
-            sections.push(SectionEntry {
-                heading: SourceHeading {
-                    note: "Installed directly from GitHub URLs. Press Reinstall to pull the latest archive.".into(),
-                    ..SourceHeading::new(GITHUB_SECTION, "GitHub")
-                },
-                total_count: github_direct.len(),
-                skipped_count: 0,
-                skipped_warnings: 0,
-                rows: github_direct,
-                sidebar_kind: "github",
-                status_tone: "",
-            });
-        }
+        let mut push_simple_section =
+            |key: &str, name: &str, note: &str, rows: Vec<Row>, sidebar_kind: &'static str| {
+                if !rows.is_empty() {
+                    let total_count = rows.len();
+                    sections.push(SectionEntry {
+                        heading: SourceHeading {
+                            note: note.into(),
+                            ..SourceHeading::new(key, name)
+                        },
+                        rows,
+                        total_count,
+                        skipped_count: 0,
+                        skipped_warnings: 0,
+                        sidebar_kind,
+                        status_tone: "",
+                    });
+                }
+            };
+        push_simple_section(
+            GITHUB_SECTION,
+            "GitHub",
+            "Installed directly from GitHub URLs. Press Reinstall to pull the latest archive.",
+            github_direct,
+            "github",
+        );
         let others = self.record_rows(
             |m| {
                 m.source.local_path().is_none()
@@ -237,51 +248,28 @@ impl App {
             "",
             &idx,
         );
-        if !others.is_empty() {
-            sections.push(SectionEntry {
-                heading: SourceHeading {
-                    note: "Their source was removed from Settings.".into(),
-                    ..SourceHeading::new(OTHER_SECTION, "Other installed addons")
-                },
-                total_count: others.len(),
-                skipped_count: 0,
-                skipped_warnings: 0,
-                rows: others,
-                sidebar_kind: "other",
-                status_tone: "",
-            });
-        }
+        push_simple_section(
+            OTHER_SECTION,
+            "Other installed addons",
+            "Their source was removed from Settings.",
+            others,
+            "other",
+        );
         // Local zip installs and unmanaged addon-folder detections come last, after addon sources.
-        let locals = self.local_rows(&idx);
-        if !locals.is_empty() {
-            sections.push(SectionEntry {
-                heading: SourceHeading {
-                    note: "Installed from zip files. When a zip changes, it shows up as an update.".into(),
-                    ..SourceHeading::new(LOCAL_SECTION, "This computer")
-                },
-                total_count: locals.len(),
-                skipped_count: 0,
-                skipped_warnings: 0,
-                rows: locals,
-                sidebar_kind: "local",
-                status_tone: "",
-            });
-        }
-        let detected_rows = self.unmatched_detected_rows(&idx);
-        if !detected_rows.is_empty() {
-            sections.push(SectionEntry {
-                heading: SourceHeading {
-                    note: "Detected in your addon folder (manual installs or Classic Addon Manager).".into(),
-                    ..SourceHeading::new(DETECTED_SECTION, "Installed in addon folder")
-                },
-                total_count: detected_rows.len(),
-                skipped_count: 0,
-                skipped_warnings: 0,
-                rows: detected_rows,
-                sidebar_kind: "local",
-                status_tone: "",
-            });
-        }
+        push_simple_section(
+            LOCAL_SECTION,
+            "This computer",
+            "Installed from zip files. When a zip changes, it shows up as an update.",
+            self.local_rows(&idx),
+            "local",
+        );
+        push_simple_section(
+            DETECTED_SECTION,
+            "Installed in addon folder",
+            "Detected in your addon folder (manual installs or Classic Addon Manager).",
+            self.unmatched_detected_rows(&idx),
+            "local",
+        );
 
         // Compute global totals, deduplicated installed rows for Dashboard, and sidebar entries
         // (ordered: Dashboard -> All -> Servers -> GitHub -> Other -> Local).
@@ -381,11 +369,7 @@ impl App {
             initial: "D".into(),
             count: dashboard_total,
             updates: dashboard_updates,
-            status_tone: "",
-            selected: false,
-            is_classic: false,
-            icon: None,
-            icon_source: None,
+            ..SidebarSource::default()
         });
         sidebar_sources.push(SidebarSource {
             key: ALL_SOURCES_KEY.into(),
@@ -394,11 +378,7 @@ impl App {
             initial: "*".into(),
             count: all_sources_count,
             updates: total_updates,
-            status_tone: "",
-            selected: false,
-            is_classic: false,
-            icon: None,
-            icon_source: None,
+            ..SidebarSource::default()
         });
         let make_sidebar_entry = |s: &SectionEntry| {
             let updates = s.rows.iter().filter(|r| FilterBy::Updates.matches(r)).count();

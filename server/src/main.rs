@@ -32,24 +32,24 @@ use crate::server_config::ConfigSecrets;
 #[cfg(test)]
 use addon_server::{PackOptions, SignOptions};
 
-fn resolve_signing_key_path(flag: Option<PathBuf>) -> anyhow::Result<PathBuf> {
-    if let Some(path) = flag {
-        return Ok(path);
-    }
-    if let Some(env_path) = std::env::var_os("ADDON_SIGNING_KEY").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(env_path));
-    }
-    bail!("sign needs --key FILE (or set the ADDON_SIGNING_KEY environment variable)");
+fn resolve_key_path(flag: Option<PathBuf>, env_var: &str, cmd: &str) -> anyhow::Result<PathBuf> {
+    flag.or_else(|| std::env::var_os(env_var).filter(|v| !v.is_empty()).map(PathBuf::from))
+        .with_context(|| format!("{cmd} needs --key FILE (or set the {env_var} environment variable)"))
 }
 
-fn resolve_data_signing_key_path(flag: Option<PathBuf>) -> anyhow::Result<PathBuf> {
-    if let Some(path) = flag {
-        return Ok(path);
+fn print_verify_entry(entry: &addon_server::VerifyEntry) {
+    let rel = entry.release.map_or("-".to_string(), |r| r.to_string());
+    match &entry.status {
+        VerifyStatus::Ok => println!("  OK       {} (release {}, version {})", entry.id, rel, entry.version),
+        VerifyStatus::Unsigned => println!("  UNSIGNED {} (release {}, version {})", entry.id, rel, entry.version),
+        VerifyStatus::Invalid(why) => {
+            println!(
+                "  INVALID  {} (release {}, version {}): {why}",
+                entry.id, rel, entry.version
+            );
+        }
+        VerifyStatus::Error(why) => println!("  ERROR    {}: {why}", entry.id),
     }
-    if let Some(env_path) = std::env::var_os("ADDON_DATA_SIGNING_KEY").filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(env_path));
-    }
-    bail!("sign-data/watch-data needs --key FILE (or set the ADDON_DATA_SIGNING_KEY environment variable)");
 }
 
 fn read_secret_key_file(path: &Path, label: &str) -> anyhow::Result<ed25519_dalek::SigningKey> {
@@ -148,13 +148,13 @@ fn build_discord_auth(args: &mut ServeArgs) -> anyhow::Result<Option<Arc<Discord
         .or_else(|| args.discord_client_id_from_cfg.take())
         .context("Discord auth requires DISCORD_CLIENT_ID (or DISCORD_CLIENT_ID_FILE / discord-client-id in addon-server.kdl)")?;
     let client_secret = env_secret("DISCORD_CLIENT_SECRET")?
-        .or_else(|| args.cfg_secrets.discord_client_secret.take())
+        .or_else(|| args.cfg_secrets.discord_client_secret.take().map(|r| r.0))
         .context("Discord auth requires DISCORD_CLIENT_SECRET (or DISCORD_CLIENT_SECRET_FILE / discord-client-secret in addon-server.kdl)")?;
     let bot_token = env_secret("DISCORD_BOT_TOKEN")?
-        .or_else(|| args.cfg_secrets.discord_bot_token.take())
+        .or_else(|| args.cfg_secrets.discord_bot_token.take().map(|r| r.0))
         .context("Discord auth requires DISCORD_BOT_TOKEN (or DISCORD_BOT_TOKEN_FILE / discord-bot-token in addon-server.kdl)")?;
     let session_secret_str = env_secret("AUTH_SESSION_SECRET")?
-        .or_else(|| args.cfg_secrets.auth_session_secret.take())
+        .or_else(|| args.cfg_secrets.auth_session_secret.take().map(|r| r.0))
         .context("Discord auth requires AUTH_SESSION_SECRET (or AUTH_SESSION_SECRET_FILE / auth-session-secret in addon-server.kdl, at least 32 bytes)")?;
 
     let cfg = DiscordAuthConfig {
@@ -260,35 +260,10 @@ async fn run_async(cmd: Command) -> anyhow::Result<()> {
             let report = verify_dir_with_publish(&dir, publish_dir.as_deref()).await?;
             println!("publisher key: {}", report.public_key);
             for entry in &report.addons {
-                let rel = entry.release.map_or("-".to_string(), |r| r.to_string());
-                match &entry.status {
-                    VerifyStatus::Ok => {
-                        println!("  OK       {} (release {}, version {})", entry.id, rel, entry.version);
-                    }
-                    VerifyStatus::Unsigned => {
-                        println!("  UNSIGNED {} (release {}, version {})", entry.id, rel, entry.version);
-                    }
-                    VerifyStatus::Invalid(why) => {
-                        println!(
-                            "  INVALID  {} (release {}, version {}): {why}",
-                            entry.id, rel, entry.version
-                        );
-                    }
-                    VerifyStatus::Error(why) => {
-                        println!("  ERROR    {}: {why}", entry.id);
-                    }
-                }
+                print_verify_entry(entry);
             }
             if let Some(c) = &report.client {
-                let rel = c.release.map_or("-".to_string(), |r| r.to_string());
-                match &c.status {
-                    VerifyStatus::Ok => println!("  OK       client (release {}, version {})", rel, c.version),
-                    VerifyStatus::Unsigned => println!("  UNSIGNED client (release {}, version {})", rel, c.version),
-                    VerifyStatus::Invalid(why) => {
-                        println!("  INVALID  client (release {}, version {}): {why}", rel, c.version)
-                    }
-                    VerifyStatus::Error(why) => println!("  ERROR    client: {why}"),
-                }
+                print_verify_entry(c);
             }
             if report.publish_checked {
                 if report.publish_issues.is_empty() {
@@ -311,7 +286,7 @@ async fn run_async(cmd: Command) -> anyhow::Result<()> {
             force,
             expires_at,
         } => {
-            let key = resolve_data_signing_key_path(key)?;
+            let key = resolve_key_path(key, "ADDON_DATA_SIGNING_KEY", "sign-data/watch-data")?;
             let secret = read_secret_key_file(&key, "data signing key")?;
             let report =
                 sign_data_addons_with_expiry(&dir, &secret, &ids, replace_key, force, expires_at.as_deref()).await?;
@@ -338,7 +313,7 @@ async fn run_async(cmd: Command) -> anyhow::Result<()> {
             replace_key,
             expires_in_days,
         } => {
-            let key = resolve_data_signing_key_path(key)?;
+            let key = resolve_key_path(key, "ADDON_DATA_SIGNING_KEY", "sign-data/watch-data")?;
             let secret = read_secret_key_file(&key, "data signing key")?;
             let debounce = Duration::from_millis(debounce_ms);
             println!(
@@ -409,7 +384,7 @@ async fn run_async(cmd: Command) -> anyhow::Result<()> {
             client,
             json_out,
         } => {
-            let key = resolve_signing_key_path(key)?;
+            let key = resolve_key_path(key, "ADDON_SIGNING_KEY", "sign")?;
             let secret = read_secret_key_file(&key, "signing key")?;
             let sign_client_too = client || (ids.is_empty() && has_client_release(&dir));
             if !client {
@@ -538,9 +513,9 @@ fn build_publish_service(
         None => None,
     };
     let webhook_url = resolve_with_env_file(
-        args.publish_webhook_url.take().map(|mut z| std::mem::take(&mut *z)),
+        args.publish_webhook_url.take().map(|mut z| std::mem::take(&mut *z.0)),
         "PUBLISH_WEBHOOK_URL",
-        args.cfg_secrets.publish_webhook_url.take(),
+        args.cfg_secrets.publish_webhook_url.take().map(|r| r.0),
     )?;
     let cfg = PublishConfig {
         signing_key,
@@ -629,9 +604,9 @@ async fn serve(mut args: ServeArgs) -> anyhow::Result<()> {
         on_signal.graceful_shutdown(Some(Duration::from_secs(10)));
     });
     let metrics_token = resolve_with_env_file(
-        args.metrics_token.take().map(|mut z| std::mem::take(&mut *z)),
+        args.metrics_token.take().map(|mut z| std::mem::take(&mut *z.0)),
         "ADDON_METRICS_TOKEN",
-        args.cfg_secrets.metrics_token.take(),
+        args.cfg_secrets.metrics_token.take().map(|r| r.0),
     )?;
     if let Some(ref icon_path) = args.icon {
         if let Err(why) = addon_server::validate_server_icon_path(icon_path) {
@@ -793,6 +768,44 @@ mod tests {
         }
     }
 
+    fn test_serve_args() -> ServeArgs {
+        let defaults = Limits::default();
+        ServeArgs {
+            config_loaded_from: None,
+            dir: "addons".into(),
+            icon: None,
+            bind: "127.0.0.1:3000".parse().unwrap(),
+            tls: None,
+            max_connections: defaults.max_connections,
+            max_connections_per_ip: defaults.max_connections_per_ip,
+            discord_guild: None,
+            discord_guild_from_cfg: None,
+            discord_roles: vec![],
+            require_auth: false,
+            auth_client_updates: false,
+            public_url: None,
+            public_url_from_cfg: None,
+            discord_cache_secs: 300,
+            discord_grace_secs: 3600,
+            discord_client_id_from_cfg: None,
+            cfg_secrets: ConfigSecrets::default(),
+            publish_key: None,
+            publish_data_key: None,
+            publish_reviewer_roles: Vec::new(),
+            publish_allowed_roles: Vec::new(),
+            publish_review_updates: false,
+            publish_dir: None,
+            publish_quotas: PublishQuotaFlags::default(),
+            publish_webhook_url: None,
+            trusted_proxies: Vec::new(),
+            metrics_token: None,
+            dev_auth: false,
+            dev_user: None,
+            dev_user_id: None,
+            dev_no_reviewer: false,
+        }
+    }
+
     #[test]
     fn serve_needs_a_certificate_or_dev_http() {
         for args in [&[][..], &["--dir", "x"], &["serve"], &["serve", "--bind", "0.0.0.0:1"]] {
@@ -815,42 +828,11 @@ mod tests {
     #[test]
     fn serve_arguments() {
         let defaults = Limits::default();
-        let args = serve_args(parse(&["--dir", "example-addons", "--dev-http"]).unwrap());
         assert_eq!(
-            args,
+            serve_args(parse(&["--dir", "example-addons", "--dev-http"]).unwrap()),
             ServeArgs {
-                config_loaded_from: None,
                 dir: "example-addons".into(),
-                icon: None,
-                bind: "127.0.0.1:3000".parse().unwrap(),
-                tls: None,
-                max_connections: defaults.max_connections,
-                max_connections_per_ip: defaults.max_connections_per_ip,
-                discord_guild: None,
-                discord_guild_from_cfg: None,
-                discord_roles: vec![],
-                require_auth: false,
-                auth_client_updates: false,
-                public_url: None,
-                public_url_from_cfg: None,
-                discord_cache_secs: 300,
-                discord_grace_secs: 3600,
-                discord_client_id_from_cfg: None,
-                cfg_secrets: ConfigSecrets::default(),
-                publish_key: None,
-                publish_data_key: None,
-                publish_reviewer_roles: Vec::new(),
-                publish_allowed_roles: Vec::new(),
-                publish_review_updates: false,
-                publish_dir: None,
-                publish_quotas: PublishQuotaFlags::default(),
-                publish_webhook_url: None,
-                trusted_proxies: Vec::new(),
-                metrics_token: None,
-                dev_auth: false,
-                dev_user: None,
-                dev_user_id: None,
-                dev_no_reviewer: false,
+                ..test_serve_args()
             }
         );
         let args = serve_args(
@@ -884,38 +866,18 @@ mod tests {
         assert_eq!(
             args,
             ServeArgs {
-                config_loaded_from: None,
-                dir: "addons".into(),
-                icon: None,
                 bind: "0.0.0.0:8443".parse().unwrap(),
                 tls: Some(("c.pem".into(), "k.pem".into())),
                 max_connections: 1024,
                 max_connections_per_ip: 0,
                 discord_guild: Some("123456789012345678".into()),
-                discord_guild_from_cfg: None,
                 discord_roles: vec!["222222222222222222".into()],
                 require_auth: true,
                 auth_client_updates: true,
                 public_url: Some("https://addons.example.com".into()),
-                public_url_from_cfg: None,
                 discord_cache_secs: 120,
                 discord_grace_secs: 1800,
-                discord_client_id_from_cfg: None,
-                cfg_secrets: ConfigSecrets::default(),
-                publish_key: None,
-                publish_data_key: None,
-                publish_reviewer_roles: Vec::new(),
-                publish_allowed_roles: Vec::new(),
-                publish_review_updates: false,
-                publish_dir: None,
-                publish_quotas: PublishQuotaFlags::default(),
-                publish_webhook_url: None,
-                trusted_proxies: Vec::new(),
-                metrics_token: None,
-                dev_auth: false,
-                dev_user: None,
-                dev_user_id: None,
-                dev_no_reviewer: false,
+                ..test_serve_args()
             }
         );
         assert_eq!(
@@ -958,19 +920,22 @@ mod tests {
                 tcp_only: true,
             }
         );
-        assert!(parse(&["--max-connections", "0", "--dev-http"]).is_err());
-        assert!(parse(&["--bind", "nonsense", "--dev-http"]).is_err());
-        assert!(parse(&["--dev-http", "--bogus"]).is_err());
-        assert!(parse(&["--dev-http", "extra"]).is_err());
-        // --dev-auth safety guards: requires --dev-http, loopback bind, and no --discord-guild.
-        assert!(parse(&["--dev-auth", "--tls-cert", "c.pem", "--tls-key", "k.pem"]).is_err());
-        assert!(parse(&["--dev-http", "--dev-auth", "--bind", "0.0.0.0:3000"]).is_err());
-        assert!(parse(&["--dev-http", "--dev-auth", "--discord-guild", "123456789012345678"]).is_err());
+        // Invalid flags and --dev-auth safety guards (requires --dev-http, loopback bind, no --discord-guild).
+        for bad in [
+            &["--max-connections", "0", "--dev-http"][..],
+            &["--bind", "nonsense", "--dev-http"],
+            &["--dev-http", "--bogus"],
+            &["--dev-http", "extra"],
+            &["--dev-auth", "--tls-cert", "c.pem", "--tls-key", "k.pem"],
+            &["--dev-http", "--dev-auth", "--bind", "0.0.0.0:3000"],
+            &["--dev-http", "--dev-auth", "--discord-guild", "123456789012345678"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
         let dev_args =
             serve_args(parse(&["--dev-http", "--dev-auth", "--dev-user", "tester", "--dev-no-reviewer"]).unwrap());
-        assert!(dev_args.dev_auth);
+        assert!(dev_args.dev_auth && dev_args.dev_no_reviewer);
         assert_eq!(dev_args.dev_user.as_deref(), Some("tester"));
-        assert!(dev_args.dev_no_reviewer);
 
         // Empty optional flag values (as produced by unset Docker env expansions) must resolve to defaults.
         let empty_env_like = serve_args(
@@ -986,18 +951,17 @@ mod tests {
             ])
             .unwrap(),
         );
-        assert!(!empty_env_like.require_auth);
+        assert!(!empty_env_like.require_auth && empty_env_like.trusted_proxies.is_empty());
         assert_eq!(empty_env_like.max_connections, defaults.max_connections);
-        assert!(empty_env_like.trusted_proxies.is_empty());
 
         // CIDR trusted proxies parse cleanly.
         let cidr_args = serve_args(parse(&["--dev-http", "--trusted-proxy", "172.28.0.0/24"]).unwrap());
         assert_eq!(cidr_args.trusted_proxies.len(), 1);
         assert!(cidr_args.trusted_proxies[0].contains("172.28.0.42".parse().unwrap()));
 
-        assert!(matches!(parse(&["--help"]).unwrap(), Command::Help(_)));
-        assert!(matches!(parse(&["sign", "-h"]).unwrap(), Command::Help(_)));
-        assert!(matches!(parse(&["help"]).unwrap(), Command::Help(_)));
+        for help in [&["--help"][..], &["sign", "-h"], &["help"]] {
+            assert!(matches!(parse(help).unwrap(), Command::Help(_)), "{help:?}");
+        }
     }
 
     #[test]
@@ -1128,8 +1092,6 @@ metrics-token "super-secret-metrics"
             parse(&["keygen", "--out", "k"]).unwrap(),
             Command::Keygen { out: "k".into() }
         );
-        assert!(parse(&["keygen"]).is_err());
-        assert!(parse(&["keygen", "--out"]).is_err());
         assert_eq!(
             parse(&[
                 "sign",
@@ -1152,9 +1114,7 @@ metrics-token "super-secret-metrics"
                     replace_key: true,
                     bump: true,
                     only_changed: true,
-                    version: None,
-                    expires_at: None,
-                    dedicated_client_key: false,
+                    ..SignOptions::default()
                 },
                 client: false,
                 json_out: None,
@@ -1173,7 +1133,7 @@ metrics-token "super-secret-metrics"
                 "--version",
                 "0.3.0",
                 "--json-out",
-                "dist/client-release.json"
+                "dist/client-release.json",
             ])
             .unwrap(),
             Command::Sign {
@@ -1181,18 +1141,16 @@ metrics-token "super-secret-metrics"
                 dir: "addons".into(),
                 ids: vec![],
                 options: SignOptions {
-                    replace_key: false,
                     bump: true,
-                    only_changed: false,
                     version: Some("0.3.0".into()),
                     expires_at: Some("2028-01-01T00:00:00Z".into()),
                     dedicated_client_key: true,
+                    ..SignOptions::default()
                 },
                 client: true,
                 json_out: Some("dist/client-release.json".into()),
             }
         );
-        assert!(parse(&["sign", "--key", "k", "--json-out", "out.json"]).is_err());
         assert_eq!(
             parse(&["sign", "--bump", "a"]).unwrap(),
             Command::Sign {
@@ -1200,12 +1158,8 @@ metrics-token "super-secret-metrics"
                 dir: "addons".into(),
                 ids: vec!["a".into()],
                 options: SignOptions {
-                    replace_key: false,
                     bump: true,
-                    only_changed: false,
-                    version: None,
-                    expires_at: None,
-                    dedicated_client_key: false,
+                    ..SignOptions::default()
                 },
                 client: false,
                 json_out: None,
@@ -1236,12 +1190,8 @@ metrics-token "super-secret-metrics"
                     addon_dir: "./MyAddon".into(),
                     out_dir: "out".into(),
                     id: Some("my-addon".into()),
-                    path: None,
-                    version: None,
                     bump: true,
-                    replace_key: false,
-                    check_api: false,
-                    api_spec: None,
+                    ..PackOptions::default()
                 },
                 key: Some("k".into()),
             }
@@ -1252,19 +1202,22 @@ metrics-token "super-secret-metrics"
                 options: PackOptions {
                     addon_dir: "./MyAddon".into(),
                     out_dir: "addons".into(),
-                    id: None,
-                    path: None,
-                    version: None,
-                    bump: false,
-                    replace_key: false,
                     check_api: true,
                     api_spec: Some("custom_api.lua".into()),
+                    ..PackOptions::default()
                 },
                 key: None,
             }
         );
-        assert!(parse(&["pack"]).is_err());
-        assert!(parse(&["sign", "--key", "k", "--dev-http"]).is_err());
+        for bad in [
+            &["keygen"][..],
+            &["keygen", "--out"],
+            &["sign", "--key", "k", "--json-out", "out.json"],
+            &["pack"],
+            &["sign", "--key", "k", "--dev-http"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

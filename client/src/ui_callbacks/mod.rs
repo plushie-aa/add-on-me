@@ -110,10 +110,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 let installed_first = app.settings.installed_first;
                 app.set_list_order(sort, descending, installed_first)
             };
-            ctx.with_ui(|ui| {
-                view_model::reset_list_pagination();
-                ui.invoke_reset_list_scroll();
-            });
+            reset_list_and_scroll(&ctx);
             refresh_view(&ctx);
             if let Err(e) = result {
                 show_result(&ctx, Err(e));
@@ -121,14 +118,20 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.on_set_installed_first({
-        let ctx = ctx.clone();
-        move |installed_first| set_installed_first(&ctx, installed_first)
-    });
-
     ui.global::<SettingsState>().on_set_installed_first({
         let ctx = ctx.clone();
-        move |installed_first| set_installed_first(&ctx, installed_first)
+        move |installed_first| {
+            let result = {
+                let mut app = ctx.shared.write_or_recover();
+                let (sort, descending) = (app.settings.sort, app.settings.descending);
+                app.set_list_order(sort, descending, installed_first)
+            };
+            reset_list_and_scroll(&ctx);
+            refresh_view(&ctx);
+            if let Err(e) = result {
+                show_result(&ctx, Err(e));
+            }
+        }
     });
 
     ui.on_set_view_mode({
@@ -163,10 +166,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
         let ctx = ctx.clone();
         move |idx| {
             ctx.shared.write_or_recover().filter = app::FilterBy::from_index(idx);
-            ctx.with_ui(|ui| {
-                view_model::reset_list_pagination();
-                ui.invoke_reset_list_scroll();
-            });
+            reset_list_and_scroll(&ctx);
             refresh_view_and_icons(&ctx);
         }
     });
@@ -184,10 +184,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 search_timer.stop();
                 *pending_query.borrow_mut() = String::new();
                 ctx.shared.write_or_recover().query.clear();
-                ctx.with_ui(|ui| {
-                    view_model::reset_list_pagination();
-                    ui.invoke_reset_list_scroll();
-                });
+                reset_list_and_scroll(&ctx);
                 refresh_view_and_icons(&ctx);
                 return;
             }
@@ -199,10 +196,7 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
                 std::time::Duration::from_millis(80),
                 move || {
                     ctx.shared.write_or_recover().query = pending_query.borrow().clone();
-                    ctx.with_ui(|ui| {
-                        view_model::reset_list_pagination();
-                        ui.invoke_reset_list_scroll();
-                    });
+                    reset_list_and_scroll(&ctx);
                     refresh_view_and_icons(&ctx);
                 },
             );
@@ -313,29 +307,17 @@ pub(crate) fn wire_ui_callbacks(ui: &AppWindow, ctx: &Ctx) {
     });
 }
 
-fn select_source(ctx: &Ctx, key: &str) {
-    let result = ctx.shared.write_or_recover().set_selected_source(key);
+fn reset_list_and_scroll(ctx: &Ctx) {
     ctx.with_ui(|ui| {
         view_model::reset_list_pagination();
         ui.invoke_reset_list_scroll();
     });
-    refresh_view_and_icons(ctx);
-    if let Err(e) = result {
-        show_result(ctx, Err(e));
-    }
 }
 
-fn set_installed_first(ctx: &Ctx, installed_first: bool) {
-    let result = {
-        let mut app = ctx.shared.write_or_recover();
-        let (sort, descending) = (app.settings.sort, app.settings.descending);
-        app.set_list_order(sort, descending, installed_first)
-    };
-    ctx.with_ui(|ui| {
-        view_model::reset_list_pagination();
-        ui.invoke_reset_list_scroll();
-    });
-    refresh_view(ctx);
+fn select_source(ctx: &Ctx, key: &str) {
+    let result = ctx.shared.write_or_recover().set_selected_source(key);
+    reset_list_and_scroll(ctx);
+    refresh_view_and_icons(ctx);
     if let Err(e) = result {
         show_result(ctx, Err(e));
     }

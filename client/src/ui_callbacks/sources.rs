@@ -4,8 +4,18 @@ use crate::*;
 
 static PROBE_SOURCE_GEN: AtomicU64 = AtomicU64::new(0);
 
+fn cancel_discord_login(ctx: &Ctx, url: &str) {
+    {
+        let mut map = ctx.discord_logins.lock_or_recover();
+        let next = map.get(url).copied().unwrap_or(0).wrapping_add(1);
+        map.insert(url.to_string(), next);
+    }
+    ctx.signing_in.lock_or_recover().remove(url);
+}
+
 pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
-    ui.global::<SettingsState>().on_add_source({
+    let ss = ui.global::<SettingsState>();
+    ss.on_add_source({
         let ctx = ctx.clone();
         move || {
             let Some(ui) = WINDOW
@@ -39,7 +49,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_test_new_source({
+    ss.on_test_new_source({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         move || {
@@ -102,7 +112,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_probe_existing_source_key({
+    ss.on_probe_existing_source_key({
         let ctx = ctx.clone();
         move |url| {
             let url = url.to_string();
@@ -146,23 +156,17 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_update_source_key({
+    ss.on_update_source_key({
         let ctx = ctx.clone();
         move |url, new_key| {
             let url_str = url.to_string();
-            let result = ctx.shared.write_or_recover().update_source_key(&url_str, &new_key);
-            let ok = result.is_ok();
-            if ok {
+            if ctx.apply_and_refresh(|app| app.update_source_key(&url_str, &new_key)) {
                 ctx.with_ui(|ui| {
                     let ss = ui.global::<SettingsState>();
                     ss.set_key_update_url("".into());
                     ss.set_key_update_draft("".into());
                     ss.set_highlighted_source_url("".into());
                 });
-            }
-            refresh_view(&ctx);
-            show_result(&ctx, result);
-            if ok {
                 let key = url_str;
                 run(
                     &ctx,
@@ -173,7 +177,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_add_classic_catalog({
+    ss.on_add_classic_catalog({
         let ctx = ctx.clone();
         move || {
             run(
@@ -192,7 +196,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_remove_source({
+    ss.on_remove_source({
         let ctx = ctx.clone();
         move |index| {
             let idx = index.max(0) as usize;
@@ -204,20 +208,14 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                 .get(idx)
                 .map(|s| s.url.clone());
             if let Some(url) = removed_url {
-                let mut map = ctx.discord_logins.lock_or_recover();
-                let next = map.get(&url).copied().unwrap_or(0).wrapping_add(1);
-                map.insert(url.clone(), next);
-                drop(map);
-                ctx.signing_in.lock_or_recover().remove(&url);
+                cancel_discord_login(&ctx, &url);
             }
-            let result = ctx.shared.write_or_recover().remove_source(idx);
-            refresh_view(&ctx);
+            ctx.apply_and_refresh(|app| app.remove_source(idx));
             sync_publish_view(&ctx);
-            show_result(&ctx, result);
         }
     });
 
-    ui.global::<SettingsState>().on_move_source({
+    ss.on_move_source({
         let ctx = ctx.clone();
         move |index, delta| {
             let result = ctx
@@ -225,37 +223,23 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                 .write_or_recover()
                 .move_source(index.max(0) as usize, delta as isize);
             refresh_view(&ctx);
-            if let Ok(msg) = &result {
-                if !msg.is_empty() {
-                    show_result(&ctx, result);
-                }
-            } else {
+            if !result.as_ref().is_ok_and(|msg| msg.is_empty()) {
                 show_result(&ctx, result);
             }
         }
     });
 
-    ui.global::<SettingsState>().on_rename_source({
+    ss.on_rename_source({
         let ctx = ctx.clone();
         move |index, name| {
-            let result = ctx
-                .shared
-                .write_or_recover()
-                .rename_source(index.max(0) as usize, &name);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| app.rename_source(index.max(0) as usize, &name));
         }
     });
 
-    ui.global::<SettingsState>().on_set_source_auto_update({
+    ss.on_set_source_auto_update({
         let ctx = ctx.clone();
         move |index, enabled| {
-            let result = ctx
-                .shared
-                .write_or_recover()
-                .set_source_auto_update(index.max(0) as usize, enabled);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| app.set_source_auto_update(index.max(0) as usize, enabled));
         }
     });
 
@@ -428,13 +412,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     ui.on_cancel_discord_sign_in({
         let ctx = ctx.clone();
         move |source_url| {
-            let source_url = source_url.to_string();
-            {
-                let mut map = ctx.discord_logins.lock_or_recover();
-                let next = map.get(&source_url).copied().unwrap_or(0).wrapping_add(1);
-                map.insert(source_url.clone(), next);
-            }
-            ctx.signing_in.lock_or_recover().remove(&source_url);
+            cancel_discord_login(&ctx, &source_url);
             refresh_view(&ctx);
             show_result(&ctx, Ok("Discord sign-in cancelled.".into()));
         }
@@ -445,23 +423,13 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         move |source_url| {
             let source_url = source_url.to_string();
             // Cancel any in-flight sign-in poll for this source.
-            {
-                let mut map = ctx.discord_logins.lock_or_recover();
-                let next = map.get(&source_url).copied().unwrap_or(0).wrapping_add(1);
-                map.insert(source_url.clone(), next);
-            }
-            ctx.signing_in.lock_or_recover().remove(&source_url);
-            let res = ctx.shared.write_or_recover().sign_out_source(&source_url);
-            refresh_view(&ctx);
+            cancel_discord_login(&ctx, &source_url);
+            let ok = ctx.apply_and_refresh(|app| app.sign_out_source(&source_url));
             sync_publish_view(&ctx);
-            match res {
-                Ok(msg) => {
-                    show_result(&ctx, Ok(msg));
-                    run(&ctx, "Refreshing after sign-out…".into(), move |c| async move {
-                        app::refresh(&c.shared, &c.api).await
-                    });
-                }
-                Err(e) => show_result(&ctx, Err(e)),
+            if ok {
+                run(&ctx, "Refreshing after sign-out…".into(), move |c| async move {
+                    app::refresh(&c.shared, &c.api).await
+                });
             }
         }
     });

@@ -109,18 +109,6 @@ pub fn is_lua_rel_path(rel: &str) -> bool {
     })
 }
 
-pub fn inspect_file(path: &Path) -> MainLuaStatus {
-    let bytes = match read_lua_file_no_symlink(path, "main.lua") {
-        Ok(Some(b)) => b,
-        Ok(None) => return MainLuaStatus::Missing,
-        Err(why) => return MainLuaStatus::Invalid(why),
-    };
-    match parse_and_validate(&bytes) {
-        Ok(info) => MainLuaStatus::Valid(info),
-        Err(why) => MainLuaStatus::Invalid(why),
-    }
-}
-
 /// Validates `main.lua` and all addon `.lua` files on disk (without following symlinks) and collects warnings.
 pub fn inspect_addon_dir(addon_dir: &Path) -> MainLuaStatus {
     inspect_addon_dir_with_api(addon_dir, None).0
@@ -689,6 +677,10 @@ pub fn validate_lua_data_literal(bytes: &[u8]) -> Result<(), String> {
 const MAX_DATA_LITERAL_NODES: usize = 200_000;
 
 fn check_pure_data_expr(expr: &Expression, depth: usize, budget: &mut usize) -> Result<(), String> {
+    check_pure_data_node(expr, depth, budget, false)
+}
+
+fn check_pure_data_node(expr: &Expression, depth: usize, budget: &mut usize, key_only: bool) -> Result<(), String> {
     if depth >= MAX_ANALYZE_DEPTH {
         return Err(format!(
             "live .lua data file exceeds maximum nesting depth of {MAX_ANALYZE_DEPTH}"
@@ -701,16 +693,23 @@ fn check_pure_data_expr(expr: &Expression, depth: usize, budget: &mut usize) -> 
     }
     *budget -= 1;
 
-    match expr {
-        Expression::Parentheses { expression, .. } => check_pure_data_expr(expression, depth + 1, budget),
+    let target = if key_only { unwrap_parens(expr) } else { expr };
+    match target {
+        Expression::Parentheses { expression, .. } if !key_only => {
+            check_pure_data_node(expression, depth + 1, budget, false)
+        }
         Expression::String(_) | Expression::Number(_) => Ok(()),
         Expression::Symbol(tok)
             if matches!(
                 tok.token_type(),
                 TokenType::Symbol {
-                    symbol: Symbol::Nil | Symbol::True | Symbol::False
+                    symbol: Symbol::True | Symbol::False
                 }
-            ) =>
+            ) || (!key_only
+                && matches!(
+                    tok.token_type(),
+                    TokenType::Symbol { symbol: Symbol::Nil }
+                )) =>
         {
             Ok(())
         }
@@ -718,18 +717,18 @@ fn check_pure_data_expr(expr: &Expression, depth: usize, budget: &mut usize) -> 
             unop: UnOp::Minus(_),
             expression,
         } if matches!(unwrap_parens(expression), Expression::Number(_)) => Ok(()),
-        Expression::TableConstructor(table) => {
+        Expression::TableConstructor(table) if !key_only => {
             for field in table.fields() {
                 match field {
                     Field::NameKey { value, .. } => {
-                        check_pure_data_expr(value, depth + 1, budget)?;
-                    }
-                    Field::ExpressionKey { key, value, .. } => {
-                        check_pure_data_key(key, depth + 1, budget)?;
-                        check_pure_data_expr(value, depth + 1, budget)?;
+                        check_pure_data_node(value, depth + 1, budget, false)?;
                     }
                     Field::NoKey(value) => {
-                        check_pure_data_expr(value, depth + 1, budget)?;
+                        check_pure_data_node(value, depth + 1, budget, false)?;
+                    }
+                    Field::ExpressionKey { key, value, .. } => {
+                        check_pure_data_node(key, depth + 1, budget, true)?;
+                        check_pure_data_node(value, depth + 1, budget, false)?;
                     }
                     _ => {
                         return Err(
@@ -741,44 +740,12 @@ fn check_pure_data_expr(expr: &Expression, depth: usize, budget: &mut usize) -> 
             }
             Ok(())
         }
-        _ => Err(
-            "live .lua data files may only contain pure literal values/tables (no functions, calls, variables, or operators)"
+        _ if key_only => Err(
+            "live .lua data table keys must be literal strings, numbers, or booleans (no variables, calls, or nil)"
                 .into(),
         ),
-    }
-}
-
-fn check_pure_data_key(key: &Expression, depth: usize, budget: &mut usize) -> Result<(), String> {
-    if depth >= MAX_ANALYZE_DEPTH {
-        return Err(format!(
-            "live .lua data file exceeds maximum nesting depth of {MAX_ANALYZE_DEPTH}"
-        ));
-    }
-    if *budget == 0 {
-        return Err(format!(
-            "live .lua data file exceeds maximum of {MAX_DATA_LITERAL_NODES} literal elements"
-        ));
-    }
-    *budget -= 1;
-
-    match unwrap_parens(key) {
-        Expression::String(_) | Expression::Number(_) => Ok(()),
-        Expression::Symbol(tok)
-            if matches!(
-                tok.token_type(),
-                TokenType::Symbol {
-                    symbol: Symbol::True | Symbol::False
-                }
-            ) =>
-        {
-            Ok(())
-        }
-        Expression::UnaryOperator {
-            unop: UnOp::Minus(_),
-            expression,
-        } if matches!(unwrap_parens(expression), Expression::Number(_)) => Ok(()),
         _ => Err(
-            "live .lua data table keys must be literal strings, numbers, or booleans (no variables, calls, or nil)"
+            "live .lua data files may only contain pure literal values/tables (no functions, calls, variables, or operators)"
                 .into(),
         ),
     }
@@ -1385,32 +1352,22 @@ fn extract_table_fields(table: &TableConstructor, scalars: &HashMap<String, Scal
         ..TableFields::default()
     };
     for field in table.fields() {
-        match field {
-            Field::NameKey { key, value, .. } => {
-                if let Some(k) = ident_name(key) {
-                    if k == "OnLoad" {
-                        fields.has_on_load = true;
-                    }
-                    if let Some(val) = eval_scalar_expr(value, scalars) {
-                        if let Some(s) = val.as_metadata_str() {
-                            fields.set(k, s.to_string());
-                        }
-                    }
-                }
-            }
-            Field::ExpressionKey { key, value, .. } => {
-                if let Some(ScalarVal::Text(k)) = eval_scalar_expr(key, scalars) {
-                    if k == "OnLoad" {
-                        fields.has_on_load = true;
-                    }
-                    if let Some(val) = eval_scalar_expr(value, scalars) {
-                        if let Some(s) = val.as_metadata_str() {
-                            fields.set(&k, s.to_string());
-                        }
-                    }
-                }
-            }
-            _ => {}
+        let (key_name, value): (std::borrow::Cow<'_, str>, &Expression) = match field {
+            Field::NameKey { key, value, .. } => match ident_name(key) {
+                Some(k) => (std::borrow::Cow::Borrowed(k), value),
+                None => continue,
+            },
+            Field::ExpressionKey { key, value, .. } => match eval_scalar_expr(key, scalars) {
+                Some(ScalarVal::Text(k)) => (std::borrow::Cow::Owned(k), value),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if key_name == "OnLoad" {
+            fields.has_on_load = true;
+        }
+        if let Some(s) = eval_scalar_expr(value, scalars).and_then(|v| v.as_metadata_str().map(str::to_string)) {
+            fields.set(&key_name, s);
         }
     }
     fields
@@ -1564,41 +1521,44 @@ fn unescape_quoted_lua_string(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    fn assert_meta(src: &str, name: Option<&str>, author: Option<&str>, version: Option<&str>, desc: Option<&str>) {
+        let info = parse_and_validate(src.as_bytes()).expect("valid main.lua");
+        assert_eq!(info.name.as_deref(), name);
+        assert_eq!(info.author.as_deref(), author);
+        assert_eq!(info.version.as_deref(), version);
+        assert_eq!(info.description.as_deref(), desc);
+        assert!(info.warnings.is_empty(), "unexpected warnings: {:?}", info.warnings);
+    }
+
     #[test]
     fn extracts_standard_aac_addon_table() {
-        let lua = r#"
+        assert_meta(
+            r#"
 local api = require("api")
-
 local hello_world_addon = {
     name = "Hello World",
     author = "add on me",
     version = "1.0.1",
     desc = "A tiny example addon that prints a greeting in chat."
 }
-
 local function OnLoad()
     local btn = { name = "ignored_widget", version = "9.9.9" }
     return btn
 end
-
 hello_world_addon.OnLoad = OnLoad
-
 return hello_world_addon
-"#;
-        let info = parse_and_validate(lua.as_bytes()).expect("valid aac addon");
-        assert_eq!(info.name.as_deref(), Some("Hello World"));
-        assert_eq!(info.author.as_deref(), Some("add on me"));
-        assert_eq!(info.version.as_deref(), Some("1.0.1"));
-        assert_eq!(
-            info.description.as_deref(),
-            Some("A tiny example addon that prints a greeting in chat.")
+"#,
+            Some("Hello World"),
+            Some("add on me"),
+            Some("1.0.1"),
+            Some("A tiny example addon that prints a greeting in chat."),
         );
-        assert!(info.warnings.is_empty(), "unexpected warnings: {:?}", info.warnings);
     }
 
     #[test]
     fn extracts_inline_return_and_field_assignments_and_constants() {
-        let inline = r#"
+        assert_meta(
+            r#"
 return {
     name = 'Direct',
     author = [[Plushie]],
@@ -1606,15 +1566,14 @@ return {
     ["description"] = "Inline return table",
     OnLoad = function() end
 }
-"#;
-        let info = parse_and_validate(inline.as_bytes()).unwrap();
-        assert_eq!(info.name.as_deref(), Some("Direct"));
-        assert_eq!(info.author.as_deref(), Some("Plushie"));
-        assert_eq!(info.version.as_deref(), Some("2.5"));
-        assert_eq!(info.description.as_deref(), Some("Inline return table"));
-        assert!(info.warnings.is_empty(), "unexpected warnings: {:?}", info.warnings);
-
-        let assigned = r#"
+"#,
+            Some("Direct"),
+            Some("Plushie"),
+            Some("2.5"),
+            Some("Inline return table"),
+        );
+        assert_meta(
+            r#"
 -- Leading comment with fake return
 --[[
     return nil
@@ -1628,13 +1587,12 @@ addon.version = MAJOR .. ".4.2"
 addon["desc"] = "Built via assignments"
 function addon:OnLoad() end
 return addon
-"#;
-        let info = parse_and_validate(assigned.as_bytes()).unwrap();
-        assert_eq!(info.name.as_deref(), Some("Assigned"));
-        assert_eq!(info.author.as_deref(), Some("Winterflame"));
-        assert_eq!(info.version.as_deref(), Some("1.4.2"));
-        assert_eq!(info.description.as_deref(), Some("Built via assignments"));
-        assert!(info.warnings.is_empty(), "unexpected warnings: {:?}", info.warnings);
+"#,
+            Some("Assigned"),
+            Some("Winterflame"),
+            Some("1.4.2"),
+            Some("Built via assignments"),
+        );
     }
 
     #[test]
@@ -1654,40 +1612,47 @@ return addon
             ::done::\n\
             function addon.OnLoad() end\n\
             return addon\n";
-        let info = parse_and_validate(lua.as_bytes()).unwrap();
-        assert_eq!(info.author.as_deref(), Some("Bob"));
-        assert_eq!(info.version.as_deref(), Some("v3.0"));
-        assert!(info.warnings.is_empty(), "unexpected warnings: {:?}", info.warnings);
+        assert_meta(lua, None, Some("Bob"), Some("v3.0"), None);
     }
 
     #[test]
     fn accepts_indirect_module_return() {
-        let info = parse_and_validate(b"return require('src/init')").unwrap();
-        assert_eq!(info, MainLuaInfo::default());
+        assert_eq!(
+            parse_and_validate(b"return require('src/init')").unwrap(),
+            MainLuaInfo::default()
+        );
     }
 
     #[test]
     fn rejects_invalid_or_non_returning_main_lua() {
-        assert!(parse_and_validate(b"").is_err());
-        assert!(parse_and_validate(b"-- just a comment\n").is_err());
-        assert!(parse_and_validate(b"\x1bLua\x51\x00").is_err());
-        assert!(parse_and_validate(b"return {}\x00").is_err());
-        assert!(parse_and_validate(b"print(\"Hello from an addon!\")").is_err());
-        assert!(parse_and_validate(b"local function f() return {} end\nf()").is_err());
-        assert!(parse_and_validate(b"return").is_err());
-        assert!(parse_and_validate(b"return nil").is_err());
-        assert!(parse_and_validate(b"return true").is_err());
-        assert!(parse_and_validate(b"return 123").is_err());
-        assert!(parse_and_validate(b"return \"hello\"").is_err());
-        assert!(parse_and_validate(b"local x = \"nope\"\nreturn x").is_err());
-        assert!(parse_and_validate(b"local a = \"unclosed\nreturn {}").is_err());
-        assert!(parse_and_validate(b"local function f() return {} -- missing end").is_err());
-        assert!(parse_and_validate(b"local t = { a = 1 return t").is_err());
-        assert!(parse_and_validate(b"end\nreturn {}").is_err());
-        assert!(parse_and_validate(b"local x = 1 + * 2\nreturn {}").is_err());
-        assert!(parse_and_validate(b"local t = { a = 1 b = 2 }\nreturn t").is_err());
-        assert!(parse_and_validate(b"if true print('missing then') end\nreturn {}").is_err());
-        assert!(parse_and_validate(b"local = 5\nreturn {}").is_err());
+        for bad in [
+            b"".as_slice(),
+            b"-- just a comment\n",
+            b"\x1bLua\x51\x00",
+            b"return {}\x00",
+            b"print(\"Hello from an addon!\")",
+            b"local function f() return {} end\nf()",
+            b"return",
+            b"return nil",
+            b"return true",
+            b"return 123",
+            b"return \"hello\"",
+            b"local x = \"nope\"\nreturn x",
+            b"local a = \"unclosed\nreturn {}",
+            b"local function f() return {} -- missing end",
+            b"local t = { a = 1 return t",
+            b"end\nreturn {}",
+            b"local x = 1 + * 2\nreturn {}",
+            b"local t = { a = 1 b = 2 }\nreturn t",
+            b"if true print('missing then') end\nreturn {}",
+            b"local = 5\nreturn {}",
+        ] {
+            assert!(
+                parse_and_validate(bad).is_err(),
+                "accepted {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
     }
 
     #[test]
@@ -1713,13 +1678,7 @@ return addon
         .unwrap();
         fs::write(
             addon.join("sub/helper.lua"),
-            r#"
-local function run()
-    os.execute("echo hi")
-    io.popen("ls")
-end
-return { run = run }
-"#,
+            "local function run()\n    os.execute(\"echo hi\")\n    io.popen(\"ls\")\nend\nreturn { run = run }\n",
         )
         .unwrap();
 
@@ -1728,32 +1687,35 @@ return { run = run }
         let info = status.info().unwrap();
         assert_eq!(info.name.as_deref(), Some("Cool HUD"));
         assert!(info.warnings.iter().any(|w| is_on_load_warning(w)));
-        assert!(
-            !info.warnings_for(true).iter().any(|w| is_on_load_warning(w)),
-            "libraries should suppress OnLoad warning"
-        );
-        assert!(
-            info.warnings.iter().any(|w| w.contains("CoolHud/does_not_exist")),
-            "expected missing local require warning: {:?}",
-            info.warnings
-        );
-        assert!(
-            !info.warnings.iter().any(|w| w.contains("requires 'coolhud/sub/helper'")
-                || w.contains("requires 'OtherLibrary")
-                || w.contains("requires 'api'")),
-            "valid or external requires must not warn: {:?}",
-            info.warnings
-        );
-        assert!(info.warnings.iter().any(|w| w.contains("os.execute")));
-        assert!(info.warnings.iter().any(|w| w.contains("io.popen")));
-        assert!(!info.warnings.iter().any(|w| w.contains("os.time")));
+        assert!(!info.warnings_for(true).iter().any(|w| is_on_load_warning(w)));
+        for expected in ["CoolHud/does_not_exist", "os.execute", "io.popen"] {
+            assert!(
+                info.warnings.iter().any(|w| w.contains(expected)),
+                "missing warning {expected:?}: {:?}",
+                info.warnings
+            );
+        }
+        for excluded in [
+            "requires 'coolhud/sub/helper'",
+            "requires 'OtherLibrary",
+            "requires 'api'",
+            "os.time",
+        ] {
+            assert!(
+                !info.warnings.iter().any(|w| w.contains(excluded)),
+                "unexpected warning {excluded:?}: {:?}",
+                info.warnings
+            );
+        }
 
         fs::write(addon.join("sub/helper.lua"), "local x = 1 + * 2\n").unwrap();
         let broken = inspect_addon_dir(&addon);
         assert!(!broken.is_valid());
         let problem = broken.problem().expect("expected hard error");
-        assert!(problem.contains("sub/helper.lua"), "{problem}");
-        assert!(problem.contains("Lua syntax error"), "{problem}");
+        assert!(
+            problem.contains("sub/helper.lua") && problem.contains("Lua syntax error"),
+            "{problem}"
+        );
         assert_eq!(broken.info().and_then(|i| i.name.as_deref()), Some("Cool HUD"));
     }
 
@@ -1771,47 +1733,36 @@ return { run = run }
             info.name.is_none(),
             "oversized concat must drop scalar instead of OOMing"
         );
-        assert!(info.warnings.iter().any(|w| w.contains("ffi")), "{:?}", info.warnings);
-        assert!(
-            info.warnings.iter().any(|w| w.contains("loadstring")),
-            "{:?}",
-            info.warnings
-        );
-        assert!(
-            info.warnings.iter().any(|w| w.contains("debug.")),
-            "{:?}",
-            info.warnings
-        );
+        for needle in ["ffi", "loadstring", "debug."] {
+            assert!(info.warnings.iter().any(|w| w.contains(needle)), "{:?}", info.warnings);
+        }
     }
 
     #[test]
     fn is_lua_rel_path_handles_non_ascii_without_panicking() {
-        assert!(!is_lua_rel_path("café.md"));
-        assert!(!is_lua_rel_path("é.txt"));
-        assert!(!is_lua_rel_path("日本語"));
-        assert!(is_lua_rel_path("한글.lua"));
-        assert!(is_lua_rel_path("sub/한.LUA"));
+        for (path, expected) in [
+            ("café.md", false),
+            ("é.txt", false),
+            ("日本語", false),
+            ("한글.lua", true),
+            ("sub/한.LUA", true),
+        ] {
+            assert_eq!(is_lua_rel_path(path), expected, "{path}");
+        }
     }
 
     #[test]
     fn allows_standalone_lua_table_and_expression_data_files() {
         let main = b"return { name = 'Notify', version = '1.0', OnLoad = function() end }\n";
-        let away_table = b"\
--- saved away config
-{
-    enabled = true,
-    message = \"BRB\",
-    nested = { 1, 2, 3 },
-}
-";
-        let scalar = b"\"hello\"";
+        let away_table =
+            b"-- saved away config\n{\n    enabled = true,\n    message = \"BRB\",\n    nested = { 1, 2, 3 },\n}\n";
         let info = validate_addon_scripts(
             "notify",
             main,
             &["main.lua".into(), "away.lua".into(), "label.lua".into()],
             &[
                 ("away.lua".into(), away_table.to_vec()),
-                ("label.lua".into(), scalar.to_vec()),
+                ("label.lua".into(), b"\"hello\"".to_vec()),
             ],
         )
         .expect("bare Lua table/expression data files must be accepted");
@@ -1819,84 +1770,63 @@ return { run = run }
         assert!(validate_lua_syntax(away_table).is_ok());
 
         // Sandbox lints still inspect functions inside bare Lua objects.
-        let risky_table = b"{ hook = function() os.execute('echo hi') end }";
-        let lint = lint_lua_script(risky_table).expect("valid bare table with function");
+        let lint = lint_lua_script(b"{ hook = function() os.execute('echo hi') end }").unwrap();
         assert!(lint.disallowed_calls.iter().any(|c| c == "os.execute"));
 
-        // Broken syntax is still rejected with the original line number.
-        let broken = b"{\n  enabled = true,\n  bad = 1 + * 2,\n}\n";
-        let err = lint_lua_script(broken).unwrap_err();
+        // Broken syntax is still rejected; main.lua still requires a statement chunk with `return`.
+        let err = lint_lua_script(b"{\n  enabled = true,\n  bad = 1 + * 2,\n}\n").unwrap_err();
         assert!(err.contains("Lua syntax error"), "{err}");
-
-        // main.lua itself must still be a statement chunk with a `return`.
         assert!(parse_and_validate(away_table).is_err());
     }
 
     #[test]
     fn rejects_deep_nesting_before_recursive_parse() {
-        let deep_parens = format!("return {}1{}", "(".repeat(200), ")".repeat(200));
-        let err = validate_lua_syntax(deep_parens.as_bytes()).unwrap_err();
-        assert!(err.contains("nesting depth"), "{err}");
+        let parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+        for (label, src) in [
+            ("parens", format!("return {parens}")),
+            (
+                "blocks",
+                format!("{}local x = 1{}", "do ".repeat(200), " end".repeat(200)),
+            ),
+            ("unary", format!("return {}true", "not ".repeat(200))),
+            ("concat", format!("return {}", vec!["\"a\""; 200].join(" .. "))),
+            ("add", format!("return {}", vec!["1"; 200].join(" + "))),
+            (
+                "fn_chain",
+                format!("return {}", vec!["function() end"; 200].join(" + ")),
+            ),
+        ] {
+            let err = validate_lua_syntax(src.as_bytes()).unwrap_err();
+            assert!(err.contains("nesting depth"), "{label}: {err}");
+        }
 
         let deep_tables = format!("return {}1{}", "{".repeat(200), "}".repeat(200));
-        let err = validate_lua_data_literal(deep_tables.as_bytes()).unwrap_err();
-        assert!(err.contains("nesting depth"), "{err}");
+        assert!(validate_lua_data_literal(deep_tables.as_bytes())
+            .unwrap_err()
+            .contains("nesting depth"));
 
         // Strings and comments containing many delimiters must NOT trigger false positives.
         let safe_str = format!("return {{ s = '{}', OnLoad = function() end }}\n", "(".repeat(300));
         assert!(parse_and_validate(safe_str.as_bytes()).is_ok());
 
-        // Deep keyword-block nesting (`do ... end`) and unary chains (`not not ...`) must also be rejected.
-        let deep_blocks = format!("{}local x = 1{}", "do ".repeat(200), " end".repeat(200));
-        let err = validate_lua_syntax(deep_blocks.as_bytes()).unwrap_err();
-        assert!(err.contains("nesting depth"), "{err}");
-
-        let deep_unary = format!("return {}true", "not ".repeat(200));
-        let err = validate_lua_syntax(deep_unary.as_bytes()).unwrap_err();
-        assert!(err.contains("nesting depth"), "{err}");
-
-        // Deep binary operator chains (right-associative `..`/`^` and long `+` chains) must be rejected.
-        let deep_concat = format!("return {}", vec!["\"a\""; 200].join(" .. "));
-        let err = validate_lua_syntax(deep_concat.as_bytes()).unwrap_err();
-        assert!(err.contains("nesting depth"), "{err}");
-
-        let deep_add = format!("return {}", vec!["1"; 200].join(" + "));
-        let err = validate_lua_syntax(deep_add.as_bytes()).unwrap_err();
-        assert!(err.contains("nesting depth"), "{err}");
-
         // Quoted-string `\z\n` / `\\\r\n` continuations and line-1 `#!` shebangs cannot desync the scanner.
-        let z_bypass = format!(
-            "local s = \"a\\z\n[[ \"\nreturn {}1{}\n-- ]]\n",
-            "(".repeat(200),
-            ")".repeat(200)
-        );
-        assert!(validate_lua_syntax(z_bypass.as_bytes()).is_err());
+        for bypass in [
+            format!("local s = \"a\\z\n[[ \"\nreturn {parens}\n-- ]]\n"),
+            format!("local s = \"a\\\r\n[[ \"\nreturn {parens}\n-- ]]\n"),
+            format!("#! [[\nreturn {parens}\n-- ]]\n"),
+        ] {
+            assert!(validate_lua_syntax(bypass.as_bytes()).is_err());
+        }
 
-        let crlf_bypass = format!(
-            "local s = \"a\\\r\n[[ \"\nreturn {}1{}\n-- ]]\n",
-            "(".repeat(200),
-            ")".repeat(200)
-        );
-        assert!(validate_lua_syntax(crlf_bypass.as_bytes()).is_err());
-
-        let shebang_bypass = format!("#! [[\nreturn {}1{}\n-- ]]\n", "(".repeat(200), ")".repeat(200));
-        assert!(validate_lua_syntax(shebang_bypass.as_bytes()).is_err());
-
-        // Legitimate LuaJIT `\z` and CRLF continuations + normal multi-entry tables stay accepted by check_lua_nesting_depth.
+        // Legitimate LuaJIT `\z` and CRLF continuations stay accepted.
         let valid_luajit = "return { a = \"hello\\z\n   world\", b = \"line1\\\r\nline2\", OnLoad = function() end }\n";
         check_lua_nesting_depth(valid_luajit).expect("valid_luajit must pass check_lua_nesting_depth");
-        parse_and_validate("return { b = \"line1\\\nline2\", OnLoad = function() end }\n".as_bytes())
+        parse_and_validate(b"return { b = \"line1\\\nline2\", OnLoad = function() end }\n")
             .expect("LF continuation must parse cleanly");
 
         // Double UTF-8 BOM cannot bypass `#!` shebang rejection in live Lua data files.
-        let double_bom_shebang = b"\xEF\xBB\xBF\xEF\xBB\xBF#!/bin/sh\nreturn { a = 1 }\n";
-        let err = validate_lua_data_literal(double_bom_shebang).unwrap_err();
+        let err = validate_lua_data_literal(b"\xEF\xBB\xBF\xEF\xBB\xBF#!/bin/sh\nreturn { a = 1 }\n").unwrap_err();
         assert!(err.contains("shebang"), "{err}");
-
-        // `function() end + function() end + ...` must NOT reset the enclosing binary-op chain counter.
-        let fn_chain = format!("return {}", vec!["function() end"; 200].join(" + "));
-        let err = validate_lua_syntax(fn_chain.as_bytes()).unwrap_err();
-        assert!(err.contains("nesting depth"), "{err}");
 
         // `inspect_addon_dir_with_files_and_api` must reject unsafe relative paths.
         let tmp = tempfile::tempdir().unwrap();

@@ -3,57 +3,48 @@
 use crate::*;
 
 pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
-    ui.global::<SettingsState>().on_set_accent({
+    let ss = ui.global::<SettingsState>();
+    ss.on_set_accent({
         let ctx = ctx.clone();
         move |text| {
-            let result = ctx.shared.write_or_recover().set_accent(&text);
-            if result.is_ok() {
+            if ctx.apply_and_refresh(|app| app.set_accent(&text)) {
                 let accent = ctx.shared.read_or_recover().settings.accent.clone();
                 ctx.with_ui(move |ui| ui.global::<SettingsState>().set_accent_text(accent.into()));
             }
-            refresh_view(&ctx);
-            show_result(&ctx, result);
         }
     });
 
-    ui.global::<SettingsState>().on_set_theme({
+    ss.on_set_theme({
         let ctx = ctx.clone();
         move |key| {
-            let result = ctx.shared.write_or_recover().set_theme(&key);
-            if result.is_ok() {
+            if ctx.apply_and_refresh(|app| app.set_theme(&key)) {
                 let (preset, custom) = {
                     let app = ctx.shared.read_or_recover();
                     (app.settings.theme, app.settings.custom_theme.clone())
                 };
                 ctx.with_ui(move |ui| sync_custom_theme_inputs(&ui, preset, &custom));
             }
-            refresh_view(&ctx);
-            show_result(&ctx, result);
         }
     });
 
-    ui.global::<SettingsState>().on_set_custom_theme_color({
+    ss.on_set_custom_theme_color({
         let ctx = ctx.clone();
         move |slot, hex| {
             let slot_str = slot.to_string();
-            let result = ctx.shared.write_or_recover().set_custom_theme_color(&slot_str, &hex);
-            if result.is_ok() {
+            if ctx.apply_and_refresh(|app| app.set_custom_theme_color(&slot_str, &hex)) {
                 let (preset, custom) = {
                     let app = ctx.shared.read_or_recover();
                     (app.settings.theme, app.settings.custom_theme.clone())
                 };
                 ctx.with_ui(move |ui| view_model::sync_custom_theme_input_slot(&ui, preset, &custom, &slot_str));
             }
-            refresh_view(&ctx);
-            show_result(&ctx, result);
         }
     });
 
-    ui.global::<SettingsState>().on_import_theme_code({
+    ss.on_import_theme_code({
         let ctx = ctx.clone();
         move |code| {
-            let result = ctx.shared.write_or_recover().import_theme_code(&code);
-            if result.is_ok() {
+            if ctx.apply_and_refresh(|app| app.import_theme_code(&code)) {
                 let (preset, custom, accent) = {
                     let app = ctx.shared.read_or_recover();
                     (
@@ -69,13 +60,11 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                     sync_custom_theme_inputs(&ui, preset, &custom);
                 });
             }
-            refresh_view(&ctx);
-            show_result(&ctx, result);
         }
     });
 
     let picker_hsv = Rc::new(RefCell::new((200.0_f32, 0.6_f32, 1.0_f32)));
-    ui.global::<SettingsState>().on_open_color_picker({
+    ss.on_open_color_picker({
         let weak = ui.as_weak();
         let picker_hsv = picker_hsv.clone();
         move |slot| {
@@ -141,7 +130,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         view_model::apply_theme(ui, preset, &custom, &accent);
     };
 
-    ui.global::<SettingsState>().on_picker_set_wheel({
+    ss.on_picker_set_wheel({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         let picker_hsv = picker_hsv.clone();
@@ -161,7 +150,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_picker_set_value({
+    ss.on_picker_set_value({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         let picker_hsv = picker_hsv.clone();
@@ -179,7 +168,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_picker_set_hex({
+    ss.on_picker_set_hex({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         let picker_hsv = picker_hsv.clone();
@@ -197,7 +186,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_picker_cancel({
+    ss.on_picker_cancel({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         move || {
@@ -216,7 +205,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_picker_apply({
+    ss.on_picker_apply({
         let ctx = ctx.clone();
         let weak = ui.as_weak();
         move || {
@@ -255,7 +244,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
         }
     });
 
-    ui.global::<SettingsState>().on_set_renderer({
+    ss.on_set_renderer({
         let ctx = ctx.clone();
         move |gpu| {
             let renderer = if gpu {
@@ -263,48 +252,37 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
             } else {
                 settings::Renderer::Software
             };
-            let result = ctx.shared.write_or_recover().set_renderer(renderer);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| app.set_renderer(renderer));
         }
     });
 
-    ui.global::<SettingsState>().on_set_development({
+    ss.on_set_development({
         let ctx = ctx.clone();
         move |allow_http, allow_unsigned| {
-            let result = ctx
-                .shared
-                .write_or_recover()
-                .set_development(allow_http, allow_unsigned);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| app.set_development(allow_http, allow_unsigned));
         }
     });
 
-    ui.global::<SettingsState>().on_set_check_aac_api({
+    ss.on_set_check_aac_api({
         let ctx = ctx.clone();
         move |enabled| {
-            let result = ctx.shared.write_or_recover().set_check_aac_api(enabled);
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| app.set_check_aac_api(enabled));
             re_inspect_publish_draft_if_present(&ctx);
         }
     });
 
-    ui.global::<SettingsState>().on_set_aac_api_spec_path({
+    ss.on_set_aac_api_spec_path({
         let ctx = ctx.clone();
         move |path| {
-            let result = ctx.shared.write_or_recover().set_aac_api_spec_path(path.as_str());
-            refresh_view(&ctx);
-            show_result(&ctx, result);
+            ctx.apply_and_refresh(|app| app.set_aac_api_spec_path(path.as_str()));
             re_inspect_publish_draft_if_present(&ctx);
         }
     });
 
-    ui.global::<SettingsState>().on_browse_aac_api_spec({
+    ss.on_browse_aac_api_spec({
         let ctx = ctx.clone();
         move || {
-            const API_SPEC_DIALOG: os_dialogs::FileDialogSpec = os_dialogs::FileDialogSpec {
+            const API_SPEC_DIALOG: os_dialogs::FileDialogSpec<'static> = os_dialogs::FileDialogSpec {
                 title: "Choose ArcheAge Classic api.lua",
                 filter_name: "Lua files",
                 extensions: &["lua"],
@@ -312,9 +290,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                 save: false,
             };
             spawn_file_dialog(&ctx, API_SPEC_DIALOG, |ctx, path| {
-                let result = ctx.shared.write_or_recover().set_aac_api_spec_path(&path);
-                refresh_view(&ctx);
-                show_result(&ctx, result);
+                ctx.apply_and_refresh(|app| app.set_aac_api_spec_path(&path));
                 re_inspect_publish_draft_if_present(&ctx);
             });
         }

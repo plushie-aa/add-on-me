@@ -415,7 +415,6 @@ pub(super) fn join_note<const N: usize>(parts: [Option<String>; N]) -> String {
 
 pub(super) fn base_row_for_view(info: &AddonInfo, include_keywords: bool) -> Row {
     Row {
-        source_url: String::new(),
         id: info.id.clone(),
         name: info.name.clone(),
         alias: info.alias.clone(),
@@ -429,26 +428,12 @@ pub(super) fn base_row_for_view(info: &AddonInfo, include_keywords: bool) -> Row
         },
         warning: info.warning.as_deref().map(str::trim).unwrap_or_default().to_string(),
         library: info.library,
-        icon: None,
-        icon_source: None,
-        version: String::new(),
-        status: String::new(),
-        tone: Tone::Muted,
-        unsigned: false,
         restricted: info.restricted,
-        disabled: false,
-        has_live_sync: false,
-        dependents: Vec::new(),
-        note: String::new(),
-        action: String::new(),
-        installed: false,
-        folder_path: String::new(),
-        size: 0,
         downloads: info.downloads.unwrap_or(0),
         like_percentage: info.like_percentage,
         votes: info.votes.unwrap_or(0),
         added_at: info.added_at.clone(),
-        details: Details::default(),
+        ..Row::default()
     }
 }
 

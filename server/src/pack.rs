@@ -248,26 +248,13 @@ pub async fn pack_addon(
         .into_iter()
         .map(str::to_string)
         .collect();
-    let mut exec_paths: Vec<&str> = files
+    let exec_paths: Vec<&str> = files
         .iter()
         .map(|(rel, _)| rel.as_str())
         .filter(|rel| crate::publish::is_disallowed_native_executable(rel))
         .collect();
-    if !exec_paths.is_empty() {
-        exec_paths.sort_unstable();
-        let preview: Vec<&str> = exec_paths.iter().take(5).copied().collect();
-        let suffix = if exec_paths.len() > 5 {
-            format!(" (+{} more)", exec_paths.len() - 5)
-        } else {
-            String::new()
-        };
-        warnings.insert(
-            0,
-            format!(
-                "Warning: directory contains executables ({}{suffix}) — only install/run if you trust this author.",
-                preview.join(", ")
-            ),
-        );
+    if let Some(msg) = crate::publish::format_executable_warning(&exec_paths) {
+        warnings.insert(0, msg);
     }
 
     let api_notes: Vec<String> = api_findings.into_iter().map(|f| f.to_string()).collect();

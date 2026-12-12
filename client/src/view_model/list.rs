@@ -3,15 +3,14 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    rc::Rc,
 };
 
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 
 use crate::{app, markdown, settings, AddonBadge, AddonDetails, AddonRow, AppWindow, Fact, FileEntry, ListItem};
 
 use super::images::{cached_slint_image, IconSlot};
-use super::{markdown_text_blocks, readme_blocks_model, README_PREVIEW_MAX_BLOCKS};
+use super::{markdown_text_blocks, model_rc, readme_blocks_model, README_PREVIEW_MAX_BLOCKS};
 
 /// Number of list rows loaded per page for large catalogs.
 pub(crate) const LIST_PAGE_SIZE: usize = 60;
@@ -60,7 +59,7 @@ impl ListPaginator {
             out.push(ListItem {
                 kind: "load-prev".into(),
                 title: format!("Show previous {step} items ({start} earlier)").into(),
-                ..empty_list_item()
+                ..ListItem::default()
             });
         }
         out.extend(self.all_items[start..end].iter().cloned());
@@ -70,7 +69,7 @@ impl ListPaginator {
             out.push(ListItem {
                 kind: "load-more".into(),
                 title: format!("Load {next} more ({remaining} remaining)").into(),
-                ..empty_list_item()
+                ..ListItem::default()
             });
         }
         out
@@ -94,7 +93,6 @@ where
     T: 'static,
     F: Fn(&T, &T) -> bool,
 {
-    use slint::Model;
     if a.row_count() != b.row_count() {
         return false;
     }
@@ -163,6 +161,34 @@ fn list_item_eq(a: &ListItem, b: &ListItem) -> bool {
         && model_eq(&a.grid_cards, &b.grid_cards, addon_row_eq)
 }
 
+fn count_tail_matches<T: Clone + 'static>(
+    vec_model: &VecModel<T>,
+    items: &[T],
+    limit: usize,
+    eq: &impl Fn(&T, &T) -> bool,
+) -> usize {
+    let (old_len, new_len) = (vec_model.row_count(), items.len());
+    (0..limit)
+        .take_while(|&k| {
+            vec_model
+                .row_data(old_len - 1 - k)
+                .is_some_and(|o| eq(&o, &items[new_len - 1 - k]))
+        })
+        .count()
+}
+
+fn patch_prefix<T: Clone + 'static>(
+    vec_model: &VecModel<T>,
+    items: impl Iterator<Item = T>,
+    eq: &impl Fn(&T, &T) -> bool,
+) {
+    for (i, new_item) in items.enumerate() {
+        if !vec_model.row_data(i).is_some_and(|o| eq(&o, &new_item)) {
+            vec_model.set_row_data(i, new_item);
+        }
+    }
+}
+
 /// Patches an existing `VecModel<T>` in place so unchanged rows/inputs are not torn down.
 /// For large bulk replacements (>64 rows with a >32 row delta), swaps the backing vector in one
 /// reset; for single-row insertions/removals (e.g. expanding/collapsing details), aligns the tail
@@ -173,73 +199,30 @@ pub(super) fn sync_vec_model<T: Clone + 'static>(
     eq: impl Fn(&T, &T) -> bool,
     set_new: impl FnOnce(ModelRc<T>),
 ) {
-    use slint::Model;
     if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<T>>() {
-        let old_len = vec_model.row_count();
-        let new_len = items.len();
+        let (old_len, new_len) = (vec_model.row_count(), items.len());
         if old_len.max(new_len) > 64 && old_len.abs_diff(new_len) > 32 {
             vec_model.set_vec(items);
             return;
         }
-        // Single-row insertion fast path (e.g. expanding one addon card in a 100+ row list).
-        if new_len == old_len + 1 && old_len > 0 {
-            let mut tail_match = 0usize;
-            while tail_match < old_len {
-                let oi = old_len - 1 - tail_match;
-                let ni = new_len - 1 - tail_match;
-                if vec_model.row_data(oi).is_some_and(|o| eq(&o, &items[ni])) {
-                    tail_match += 1;
-                } else {
-                    break;
-                }
-            }
+        // Single-row insertion or removal fast path (e.g. expanding/collapsing one card).
+        if old_len.abs_diff(new_len) == 1 && old_len.min(new_len) > 0 {
+            let limit = old_len.min(new_len);
+            let tail_match = count_tail_matches(vec_model, &items, limit, &eq);
             if tail_match > 0 {
-                let insert_at = old_len - tail_match;
-                let inserted = items[insert_at].clone();
-                vec_model.insert(insert_at, inserted);
-                for (i, new_item) in items.into_iter().take(insert_at).enumerate() {
-                    let unchanged = vec_model.row_data(i).is_some_and(|o| eq(&o, &new_item));
-                    if !unchanged {
-                        vec_model.set_row_data(i, new_item);
-                    }
-                }
-                return;
-            }
-        }
-        // Single-row removal fast path (e.g. collapsing one addon card in a 100+ row list).
-        if old_len == new_len + 1 && new_len > 0 {
-            let mut tail_match = 0usize;
-            while tail_match < new_len {
-                let oi = old_len - 1 - tail_match;
-                let ni = new_len - 1 - tail_match;
-                if vec_model.row_data(oi).is_some_and(|o| eq(&o, &items[ni])) {
-                    tail_match += 1;
+                let pivot = limit - tail_match;
+                if new_len > old_len {
+                    vec_model.insert(pivot, items[pivot].clone());
                 } else {
-                    break;
+                    vec_model.remove(pivot);
                 }
-            }
-            if tail_match > 0 {
-                let remove_at = new_len - tail_match;
-                vec_model.remove(remove_at);
-                for (i, new_item) in items.into_iter().take(remove_at).enumerate() {
-                    let unchanged = vec_model.row_data(i).is_some_and(|o| eq(&o, &new_item));
-                    if !unchanged {
-                        vec_model.set_row_data(i, new_item);
-                    }
-                }
+                patch_prefix(vec_model, items.into_iter().take(pivot), &eq);
                 return;
             }
         }
         let common = old_len.min(new_len);
         let mut iter = items.drain(..);
-        for i in 0..common {
-            if let Some(new_item) = iter.next() {
-                let unchanged = vec_model.row_data(i).is_some_and(|old_item| eq(&old_item, &new_item));
-                if !unchanged {
-                    vec_model.set_row_data(i, new_item);
-                }
-            }
-        }
+        patch_prefix(vec_model, iter.by_ref().take(common), &eq);
         for new_item in iter {
             vec_model.push(new_item);
         }
@@ -248,7 +231,7 @@ pub(super) fn sync_vec_model<T: Clone + 'static>(
             vec_model.remove(last);
         }
     } else {
-        set_new(ModelRc::from(Rc::new(VecModel::from(items))));
+        set_new(model_rc(items));
     }
 }
 
@@ -263,7 +246,6 @@ pub(super) fn matches_card_key(key: &str, source_url: &str, id: &str) -> bool {
 /// Patches the live `VecModel<ListItem>` in place, moving an existing `addon-details` row directly
 /// when the user switches which card is expanded so intermediate cards are not rebuilt.
 fn sync_list_items_direct(ui: &AppWindow, items: Vec<ListItem>) {
-    use slint::Model;
     let existing = ui.get_items();
     if let Some(vec_model) = existing.as_any().downcast_ref::<VecModel<ListItem>>() {
         if vec_model.row_count() == items.len() && items.len() > 2 {
@@ -319,79 +301,60 @@ pub(super) fn sync_list_items(ui: &AppWindow, items: Vec<ListItem>) {
     }
 }
 
+fn shift_list_window(
+    ui: &AppWindow,
+    update: impl FnOnce(&mut ListPaginator) -> Option<(Vec<ListItem>, Option<f32>)>,
+) -> bool {
+    let shift = LIST_PAGINATOR.with(|cell| update(&mut cell.borrow_mut()));
+    if let Some((w, ratio)) = shift {
+        sync_list_items_direct(ui, w);
+        if let Some(r) = ratio {
+            ui.invoke_adjust_list_scroll_ratio(r);
+        } else {
+            ui.invoke_invalidate_expanded_anchor();
+        }
+        true
+    } else {
+        false
+    }
+}
+
 /// Advances the sliding window by one page (keeping at most 3 pages mounted in Slint).
 pub fn load_more_list_items(ui: &AppWindow) -> bool {
-    let shift = LIST_PAGINATOR.with(|cell| {
-        let mut p = cell.borrow_mut();
+    shift_list_window(ui, |p| {
         let total = p.all_items.len();
         if p.window_end >= total {
             return None;
         }
-        let old_start = p.window_start;
-        let old_span = p.window_end.saturating_sub(old_start);
+        let (old_start, old_span) = (p.window_start, p.window_end.saturating_sub(p.window_start));
         p.window_end = (p.window_end + LIST_PAGE_SIZE).min(total);
         if p.window_end.saturating_sub(p.window_start) > LIST_MAX_WINDOW_ROWS {
             p.window_start = p.window_end - LIST_MAX_WINDOW_ROWS;
         }
         let evicted = p.window_start.saturating_sub(old_start);
-        let ratio = if evicted > 0 && old_span > 0 {
-            Some(evicted as f32 / old_span as f32)
-        } else {
-            None
-        };
+        let ratio = (evicted > 0 && old_span > 0).then_some(evicted as f32 / old_span as f32);
         Some((p.build_window(), ratio))
-    });
-    if let Some((w, ratio)) = shift {
-        sync_list_items_direct(ui, w);
-        if let Some(r) = ratio {
-            ui.invoke_adjust_list_scroll_ratio(r);
-        } else {
-            ui.invoke_invalidate_expanded_anchor();
-        }
-        true
-    } else {
-        false
-    }
+    })
 }
 
 /// Shifts the sliding window backward by one page (keeping at most 3 pages mounted in Slint).
 pub fn load_prev_list_items(ui: &AppWindow) -> bool {
-    let shift = LIST_PAGINATOR.with(|cell| {
-        let mut p = cell.borrow_mut();
+    shift_list_window(ui, |p| {
         if p.window_start == 0 {
             return None;
         }
-        let old_start = p.window_start;
-        let old_span = p.window_end.saturating_sub(old_start);
+        let (old_start, old_span) = (p.window_start, p.window_end.saturating_sub(p.window_start));
         p.window_start = p.window_start.saturating_sub(LIST_PAGE_SIZE);
         let max_end = (p.window_start + LIST_MAX_WINDOW_ROWS).min(p.all_items.len());
-        if p.window_end > max_end {
-            p.window_end = max_end;
-        }
+        p.window_end = p.window_end.min(max_end);
         let prepended = old_start.saturating_sub(p.window_start);
-        let ratio = if prepended > 0 && old_span > 0 {
-            Some(-(prepended as f32 / old_span as f32))
-        } else {
-            None
-        };
+        let ratio = (prepended > 0 && old_span > 0).then_some(-(prepended as f32 / old_span as f32));
         Some((p.build_window(), ratio))
-    });
-    if let Some((w, ratio)) = shift {
-        sync_list_items_direct(ui, w);
-        if let Some(r) = ratio {
-            ui.invoke_adjust_list_scroll_ratio(r);
-        } else {
-            ui.invoke_invalidate_expanded_anchor();
-        }
-        true
-    } else {
-        false
-    }
+    })
 }
 
 /// Patches a decoded icon into the backing paginated list and (if currently in-window) the live `VecModel`.
 pub(super) fn patch_paginated_icon(items_vm: Option<&VecModel<ListItem>>, slot: IconSlot, slint_img: &slint::Image) {
-    use slint::Model;
     LIST_PAGINATOR.with(|cell| {
         let mut p = cell.borrow_mut();
         let (window_start, window_end) = (p.window_start, p.window_end);
@@ -474,39 +437,6 @@ pub(super) fn patch_paginated_icon(items_vm: Option<&VecModel<ListItem>>, slot: 
     });
 }
 
-pub(super) fn empty_list_item() -> ListItem {
-    ListItem {
-        kind: "".into(),
-        title: "".into(),
-        detail: "".into(),
-        error: false,
-        collapsed: false,
-        key: "".into(),
-        section: "".into(),
-        address: "".into(),
-        insecure: false,
-        auth_enabled: false,
-        auth_required: false,
-        auth_user: "".into(),
-        auth_status: "".into(),
-        signing_in: false,
-        count: 0,
-        installed: 0,
-        updates: 0,
-        key_mismatch_count: 0,
-        initial: "".into(),
-        source_icon: slint::Image::default(),
-        has_source_icon: false,
-        is_classic: false,
-        section_has_body: false,
-        section_first: false,
-        section_last: false,
-        grid_cols: 0,
-        addon: AddonRow::default(),
-        grid_cards: ModelRc::default(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_list_items(
     items: Vec<app::Item>,
@@ -551,15 +481,15 @@ pub(super) fn build_list_items(
                 out.push(ListItem {
                     kind: "addon-grid-row".into(),
                     grid_cols: cols as i32,
-                    grid_cards: ModelRc::from(Rc::new(VecModel::from(cards))),
-                    ..empty_list_item()
+                    grid_cards: model_rc(cards),
+                    ..ListItem::default()
                 });
                 if let Some(card) = expanded_card {
                     out.push(ListItem {
                         kind: "addon-details".into(),
                         grid_cols: 1, // grid drawer mode (show header + close button)
                         addon: card,
-                        ..empty_list_item()
+                        ..ListItem::default()
                     });
                 }
             }
@@ -577,7 +507,7 @@ pub(super) fn build_list_items(
                         title: heading_item.title.clone(),
                         key: heading_item.key.clone(),
                         signing_in: heading_item.signing_in,
-                        ..empty_list_item()
+                        ..ListItem::default()
                     };
                     out.push(heading_item);
                     out.push(card);
@@ -605,7 +535,7 @@ pub(super) fn build_list_items(
                         kind: "addon-details".into(),
                         grid_cols: 0, // inline list mode
                         addon,
-                        ..empty_list_item()
+                        ..ListItem::default()
                     });
                 }
             }
@@ -704,37 +634,29 @@ fn build_addon_details(details: app::Details, folder_path: String) -> AddonDetai
         readme_loading: details.readme_loading,
         readme_source: details.readme_source.into(),
         folder_path: folder_path.into(),
-        facts: if details.facts.is_empty() {
-            ModelRc::default()
-        } else {
-            ModelRc::from(Rc::new(VecModel::from(
-                details
-                    .facts
-                    .into_iter()
-                    .map(|f| Fact {
-                        label: f.label.into(),
-                        value: f.value.into(),
-                        link: f.link.unwrap_or_default().into(),
-                    })
-                    .collect::<Vec<_>>(),
-            )))
-        },
-        files: if details.files.is_empty() {
-            ModelRc::default()
-        } else {
-            ModelRc::from(Rc::new(VecModel::from(
-                details
-                    .files
-                    .into_iter()
-                    .map(|f| FileEntry {
-                        path: f.path.into(),
-                        syncable: f.syncable,
-                        sync_enabled: f.sync_enabled,
-                        live: f.live,
-                    })
-                    .collect::<Vec<_>>(),
-            )))
-        },
+        facts: model_rc(
+            details
+                .facts
+                .into_iter()
+                .map(|f| Fact {
+                    label: f.label.into(),
+                    value: f.value.into(),
+                    link: f.link.unwrap_or_default().into(),
+                })
+                .collect(),
+        ),
+        files: model_rc(
+            details
+                .files
+                .into_iter()
+                .map(|f| FileEntry {
+                    path: f.path.into(),
+                    syncable: f.syncable,
+                    sync_enabled: f.sync_enabled,
+                    live: f.live,
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -778,57 +700,25 @@ fn addon_row(
                 visible_active.push(active);
             }
         }
-        if visible_tags.is_empty() {
-            (ModelRc::default(), ModelRc::default())
-        } else {
-            (
-                ModelRc::from(Rc::new(VecModel::from(visible_tags))),
-                ModelRc::from(Rc::new(VecModel::from(visible_active))),
-            )
-        }
+        (model_rc(visible_tags), model_rc(visible_active))
     };
-    let mut badge_vec: Vec<AddonBadge> = Vec::new();
-    if r.has_live_sync {
-        badge_vec.push(AddonBadge {
-            text: "Live sync".into(),
-            tone: "live".into(),
-        });
-    }
-    if r.disabled {
-        badge_vec.push(AddonBadge {
-            text: "Disabled".into(),
-            tone: "muted".into(),
-        });
-    }
-    if r.unsigned {
-        badge_vec.push(AddonBadge {
-            text: "Unsigned".into(),
-            tone: "attention".into(),
-        });
-    }
-    if r.library {
-        badge_vec.push(AddonBadge {
-            text: "Library".into(),
-            tone: "accent".into(),
-        });
-    }
-    if r.restricted {
-        badge_vec.push(AddonBadge {
-            text: "Members".into(),
-            tone: "members".into(),
-        });
-    }
-    if !r.warning.is_empty() {
-        badge_vec.push(AddonBadge {
-            text: "⚠ Warning".into(),
-            tone: "attention".into(),
-        });
-    }
-    let badges = if badge_vec.is_empty() {
-        ModelRc::default()
-    } else {
-        ModelRc::from(Rc::new(VecModel::from(badge_vec)))
-    };
+    let badges = model_rc(
+        [
+            (r.has_live_sync, "Live sync", "live"),
+            (r.disabled, "Disabled", "muted"),
+            (r.unsigned, "Unsigned", "attention"),
+            (r.library, "Library", "accent"),
+            (r.restricted, "Members", "members"),
+            (!r.warning.is_empty(), "⚠ Warning", "attention"),
+        ]
+        .into_iter()
+        .filter(|(on, _, _)| *on)
+        .map(|(_, text, tone)| AddonBadge {
+            text: text.into(),
+            tone: tone.into(),
+        })
+        .collect(),
+    );
     let card_key: SharedString = format!("{}|{}", r.source_url, r.id).into();
     AddonRow {
         source_url: r.source_url.into(),
@@ -908,7 +798,7 @@ fn source_heading_item(h: app::SourceHeading, signing_in: &HashSet<String>) -> L
         updates: h.updates as i32,
         key_mismatch_count: h.key_mismatch_count.min(i32::MAX as usize) as i32,
         key: h.key.into(),
-        ..empty_list_item()
+        ..ListItem::default()
     }
 }
 
@@ -920,7 +810,6 @@ fn list_item(
     active_tags: &HashSet<String>,
     expanded_details: &mut Option<AddonDetails>,
 ) -> ListItem {
-    let empty = empty_list_item();
     match item {
         app::Item::Source(h) => source_heading_item(*h, signing_in),
         app::Item::Tag { name, count } => ListItem {
@@ -931,7 +820,7 @@ fn list_item(
                 name.into()
             },
             detail: count.to_string().into(),
-            ..empty
+            ..ListItem::default()
         },
         app::Item::Addon(r) => ListItem {
             kind: "addon".into(),
@@ -941,7 +830,7 @@ fn list_item(
                 active_tags,
                 expanded_details,
             ),
-            ..empty
+            ..ListItem::default()
         },
     }
 }

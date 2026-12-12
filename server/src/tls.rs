@@ -331,14 +331,8 @@ impl<S> Accept<TcpStream, S> for ConnectionLimit {
                     _permit: permit,
                     _slot: slot,
                     _conn_guard: conn_guard,
-                    idle_read_timeout: self.idle_read_timeout,
-                    read_deadline: None,
-                    read_armed_at: None,
-                    read_active: false,
-                    write_timeout: self.write_timeout,
-                    write_deadline: None,
-                    write_armed_at: None,
-                    write_active: false,
+                    read: IoTimeout::new(self.idle_read_timeout),
+                    write: IoTimeout::new(self.write_timeout),
                 },
                 service,
             )
@@ -377,6 +371,61 @@ impl Drop for IpSlot {
     }
 }
 
+struct IoTimeout {
+    timeout: Duration,
+    deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    armed_at: Option<tokio::time::Instant>,
+    active: bool,
+}
+
+impl IoTimeout {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            deadline: None,
+            armed_at: None,
+            active: false,
+        }
+    }
+
+    fn poll(&mut self, cx: &mut TaskContext<'_>, msg: &'static str) -> Poll<std::io::Result<()>> {
+        if self.timeout.is_zero() {
+            return Poll::Pending;
+        }
+        let now = tokio::time::Instant::now();
+        let gran = (self.timeout / 4).min(Duration::from_secs(1));
+        let sleep = match self.deadline.as_mut() {
+            Some(s) => {
+                if !self.active {
+                    self.active = true;
+                    if self
+                        .armed_at
+                        .is_none_or(|armed| now.saturating_duration_since(armed) >= gran)
+                    {
+                        s.as_mut().reset(now + self.timeout);
+                        self.armed_at = Some(now);
+                    }
+                }
+                s
+            }
+            None => {
+                self.active = true;
+                self.armed_at = Some(now);
+                self.deadline
+                    .insert(Box::pin(tokio::time::sleep_until(now + self.timeout)))
+            }
+        };
+        match sleep.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                self.active = false;
+                self.armed_at = None;
+                Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, msg)))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 /// Reusable per-connection read/write timeout wrapper.
 /// Keeps `Sleep` futures allocated once per connection and resets them with coarsened
 /// granularity so high-RPS keep-alive traffic avoids per-request heap allocs and timer-wheel churn.
@@ -385,98 +434,28 @@ struct Limited<I> {
     _permit: OwnedSemaphorePermit,
     _slot: Option<IpSlot>,
     _conn_guard: ConnMetricGuard,
-    idle_read_timeout: Duration,
-    read_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-    read_armed_at: Option<tokio::time::Instant>,
-    read_active: bool,
-    write_timeout: Duration,
-    write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
-    write_armed_at: Option<tokio::time::Instant>,
-    write_active: bool,
-}
-
-fn timeout_reset_granularity(timeout: Duration) -> Duration {
-    (timeout / 4).min(Duration::from_secs(1))
+    read: IoTimeout,
+    write: IoTimeout,
 }
 
 impl<I> Limited<I> {
-    fn poll_read_timeout(&mut self, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        if self.idle_read_timeout.is_zero() {
-            return Poll::Pending;
-        }
-        let now = tokio::time::Instant::now();
-        let gran = timeout_reset_granularity(self.idle_read_timeout);
-        let sleep = match self.read_deadline.as_mut() {
-            Some(s) => {
-                if !self.read_active {
-                    self.read_active = true;
-                    let needs_reset = self
-                        .read_armed_at
-                        .is_none_or(|armed| now.saturating_duration_since(armed) >= gran);
-                    if needs_reset {
-                        s.as_mut().reset(now + self.idle_read_timeout);
-                        self.read_armed_at = Some(now);
-                    }
+    fn finish_write(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        res: Poll<std::io::Result<usize>>,
+    ) -> Poll<std::io::Result<usize>> {
+        match res {
+            Poll::Ready(res) => {
+                self.write.active = false;
+                if matches!(res, Ok(n) if n > 0) {
+                    self.read.active = false;
                 }
-                s
+                Poll::Ready(res)
             }
-            None => {
-                self.read_active = true;
-                self.read_armed_at = Some(now);
-                self.read_deadline
-                    .insert(Box::pin(tokio::time::sleep_until(now + self.idle_read_timeout)))
-            }
-        };
-        match sleep.as_mut().poll(cx) {
-            Poll::Ready(()) => {
-                self.read_active = false;
-                self.read_armed_at = None;
-                Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "connection idle read timed out",
-                )))
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
-
-    fn poll_write_timeout(&mut self, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        if self.write_timeout.is_zero() {
-            return Poll::Pending;
-        }
-        let now = tokio::time::Instant::now();
-        let gran = timeout_reset_granularity(self.write_timeout);
-        let sleep = match self.write_deadline.as_mut() {
-            Some(s) => {
-                if !self.write_active {
-                    self.write_active = true;
-                    let needs_reset = self
-                        .write_armed_at
-                        .is_none_or(|armed| now.saturating_duration_since(armed) >= gran);
-                    if needs_reset {
-                        s.as_mut().reset(now + self.write_timeout);
-                        self.write_armed_at = Some(now);
-                    }
-                }
-                s
-            }
-            None => {
-                self.write_active = true;
-                self.write_armed_at = Some(now);
-                self.write_deadline
-                    .insert(Box::pin(tokio::time::sleep_until(now + self.write_timeout)))
-            }
-        };
-        match sleep.as_mut().poll(cx) {
-            Poll::Ready(()) => {
-                self.write_active = false;
-                self.write_armed_at = None;
-                Poll::Ready(Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "write timed out",
-                )))
-            }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => match self.write.poll(cx, "write timed out") {
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                _ => Poll::Pending,
+            },
         }
     }
 }
@@ -486,10 +465,10 @@ impl<I: AsyncRead + Unpin> AsyncRead for Limited<I> {
         let this = self.get_mut();
         match Pin::new(&mut this.io).poll_read(cx, buf) {
             Poll::Ready(res) => {
-                this.read_active = false;
+                this.read.active = false;
                 Poll::Ready(res)
             }
-            Poll::Pending => match this.poll_read_timeout(cx) {
+            Poll::Pending => match this.read.poll(cx, "connection idle read timed out") {
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                 _ => Poll::Pending,
             },
@@ -500,19 +479,8 @@ impl<I: AsyncRead + Unpin> AsyncRead for Limited<I> {
 impl<I: AsyncWrite + Unpin> AsyncWrite for Limited<I> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        match Pin::new(&mut this.io).poll_write(cx, buf) {
-            Poll::Ready(res) => {
-                this.write_active = false;
-                if matches!(res, Ok(n) if n > 0) {
-                    this.read_active = false;
-                }
-                Poll::Ready(res)
-            }
-            Poll::Pending => match this.poll_write_timeout(cx) {
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                _ => Poll::Pending,
-            },
-        }
+        let res = Pin::new(&mut this.io).poll_write(cx, buf);
+        this.finish_write(cx, res)
     }
     fn poll_write_vectored(
         self: Pin<&mut Self>,
@@ -520,19 +488,8 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Limited<I> {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        match Pin::new(&mut this.io).poll_write_vectored(cx, bufs) {
-            Poll::Ready(res) => {
-                this.write_active = false;
-                if matches!(res, Ok(n) if n > 0) {
-                    this.read_active = false;
-                }
-                Poll::Ready(res)
-            }
-            Poll::Pending => match this.poll_write_timeout(cx) {
-                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                _ => Poll::Pending,
-            },
-        }
+        let res = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        this.finish_write(cx, res)
     }
     fn is_write_vectored(&self) -> bool {
         self.io.is_write_vectored()
@@ -541,10 +498,10 @@ impl<I: AsyncWrite + Unpin> AsyncWrite for Limited<I> {
         let this = self.get_mut();
         match Pin::new(&mut this.io).poll_flush(cx) {
             Poll::Ready(res) => {
-                this.write_active = false;
+                this.write.active = false;
                 Poll::Ready(res)
             }
-            Poll::Pending => match this.poll_write_timeout(cx) {
+            Poll::Pending => match this.write.poll(cx, "write timed out") {
                 Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
                 _ => Poll::Pending,
             },

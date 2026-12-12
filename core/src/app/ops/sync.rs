@@ -222,47 +222,55 @@ async fn download_and_write_synced_files(
     Ok(())
 }
 
-pub(super) async fn sync_files(ctx: &SyncFilesCtx<'_>, record: &mut ManagedAddon, outcome: &mut Outcome) -> Result<()> {
-    let (info, owned_by_others, other_paths) = (ctx.info, ctx.owned_by_others, ctx.other_paths);
-    let dest = record.install_dir.clone();
-    let active: Vec<&addon_shared::SyncFile> = info
-        .sync
-        .iter()
-        .filter(|f| !record.is_sync_disabled(&f.target))
-        .collect();
-    check_sync_bounds(&info.name, &active)?;
-    let targets: Vec<String> = active.iter().map(|f| f.target.clone()).collect();
-    {
-        let (dest, targets, zip_files, owned, owned_dirs) = (
-            dest.clone(),
-            targets.clone(),
-            record.files.clone(),
-            owned_by_others.clone(),
-            other_paths.clone(),
-        );
-        let addon_path = record.path.clone();
-        let previously: Vec<String> = record.synced.iter().map(|s| s.target.clone()).collect();
-        tokio::task::spawn_blocking(move || {
-            installer::check_sync_targets(&installer::SyncTargetsCheck {
-                dest: &dest,
-                addon_path: &addon_path,
-                targets: &targets,
-                zip_files: &zip_files,
-                previously_synced: &previously,
-                owned_by_others: &owned,
-                other_paths: &owned_dirs,
-                replacing_folder: false,
-            })
-        })
-        .await
-        .context("the sync task failed")??;
+/// Validates target paths/ownership and checks which of `files` need downloading on disk.
+/// Updates `record.synced` for already-up-to-date files and returns the subset that is stale.
+async fn check_targets_and_find_stale(
+    ctx: &SyncFilesCtx<'_>,
+    files: &[&addon_shared::SyncFile],
+    record: &mut ManagedAddon,
+    allow_overwrite_targets: bool,
+) -> Result<Vec<addon_shared::SyncFile>> {
+    let targets: Vec<String> = files.iter().map(|f| f.target.clone()).collect();
+    for t in &targets {
+        if clean_rel_path(t).as_deref() != Some(t.as_str()) {
+            bail!("{}'s config asks to sync to an unsafe path: {t:?}", ctx.info.name);
+        }
     }
-    let mut stale_files: Vec<addon_shared::SyncFile> = Vec::new();
-    for file in &active {
-        let (d, t, s) = (dest.clone(), file.target.clone(), file.sha256.clone());
-        let stale = tokio::task::spawn_blocking(move || installer::needs_sync(&d, &t, &s))
-            .await
-            .context("the sync task failed")?;
+    let dest = record.install_dir.clone();
+    let zip_files = record.files.clone();
+    let owned = ctx.owned_by_others.clone();
+    let owned_dirs = ctx.other_paths.clone();
+    let addon_path = record.path.clone();
+    let mut previously: Vec<String> = record.synced.iter().map(|s| s.target.clone()).collect();
+    if allow_overwrite_targets {
+        for t in &targets {
+            if !previously.iter().any(|p| p.eq_ignore_ascii_case(t)) {
+                previously.push(t.clone());
+            }
+        }
+    }
+    let check_pairs: Vec<(String, String)> = files.iter().map(|f| (f.target.clone(), f.sha256.clone())).collect();
+    let stale_flags = tokio::task::spawn_blocking(move || -> Result<Vec<bool>> {
+        installer::check_sync_targets(&installer::SyncTargetsCheck {
+            dest: &dest,
+            addon_path: &addon_path,
+            targets: &targets,
+            zip_files: &zip_files,
+            previously_synced: &previously,
+            owned_by_others: &owned,
+            other_paths: &owned_dirs,
+            replacing_folder: false,
+        })?;
+        Ok(check_pairs
+            .iter()
+            .map(|(t, s)| installer::needs_sync(&dest, t, s))
+            .collect())
+    })
+    .await
+    .context("the sync task failed")??;
+
+    let mut stale_files = Vec::new();
+    for (file, stale) in files.iter().zip(stale_flags) {
         if stale {
             stale_files.push((*file).clone());
         } else {
@@ -273,6 +281,20 @@ pub(super) async fn sync_files(ctx: &SyncFilesCtx<'_>, record: &mut ManagedAddon
             });
         }
     }
+    Ok(stale_files)
+}
+
+pub(super) async fn sync_files(ctx: &SyncFilesCtx<'_>, record: &mut ManagedAddon, outcome: &mut Outcome) -> Result<()> {
+    let info = ctx.info;
+    let dest = record.install_dir.clone();
+    let active: Vec<&addon_shared::SyncFile> = info
+        .sync
+        .iter()
+        .filter(|f| !record.is_sync_disabled(&f.target))
+        .collect();
+    check_sync_bounds(&info.name, &active)?;
+    let targets: Vec<String> = active.iter().map(|f| f.target.clone()).collect();
+    let stale_files = check_targets_and_find_stale(ctx, &active, record, false).await?;
     download_and_write_synced_files(ctx, stale_files, record, outcome).await?;
     // Files the config no longer syncs (excluding files the user opted out of syncing).
     let dropped: Vec<String> = record
@@ -403,54 +425,7 @@ pub(super) async fn sync_files_only(
     }
     let live_refs: Vec<&addon_shared::SyncFile> = live_files.iter().collect();
     check_sync_bounds(&info.name, &live_refs)?;
-    let dest = record.install_dir.clone();
-    let targets: Vec<String> = live_files.iter().map(|f| f.target.clone()).collect();
-    for t in &targets {
-        if clean_rel_path(t).as_deref() != Some(t.as_str()) {
-            bail!("{}'s config asks to sync to an unsafe path: {t:?}", info.name);
-        }
-    }
-    {
-        let (dest, targets, zip_files, owned, owned_dirs) = (
-            dest.clone(),
-            targets.clone(),
-            record.files.clone(),
-            owned_by_others.clone(),
-            other_paths.clone(),
-        );
-        let addon_path = record.path.clone();
-        let previously: Vec<String> = record.synced.iter().map(|s| s.target.clone()).collect();
-        tokio::task::spawn_blocking(move || {
-            installer::check_sync_targets(&installer::SyncTargetsCheck {
-                dest: &dest,
-                addon_path: &addon_path,
-                targets: &targets,
-                zip_files: &zip_files,
-                previously_synced: &previously,
-                owned_by_others: &owned,
-                other_paths: &owned_dirs,
-                replacing_folder: false,
-            })
-        })
-        .await
-        .context("the sync task failed")??;
-    }
-    let mut stale_files = Vec::new();
-    for file in &live_files {
-        let (d, t, s) = (dest.clone(), file.target.clone(), file.sha256.clone());
-        let stale = tokio::task::spawn_blocking(move || installer::needs_sync(&d, &t, &s))
-            .await
-            .context("the sync task failed")?;
-        if stale {
-            stale_files.push(file.clone());
-        } else {
-            record.synced.retain(|s| !s.target.eq_ignore_ascii_case(&file.target));
-            record.synced.push(SyncedFile {
-                target: file.target.clone(),
-                sha256: file.sha256.to_ascii_lowercase(),
-            });
-        }
-    }
+    let stale_files = check_targets_and_find_stale(&ctx, &live_refs, &mut record, false).await?;
     if let Err(err) = download_and_write_synced_files(&ctx, stale_files, &mut record, &mut outcome).await {
         if outcome.changed() {
             record.synced.sort_by(|a, b| a.target.cmp(&b.target));
@@ -615,71 +590,29 @@ pub async fn set_file_sync(
         )
     };
 
-    let (source, info, sync_file, m, owned_by_others, other_paths, auth_token, allow_http) = sync_job;
+    let (source, info, sync_file, mut m, owned_by_others, other_paths, auth_token, allow_http) = sync_job;
     let canonical_target = sync_file.target.as_str();
-    let dest = m.install_dir.clone();
-    if !dest.is_dir() {
+    if !m.install_dir.is_dir() {
         bail!(
             "The folder {} is not there, so {canonical_target} was not synced.",
-            dest.display()
+            m.install_dir.display()
         );
     }
-    if clean_rel_path(canonical_target).as_deref() != Some(canonical_target) {
-        bail!(
-            "{}'s config asks to sync to an unsafe path: {canonical_target:?}",
-            info.name
-        );
-    }
-    {
-        let (d, t, zip_files, o, od) = (
-            dest.clone(),
-            vec![canonical_target.to_string()],
-            m.files.clone(),
-            owned_by_others,
-            other_paths,
-        );
-        let addon_path = m.path.clone();
-        // The user explicitly opted back in to syncing `canonical_target`, so allow overwriting
-        // any local copy left behind while syncing was disabled.
-        let mut previously: Vec<String> = m.synced.iter().map(|s| s.target.clone()).collect();
-        if !previously.iter().any(|p| p.eq_ignore_ascii_case(canonical_target)) {
-            previously.push(canonical_target.to_string());
-        }
-        tokio::task::spawn_blocking(move || {
-            installer::check_sync_targets(&installer::SyncTargetsCheck {
-                dest: &d,
-                addon_path: &addon_path,
-                targets: &t,
-                zip_files: &zip_files,
-                previously_synced: &previously,
-                owned_by_others: &o,
-                other_paths: &od,
-                replacing_folder: false,
-            })
-        })
-        .await
-        .context("the sync task failed")??;
-    }
-
-    let (d, t, sha) = (dest.clone(), canonical_target.to_string(), sync_file.sha256.clone());
-    let stale = tokio::task::spawn_blocking(move || installer::needs_sync(&d, &t, &sha))
-        .await
-        .context("the sync task failed")?;
-    if stale {
-        let bytes = api
-            .download_synced_authed(&source.url, &info.id, &sync_file, auth_token.as_deref(), allow_http)
-            .await?;
-        let (d, t, is_live) = (dest.clone(), canonical_target.to_string(), sync_file.live);
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            if is_live {
-                addon_shared::validate_live_data_bytes(&t, &bytes)
-                    .map_err(|why| anyhow::anyhow!("Refusing to write live synced file {t}: {why}"))?;
-            }
-            installer::write_synced(&d, &t, &bytes)
-        })
-        .await
-        .context("the sync task failed")??;
-    }
+    let ctx = SyncFilesCtx {
+        api,
+        source: &source,
+        info: &info,
+        auth_token: auth_token.as_deref(),
+        allow_http,
+        owned_by_others: &owned_by_others,
+        other_paths: &other_paths,
+    };
+    // The user explicitly opted back in to syncing `canonical_target`, so allow overwriting
+    // any local copy left behind while syncing was disabled.
+    let stale_files = check_targets_and_find_stale(&ctx, &[&sync_file], &mut m, true).await?;
+    let stale = !stale_files.is_empty();
+    let mut outcome = Outcome::default();
+    download_and_write_synced_files(&ctx, stale_files, &mut m, &mut outcome).await?;
 
     {
         let mut app = shared.write_or_recover();

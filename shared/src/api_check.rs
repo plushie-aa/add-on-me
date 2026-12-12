@@ -42,7 +42,7 @@ pub struct ApiFnSig {
 }
 
 /// Parsed ArcheAge Classic API surface from `api.lua`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApiSpec {
     /// `ADDON_API.<Module>.<Method>` / `ADDON_API.<Module>:<Method>` signatures.
     pub modules: HashMap<String, HashMap<String, ApiFnSig>>,
@@ -338,12 +338,13 @@ impl<'a> ApiCheckSession<'a> {
             if !self.seen_unlisted.insert(format!("event:{event}")) {
                 continue;
             }
-            let hint = match closest_match(&event, self.spec.ui_events.iter().map(String::as_str)) {
-                Some(best) => {
-                    format!("event `{event}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)")
-                }
-                None => format!("event `{event}` is not listed in api.lua (may be a custom or undocumented AAC event)"),
-            };
+            let hint = format_unlisted_hint(
+                &format!("event `{event}`"),
+                &event,
+                self.spec.ui_events.iter().map(String::as_str),
+                "",
+                "custom or undocumented AAC event",
+            );
             self.dedup.insert(ApiFinding {
                 file,
                 line,
@@ -523,31 +524,40 @@ impl ApiChecker<'_> {
         });
     }
 
-    fn emit_unlisted(&mut self, line: usize, dedup_key: String, message: String) {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_unlisted_hint<'b>(
+        &mut self,
+        line: usize,
+        dedup_key: String,
+        label: &str,
+        needle: &str,
+        candidates: impl Iterator<Item = &'b str>,
+        match_prefix: &str,
+        fallback_kind: &str,
+    ) {
         if self.seen_unlisted.insert(dedup_key) {
-            self.emit(line, ApiSeverity::Hint, message);
+            let msg = format_unlisted_hint(label, needle, candidates, match_prefix, fallback_kind);
+            self.emit(line, ApiSeverity::Hint, msg);
         }
     }
 
     fn check_sig(
         &mut self,
         line: usize,
-        display_name: &str,
+        prefix: &str,
+        method: &str,
         called_with_colon: bool,
         args: &FunctionArgs,
         sig: &ApiFnSig,
     ) {
+        let sep = if called_with_colon { ":" } else { "." };
+        let display_name = format!("{prefix}{sep}{method}");
         if sig.uses_colon != called_with_colon {
-            let expected = if sig.uses_colon {
-                display_name.replacen('.', ":", 1)
-            } else {
-                display_name.replacen(':', ".", 1)
-            };
             let op = if sig.uses_colon { ":" } else { "." };
             self.emit(
                 line,
                 ApiSeverity::Warning,
-                format!("`{display_name}` is defined with '{op}' in api.lua (try `{expected}(...)`)"),
+                format!("`{display_name}` is defined with '{op}' in api.lua (try `{prefix}{op}{method}(...)`)"),
             );
             // Skip arg-count check when colon/dot is inverted (arg positions are shifted by `self`).
             return;
@@ -578,6 +588,40 @@ impl ApiChecker<'_> {
         self.pending_events.push((event, self.file.to_string(), line));
     }
 
+    fn check_api_root_call(&mut self, line: usize, fn_name: &str, called_with_colon: bool, args: &FunctionArgs) {
+        if fn_name == "Emit" {
+            if let Some(ev) = first_string_arg(args) {
+                self.emitted_events.insert(ev);
+            }
+        }
+        if let Some(sig) = self.spec.root_fns.get(fn_name).cloned() {
+            self.check_sig(line, "api", fn_name, called_with_colon, args, &sig);
+            if fn_name == "On" {
+                self.check_on_event(line, args);
+            }
+        } else if called_with_colon {
+            self.emit_unlisted_hint(
+                line,
+                format!("api.root:{fn_name}"),
+                &format!("`api:{fn_name}`"),
+                fn_name,
+                self.spec.root_fns.keys().map(String::as_str),
+                "",
+                "newer or undocumented AAC API",
+            );
+        } else if !self.spec.root_fields.contains(fn_name) {
+            self.emit_unlisted_hint(
+                line,
+                format!("api.root:{fn_name}"),
+                &format!("`api.{fn_name}`"),
+                fn_name,
+                self.spec.root_fields.iter().map(String::as_str),
+                "api.",
+                "newer or undocumented AAC API",
+            );
+        }
+    }
+
     fn check_api_module_call(
         &mut self,
         line: usize,
@@ -587,55 +631,30 @@ impl ApiChecker<'_> {
         args: &FunctionArgs,
     ) {
         let Some(methods) = self.spec.modules.get(module) else {
-            let hint = match closest_match(module, self.spec.modules.keys().map(String::as_str)) {
-                Some(best) => format!(
-                    "`api.{module}` is not listed in api.lua (similar to `api.{best}`; ignore if valid in-game)"
-                ),
-                None => format!("`api.{module}` is not listed in api.lua (may be a newer or undocumented AAC API)"),
-            };
-            self.emit_unlisted(line, format!("api.root:{module}"), hint);
+            self.emit_unlisted_hint(
+                line,
+                format!("api.root:{module}"),
+                &format!("`api.{module}`"),
+                module,
+                self.spec.modules.keys().map(String::as_str),
+                "api.",
+                "newer or undocumented AAC API",
+            );
             return;
         };
         if let Some(sig) = methods.get(method) {
-            let sep = if called_with_colon { ":" } else { "." };
-            let label = format!("api.{module}{sep}{method}");
-            // Note: `check_sig` replaces the first `.` or `:` — format cleanly for nested `api.Mod:Fn`.
-            if sig.uses_colon != called_with_colon {
-                let exp_sep = if sig.uses_colon { ":" } else { "." };
-                self.emit(
-                    line,
-                    ApiSeverity::Warning,
-                    format!(
-                        "`{label}` is defined with '{exp_sep}' in api.lua (try `api.{module}{exp_sep}{method}(...)`)"
-                    ),
-                );
-                return;
-            }
-            if !sig.variadic {
-                let (argc, last_expands) = count_call_args(args);
-                if !last_expands && argc > sig.max_params {
-                    let plural = if sig.max_params == 1 { "argument" } else { "arguments" };
-                    self.emit(
-                        line,
-                        ApiSeverity::Warning,
-                        format!(
-                            "`{label}` takes at most {} {plural} in api.lua, got {argc}",
-                            sig.max_params
-                        ),
-                    );
-                }
-            }
+            self.check_sig(line, &format!("api.{module}"), method, called_with_colon, args, sig);
         } else if !methods.is_empty() {
             let sep = if called_with_colon { ":" } else { "." };
-            let hint = match closest_match(method, methods.keys().map(String::as_str)) {
-                Some(best) => format!(
-                    "`api.{module}{sep}{method}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)"
-                ),
-                None => format!(
-                    "`api.{module}{sep}{method}` is not listed in api.lua (may be a newer or undocumented AAC API)"
-                ),
-            };
-            self.emit_unlisted(line, format!("api.mod:{module}.{method}"), hint);
+            self.emit_unlisted_hint(
+                line,
+                format!("api.mod:{module}.{method}"),
+                &format!("`api.{module}{sep}{method}`"),
+                method,
+                methods.keys().map(String::as_str),
+                "",
+                "newer or undocumented AAC API",
+            );
         }
     }
 
@@ -651,15 +670,15 @@ impl ApiChecker<'_> {
             return;
         };
         if !keys.contains(first_key) {
-            let hint = match closest_match(first_key, keys.iter().map(String::as_str)) {
-                Some(best) => format!(
-                    "`{global}.{first_key}` is not listed in api.lua (similar to `{global}.{best}`; ignore if valid in-game)"
-                ),
-                None => format!(
-                    "`{global}.{first_key}` is not listed in api.lua (may be a newer or undocumented AAC global)"
-                ),
-            };
-            self.emit_unlisted(line, format!("global:{global}.{first_key}"), hint);
+            self.emit_unlisted_hint(
+                line,
+                format!("global:{global}.{first_key}"),
+                &format!("`{global}.{first_key}`"),
+                first_key,
+                keys.iter().map(String::as_str),
+                &format!("{global}."),
+                "newer or undocumented AAC global",
+            );
             return;
         }
         if let Some(second_key) = dot_key(s1) {
@@ -669,15 +688,15 @@ impl ApiChecker<'_> {
                 .get(&(global.to_string(), first_key.to_string()))
             {
                 if !nested_keys.contains(second_key) {
-                    let hint = match closest_match(second_key, nested_keys.iter().map(String::as_str)) {
-                        Some(best) => format!(
-                            "`{global}.{first_key}.{second_key}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)"
-                        ),
-                        None => format!(
-                            "`{global}.{first_key}.{second_key}` is not listed in api.lua (may be a newer or undocumented AAC global)"
-                        ),
-                    };
-                    self.emit_unlisted(line, format!("global:{global}.{first_key}.{second_key}"), hint);
+                    self.emit_unlisted_hint(
+                        line,
+                        format!("global:{global}.{first_key}.{second_key}"),
+                        &format!("`{global}.{first_key}.{second_key}`"),
+                        second_key,
+                        nested_keys.iter().map(String::as_str),
+                        "",
+                        "newer or undocumented AAC global",
+                    );
                 }
             }
         }
@@ -821,48 +840,23 @@ impl ApiChecker<'_> {
                     Some(Binding::ApiRoot) => {
                         if let Some(field) = dot_key(s0) {
                             if !self.spec.root_fields.contains(field) {
-                                let hint = match closest_match(field, self.spec.root_fields.iter().map(String::as_str))
-                                {
-                                    Some(best) => format!(
-                                        "`api.{field}` is not listed in api.lua (similar to `api.{best}`; ignore if valid in-game)"
-                                    ),
-                                    None => format!(
-                                        "`api.{field}` is not listed in api.lua (may be a newer or undocumented AAC API)"
-                                    ),
-                                };
-                                self.emit_unlisted(line, format!("api.root:{field}"), hint);
+                                self.emit_unlisted_hint(
+                                    line,
+                                    format!("api.root:{field}"),
+                                    &format!("`api.{field}`"),
+                                    field,
+                                    self.spec.root_fields.iter().map(String::as_str),
+                                    "api.",
+                                    "newer or undocumented AAC API",
+                                );
                             } else if let Some(member) = dot_key(s1) {
-                                if let Some(methods) = self.spec.modules.get(field) {
-                                    if !methods.is_empty() && !methods.contains_key(member) {
-                                        let hint = match closest_match(member, methods.keys().map(String::as_str)) {
-                                            Some(best) => format!(
-                                                "`api.{field}.{member}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)"
-                                            ),
-                                            None => format!(
-                                                "`api.{field}.{member}` is not listed in api.lua (may be a newer or undocumented AAC API)"
-                                            ),
-                                        };
-                                        self.emit_unlisted(line, format!("api.mod:{field}.{member}"), hint);
-                                    }
-                                }
+                                self.check_api_module_member(line, field, member);
                             }
                         }
                     }
                     Some(Binding::ApiModule(module)) => {
                         if let Some(member) = dot_key(s0) {
-                            if let Some(methods) = self.spec.modules.get(&module) {
-                                if !methods.is_empty() && !methods.contains_key(member) {
-                                    let hint = match closest_match(member, methods.keys().map(String::as_str)) {
-                                        Some(best) => format!(
-                                            "`api.{module}.{member}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)"
-                                        ),
-                                        None => format!(
-                                            "`api.{module}.{member}` is not listed in api.lua (may be a newer or undocumented AAC API)"
-                                        ),
-                                    };
-                                    self.emit_unlisted(line, format!("api.mod:{module}.{member}"), hint);
-                                }
-                            }
+                            self.check_api_module_member(line, &module, member);
                         }
                     }
                     _ => self.check_global_access(line, root, s0, s1),
@@ -871,11 +865,45 @@ impl ApiChecker<'_> {
         } else if let Prefix::Expression(e) = ve.prefix() {
             self.visit_expr(e, depth + 1);
         }
-        for s in ve.suffixes() {
+        self.visit_suffixes(ve.suffixes(), depth);
+    }
+
+    fn check_api_module_member(&mut self, line: usize, module: &str, member: &str) {
+        if let Some(methods) = self.spec.modules.get(module) {
+            if !methods.is_empty() && !methods.contains_key(member) {
+                self.emit_unlisted_hint(
+                    line,
+                    format!("api.mod:{module}.{member}"),
+                    &format!("`api.{module}.{member}`"),
+                    member,
+                    methods.keys().map(String::as_str),
+                    "",
+                    "newer or undocumented AAC API",
+                );
+            }
+        }
+    }
+
+    fn visit_suffixes<'b>(&mut self, suffixes: impl Iterator<Item = &'b Suffix>, depth: usize) {
+        for s in suffixes {
             match s {
                 Suffix::Index(Index::Brackets { expression, .. }) => self.visit_expr(expression, depth + 1),
                 Suffix::Call(Call::AnonymousCall(args)) => self.visit_args(args, depth + 1),
                 Suffix::Call(Call::MethodCall(mc)) => self.visit_args(mc.args(), depth + 1),
+                _ => {}
+            }
+        }
+    }
+
+    fn visit_table(&mut self, table: &TableConstructor, depth: usize) {
+        for field in table.fields() {
+            match field {
+                Field::ExpressionKey { key, value, .. } => {
+                    self.visit_expr(key, depth + 1);
+                    self.visit_expr(value, depth + 1);
+                }
+                Field::NameKey { value, .. } => self.visit_expr(value, depth + 1),
+                Field::NoKey(value) => self.visit_expr(value, depth + 1),
                 _ => {}
             }
         }
@@ -889,19 +917,7 @@ impl ApiChecker<'_> {
             Expression::FunctionCall(call) => self.visit_call(call, depth + 1),
             Expression::Var(var) => self.visit_var(var, depth + 1),
             Expression::Function(f) => self.visit_fn_body(f.body(), depth + 1),
-            Expression::TableConstructor(t) => {
-                for field in t.fields() {
-                    match field {
-                        Field::ExpressionKey { key, value, .. } => {
-                            self.visit_expr(key, depth + 1);
-                            self.visit_expr(value, depth + 1);
-                        }
-                        Field::NameKey { value, .. } => self.visit_expr(value, depth + 1),
-                        Field::NoKey(value) => self.visit_expr(value, depth + 1),
-                        _ => {}
-                    }
-                }
-            }
+            Expression::TableConstructor(t) => self.visit_table(t, depth),
             Expression::BinaryOperator { lhs, rhs, .. } => {
                 self.visit_expr(lhs, depth + 1);
                 self.visit_expr(rhs, depth + 1);
@@ -949,28 +965,7 @@ impl ApiChecker<'_> {
                         // `api:Method(...)`
                         (Some(Suffix::Call(Call::MethodCall(mc))), _, _) => {
                             if let Some(fn_name) = ident_name(mc.name()) {
-                                if fn_name == "Emit" {
-                                    if let Some(ev) = first_string_arg(mc.args()) {
-                                        self.emitted_events.insert(ev);
-                                    }
-                                }
-                                if let Some(sig) = self.spec.root_fns.get(fn_name).cloned() {
-                                    self.check_sig(line, &format!("api:{fn_name}"), true, mc.args(), &sig);
-                                    if fn_name == "On" {
-                                        self.check_on_event(line, mc.args());
-                                    }
-                                } else {
-                                    let hint =
-                                        match closest_match(fn_name, self.spec.root_fns.keys().map(String::as_str)) {
-                                            Some(best) => format!(
-                                                "`api:{fn_name}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)"
-                                            ),
-                                            None => format!(
-                                                "`api:{fn_name}` is not listed in api.lua (may be a newer or undocumented AAC API)"
-                                            ),
-                                        };
-                                    self.emit_unlisted(line, format!("api.root:{fn_name}"), hint);
-                                }
+                                self.check_api_root_call(line, fn_name, true, mc.args());
                             }
                         }
                         // `api.Method(...)`
@@ -980,30 +975,7 @@ impl ApiChecker<'_> {
                             _,
                         ) => {
                             if let Some(fn_name) = ident_name(fn_tok) {
-                                if fn_name == "Emit" {
-                                    if let Some(ev) = first_string_arg(args) {
-                                        self.emitted_events.insert(ev);
-                                    }
-                                }
-                                if let Some(sig) = self.spec.root_fns.get(fn_name).cloned() {
-                                    self.check_sig(line, &format!("api.{fn_name}"), false, args, &sig);
-                                    if fn_name == "On" {
-                                        self.check_on_event(line, args);
-                                    }
-                                } else if !self.spec.root_fields.contains(fn_name) {
-                                    let hint = match closest_match(
-                                        fn_name,
-                                        self.spec.root_fields.iter().map(String::as_str),
-                                    ) {
-                                        Some(best) => format!(
-                                            "`api.{fn_name}` is not listed in api.lua (similar to `api.{best}`; ignore if valid in-game)"
-                                        ),
-                                        None => format!(
-                                            "`api.{fn_name}` is not listed in api.lua (may be a newer or undocumented AAC API)"
-                                        ),
-                                    };
-                                    self.emit_unlisted(line, format!("api.root:{fn_name}"), hint);
-                                }
+                                self.check_api_root_call(line, fn_name, false, args);
                             }
                         }
                         _ => {}
@@ -1024,45 +996,34 @@ impl ApiChecker<'_> {
                         }
                         _ => {}
                     },
-                    _ => {
-                        // Also check global table method calls (`ADDON:GetContent(...)`, `W_CTRL.CreateLabel(...)`, etc.)
-                        match s0 {
-                            Some(Suffix::Call(Call::MethodCall(mc))) => {
-                                if let Some(method) = ident_name(mc.name()) {
-                                    if lookup_binding(&self.scopes, root).is_none() {
-                                        if let Some(keys) = self.spec.globals.get(root) {
-                                            if !keys.contains(method) {
-                                                let hint = match closest_match(method, keys.iter().map(String::as_str))
-                                                {
-                                                    Some(best) => format!(
-                                                        "`{root}:{method}` is not listed in api.lua (similar to `{best}`; ignore if valid in-game)"
-                                                    ),
-                                                    None => format!(
-                                                        "`{root}:{method}` is not listed in api.lua (may be a newer or undocumented AAC global)"
-                                                    ),
-                                                };
-                                                self.emit_unlisted(line, format!("global:{root}.{method}"), hint);
-                                            }
+                    _ => match s0 {
+                        Some(Suffix::Call(Call::MethodCall(mc))) => {
+                            if let Some(method) = ident_name(mc.name()) {
+                                if lookup_binding(&self.scopes, root).is_none() {
+                                    if let Some(keys) = self.spec.globals.get(root) {
+                                        if !keys.contains(method) {
+                                            self.emit_unlisted_hint(
+                                                line,
+                                                format!("global:{root}.{method}"),
+                                                &format!("`{root}:{method}`"),
+                                                method,
+                                                keys.iter().map(String::as_str),
+                                                "",
+                                                "newer or undocumented AAC global",
+                                            );
                                         }
                                     }
                                 }
                             }
-                            _ => self.check_global_access(line, root, s0, s1),
                         }
-                    }
+                        _ => self.check_global_access(line, root, s0, s1),
+                    },
                 }
             }
         } else if let Prefix::Expression(e) = call.prefix() {
             self.visit_expr(e, depth + 1);
         }
-        for s in call.suffixes() {
-            match s {
-                Suffix::Call(Call::AnonymousCall(args)) => self.visit_args(args, depth + 1),
-                Suffix::Call(Call::MethodCall(mc)) => self.visit_args(mc.args(), depth + 1),
-                Suffix::Index(Index::Brackets { expression, .. }) => self.visit_expr(expression, depth + 1),
-                _ => {}
-            }
-        }
+        self.visit_suffixes(call.suffixes(), depth);
     }
 
     fn visit_args(&mut self, args: &FunctionArgs, depth: usize) {
@@ -1072,21 +1033,24 @@ impl ApiChecker<'_> {
                     self.visit_expr(a, depth + 1);
                 }
             }
-            FunctionArgs::TableConstructor(t) => {
-                for field in t.fields() {
-                    match field {
-                        Field::ExpressionKey { key, value, .. } => {
-                            self.visit_expr(key, depth + 1);
-                            self.visit_expr(value, depth + 1);
-                        }
-                        Field::NameKey { value, .. } => self.visit_expr(value, depth + 1),
-                        Field::NoKey(value) => self.visit_expr(value, depth + 1),
-                        _ => {}
-                    }
-                }
-            }
+            FunctionArgs::TableConstructor(t) => self.visit_table(t, depth),
             _ => {}
         }
+    }
+}
+
+fn format_unlisted_hint<'a>(
+    label: &str,
+    needle: &str,
+    candidates: impl Iterator<Item = &'a str>,
+    match_prefix: &str,
+    fallback_kind: &str,
+) -> String {
+    match closest_match(needle, candidates) {
+        Some(best) => {
+            format!("{label} is not listed in api.lua (similar to `{match_prefix}{best}`; ignore if valid in-game)")
+        }
+        None => format!("{label} is not listed in api.lua (may be a {fallback_kind})"),
     }
 }
 
@@ -1141,40 +1105,47 @@ mod tests {
     #[test]
     fn bundled_api_lua_parses_all_modules_methods_and_globals() {
         let spec = ApiSpec::default_bundled();
-        assert_eq!(spec.module_count(), 27);
-        assert_eq!(spec.method_count(), 168);
+        assert_eq!((spec.module_count(), spec.method_count()), (27, 168));
         assert!(spec.event_count() >= 225);
-        assert!(spec.modules["Log"]["Info"].uses_colon);
-        assert_eq!(spec.modules["Log"]["Info"].max_params, 1);
-        assert!(spec.modules["Log"]["WriteEventParameters"].variadic);
-        assert!(!spec.root_fns["GetSettings"].uses_colon);
-        assert!(!spec.root_fns["GetMemoryUsage"].uses_colon);
-        assert!(spec.root_fns["DoIn"].uses_colon);
-        assert!(spec.root_fields.contains("serialize"));
-        assert!(spec.root_fields.contains("profiler"));
-        assert!(spec.modules.contains_key("Craft"));
-        assert!(spec.modules.contains_key("House"));
-        assert_eq!(spec.modules["Nametag"].len(), 10);
-        assert_eq!(spec.modules["Voice"].len(), 2);
-        assert_eq!(spec.modules["Team"]["MakeTeamOwner"].max_params, 1);
-        assert_eq!(spec.modules["Unit"]["SetOverHeadMarker"].max_params, 2);
-        assert_eq!(spec.modules["Quest"]["GetQuestJournalObjectiveText"].max_params, 2);
-        assert_eq!(spec.modules["Quest"]["GetQuestDirInfo"].max_params, 1);
-        assert_eq!(spec.modules["Equipment"]["GetEquippedAttunement"].max_params, 1);
-        assert!(spec.globals["UIC"].contains("BAG"));
-        assert!(spec.globals["ADDON"].contains("ToggleContent"));
-        assert!(spec.globals["X2Hotkey"].contains("ExcuteActionHandler"));
-        assert!(spec.globals["TEXTURE_PATH"].contains("QUEST_NOTIFIER"));
-        assert!(spec.globals["FONT_COLOR"].contains("WHITE"));
-        assert!(spec.globals["BUTTON_BASIC"].contains("DEFAULT"));
-        assert!(spec.globals["COMBAT_TEXT_COLOR"].contains("HEAL"));
+        assert!(spec.modules["Log"]["Info"].uses_colon && spec.modules["Log"]["WriteEventParameters"].variadic);
+        for (name, colon) in [("GetSettings", false), ("GetMemoryUsage", false), ("DoIn", true)] {
+            assert_eq!(spec.root_fns[name].uses_colon, colon, "{name}");
+        }
+        assert!(["serialize", "profiler"].iter().all(|f| spec.root_fields.contains(*f)));
+        assert!(spec.modules.contains_key("Craft") && spec.modules.contains_key("House"));
+        assert_eq!((spec.modules["Nametag"].len(), spec.modules["Voice"].len()), (10, 2));
+        for (m, f, n) in [
+            ("Log", "Info", 1),
+            ("Team", "MakeTeamOwner", 1),
+            ("Unit", "SetOverHeadMarker", 2),
+            ("Quest", "GetQuestJournalObjectiveText", 2),
+            ("Quest", "GetQuestDirInfo", 1),
+            ("Equipment", "GetEquippedAttunement", 1),
+        ] {
+            assert_eq!(spec.modules[m][f].max_params, n, "{m}.{f}");
+        }
+        for (g, k) in [
+            ("UIC", "BAG"),
+            ("ADDON", "ToggleContent"),
+            ("X2Hotkey", "ExcuteActionHandler"),
+            ("TEXTURE_PATH", "QUEST_NOTIFIER"),
+            ("FONT_COLOR", "WHITE"),
+            ("BUTTON_BASIC", "DEFAULT"),
+            ("COMBAT_TEXT_COLOR", "HEAL"),
+        ] {
+            assert!(spec.globals[g].contains(k), "{g}.{k}");
+        }
         assert!(spec.nested_globals[&("SLOT_STYLE".into(), "SLAVE_EQUIP".into())].contains("CANNON"));
-        assert!(spec.ui_events.contains("UPDATE"));
-        assert!(spec.ui_events.contains("CHAT_MESSAGE"));
-        assert!(spec.ui_events.contains("COMBAT_MSG"));
-        assert!(spec.ui_events.contains("SPELL_AURA_APPLIED"));
-        assert!(spec.ui_events.contains("FACTION_RELATION_ACCEPTED"));
-        assert!(spec.ui_events.contains("SECOND_PASSWORD_CHECK_COMPLETED"));
+        for ev in [
+            "UPDATE",
+            "CHAT_MESSAGE",
+            "COMBAT_MSG",
+            "SPELL_AURA_APPLIED",
+            "FACTION_RELATION_ACCEPTED",
+            "SECOND_PASSWORD_CHECK_COMPLETED",
+        ] {
+            assert!(spec.ui_events.contains(ev), "{ev}");
+        }
     }
 
     #[test]
@@ -1214,42 +1185,24 @@ end
 
 return addon
 "#;
-        let findings = check_lua_scripts(&[("main.lua", src)], spec);
-        let texts: Vec<String> = findings.iter().map(ToString::to_string).collect();
-        assert!(
-            texts.iter().any(|t| t.contains("api.Log.Info") && t.contains("':'")),
-            "expected colon mismatch warning: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t.contains("api:GetSettings") && t.contains("'.'")),
-            "expected dot mismatch warning: {texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("api.Log:Info") && t.contains("at most 1 argument in api.lua, got 3")),
-            "expected excess args warning: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t.contains("api.Log:Error") && t.contains("Err")),
-            "expected fuzzy method suggestion: {texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("CHAT_MESAGE") && t.contains("CHAT_MESSAGE")),
-            "expected fuzzy event suggestion: {texts:?}"
-        );
-        assert!(
-            texts.iter().any(|t| t.contains("UIC.BAGS") && t.contains("UIC.BAG")),
-            "expected fuzzy UIC suggestion: {texts:?}"
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|t| t.contains("SLAVE_EQUIP.CANON") && t.contains("CANNON")),
-            "expected fuzzy nested global suggestion: {texts:?}"
-        );
+        let texts: Vec<String> = check_lua_scripts(&[("main.lua", src)], spec)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        for (a, b) in [
+            ("api.Log.Info", "':'"),
+            ("api:GetSettings", "'.'"),
+            ("api.Log:Info", "at most 1 argument in api.lua, got 3"),
+            ("api.Log:Error", "Err"),
+            ("CHAT_MESAGE", "CHAT_MESSAGE"),
+            ("UIC.BAGS", "UIC.BAG"),
+            ("SLAVE_EQUIP.CANON", "CANNON"),
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(a) && t.contains(b)),
+                "missing ({a}, {b}) in {texts:?}"
+            );
+        }
         assert!(
             !texts
                 .iter()
@@ -1281,11 +1234,7 @@ return {}
             3,
             "expected 1 sig check + 2 deduped notes: {findings:?}"
         );
-        assert_eq!(
-            findings[0].severity,
-            ApiSeverity::Warning,
-            "high-confidence signature checks should sort ahead of unlisted-API notes"
-        );
+        assert_eq!(findings[0].severity, ApiSeverity::Warning);
         assert!(findings[0].to_string().starts_with("[api check]"));
         assert!(findings[1].to_string().starts_with("[api note]"));
         assert!(findings[2].to_string().starts_with("[api note]"));
@@ -1295,18 +1244,10 @@ return {}
     #[test]
     fn custom_updated_api_spec_clears_newer_method_hint() {
         let custom = ApiSpec::parse(
-            r#"
-ADDON_API = { NewModule = {} }
-function ADDON_API.NewModule:DoThing(a, b) end
-return ADDON_API
-"#,
+            "ADDON_API = { NewModule = {} }\nfunction ADDON_API.NewModule:DoThing(a, b) end\nreturn ADDON_API\n",
         )
         .unwrap();
-        let src = br#"
-local api = require("api")
-api.NewModule:DoThing(1, 2)
-return {}
-"#;
+        let src = b"local api = require(\"api\")\napi.NewModule:DoThing(1, 2)\nreturn {}\n";
         assert!(check_lua_scripts(&[("main.lua", src)], &custom).is_empty());
         assert!(!check_lua_scripts(&[("main.lua", src)], ApiSpec::default_bundled()).is_empty());
     }

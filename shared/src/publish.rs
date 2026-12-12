@@ -1,10 +1,9 @@
 //! DTOs, route constants, and Ed25519 signing helpers for per-server addon publishing.
 
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::SignatureProblem;
+use crate::{domain_json_payload, sign_ed25519, verify_ed25519, SignatureProblem};
 
 pub const PUBLISH_STATUS_PATH: &str = "/api/publish/status";
 pub const PUBLISH_KEY_CHALLENGE_PATH: &str = "/api/publish/key/challenge";
@@ -21,23 +20,38 @@ pub const PUBLISH_POLICY_PATH: &str = "/api/publish/addon/policy";
 pub const PUBLISH_SYNC_UPSERT_PATH: &str = "/api/publish/addon/sync/upsert";
 pub const PUBLISH_SYNC_REMOVE_PATH: &str = "/api/publish/addon/sync/remove";
 
-pub fn publish_review_files_path(submission_id: &str) -> String {
-    format!("{PUBLISH_REVIEW_SUBMISSION_PATH}/{submission_id}/files")
-}
-
-pub fn publish_review_download_path(submission_id: &str) -> String {
-    format!("{PUBLISH_REVIEW_SUBMISSION_PATH}/{submission_id}/download")
-}
-
-pub fn publish_addon_history_path(addon_id: &str) -> String {
-    format!("/api/publish/addon/{addon_id}/history")
-}
-
 pub const MAX_PUBLISH_ZIP_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PUBLISH_ICON_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_PUBLISH_SYNC_FILE_BYTES: usize = 8 * 1024 * 1024;
 /// Replay window for signed publishing requests (±5 minutes).
 pub const PUBLISH_TIMESTAMP_WINDOW_SECS: i64 = 300;
+
+/// Shared author-supplied metadata carried across publish drafts, submissions, SQLite state, and catalog records.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddonPublishMeta {
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub long_description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_notes: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub library: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kofi: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollaboratorInfo {
@@ -417,13 +431,7 @@ pub struct ReviewDecisionRequest {
     pub note: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewDecisionResponse {
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release: Option<u64>,
-    pub message: String,
-}
+pub type ReviewDecisionResponse = AddonManageResponse;
 
 /// Domain-separated payload signed to link an author key to a Discord user.
 pub fn key_registration_payload(discord_user_id: &str, nonce: &str, public_key: &str) -> Vec<u8> {
@@ -433,22 +441,20 @@ pub fn key_registration_payload(discord_user_id: &str, nonce: &str, public_key: 
         nonce: &'a str,
         public_key: &'a str,
     }
-    let mut out = b"addon-manager-author-key-v1\n".to_vec();
-    out.extend_from_slice(
-        &serde_json::to_vec(&Payload {
+    domain_json_payload(
+        b"addon-manager-author-key-v1\n",
+        &Payload {
             discord_user_id,
             nonce,
             public_key,
-        })
-        .expect("serializing key registration payload"),
-    );
-    out
+        },
+        160,
+    )
 }
 
 pub fn sign_key_registration(discord_user_id: &str, nonce: &str, key: &SigningKey) -> String {
     let pub_text = crate::format_public_key(&key.verifying_key());
-    let payload = key_registration_payload(discord_user_id, nonce, &pub_text);
-    B64.encode(key.sign(&payload).to_bytes())
+    sign_ed25519(&key_registration_payload(discord_user_id, nonce, &pub_text), key)
 }
 
 pub fn verify_key_registration(
@@ -458,12 +464,11 @@ pub fn verify_key_registration(
     signature_b64: &str,
     key: &VerifyingKey,
 ) -> Result<(), SignatureProblem> {
-    let bytes = B64
-        .decode(signature_b64.trim())
-        .map_err(|_| SignatureProblem::Malformed)?;
-    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    let payload = key_registration_payload(discord_user_id, nonce, public_key);
-    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    verify_ed25519(
+        &key_registration_payload(discord_user_id, nonce, public_key),
+        signature_b64,
+        key,
+    )
 }
 
 /// Domain-separated payload signed for a zip upload.
@@ -484,19 +489,18 @@ pub fn submit_payload(
         zip_sha256: String,
         timestamp: i64,
     }
-    let mut out = b"addon-manager-publish-submit-v1\n".to_vec();
-    out.extend_from_slice(
-        &serde_json::to_vec(&Payload {
+    domain_json_payload(
+        b"addon-manager-publish-submit-v1\n",
+        &Payload {
             discord_user_id,
             addon_id,
             version,
             path,
             zip_sha256: zip_sha256.to_ascii_lowercase(),
             timestamp,
-        })
-        .expect("serializing publish submit payload"),
-    );
-    out
+        },
+        200,
+    )
 }
 
 pub fn sign_submit(
@@ -508,8 +512,10 @@ pub fn sign_submit(
     timestamp: i64,
     key: &SigningKey,
 ) -> String {
-    let payload = submit_payload(discord_user_id, addon_id, version, path, zip_sha256, timestamp);
-    B64.encode(key.sign(&payload).to_bytes())
+    sign_ed25519(
+        &submit_payload(discord_user_id, addon_id, version, path, zip_sha256, timestamp),
+        key,
+    )
 }
 
 /// Synced-file reference bound into a v2 submission signature.
@@ -559,9 +565,9 @@ pub fn submit_payload_with_sync(
         })
         .collect();
     sorted.sort_by(|a, b| a.target.cmp(b.target));
-    let mut out = b"addon-manager-publish-submit-v2\n".to_vec();
-    out.extend_from_slice(
-        &serde_json::to_vec(&Payload {
+    domain_json_payload(
+        b"addon-manager-publish-submit-v2\n",
+        &Payload {
             discord_user_id,
             addon_id,
             version,
@@ -569,10 +575,9 @@ pub fn submit_payload_with_sync(
             zip_sha256: zip_sha256.to_ascii_lowercase(),
             sync_files: sorted,
             timestamp,
-        })
-        .expect("serializing publish submit v2 payload"),
-    );
-    out
+        },
+        256,
+    )
 }
 
 pub fn sign_submit_with_sync(
@@ -589,7 +594,7 @@ pub fn sign_submit_with_sync(
         sync_files,
         input.timestamp,
     );
-    B64.encode(key.sign(&payload).to_bytes())
+    sign_ed25519(&payload, key)
 }
 
 pub fn verify_submit_with_sync(
@@ -598,10 +603,6 @@ pub fn verify_submit_with_sync(
     signature_b64: &str,
     key: &VerifyingKey,
 ) -> Result<(), SignatureProblem> {
-    let bytes = B64
-        .decode(signature_b64.trim())
-        .map_err(|_| SignatureProblem::Malformed)?;
-    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
     let payload = submit_payload_with_sync(
         input.discord_user_id,
         input.addon_id,
@@ -611,7 +612,7 @@ pub fn verify_submit_with_sync(
         sync_files,
         input.timestamp,
     );
-    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    verify_ed25519(&payload, signature_b64, key)
 }
 
 /// Parameters for verifying an author's signed addon submission payload.
@@ -629,19 +630,7 @@ pub fn verify_submit(
     signature_b64: &str,
     key: &VerifyingKey,
 ) -> Result<(), SignatureProblem> {
-    let bytes = B64
-        .decode(signature_b64.trim())
-        .map_err(|_| SignatureProblem::Malformed)?;
-    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    let payload = submit_payload(
-        input.discord_user_id,
-        input.addon_id,
-        input.version,
-        input.path,
-        input.zip_sha256,
-        input.timestamp,
-    );
-    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    verify_submit_with_sync(input, &[], signature_b64, key)
 }
 
 /// Domain-separated payload signed for collaborator `"request"` or `"remove"`.
@@ -660,18 +649,17 @@ pub fn collaborator_action_payload(
         collaborator_id: &'a str,
         timestamp: i64,
     }
-    let mut out = b"addon-manager-publish-collab-v1\n".to_vec();
-    out.extend_from_slice(
-        &serde_json::to_vec(&Payload {
+    domain_json_payload(
+        b"addon-manager-publish-collab-v1\n",
+        &Payload {
             action,
             discord_user_id,
             addon_id,
             collaborator_id,
             timestamp,
-        })
-        .expect("serializing collaborator action payload"),
-    );
-    out
+        },
+        160,
+    )
 }
 
 pub fn sign_collaborator_action(
@@ -682,8 +670,10 @@ pub fn sign_collaborator_action(
     timestamp: i64,
     key: &SigningKey,
 ) -> String {
-    let payload = collaborator_action_payload(action, discord_user_id, addon_id, collaborator_id, timestamp);
-    B64.encode(key.sign(&payload).to_bytes())
+    sign_ed25519(
+        &collaborator_action_payload(action, discord_user_id, addon_id, collaborator_id, timestamp),
+        key,
+    )
 }
 
 pub fn verify_collaborator_action(
@@ -695,12 +685,11 @@ pub fn verify_collaborator_action(
     signature_b64: &str,
     key: &VerifyingKey,
 ) -> Result<(), SignatureProblem> {
-    let bytes = B64
-        .decode(signature_b64.trim())
-        .map_err(|_| SignatureProblem::Malformed)?;
-    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    let payload = collaborator_action_payload(action, discord_user_id, addon_id, collaborator_id, timestamp);
-    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    verify_ed25519(
+        &collaborator_action_payload(action, discord_user_id, addon_id, collaborator_id, timestamp),
+        signature_b64,
+        key,
+    )
 }
 
 /// Domain-separated payload signed by an addon owner for `unpublish`, `transfer`, or `rollback`.
@@ -719,18 +708,17 @@ pub fn addon_manage_payload(
         target: &'a str,
         timestamp: i64,
     }
-    let mut out = b"addon-manager-publish-manage-v1\n".to_vec();
-    out.extend_from_slice(
-        &serde_json::to_vec(&Payload {
+    domain_json_payload(
+        b"addon-manager-publish-manage-v1\n",
+        &Payload {
             action,
             discord_user_id,
             addon_id,
             target,
             timestamp,
-        })
-        .expect("serializing addon manage payload"),
-    );
-    out
+        },
+        160,
+    )
 }
 
 pub fn sign_addon_manage_action(
@@ -741,8 +729,10 @@ pub fn sign_addon_manage_action(
     timestamp: i64,
     key: &SigningKey,
 ) -> String {
-    let payload = addon_manage_payload(action, discord_user_id, addon_id, target, timestamp);
-    B64.encode(key.sign(&payload).to_bytes())
+    sign_ed25519(
+        &addon_manage_payload(action, discord_user_id, addon_id, target, timestamp),
+        key,
+    )
 }
 
 pub fn verify_addon_manage_action(
@@ -754,12 +744,11 @@ pub fn verify_addon_manage_action(
     signature_b64: &str,
     key: &VerifyingKey,
 ) -> Result<(), SignatureProblem> {
-    let bytes = B64
-        .decode(signature_b64.trim())
-        .map_err(|_| SignatureProblem::Malformed)?;
-    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    let payload = addon_manage_payload(action, discord_user_id, addon_id, target, timestamp);
-    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    verify_ed25519(
+        &addon_manage_payload(action, discord_user_id, addon_id, target, timestamp),
+        signature_b64,
+        key,
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -803,19 +792,18 @@ pub fn sync_file_upsert_payload(
         content_sha256: String,
         timestamp: i64,
     }
-    let mut out = b"addon-manager-publish-sync-upsert-v1\n".to_vec();
-    out.extend_from_slice(
-        &serde_json::to_vec(&Payload {
+    domain_json_payload(
+        b"addon-manager-publish-sync-upsert-v1\n",
+        &Payload {
             discord_user_id,
             addon_id,
             target,
             live,
             content_sha256: content_sha256.to_ascii_lowercase(),
             timestamp,
-        })
-        .expect("serializing sync upsert payload"),
-    );
-    out
+        },
+        200,
+    )
 }
 
 pub fn sign_sync_file_upsert(
@@ -827,8 +815,10 @@ pub fn sign_sync_file_upsert(
     timestamp: i64,
     key: &SigningKey,
 ) -> String {
-    let payload = sync_file_upsert_payload(discord_user_id, addon_id, target, live, content_sha256, timestamp);
-    B64.encode(key.sign(&payload).to_bytes())
+    sign_ed25519(
+        &sync_file_upsert_payload(discord_user_id, addon_id, target, live, content_sha256, timestamp),
+        key,
+    )
 }
 
 /// Parameters for verifying an author's signed synced-file upsert payload.
@@ -846,19 +836,18 @@ pub fn verify_sync_file_upsert(
     signature_b64: &str,
     key: &VerifyingKey,
 ) -> Result<(), SignatureProblem> {
-    let bytes = B64
-        .decode(signature_b64.trim())
-        .map_err(|_| SignatureProblem::Malformed)?;
-    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    let payload = sync_file_upsert_payload(
-        input.discord_user_id,
-        input.addon_id,
-        input.target,
-        input.live,
-        input.content_sha256,
-        input.timestamp,
-    );
-    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    verify_ed25519(
+        &sync_file_upsert_payload(
+            input.discord_user_id,
+            input.addon_id,
+            input.target,
+            input.live,
+            input.content_sha256,
+            input.timestamp,
+        ),
+        signature_b64,
+        key,
+    )
 }
 
 /// Domain-separated payload signed by an author for removing a server-synced file.
@@ -870,17 +859,16 @@ pub fn sync_file_remove_payload(discord_user_id: &str, addon_id: &str, target: &
         target: &'a str,
         timestamp: i64,
     }
-    let mut out = b"addon-manager-publish-sync-remove-v1\n".to_vec();
-    out.extend_from_slice(
-        &serde_json::to_vec(&Payload {
+    domain_json_payload(
+        b"addon-manager-publish-sync-remove-v1\n",
+        &Payload {
             discord_user_id,
             addon_id,
             target,
             timestamp,
-        })
-        .expect("serializing sync remove payload"),
-    );
-    out
+        },
+        160,
+    )
 }
 
 pub fn sign_sync_file_remove(
@@ -890,8 +878,10 @@ pub fn sign_sync_file_remove(
     timestamp: i64,
     key: &SigningKey,
 ) -> String {
-    let payload = sync_file_remove_payload(discord_user_id, addon_id, target, timestamp);
-    B64.encode(key.sign(&payload).to_bytes())
+    sign_ed25519(
+        &sync_file_remove_payload(discord_user_id, addon_id, target, timestamp),
+        key,
+    )
 }
 
 pub fn verify_sync_file_remove(
@@ -902,12 +892,11 @@ pub fn verify_sync_file_remove(
     signature_b64: &str,
     key: &VerifyingKey,
 ) -> Result<(), SignatureProblem> {
-    let bytes = B64
-        .decode(signature_b64.trim())
-        .map_err(|_| SignatureProblem::Malformed)?;
-    let sig = Signature::from_slice(&bytes).map_err(|_| SignatureProblem::Malformed)?;
-    let payload = sync_file_remove_payload(discord_user_id, addon_id, target, timestamp);
-    key.verify_strict(&payload, &sig).map_err(|_| SignatureProblem::Invalid)
+    verify_ed25519(
+        &sync_file_remove_payload(discord_user_id, addon_id, target, timestamp),
+        signature_b64,
+        key,
+    )
 }
 
 #[cfg(test)]

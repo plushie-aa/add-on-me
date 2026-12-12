@@ -8,14 +8,15 @@ use std::{
 use addon_shared::{
     clean_rel_path,
     config::{parse_config_with_default_path, SyncConfigEntry},
-    is_valid_git_branch, is_valid_github_repo, is_valid_id, main_lua,
+    has_valid_image_magic, is_valid_git_branch, is_valid_github_repo, is_valid_id, main_lua,
     publish::{MAX_PUBLISH_ICON_BYTES, MAX_PUBLISH_SYNC_FILE_BYTES, MAX_PUBLISH_ZIP_BYTES},
+    read_bounded_no_symlink,
 };
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use zip::ZipArchive;
 
-use super::ops::{has_valid_image_magic, read_bounded_no_symlink, sanitize_id};
+use super::ops::sanitize_id;
 use super::pack::{collect_folder_files, resolve_addon_folder};
 use super::*;
 use crate::installer;
@@ -102,255 +103,155 @@ struct JsonAddonManifest {
     icon: Option<String>,
 }
 
+fn fill_opt<T>(slot: &mut Option<T>, val: Option<T>, contributed: &mut bool) {
+    if slot.is_none() {
+        if let Some(v) = val {
+            *slot = Some(v);
+            *contributed = true;
+        }
+    }
+}
+
+fn fill_vec<T>(slot: &mut Vec<T>, vals: Vec<T>, contributed: &mut bool) {
+    if slot.is_empty() && !vals.is_empty() {
+        *slot = vals;
+        *contributed = true;
+    }
+}
+
+fn clean_local_icon_rel(icon: Option<&str>) -> Option<String> {
+    clean_non_empty(icon)
+        .filter(|i| !i.starts_with("https://") && !i.starts_with("http://"))
+        .and_then(|i| clean_rel_path(&i))
+}
+
 impl ExtraMetadata {
+    fn fill_lists(&mut self, tags: Vec<String>, keywords: Vec<String>, deps: Vec<String>, contributed: &mut bool) {
+        if self.tags.is_empty() && !tags.is_empty() {
+            fill_vec(&mut self.tags, normalize_tags(tags), contributed);
+        }
+        if self.keywords.is_empty() && !keywords.is_empty() {
+            fill_vec(&mut self.keywords, normalize_list(keywords, 24, 64), contributed);
+        }
+        if self.dependencies.is_empty() && !deps.is_empty() {
+            let valid = normalize_list(deps, 32, 64)
+                .into_iter()
+                .filter(|d| is_valid_id(d))
+                .collect();
+            fill_vec(&mut self.dependencies, valid, contributed);
+        }
+    }
+
+    fn merge_from(&mut self, file_label: &str, other: ExtraMetadata) {
+        let mut contributed = false;
+        for (dst, src) in [
+            (&mut self.id, other.id),
+            (&mut self.path, other.path),
+            (&mut self.name, other.name),
+            (&mut self.version, other.version),
+            (&mut self.author, other.author),
+            (&mut self.description, other.description),
+            (&mut self.repo, other.repo),
+            (&mut self.branch, other.branch),
+            (&mut self.kofi, other.kofi),
+            (&mut self.icon_rel, other.icon_rel),
+        ] {
+            fill_opt(dst, src, &mut contributed);
+        }
+        self.fill_lists(other.tags, other.keywords, other.dependencies, &mut contributed);
+        if !self.library && other.library {
+            self.library = true;
+            contributed = true;
+        }
+        fill_vec(&mut self.sync_entries, other.sync_entries, &mut contributed);
+        if contributed {
+            self.sources.push(file_label.to_string());
+        }
+    }
+
     fn merge_kdl(&mut self, file_label: &str, text: &str, default_id: &str, default_path: &str) {
         let declared_id = addon_shared::config::extract_kdl_declared_id(text);
         let parse_id = declared_id.as_deref().unwrap_or(default_id);
         let Ok(cfg) = parse_config_with_default_path(text, parse_id, default_path) else {
             return;
         };
-        let mut contributed = false;
-        if self.id.is_none() {
-            if let Some(id) = declared_id {
-                self.id = Some(id);
-                contributed = true;
-            }
-        }
-        if self.path.is_none() && !cfg.path.is_empty() && !cfg.path.contains('/') && cfg.path != default_path {
-            self.path = Some(cfg.path.clone());
-            contributed = true;
-        }
-        if self.name.is_none() {
-            if let Some(v) = cfg.name.filter(|s| !s.trim().is_empty()) {
-                self.name = Some(v);
-                contributed = true;
-            }
-        }
-        if self.version.is_none() {
-            if let Some(v) = cfg.version.filter(|s| !s.trim().is_empty()) {
-                self.version = Some(v);
-                contributed = true;
-            }
-        }
-        if self.author.is_none() {
-            if let Some(v) = cfg.author.filter(|s| !s.trim().is_empty()) {
-                self.author = Some(v);
-                contributed = true;
-            }
-        }
-        if self.description.is_none() {
-            if let Some(v) = cfg.description.filter(|s| !s.trim().is_empty()) {
-                self.description = Some(v);
-                contributed = true;
-            }
-        }
-        if self.repo.is_none() {
-            if let Some(v) = cfg.repo.as_deref().and_then(normalize_repo_field) {
-                self.repo = Some(v);
-                contributed = true;
-            }
-        }
-        if self.branch.is_none() {
-            if let Some(v) = cfg.branch.filter(|b| is_valid_git_branch(b)) {
-                self.branch = Some(v);
-                contributed = true;
-            }
-        }
-        if self.tags.is_empty() && !cfg.tags.is_empty() {
-            let tags = normalize_tags(cfg.tags);
-            if !tags.is_empty() {
-                self.tags = tags;
-                contributed = true;
-            }
-        }
-        if self.keywords.is_empty() && !cfg.keywords.is_empty() {
-            let keywords = normalize_list(cfg.keywords, 24, 64);
-            if !keywords.is_empty() {
-                self.keywords = keywords;
-                contributed = true;
-            }
-        }
-        if self.dependencies.is_empty() && !cfg.dependencies.is_empty() {
-            let deps: Vec<String> = normalize_list(cfg.dependencies, 32, 64)
-                .into_iter()
-                .filter(|d| is_valid_id(d))
-                .collect();
-            if !deps.is_empty() {
-                self.dependencies = deps;
-                contributed = true;
-            }
-        }
-        if !self.library && cfg.library {
-            self.library = true;
-            contributed = true;
-        }
-        if self.kofi.is_none() {
-            if let Some(v) = clean_non_empty(cfg.kofi.as_deref()) {
-                self.kofi = Some(v);
-                contributed = true;
-            }
-        }
-        if self.icon_rel.is_none() {
-            if let Some(icon) = cfg.icon.as_deref().filter(|i| !i.starts_with("https://")) {
-                if let Some(clean) = clean_rel_path(icon) {
-                    self.icon_rel = Some(clean);
-                    contributed = true;
-                }
-            }
-        }
-        if self.sync_entries.is_empty() && !cfg.sync.is_empty() {
-            self.sync_entries = cfg.sync;
-            contributed = true;
-        }
-        if contributed {
-            self.sources.push(file_label.to_string());
-        }
+        let non_empty = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+        let path = (!cfg.path.is_empty() && !cfg.path.contains('/') && cfg.path != default_path).then_some(cfg.path);
+        self.merge_from(
+            file_label,
+            ExtraMetadata {
+                id: declared_id,
+                path,
+                name: non_empty(cfg.name),
+                version: non_empty(cfg.version),
+                author: non_empty(cfg.author),
+                description: non_empty(cfg.description),
+                repo: cfg.repo.as_deref().and_then(normalize_repo_field),
+                branch: cfg.branch.filter(|b| is_valid_git_branch(b)),
+                tags: cfg.tags,
+                keywords: cfg.keywords,
+                dependencies: cfg.dependencies,
+                library: cfg.library,
+                kofi: clean_non_empty(cfg.kofi.as_deref()),
+                icon_rel: clean_local_icon_rel(cfg.icon.as_deref()),
+                sync_entries: cfg.sync,
+                sources: Vec::new(),
+            },
+        );
     }
 
     fn merge_json(&mut self, file_label: &str, text: &str) {
         let Ok(doc) = serde_json::from_str::<JsonAddonManifest>(text) else {
             return;
         };
-        let mut contributed = false;
-        if self.id.is_none() {
-            if let Some(id) = doc
-                .id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && is_valid_id(s))
-            {
-                self.id = Some(id.to_string());
-                contributed = true;
-            }
-        }
-        if self.name.is_none() {
-            if let Some(v) = clean_non_empty(doc.name.as_deref()) {
-                self.name = Some(v);
-                contributed = true;
-            }
-        }
-        if self.version.is_none() {
-            if let Some(v) = clean_non_empty(doc.version.as_deref()) {
-                self.version = Some(v);
-                contributed = true;
-            }
-        }
-        if self.author.is_none() {
-            if let Some(v) = clean_non_empty(doc.author.as_deref()) {
-                self.author = Some(v);
-                contributed = true;
-            }
-        }
-        if self.description.is_none() {
-            if let Some(v) = clean_non_empty(doc.description.as_deref().or(doc.desc.as_deref())) {
-                self.description = Some(v);
-                contributed = true;
-            }
-        }
-        if self.repo.is_none() {
-            if let Some(v) = doc
-                .repo
-                .as_deref()
-                .or(doc.repository.as_deref())
-                .and_then(normalize_repo_field)
-            {
-                self.repo = Some(v);
-                contributed = true;
-            }
-        }
-        if self.branch.is_none() {
-            if let Some(v) = clean_non_empty(doc.branch.as_deref()).filter(|b| is_valid_git_branch(b)) {
-                self.branch = Some(v);
-                contributed = true;
-            }
-        }
-        if self.tags.is_empty() {
-            if let Some(raw_tags) = doc.tags {
-                let tags = normalize_tags(parse_json_string_list(raw_tags));
-                if !tags.is_empty() {
-                    self.tags = tags;
-                    contributed = true;
-                }
-            }
-        }
-        if self.keywords.is_empty() {
-            if let Some(raw_kw) = doc.keywords {
-                let keywords = normalize_list(parse_json_string_list(raw_kw), 24, 64);
-                if !keywords.is_empty() {
-                    self.keywords = keywords;
-                    contributed = true;
-                }
-            }
-        }
-        if self.dependencies.is_empty() {
-            if let Some(raw_deps) = doc.dependencies {
-                let deps: Vec<String> = normalize_list(parse_json_string_list(raw_deps), 32, 64)
-                    .into_iter()
-                    .filter(|d| is_valid_id(d))
-                    .collect();
-                if !deps.is_empty() {
-                    self.dependencies = deps;
-                    contributed = true;
-                }
-            }
-        }
-        if !self.library && doc.library == Some(true) {
-            self.library = true;
-            contributed = true;
-        }
-        if self.kofi.is_none() {
-            if let Some(v) = clean_non_empty(doc.kofi.as_deref()) {
-                self.kofi = Some(v);
-                contributed = true;
-            }
-        }
-        if self.icon_rel.is_none() {
-            if let Some(icon) = clean_non_empty(doc.icon.as_deref()) {
-                if !icon.starts_with("https://") && !icon.starts_with("http://") {
-                    if let Some(clean) = clean_rel_path(&icon) {
-                        self.icon_rel = Some(clean);
-                        contributed = true;
-                    }
-                }
-            }
-        }
-        if contributed {
-            self.sources.push(file_label.to_string());
-        }
+        self.merge_from(
+            file_label,
+            ExtraMetadata {
+                id: clean_non_empty(doc.id.as_deref()).filter(|s| is_valid_id(s)),
+                name: clean_non_empty(doc.name.as_deref()),
+                version: clean_non_empty(doc.version.as_deref()),
+                author: clean_non_empty(doc.author.as_deref()),
+                description: clean_non_empty(doc.description.as_deref().or(doc.desc.as_deref())),
+                repo: doc
+                    .repo
+                    .as_deref()
+                    .or(doc.repository.as_deref())
+                    .and_then(normalize_repo_field),
+                branch: clean_non_empty(doc.branch.as_deref()).filter(|b| is_valid_git_branch(b)),
+                tags: doc.tags.map(parse_json_string_list).unwrap_or_default(),
+                keywords: doc.keywords.map(parse_json_string_list).unwrap_or_default(),
+                dependencies: doc.dependencies.map(parse_json_string_list).unwrap_or_default(),
+                library: doc.library == Some(true),
+                kofi: clean_non_empty(doc.kofi.as_deref()),
+                icon_rel: clean_local_icon_rel(doc.icon.as_deref()),
+                ..ExtraMetadata::default()
+            },
+        );
     }
 }
 
-fn inspect_draft_zip_file(
-    zip_path: &Path,
-    api_spec: Option<&addon_shared::api_check::ApiSpec>,
-) -> Result<DraftZipMeta> {
-    let bytes = read_bounded_no_symlink(zip_path, MAX_PUBLISH_ZIP_BYTES, "addon zip")?;
-    let scanned = installer::inspect_zip(&bytes).with_context(|| format!("in {}", zip_path.display()))?;
-    let root = scanned.root_name().to_string();
-    let lua = scanned.main_lua();
-    let default_id = sanitize_id(&root);
-
+fn inspect_extra_and_icon(
+    root: &str,
+    default_id: &str,
+    mut read_subfile: impl FnMut(&str, usize) -> Option<(String, String, Vec<u8>)>,
+) -> (ExtraMetadata, String, Option<String>, Option<Vec<u8>>) {
     let mut extra = ExtraMetadata::default();
-    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).context("reading addon zip")?;
     let root_kdl = format!("{root}.kdl");
     for kdl_name in ["addon.kdl", root_kdl.as_str()] {
-        if let Some((label, raw)) = read_zip_subfile_ci(&mut archive, &root, kdl_name, MAX_META_FILE_BYTES) {
+        if let Some((label, _, raw)) = read_subfile(kdl_name, MAX_META_FILE_BYTES) {
             if let Ok(text) = std::str::from_utf8(&raw) {
-                extra.merge_kdl(&label, text, &default_id, &root);
+                extra.merge_kdl(&label, text, default_id, root);
             }
         }
     }
     for json_name in ["manifest.json", "addon.json"] {
-        if let Some((label, raw)) = read_zip_subfile_ci(&mut archive, &root, json_name, MAX_META_FILE_BYTES) {
+        if let Some((label, _, raw)) = read_subfile(json_name, MAX_META_FILE_BYTES) {
             if let Ok(text) = std::str::from_utf8(&raw) {
                 extra.merge_json(&label, text);
             }
         }
     }
 
-    let mut icon_path = String::new();
-    let mut icon_source: Option<String> = None;
-    let mut icon_bytes: Option<Vec<u8>> = None;
     let mut icon_candidates: Vec<String> = Vec::new();
     if let Some(ref rel) = extra.icon_rel {
         icon_candidates.push(rel.clone());
@@ -358,11 +259,14 @@ fn inspect_draft_zip_file(
     for ext in ICON_EXTENSIONS {
         icon_candidates.push(format!("icon.{ext}"));
     }
+    let mut icon_path = String::new();
+    let mut icon_source: Option<String> = None;
+    let mut icon_bytes: Option<Vec<u8>> = None;
     for candidate in icon_candidates {
-        if let Some((actual_rel, raw)) = read_zip_subfile_ci(&mut archive, &root, &candidate, MAX_PUBLISH_ICON_BYTES) {
+        if let Some((actual_rel, display_path, raw)) = read_subfile(&candidate, MAX_PUBLISH_ICON_BYTES) {
             if let Some(ext) = valid_icon_extension(Path::new(&actual_rel)) {
                 if !raw.is_empty() && has_valid_image_magic(&ext, &raw) {
-                    icon_path = format!("{ZIP_ICON_PREFIX}{actual_rel}");
+                    icon_path = display_path;
                     icon_source = Some(actual_rel);
                     icon_bytes = Some(raw);
                     break;
@@ -370,6 +274,24 @@ fn inspect_draft_zip_file(
             }
         }
     }
+    (extra, icon_path, icon_source, icon_bytes)
+}
+
+fn inspect_draft_zip_file(
+    zip_path: &Path,
+    api_spec: Option<&addon_shared::api_check::ApiSpec>,
+) -> Result<DraftZipMeta> {
+    let bytes = read_bounded_no_symlink(zip_path, MAX_PUBLISH_ZIP_BYTES as u64, "addon zip")?;
+    let scanned = installer::inspect_zip(&bytes).with_context(|| format!("in {}", zip_path.display()))?;
+    let root = scanned.root_name().to_string();
+    let lua = scanned.main_lua();
+    let default_id = sanitize_id(&root);
+
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).context("reading addon zip")?;
+    let (extra, icon_path, icon_source, icon_bytes) = inspect_extra_and_icon(&root, &default_id, |name, max| {
+        read_zip_subfile_ci(&mut archive, &root, name, max)
+            .map(|(rel, raw)| (rel.clone(), format!("{ZIP_ICON_PREFIX}{rel}"), raw))
+    });
 
     let sync_files: Vec<DraftSyncFile> = extra
         .sync_entries
@@ -455,73 +377,27 @@ fn inspect_draft_folder(dir_path: &Path, api_spec: Option<&addon_shared::api_che
     let lua = status.info().cloned().unwrap_or_default();
     let default_id = sanitize_id(&root);
 
-    let mut extra = ExtraMetadata::default();
-    let root_kdl = format!("{root}.kdl");
-    for kdl_name in ["addon.kdl", root_kdl.as_str()] {
-        if let Some((rel, full)) = find_folder_file_ci(&files, kdl_name) {
-            if let Ok(raw) = read_bounded_no_symlink(full, MAX_META_FILE_BYTES, kdl_name) {
-                if let Ok(text) = std::str::from_utf8(&raw) {
-                    extra.merge_kdl(rel, text, &default_id, &root);
-                }
-            }
-        }
-    }
-    for json_name in ["manifest.json", "addon.json"] {
-        if let Some((rel, full)) = find_folder_file_ci(&files, json_name) {
-            if let Ok(raw) = read_bounded_no_symlink(full, MAX_META_FILE_BYTES, json_name) {
-                if let Ok(text) = std::str::from_utf8(&raw) {
-                    extra.merge_json(rel, text);
-                }
-            }
-        }
-    }
-
-    let mut icon_path = String::new();
-    let mut icon_source: Option<String> = None;
-    let mut icon_bytes: Option<Vec<u8>> = None;
-    let mut icon_candidates: Vec<String> = Vec::new();
-    if let Some(ref rel) = extra.icon_rel {
-        icon_candidates.push(rel.clone());
-    }
-    for ext in ICON_EXTENSIONS {
-        icon_candidates.push(format!("icon.{ext}"));
-    }
-    for candidate in icon_candidates {
-        if let Some((actual_rel, full)) = find_folder_file_ci(&files, &candidate) {
-            if let Some(ext) = valid_icon_extension(full) {
-                if let Ok(raw) = read_bounded_no_symlink(full, MAX_PUBLISH_ICON_BYTES, "addon icon") {
-                    if !raw.is_empty() && has_valid_image_magic(&ext, &raw) {
-                        icon_path = full.to_string_lossy().into_owned();
-                        icon_source = Some(actual_rel.to_string());
-                        icon_bytes = Some(raw);
-                        break;
-                    }
-                }
-            }
-        }
-    }
+    let (extra, icon_path, icon_source, icon_bytes) = inspect_extra_and_icon(&root, &default_id, |name, max| {
+        let (rel, full) = find_folder_file_ci(&files, name)?;
+        let raw = read_bounded_no_symlink(full, max as u64, name).ok()?;
+        Some((rel.to_string(), full.to_string_lossy().into_owned(), raw))
+    });
 
     let effective_root = extra.path.clone().unwrap_or(root);
     let sync_files: Vec<DraftSyncFile> = extra
         .sync_entries
         .iter()
         .map(|entry| {
-            let resolved = resolve_local_sync_file(&addon_dir, &effective_root, entry);
-            match resolved {
-                Some((full_path, size)) => DraftSyncFile {
-                    target: entry.target.clone(),
-                    live: entry.live,
-                    file_path: full_path.to_string_lossy().into_owned(),
-                    size,
-                    included: true,
-                },
-                None => DraftSyncFile {
-                    target: entry.target.clone(),
-                    live: entry.live,
-                    file_path: String::new(),
-                    size: 0,
-                    included: false,
-                },
+            let (file_path, size, included) = match resolve_local_sync_file(&addon_dir, &effective_root, entry) {
+                Some((full_path, size)) => (full_path.to_string_lossy().into_owned(), size, true),
+                None => (String::new(), 0, false),
+            };
+            DraftSyncFile {
+                target: entry.target.clone(),
+                live: entry.live,
+                file_path,
+                size,
+                included,
             }
         })
         .collect();
@@ -637,14 +513,9 @@ fn assemble_draft_meta(parts: DraftSourceParts<'_>) -> DraftZipMeta {
     if lua.name.is_some() || lua.version.is_some() || lua.author.is_some() || lua.description.is_some() {
         metadata_sources.push("main.lua".to_string());
     }
-    for src in extra.sources {
+    for src in extra.sources.into_iter().chain(icon_source) {
         if !metadata_sources.iter().any(|s| s.eq_ignore_ascii_case(&src)) {
             metadata_sources.push(src);
-        }
-    }
-    if let Some(icon_label) = icon_source {
-        if !metadata_sources.iter().any(|s| s.eq_ignore_ascii_case(&icon_label)) {
-            metadata_sources.push(icon_label);
         }
     }
 
@@ -736,16 +607,10 @@ fn clean_non_empty(raw: Option<&str>) -> Option<String> {
 
 pub(super) fn normalize_repo_field(raw: &str) -> Option<String> {
     let mut s = raw.trim();
-    for prefix in ["https://", "http://"] {
-        if s.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
-            s = &s[prefix.len()..];
+    for prefix in ["https://", "http://", "www.", "github.com/"] {
+        if let Some(rest) = strip_prefix_ci(s, prefix) {
+            s = rest;
         }
-    }
-    if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("www.")) {
-        s = &s[4..];
-    }
-    if s.get(..11).is_some_and(|p| p.eq_ignore_ascii_case("github.com/")) {
-        s = &s[11..];
     }
     let s = s.trim_matches('/');
     let s = s.strip_suffix(".git").unwrap_or(s);
@@ -813,7 +678,7 @@ pub fn read_icon_preview_bytes(icon_path: &str, source_path: &str) -> Option<Vec
         if src.is_empty() {
             return None;
         }
-        let zip_bytes = read_bounded_no_symlink(Path::new(&src), MAX_PUBLISH_ZIP_BYTES, "addon zip").ok()?;
+        let zip_bytes = read_bounded_no_symlink(Path::new(&src), MAX_PUBLISH_ZIP_BYTES as u64, "addon zip").ok()?;
         let scanned = installer::inspect_zip(&zip_bytes).ok()?;
         let mut archive = ZipArchive::new(Cursor::new(zip_bytes.as_slice())).ok()?;
         let (_, bytes) = read_zip_subfile_ci(&mut archive, scanned.root_name(), &clean_rel, MAX_PUBLISH_ICON_BYTES)?;
@@ -821,7 +686,7 @@ pub fn read_icon_preview_bytes(icon_path: &str, source_path: &str) -> Option<Vec
     }
     let ip = PathBuf::from(&cleaned);
     let ext = valid_icon_extension(&ip)?;
-    let bytes = read_bounded_no_symlink(&ip, MAX_PUBLISH_ICON_BYTES, "addon icon").ok()?;
+    let bytes = read_bounded_no_symlink(&ip, MAX_PUBLISH_ICON_BYTES as u64, "addon icon").ok()?;
     (!bytes.is_empty() && has_valid_image_magic(&ext, &bytes)).then_some(bytes)
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{classic_src, src};
 
 #[cfg(windows)]
 const SAMPLE_ADDONS_DIR: &str = r"C:\games\My Game\AddOns";
@@ -12,6 +13,8 @@ const TMP_ADDONS_DIR: &str = "/tmp/addons";
 
 fn sample() -> Settings {
     let su_key = addon_shared::format_public_key(&ed25519_dalek::SigningKey::from_bytes(&[3u8; 32]).verifying_key());
+    let mirror_key = addon_shared::format_public_key(&ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key());
+    let local_src = src("Local server", "http://127.0.0.1:3000");
     Settings {
         default_install_dir: Some(SAMPLE_ADDONS_DIR.into()),
         auto_detect_install_dir: false,
@@ -48,29 +51,13 @@ fn sample() -> Settings {
         aac_api_spec_path: Some("/tmp/custom_api.lua".into()),
         trusted_certificate: Some("/etc/my-ca.pem".into()),
         sources: vec![
+            local_src.clone(),
             Source {
-                name: "Local server".into(),
-                url: "http://127.0.0.1:3000".into(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: false,
-            },
-            Source {
-                name: "Friend's \"mirror\"".into(),
-                url: "https://example.org/addons".into(),
-                key: Some(addon_shared::format_public_key(
-                    &ed25519_dalek::SigningKey::from_bytes(&[1; 32]).verifying_key(),
-                )),
-                kind: SourceKind::Signed,
+                key: Some(mirror_key),
                 auto_update: true,
+                ..src("Friend's \"mirror\"", "https://example.org/addons")
             },
-            Source {
-                name: "ArcheAge Classic".into(),
-                url: "https://aac.gaijin.dev".into(),
-                key: None,
-                kind: SourceKind::Classic,
-                auto_update: false,
-            },
+            classic_src("ArcheAge Classic", "https://aac.gaijin.dev"),
         ],
         seeded_sources: vec!["https://example.org/addons".into()],
         reviewed_bundled_configs: vec!["ab".repeat(32)],
@@ -102,13 +89,7 @@ fn sample() -> Settings {
             votes: Some(42),
             disabled: true,
             sha256: "ab".repeat(32),
-            source: Source {
-                name: "Local server".into(),
-                url: "http://127.0.0.1:3000".into(),
-                key: None,
-                kind: SourceKind::Signed,
-                auto_update: false,
-            },
+            source: local_src,
             install_dir: SAMPLE_ADDONS_DIR.into(),
             files: vec!["CoolAddon/init.lua".into(), "CoolAddon/sub dir/ünïcode.txt".into()],
             synced: vec![SyncedFile {
@@ -122,8 +103,7 @@ fn sample() -> Settings {
 
 #[test]
 fn round_trips_every_character() {
-    // Exercise every string-bearing KDL field against tricky tokens and boundary Unicode characters.
-    let mut all_fields_cases: Vec<String> = [
+    let mut cases: Vec<String> = [
         "", "-.5", "+.5", "-.0", "+.0", "true", "#null", "1e5", "a b", "{", "//", "/-", "r#\"x\"#",
     ]
     .into_iter()
@@ -135,8 +115,15 @@ fn round_trips_every_character() {
     ] {
         boundary.push(char::from_u32(cp).unwrap());
     }
-    all_fields_cases.push(boundary);
-    for text in all_fields_cases {
+    cases.push(boundary);
+
+    let assert_rt = |s: &Settings, label: &str| {
+        let back =
+            Settings::parse(&s.to_kdl()).unwrap_or_else(|e| panic!("unreadable for {:?}: {e:#}", preview(label)));
+        assert!(back == *s, "changed on round trip: {:?}", preview(label));
+    };
+
+    for text in cases {
         let mut s = sample();
         s.sources[0].name = text.clone();
         s.addons[0].name = text.clone();
@@ -149,29 +136,15 @@ fn round_trips_every_character() {
             target: text.clone(),
             sha256: "00".into(),
         });
-        let kdl = s.to_kdl();
-        match Settings::parse(&kdl) {
-            Ok(back) => assert!(back == s, "changed on round trip: {:?}", preview(&text)),
-            Err(e) => panic!("unreadable for {:?}: {e:#}", preview(&text)),
-        }
+        assert_rt(&s, &text);
     }
 
-    // Exhaustively sweep all 1,112,064 Unicode scalar values in 17 large chunks through one field
-    // (same coverage of `kdl_string` + `kdl` parser without duplicating work 8x across every field).
     let all: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
     for chunk in all.chunks(65_536) {
-        let text: String = chunk.iter().collect();
         let mut s = sample();
-        s.addons[0].long_description = text;
-        let kdl = s.to_kdl();
-        match Settings::parse(&kdl) {
-            Ok(back) => assert!(
-                back == s,
-                "changed on round trip: {:?}",
-                preview(&s.addons[0].long_description)
-            ),
-            Err(e) => panic!("unreadable for {:?}: {e:#}", preview(&s.addons[0].long_description)),
-        }
+        s.addons[0].long_description = chunk.iter().collect();
+        let label = s.addons[0].long_description.clone();
+        assert_rt(&s, &label);
     }
 }
 
@@ -182,7 +155,7 @@ fn preview(s: &str) -> String {
 #[test]
 fn reads_hand_written_file() {
     let dir_kdl = kdl_string(TMP_ADDONS_DIR);
-    let text = format!(
+    let s = Settings::parse(&format!(
         r#"
             default-install-dir {dir_kdl}
             source "A" url="http://a:1"
@@ -193,36 +166,55 @@ fn reads_hand_written_file() {
                 files {{ file "x/a.txt"; }}
             }}
         "#
-    );
-    let s = Settings::parse(&text).unwrap();
+    ))
+    .unwrap();
     assert_eq!(s.default_install_dir, Some(PathBuf::from(TMP_ADDONS_DIR)));
-    assert_eq!(s.addons[0].name, "x");
+    assert_eq!(
+        (s.addons[0].name.as_str(), s.auto_update, s.update_interval_minutes),
+        ("x", true, 30)
+    );
     assert_eq!(s.addons[0].files, vec!["x/a.txt"]);
     assert!(s.addons[0].synced.is_empty());
-    assert!(s.auto_update);
-    assert_eq!(s.update_interval_minutes, 30);
 
     let s = Settings::parse("auto-update #false interval-minutes=5").unwrap();
-    assert!(!s.auto_update);
-    assert_eq!(s.update_interval_minutes, 5);
-    assert!(Settings::parse("auto-update #true interval-minutes=0").is_err());
-    assert!(Settings::parse("auto-update \"yes\"").is_err());
-    assert_eq!(s.accent, DEFAULT_ACCENT);
-    assert!(!s.allow_http && !s.allow_unsigned);
+    assert_eq!(
+        (
+            s.auto_update,
+            s.update_interval_minutes,
+            s.accent.as_str(),
+            s.allow_http,
+            s.allow_unsigned
+        ),
+        (false, 5, DEFAULT_ACCENT, false, false)
+    );
+
     let s = Settings::parse("appearance accent=\"#ABC\"\ndevelopment allow-http=#true").unwrap();
-    assert_eq!(s.accent, "#aabbcc");
-    assert!(s.allow_http && !s.allow_unsigned);
-    assert!(Settings::parse("appearance accent=\"blue\"").is_err());
-    assert_eq!(s.renderer, Renderer::OpenGl);
-    let s = Settings::parse("appearance renderer=\"software\"").unwrap();
-    assert_eq!((s.renderer, s.accent.as_str()), (Renderer::Software, DEFAULT_ACCENT));
-    let s = Settings::parse("appearance renderer=\"opengl\"").unwrap();
-    assert_eq!((s.renderer, s.accent.as_str()), (Renderer::OpenGl, DEFAULT_ACCENT));
-    assert!(Settings::parse("appearance renderer=\"vulkan\"").is_err());
+    assert_eq!(
+        (s.accent.as_str(), s.allow_http, s.allow_unsigned, s.renderer),
+        ("#aabbcc", true, false, Renderer::OpenGl)
+    );
+
+    for (raw, expected) in [
+        ("appearance renderer=\"software\"", Renderer::Software),
+        ("appearance renderer=\"opengl\"", Renderer::OpenGl),
+    ] {
+        let s = Settings::parse(raw).unwrap();
+        assert_eq!((s.renderer, s.accent.as_str()), (expected, DEFAULT_ACCENT));
+    }
+
     let s = Settings::parse("list sort=\"status\" order=\"descending\" installed-first=#false").unwrap();
     assert_eq!((s.sort, s.descending, s.installed_first), (SortBy::Status, true, false));
-    assert!(Settings::parse("list sort=\"colour\"").is_err());
-    assert!(Settings::parse("source \"A\" url=\"https://a\" key=\"nope\"").is_err());
+
+    for bad in [
+        "auto-update #true interval-minutes=0",
+        "auto-update \"yes\"",
+        "appearance accent=\"blue\"",
+        "appearance renderer=\"vulkan\"",
+        "list sort=\"colour\"",
+        "source \"A\" url=\"https://a\" key=\"nope\"",
+    ] {
+        assert!(Settings::parse(bad).is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -244,44 +236,34 @@ fn save_and_load() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "only you can read the settings");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }
 
 #[test]
 fn highest_install_prefers_numeric_suffix() {
-    let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    assert_eq!(
-        pick_highest_install(&m(&["AAClassic", "AAClassic2", "AAClassic10"])).unwrap(),
-        "AAClassic10"
-    );
-    assert_eq!(
-        pick_highest_install(&m(&["AAClassic0", "AAClassic"])).unwrap(),
-        "AAClassic0"
-    );
-    assert_eq!(
-        pick_highest_install(&m(&["AAClassic", "AAClassic0"])).unwrap(),
-        "AAClassic0"
-    );
-    assert_eq!(
-        pick_highest_install(&m(&["AAClassicBeta", "AAClassic2"])).unwrap(),
-        "AAClassicBeta"
-    );
-    assert!(pick_highest_install(&[]).is_none());
+    for (names, expected) in [
+        (&["AAClassic", "AAClassic2", "AAClassic10"][..], Some("AAClassic10")),
+        (&["AAClassic0", "AAClassic"][..], Some("AAClassic0")),
+        (&["AAClassic", "AAClassic0"][..], Some("AAClassic0")),
+        (&["AAClassicBeta", "AAClassic2"][..], Some("AAClassicBeta")),
+        (&[][..], None),
+    ] {
+        let v: Vec<String> = names.iter().map(|s| (*s).into()).collect();
+        assert_eq!(pick_highest_install(&v).as_deref(), expected, "{names:?}");
+    }
 }
 
 #[test]
 fn detects_aac_addon_folders_for_windows_and_linux() {
-    let win_root = tempfile::tempdir().unwrap();
-    let win_home = tempfile::tempdir().unwrap();
+    let (win_root, win_home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     assert_eq!(
         detect_aac_addon_dir_windows(Some(win_home.path()), None, win_root.path()),
         None
     );
-    std::fs::create_dir(win_root.path().join("AAClassic")).unwrap();
-    std::fs::create_dir(win_root.path().join("AAClassic2")).unwrap();
-    std::fs::create_dir(win_root.path().join("AAClassic10")).unwrap();
+    for d in ["AAClassic", "AAClassic2", "AAClassic10"] {
+        std::fs::create_dir(win_root.path().join(d)).unwrap();
+    }
     assert_eq!(
         detect_aac_addon_dir_windows(Some(win_home.path()), None, win_root.path()),
         Some(win_root.path().join("AAClassic10").join("Documents").join("Addon"))
@@ -291,7 +273,7 @@ fn detects_aac_addon_folders_for_windows_and_linux() {
     std::fs::create_dir_all(&docs_addon).unwrap();
     assert_eq!(
         detect_aac_addon_dir_windows(Some(win_home.path()), None, win_root.path()),
-        Some(docs_addon.clone())
+        Some(docs_addon)
     );
 
     let onedrive_addon = win_home
@@ -326,34 +308,39 @@ fn bundled_config_applies_first_run_and_seeds_new_sources_without_readding_remov
                 appearance accent="#ff7eb6"
                 list view="grid" sort="downloads"
                 auto-update #true interval-minutes=15
-                "##
+            "##
         ),
     )
     .unwrap();
 
     let (bundled, sha) = BundledConfig::load(&bundled_path).unwrap().expect("file exists");
-    assert_eq!(sha.len(), 64);
-    assert_eq!(bundled.sources.len(), 1);
-    assert_eq!(bundled.sources[0].url, "https://addons.guild.example");
+    assert_eq!(
+        (sha.len(), bundled.sources.len(), bundled.sources[0].url.as_str()),
+        (64, 1, "https://addons.guild.example")
+    );
 
     let mut s = Settings::first_run();
-    let summary = bundled.summary_lines(&s, true);
-    assert!(
-        summary
-            .iter()
-            .any(|l| l.contains("Guild Addons") && l.contains(&pub_key)),
-        "{summary:?}"
-    );
+    assert!(bundled
+        .summary_lines(&s, true)
+        .iter()
+        .any(|l| l.contains("Guild Addons") && l.contains(&pub_key)));
     assert!(s.apply_bundled(&bundled, true));
     s.mark_bundled_reviewed(&sha);
     assert!(s.is_bundled_reviewed(&sha));
-    assert_eq!(s.accent, "#ff7eb6");
-    assert_eq!(s.view_mode, ViewMode::Grid);
-    assert_eq!(s.sort, SortBy::Downloads);
-    assert_eq!(s.update_interval_minutes, 15);
-    assert_eq!(s.sources.len(), 2);
-    assert_eq!(s.sources[0].url, crate::api::CLASSIC_CATALOG_URL);
-    assert_eq!(s.sources[1].name, "Guild Addons");
+    assert_eq!(
+        (
+            s.accent.as_str(),
+            s.view_mode,
+            s.sort,
+            s.update_interval_minutes,
+            s.sources.len()
+        ),
+        ("#ff7eb6", ViewMode::Grid, SortBy::Downloads, 15, 2)
+    );
+    assert_eq!(
+        (s.sources[0].url.as_str(), s.sources[1].name.as_str()),
+        (crate::api::CLASSIC_CATALOG_URL, "Guild Addons")
+    );
     assert_eq!(s.selected_source.as_deref(), Some("https://addons.guild.example"));
     assert_eq!(s.seeded_sources, vec!["https://addons.guild.example"]);
 
@@ -366,10 +353,7 @@ fn bundled_config_applies_first_run_and_seeds_new_sources_without_readding_remov
     assert!(s.sources.iter().all(|src| src.url != "https://addons.guild.example"));
 
     let bundled2 = BundledConfig::parse(&format!(
-        r#"
-            source "Guild Addons" url="https://addons.guild.example" key="{pub_key}"
-            source "Mirror" url="https://mirror.guild.example" key="{pub_key}"
-            "#
+        "source \"Guild Addons\" url=\"https://addons.guild.example\" key=\"{pub_key}\"\nsource \"Mirror\" url=\"https://mirror.guild.example\" key=\"{pub_key}\"\n"
     ))
     .unwrap();
     assert!(s.apply_bundled(&bundled2, false));
@@ -377,16 +361,12 @@ fn bundled_config_applies_first_run_and_seeds_new_sources_without_readding_remov
     assert!(s.sources.iter().all(|src| src.url != "https://addons.guild.example"));
 
     let guild_only = BundledConfig::parse(&format!(
-        r#"
-            include-classic-catalog #false
-            source "Guild Only" url="https://only.guild.example" key="{pub_key}"
-            "#
+        "include-classic-catalog #false\nsource \"Guild Only\" url=\"https://only.guild.example\" key=\"{pub_key}\"\n"
     ))
     .unwrap();
     let mut s2 = Settings::first_run();
     assert!(s2.apply_bundled(&guild_only, true));
-    assert_eq!(s2.sources.len(), 1);
-    assert_eq!(s2.sources[0].name, "Guild Only");
+    assert_eq!((s2.sources.len(), s2.sources[0].name.as_str()), (1, "Guild Only"));
 }
 
 #[test]
@@ -420,8 +400,10 @@ fn bundled_config_rejects_unsafe_directives_and_files() {
             "source \"FakeClassic\" url=\"https://evil.example\" kind=\"classic\"".into(),
         ),
     ] {
-        let err = BundledConfig::parse(&kdl).unwrap_err().to_string();
-        assert!(!err.is_empty(), "{label} should be rejected");
+        assert!(
+            !BundledConfig::parse(&kdl).unwrap_err().to_string().is_empty(),
+            "{label}"
+        );
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -448,37 +430,38 @@ fn bundled_config_rejects_unsafe_directives_and_files() {
 #[test]
 fn window_size_and_tray_notifications_round_trip() {
     let mut s = Settings::default();
-    assert!(s.tray_notifications);
-    assert_eq!(s.window_width, None);
-    assert_eq!(s.window_height, None);
+    assert_eq!(
+        (s.tray_notifications, s.window_width, s.window_height),
+        (true, None, None)
+    );
 
     s.window_width = Some(1280);
     s.window_height = Some(820);
     s.tray_notifications = false;
     let kdl = s.to_kdl();
-    assert!(kdl.contains("window width=1280 height=820"), "{kdl}");
-    assert!(kdl.contains("notifications=#false"), "{kdl}");
-
-    let loaded = Settings::parse(&kdl).unwrap();
-    assert_eq!(loaded.window_width, Some(1280));
-    assert_eq!(loaded.window_height, Some(820));
-    assert!(!loaded.tray_notifications);
-
-    let clamped = Settings::parse("window width=100 height=99999\n").unwrap();
-    assert_eq!(clamped.window_width, Some(MIN_WINDOW_WIDTH));
-    assert_eq!(clamped.window_height, Some(MAX_WINDOW_HEIGHT));
     assert!(
-        clamped.tray_notifications,
-        "notifications defaults to true when omitted"
+        kdl.contains("window width=1280 height=820") && kdl.contains("notifications=#false"),
+        "{kdl}"
     );
 
-    // Partial window dimensions must normalize to `(None, None)` so `Settings::save` round-trips cleanly.
+    let loaded = Settings::parse(&kdl).unwrap();
+    assert_eq!(
+        (loaded.window_width, loaded.window_height, loaded.tray_notifications),
+        (Some(1280), Some(820), false)
+    );
+
+    let clamped = Settings::parse("window width=100 height=99999\n").unwrap();
+    assert_eq!(
+        (clamped.window_width, clamped.window_height, clamped.tray_notifications),
+        (Some(MIN_WINDOW_WIDTH), Some(MAX_WINDOW_HEIGHT), true)
+    );
+
     for partial in ["window width=1280\n", "window height=820\n"] {
         let parsed = Settings::parse(partial).unwrap();
-        assert_eq!(parsed.window_width, None, "{partial}");
-        assert_eq!(parsed.window_height, None, "{partial}");
+        assert_eq!((parsed.window_width, parsed.window_height), (None, None), "{partial}");
         assert_eq!(Settings::parse(&parsed.to_kdl()).unwrap(), parsed);
     }
-    assert!(Settings::parse("window width=-10 height=800\n").is_err());
-    assert!(Settings::parse("window width=\"wide\" height=800\n").is_err());
+    for bad in ["window width=-10 height=800\n", "window width=\"wide\" height=800\n"] {
+        assert!(Settings::parse(bad).is_err(), "{bad}");
+    }
 }

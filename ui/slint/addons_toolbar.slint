@@ -3,7 +3,7 @@
 import { Colors } from "theme.slint";
 import { SettingsState } from "state.slint";
 import { IconButton } from "icons.slint";
-import { AccentButton, FilterPill, SelectBox, SoftButton, ViewToggleButton } from "controls.slint";
+import { AccentButton, FilterPill, SelectBox, SoftButton, ViewToggleButton, VCenter } from "controls.slint";
 
 export component AddonsToolbar inherits Rectangle {
     in property <string> selected-source;
@@ -46,8 +46,7 @@ export component AddonsToolbar inherits Rectangle {
             spacing: 7px;
             alignment: start;
 
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 FilterPill {
                     label: "All";
                     count: root.count-all;
@@ -55,8 +54,7 @@ export component AddonsToolbar inherits Rectangle {
                     clicked => { root.filter-index = 0; root.set-filter(0); }
                 }
             }
-            if root.selected-source != "__dashboard__": VerticalLayout {
-                alignment: center;
+            if root.selected-source != "__dashboard__": VCenter {
                 FilterPill {
                     label: "Installed";
                     count: root.count-installed;
@@ -64,8 +62,7 @@ export component AddonsToolbar inherits Rectangle {
                     clicked => { root.filter-index = 1; root.set-filter(1); }
                 }
             }
-            if root.count-updates > 0 || root.filter-index == 2: VerticalLayout {
-                alignment: center;
+            if root.count-updates > 0 || root.filter-index == 2: VCenter {
                 FilterPill {
                     label: "Updates";
                     count: root.count-updates;
@@ -74,8 +71,7 @@ export component AddonsToolbar inherits Rectangle {
                     clicked => { root.filter-index = 2; root.set-filter(2); }
                 }
             }
-            if root.count-disabled > 0 || root.filter-index == 3: VerticalLayout {
-                alignment: center;
+            if root.count-disabled > 0 || root.filter-index == 3: VCenter {
                 FilterPill {
                     label: "Disabled";
                     count: root.count-disabled;
@@ -83,8 +79,7 @@ export component AddonsToolbar inherits Rectangle {
                     clicked => { root.filter-index = 3; root.set-filter(3); }
                 }
             }
-            if root.count-warnings > 0 || root.filter-index == 4: VerticalLayout {
-                alignment: center;
+            if root.count-warnings > 0 || root.filter-index == 4: VCenter {
                 FilterPill {
                     label: "Warnings";
                     count: root.count-warnings;
@@ -93,30 +88,25 @@ export component AddonsToolbar inherits Rectangle {
                     clicked => { root.filter-index = 4; root.set-filter(4); }
                 }
             }
-            if (root.selected-source == "__dashboard__" || root.filter-index == 1 || root.filter-index == 3) && root.count-disabled > 0 && !root.compact-window: VerticalLayout {
-                alignment: center;
+            if (root.selected-source == "__dashboard__" || root.filter-index == 1 || root.filter-index == 3) && root.count-disabled > 0 && !root.compact-window: VCenter {
                 SoftButton {
                     text: "Enable all";
-                    height: 26px;
-                    text-size: 12px;
+                    size: "sm";
                     pad-x: 9px;
                     enabled: !root.busy;
                     clicked => { root.bulk-set-enabled(true); }
                 }
             }
-            if (root.selected-source == "__dashboard__" || root.filter-index == 1 || root.filter-index == 3) && root.count-installed > root.count-disabled && !root.compact-window: VerticalLayout {
-                alignment: center;
+            if (root.selected-source == "__dashboard__" || root.filter-index == 1 || root.filter-index == 3) && root.count-installed > root.count-disabled && !root.compact-window: VCenter {
                 SoftButton {
                     text: "Disable all";
-                    height: 26px;
-                    text-size: 12px;
+                    size: "sm";
                     pad-x: 9px;
                     enabled: !root.busy;
                     clicked => { root.bulk-set-enabled(false); }
                 }
             }
-            if (root.search != "" || root.filter-index != 0) && root.total-addon-count > 0: VerticalLayout {
-                alignment: center;
+            if (root.search != "" || root.filter-index != 0) && root.total-addon-count > 0: VCenter {
                 Text {
                     text: root.addon-count + " of " + root.total-addon-count;
                     color: Colors.muted;
@@ -133,8 +123,7 @@ export component AddonsToolbar inherits Rectangle {
             height: 30px;
             spacing: 7px;
 
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 SelectBox {
                     width: 124px;
                     height: 30px;
@@ -144,8 +133,7 @@ export component AddonsToolbar inherits Rectangle {
                     selected => { root.set-sort(self.current-index, root.sort-descending); }
                 }
             }
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 IconButton {
                     size: 30px;
                     icon: root.sort-descending ? "sort-desc" : "sort-asc";
@@ -159,8 +147,7 @@ export component AddonsToolbar inherits Rectangle {
                 }
             }
             if root.compact-window: Rectangle { horizontal-stretch: 1; }
-            VerticalLayout {
-                alignment: center;
+            VCenter {
                 ViewToggleButton {
                     height: 30px;
                     grid-view: root.grid-view;

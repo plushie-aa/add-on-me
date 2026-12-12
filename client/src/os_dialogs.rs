@@ -5,15 +5,15 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 #[derive(Clone, Copy)]
-pub struct FileDialogSpec {
-    pub title: &'static str,
-    pub filter_name: &'static str,
-    pub extensions: &'static [&'static str],
-    pub default_name: &'static str,
+pub struct FileDialogSpec<'a> {
+    pub title: &'a str,
+    pub filter_name: &'a str,
+    pub extensions: &'a [&'a str],
+    pub default_name: &'a str,
     pub save: bool,
 }
 
-pub const ZIP_DIALOG: FileDialogSpec = FileDialogSpec {
+pub const ZIP_DIALOG: FileDialogSpec<'static> = FileDialogSpec {
     title: "Choose an addon zip",
     filter_name: "Addon zips",
     extensions: &["zip"],
@@ -21,7 +21,7 @@ pub const ZIP_DIALOG: FileDialogSpec = FileDialogSpec {
     save: false,
 };
 
-pub const ICON_DIALOG: FileDialogSpec = FileDialogSpec {
+pub const ICON_DIALOG: FileDialogSpec<'static> = FileDialogSpec {
     title: "Choose an addon icon",
     filter_name: "Images",
     extensions: &["png", "webp", "jpg", "jpeg"],
@@ -29,7 +29,7 @@ pub const ICON_DIALOG: FileDialogSpec = FileDialogSpec {
     save: false,
 };
 
-pub const OPEN_PROFILE_DIALOG: FileDialogSpec = FileDialogSpec {
+pub const OPEN_PROFILE_DIALOG: FileDialogSpec<'static> = FileDialogSpec {
     title: "Import addon profile",
     filter_name: "Addon profiles",
     extensions: &["kdl"],
@@ -37,7 +37,7 @@ pub const OPEN_PROFILE_DIALOG: FileDialogSpec = FileDialogSpec {
     save: false,
 };
 
-pub const SAVE_PROFILE_DIALOG: FileDialogSpec = FileDialogSpec {
+pub const SAVE_PROFILE_DIALOG: FileDialogSpec<'static> = FileDialogSpec {
     title: "Export addon profile",
     filter_name: "Addon profiles",
     extensions: &["kdl"],
@@ -45,7 +45,7 @@ pub const SAVE_PROFILE_DIALOG: FileDialogSpec = FileDialogSpec {
     save: true,
 };
 
-pub const SYNC_FILE_DIALOG: FileDialogSpec = FileDialogSpec {
+pub const SYNC_FILE_DIALOG: FileDialogSpec<'static> = FileDialogSpec {
     title: "Choose a file to sync with this addon",
     filter_name: "All files",
     extensions: &[],
@@ -166,7 +166,7 @@ pub fn file_chooser() -> Option<&'static str> {
 }
 
 /// Shows one native open/save file dialog described by `spec` via `rfd`.
-pub fn choose_file(spec: FileDialogSpec) -> Option<String> {
+pub fn choose_file(spec: FileDialogSpec<'_>) -> Option<String> {
     let mut dialog = rfd::FileDialog::new().set_title(spec.title);
     if !spec.extensions.is_empty() {
         dialog = dialog.add_filter(spec.filter_name, spec.extensions);
@@ -179,20 +179,6 @@ pub fn choose_file(spec: FileDialogSpec) -> Option<String> {
     } else {
         dialog.pick_file()
     }?;
-    let path = picked.to_string_lossy().trim().to_string();
-    (!path.is_empty()).then_some(path)
-}
-
-/// Shows one native save-file dialog with a dynamic suggested filename via `rfd`.
-pub fn choose_save_file(title: &str, filter_name: &str, extensions: &[&str], default_name: &str) -> Option<String> {
-    let mut dialog = rfd::FileDialog::new().set_title(title);
-    if !extensions.is_empty() {
-        dialog = dialog.add_filter(filter_name, extensions);
-    }
-    if !default_name.is_empty() {
-        dialog = dialog.set_file_name(default_name);
-    }
-    let picked = dialog.save_file()?;
     let path = picked.to_string_lossy().trim().to_string();
     (!path.is_empty()).then_some(path)
 }
@@ -224,60 +210,37 @@ pub fn is_unc_path(path: &Path) -> bool {
     is_unc_str(&path.to_string_lossy())
 }
 
-/// Validates a file path dropped onto the window for "Install from file".
-pub fn validate_dropped_zip_path(path: &Path) -> Result<String, String> {
+/// Validates a dropped `.zip` file (or addon folder when `allow_dir` is true).
+pub fn validate_dropped_path(path: &Path, allow_dir: bool) -> Result<String, String> {
+    let unc_err = || "Network/UNC paths cannot be dropped here; copy the addon locally first.".to_string();
     if is_unc_path(path) {
-        return Err("Network/UNC paths cannot be dropped here; copy the file locally first.".into());
-    }
-    let meta = std::fs::symlink_metadata(path).map_err(|_| "Could not access dropped file.".to_string())?;
-    if meta.file_type().is_symlink() {
-        return Err("Refusing to open a symlinked file.".into());
-    }
-    if meta.is_dir() {
-        return Err("Drop a .zip file, not a folder.".into());
-    }
-    if !meta.is_file() {
-        return Err("Drop a regular .zip file.".into());
-    }
-    let canonical = std::fs::canonicalize(path).map_err(|_| "Could not resolve dropped file path.".to_string())?;
-    if is_canonical_unc_or_device(&canonical) {
-        return Err("Network/UNC paths cannot be dropped here; copy the file locally first.".into());
-    }
-    let is_zip = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-    if !is_zip {
-        return Err("Only .zip addon files can be dropped here.".into());
-    }
-    Ok(path.to_string_lossy().into_owned())
-}
-
-/// Validates a `.zip` file or addon folder dropped onto Publish Studio.
-pub fn validate_dropped_publish_path(path: &Path) -> Result<String, String> {
-    if is_unc_path(path) {
-        return Err("Network/UNC paths cannot be dropped here; copy the addon locally first.".into());
+        return Err(unc_err());
     }
     let meta = std::fs::symlink_metadata(path).map_err(|_| "Could not access dropped path.".to_string())?;
     if meta.file_type().is_symlink() {
         return Err("Refusing to open a symlinked file or folder.".into());
     }
+    if meta.is_dir() && !allow_dir {
+        return Err("Drop a .zip file, not a folder.".into());
+    }
     let canonical = std::fs::canonicalize(path).map_err(|_| "Could not resolve dropped path.".to_string())?;
     if is_canonical_unc_or_device(&canonical) {
-        return Err("Network/UNC paths cannot be dropped here; copy the addon locally first.".into());
+        return Err(unc_err());
     }
     if meta.is_dir() {
         return Ok(path.to_string_lossy().into_owned());
     }
-    if !meta.is_file() {
-        return Err("Drop an addon .zip archive or addon folder here.".into());
-    }
-    let is_zip = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let is_zip = meta.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     if !is_zip {
-        return Err("Drop an addon .zip archive or addon folder here.".into());
+        return Err(if allow_dir {
+            "Drop an addon .zip archive or addon folder here.".into()
+        } else {
+            "Only .zip addon files can be dropped here.".into()
+        });
     }
     Ok(path.to_string_lossy().into_owned())
 }
@@ -291,34 +254,40 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let zip = tmp.path().join("MyAddon.ZIP");
         std::fs::write(&zip, b"zip").unwrap();
-        assert_eq!(validate_dropped_zip_path(&zip).unwrap(), zip.to_string_lossy());
-        assert_eq!(validate_dropped_publish_path(&zip).unwrap(), zip.to_string_lossy());
+        assert_eq!(validate_dropped_path(&zip, false).unwrap(), zip.to_string_lossy());
+        assert_eq!(validate_dropped_path(&zip, true).unwrap(), zip.to_string_lossy());
         assert_eq!(
-            validate_dropped_publish_path(tmp.path()).unwrap(),
+            validate_dropped_path(tmp.path(), true).unwrap(),
             tmp.path().to_string_lossy()
         );
 
         let txt = tmp.path().join("readme.txt");
         std::fs::write(&txt, b"hi").unwrap();
-        assert!(validate_dropped_zip_path(&txt).unwrap_err().contains(".zip"));
-        assert!(validate_dropped_publish_path(&txt).unwrap_err().contains(".zip"));
+        assert!(validate_dropped_path(&txt, false).unwrap_err().contains(".zip"));
+        assert!(validate_dropped_path(&txt, true).unwrap_err().contains(".zip"));
 
-        assert!(validate_dropped_zip_path(tmp.path())
+        assert!(validate_dropped_path(tmp.path(), false)
             .unwrap_err()
             .contains("not a folder"));
 
-        assert!(validate_dropped_zip_path(Path::new(r"\\evil.example\share\addon.zip"))
+        assert!(
+            validate_dropped_path(Path::new(r"\\evil.example\share\addon.zip"), false)
+                .unwrap_err()
+                .contains("Network/UNC")
+        );
+        assert!(
+            validate_dropped_path(Path::new(r"\/evil.example\share\addon.zip"), false)
+                .unwrap_err()
+                .contains("Network/UNC")
+        );
+        assert!(
+            validate_dropped_path(Path::new(r"/\evil.example/share/addon.zip"), false)
+                .unwrap_err()
+                .contains("Network/UNC")
+        );
+        assert!(validate_dropped_path(Path::new("//evil.example/share/MyAddon"), true)
             .unwrap_err()
             .contains("Network/UNC"));
-        assert!(validate_dropped_zip_path(Path::new(r"\/evil.example\share\addon.zip"))
-            .unwrap_err()
-            .contains("Network/UNC"));
-        assert!(validate_dropped_zip_path(Path::new(r"/\evil.example/share/addon.zip"))
-            .unwrap_err()
-            .contains("Network/UNC"));
-        assert!(validate_dropped_publish_path(Path::new("//evil.example/share/MyAddon"))
-            .unwrap_err()
-            .contains("Network/UNC"));
-        assert!(validate_dropped_zip_path(&tmp.path().join("does-not-exist.zip")).is_err());
+        assert!(validate_dropped_path(&tmp.path().join("does-not-exist.zip"), false).is_err());
     }
 }

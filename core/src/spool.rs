@@ -220,15 +220,10 @@ mod tests {
 
     #[test]
     fn spilled_zip_can_be_inspected_and_installed_via_reader() {
-        let mut zip_buf = Vec::new();
-        {
-            let mut zw = zip::ZipWriter::new(Cursor::new(&mut zip_buf));
-            let opts = zip::write::SimpleFileOptions::default();
-            zw.start_file("SpillMod/main.lua", opts).unwrap();
-            zw.write_all(b"return { name = 'SpillMod', version = '1.0', OnLoad = function() end }\n")
-                .unwrap();
-            zw.finish().unwrap();
-        }
+        let zip_buf = crate::test_support::make_zip(&[(
+            "SpillMod/main.lua",
+            b"return { name = 'SpillMod', version = '1.0', OnLoad = function() end }\n",
+        )]);
         // Force spill with a tiny threshold (32 bytes).
         let mut w = SpoolWriter::new(0, 32);
         for chunk in zip_buf.chunks(16) {

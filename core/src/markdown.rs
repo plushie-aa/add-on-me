@@ -1,7 +1,7 @@
 //! GFM-to-block converter (`pulldown-cmark`) and safe image loader for rendering READMEs and release notes in Slint.
 
 use std::{
-    io::{Cursor, Read},
+    io::Cursor,
     path::{Path, PathBuf},
 };
 
@@ -334,8 +334,12 @@ impl Builder {
 
         while let Some(lt) = cursor.find('<') {
             let before = &cursor[..lt];
-            if is_block && skip_tag.is_none() && !before.trim().is_empty() {
-                self.push_text(&decode_basic_entities(before));
+            if is_block && skip_tag.is_none() {
+                if !before.trim().is_empty() {
+                    self.push_text(&decode_basic_entities(before));
+                } else if !before.is_empty() && !self.buf.is_empty() && !self.buf.ends_with([' ', '\n']) {
+                    self.push_text(" ");
+                }
             }
             let after_lt = &cursor[lt + 1..];
             let Some(gt) = after_lt.find('>') else {
@@ -344,92 +348,57 @@ impl Builder {
             };
             let inner = after_lt[..gt].trim();
             cursor = &after_lt[gt + 1..];
-
             if inner.is_empty() || inner.starts_with("!--") {
                 continue;
             }
-            let lower = inner.to_ascii_lowercase();
-            let tag_name = lower
-                .split(|c: char| c.is_whitespace() || c == '/')
-                .next()
-                .unwrap_or("");
+            let (is_close, rest) = inner
+                .strip_prefix('/')
+                .map_or((false, inner), |r| (true, r.trim_start()));
+            let name_end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '/')
+                .unwrap_or(rest.len());
+            let tag = rest[..name_end].to_ascii_lowercase();
+            let attrs = &rest[name_end..];
 
             if let Some(closing) = skip_tag {
-                if tag_name == closing {
+                if is_close && tag == closing {
                     skip_tag = None;
                 }
                 continue;
             }
-            if tag_name == "script" {
-                skip_tag = Some("/script");
-                continue;
-            }
-            if tag_name == "style" {
-                skip_tag = Some("/style");
-                continue;
-            }
-
-            if matches!(lower.as_str(), "hr" | "hr/" | "hr /") {
-                if is_block {
+            match (is_close, tag.as_str()) {
+                (false, "script") => skip_tag = Some("script"),
+                (false, "style") => skip_tag = Some("style"),
+                (false, "hr") if is_block => {
                     self.flush_list_item();
                     self.push_block(Block::simple("rule", String::new()));
                 }
-                continue;
-            }
-            if matches!(lower.as_str(), "br" | "br/" | "br /") {
-                self.push_text("\n");
-                continue;
-            }
-            if matches!(lower.as_str(), "/p" | "/div" | "/summary" | "/li") {
-                if !self.buf.is_empty() && !self.buf.ends_with('\n') {
+                (false, "br") => self.push_text("\n"),
+                (true, "p" | "div" | "summary" | "li") if !self.buf.is_empty() && !self.buf.ends_with('\n') => {
                     self.push_text("\n");
                 }
-                continue;
-            }
-
-            // Extract `<img src="..." alt="...">`.
-            if lower.starts_with("img")
-                && matches!(
-                    lower.as_bytes().get(3),
-                    Some(b' ' | b'\t' | b'\n' | b'\r' | b'/') | None
-                )
-            {
-                let attrs = &inner[3..];
-                if let Some(src) = parse_html_attr(attrs, "src") {
-                    let url = clean_image_dest(&src);
-                    if !url.is_empty() {
+                (false, "img") => {
+                    if let Some(url) = parse_html_attr(attrs, "src")
+                        .map(|s| clean_image_dest(&s))
+                        .filter(|u| !u.is_empty())
+                    {
                         let alt = parse_html_attr(attrs, "alt")
                             .map(|a| decode_basic_entities(a.trim()))
                             .unwrap_or_default();
                         self.pending_images.push((alt, url));
                     }
                 }
-                continue;
-            }
-
-            // Detect inline/block HTML headings (`<h1>`..`<h6>`).
-            if let Some(kind) = html_heading_open(&lower) {
-                self.flush_list_item();
-                self.html_heading_kind = Some(kind);
-                // If the same HTML block also carries inner text before `</hN>`, capture it.
-                if is_block {
-                    if let Some(close_idx) = find_html_heading_close(cursor) {
-                        let heading_text = strip_simple_tags(&cursor[..close_idx]);
-                        let clean = normalize_whitespace(&decode_basic_entities(&heading_text));
-                        if !clean.is_empty() {
-                            self.push_block(Block::simple(kind, clean));
-                        }
-                        self.html_heading_kind = None;
-                        if let Some(close_gt) = cursor[close_idx..].find('>') {
-                            cursor = &cursor[close_idx + close_gt + 1..];
+                _ => {
+                    if let Some(kind) = html_heading_kind(&tag) {
+                        if is_close {
+                            if let Some(open_kind) = self.html_heading_kind.take() {
+                                self.flush_text_block(open_kind);
+                            }
+                        } else {
+                            self.flush_list_item();
+                            self.html_heading_kind = Some(kind);
                         }
                     }
-                }
-                continue;
-            }
-            if html_heading_close(&lower) {
-                if let Some(kind) = self.html_heading_kind.take() {
-                    self.flush_text_block(kind);
                 }
             }
         }
@@ -654,48 +623,13 @@ fn normalize_whitespace(s: &str) -> String {
     out
 }
 
-fn html_heading_open(lower_inner: &str) -> Option<&'static str> {
-    for (tag, kind) in [
-        ("h1", "h1"),
-        ("h2", "h2"),
-        ("h3", "h3"),
-        ("h4", "h3"),
-        ("h5", "h3"),
-        ("h6", "h3"),
-    ] {
-        if lower_inner == tag
-            || (lower_inner.starts_with(tag) && matches!(lower_inner.as_bytes().get(tag.len()), Some(b' ' | b'\t')))
-        {
-            return Some(kind);
-        }
+fn html_heading_kind(tag: &str) -> Option<&'static str> {
+    match tag {
+        "h1" => Some("h1"),
+        "h2" => Some("h2"),
+        "h3" | "h4" | "h5" | "h6" => Some("h3"),
+        _ => None,
     }
-    None
-}
-
-fn html_heading_close(lower_inner: &str) -> bool {
-    matches!(lower_inner, "/h1" | "/h2" | "/h3" | "/h4" | "/h5" | "/h6")
-}
-
-fn find_html_heading_close(s: &str) -> Option<usize> {
-    let lower = s.to_ascii_lowercase();
-    ["</h1", "</h2", "</h3", "</h4", "</h5", "</h6"]
-        .into_iter()
-        .filter_map(|tag| lower.find(tag))
-        .min()
-}
-
-fn strip_simple_tags(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out
 }
 
 fn strip_html_comments(raw: &str) -> std::borrow::Cow<'_, str> {
@@ -723,48 +657,40 @@ fn format_table(rows: &[Vec<String>]) -> String {
     }
     let mut widths = vec![3usize; cols];
     for row in rows {
-        for (idx, cell) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(cell.chars().count().min(36));
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count().min(36));
         }
     }
-    let mut out = String::new();
+    let mut lines = Vec::with_capacity(rows.len() + 1);
     for (r_idx, row) in rows.iter().enumerate() {
-        for (c_idx, &w) in widths.iter().enumerate().take(cols) {
-            if c_idx > 0 {
-                out.push_str(" │ ");
-            }
-            let cell = row.get(c_idx).map(String::as_str).unwrap_or("");
-            let len = cell.chars().count();
-            let shown_len = if len > w {
-                for ch in cell.chars().take(w.saturating_sub(1)) {
-                    out.push(ch);
+        let line = widths
+            .iter()
+            .enumerate()
+            .map(|(c_idx, &w)| {
+                let cell = row.get(c_idx).map_or("", String::as_str);
+                let len = cell.chars().count();
+                let mut s = if len > w {
+                    let mut t: String = cell.chars().take(w.saturating_sub(1)).collect();
+                    t.push('…');
+                    t
+                } else {
+                    cell.to_string()
+                };
+                if c_idx + 1 < cols {
+                    for _ in len.min(w)..w {
+                        s.push(' ');
+                    }
                 }
-                out.push('…');
-                w
-            } else {
-                out.push_str(cell);
-                len
-            };
-            if shown_len < w && c_idx + 1 < cols {
-                for _ in 0..(w - shown_len) {
-                    out.push(' ');
-                }
-            }
-        }
-        out.push('\n');
+                s
+            })
+            .collect::<Vec<_>>()
+            .join(" │ ");
+        lines.push(line);
         if r_idx == 0 && rows.len() > 1 {
-            for (c_idx, &w) in widths.iter().enumerate() {
-                if c_idx > 0 {
-                    out.push_str("─┼─");
-                }
-                for _ in 0..w {
-                    out.push('─');
-                }
-            }
-            out.push('\n');
+            lines.push(widths.iter().map(|&w| "─".repeat(w)).collect::<Vec<_>>().join("─┼─"));
         }
     }
-    out.trim_end().to_string()
+    lines.join("\n").trim_end().to_string()
 }
 
 /// Decodes basic HTML entities in attribute values (replaces `&amp;` last to prevent double-unescaping).
@@ -772,14 +698,18 @@ fn decode_basic_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
-    input
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&")
+    const ENTITIES: &[(&str, &str)] = &[
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&nbsp;", " "),
+        ("&amp;", "&"),
+    ];
+    ENTITIES
+        .iter()
+        .fold(input.to_string(), |s, &(from, to)| s.replace(from, to))
 }
 
 fn clean_image_dest(raw: &str) -> String {
@@ -791,80 +721,43 @@ fn clean_image_dest(raw: &str) -> String {
     decode_basic_entities(url)
 }
 
-fn parse_html_attr(tag: &str, name: &str) -> Option<String> {
-    let bytes = tag.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    while i < len {
-        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let name_start = i;
-        while i < len && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_' | b':' | b'.')) {
-            i += 1;
-        }
-        if i == name_start {
-            // Advance past any unexpected character cleanly on a UTF-8 boundary.
-            if let Some(ch) = tag[i..].chars().next() {
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
+fn parse_html_attr(mut rest: &str, name: &str) -> Option<String> {
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+        let name_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')))
+            .unwrap_or(rest.len());
+        if name_end == 0 {
+            let ch = rest.chars().next()?;
+            rest = &rest[ch.len_utf8()..];
             continue;
         }
-        let attr_name = &tag[name_start..i];
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len || bytes[i] != b'=' {
+        let (attr_name, after_name) = rest.split_at(name_end);
+        rest = after_name.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let Some(after_eq) = rest.strip_prefix('=') else {
             continue;
-        }
-        i += 1; // consume '='
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
+        };
+        rest = after_eq.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if rest.is_empty() {
             break;
         }
-        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
-            i += 1;
-            let val_start = i;
-            while i < len && bytes[i] != quote {
-                i += 1;
-            }
-            let slice = &tag[val_start..i];
-            if i < len {
-                i += 1; // consume closing quote
-            }
-            slice
+        let val = if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+            let (v, tail) = rest[1..].split_once(quote).unwrap_or((&rest[1..], ""));
+            rest = tail;
+            v
         } else {
-            let val_start = i;
-            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
-                i += 1;
-            }
-            &tag[val_start..i]
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'))
+                .unwrap_or(rest.len());
+            let (v, tail) = rest.split_at(end);
+            rest = tail;
+            v
         };
         if attr_name.eq_ignore_ascii_case(name) {
             return Some(val.to_string());
         }
     }
     None
-}
-
-fn is_safe_git_branch(branch: &str) -> bool {
-    !branch.is_empty()
-        && branch.len() <= 128
-        && !branch.starts_with('/')
-        && !branch.ends_with('/')
-        && !branch.contains("..")
-        && !branch.contains('\\')
-        && !branch.contains('?')
-        && !branch.contains('#')
-        && !branch.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// Resolves an image `src` to an allowlisted remote URL or a safe path inside `local_dir`.
@@ -932,7 +825,7 @@ pub fn resolve_image_source_with_origins(
             "" => "main",
             b => b,
         };
-        if !is_safe_git_branch(branch) {
+        if !addon_shared::is_valid_git_branch(branch) || branch.contains(['?', '#']) {
             return None;
         }
         let base = raw_base.trim_end_matches('/');
@@ -986,7 +879,12 @@ pub fn decode_image_with_max(bytes: &[u8], max_width: u32, max_height: u32) -> O
     decode_image_with_limits(bytes, max_width, max_height, 64 * 1024 * 1024)
 }
 
-fn decode_image_with_limits(bytes: &[u8], max_width: u32, max_height: u32, max_alloc: u64) -> Option<DecodedImage> {
+fn decode_and_resize(
+    bytes: &[u8],
+    max_width: u32,
+    max_height: u32,
+    max_alloc: u64,
+) -> Option<(u32, u32, Vec<u8>, bool)> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
         return None;
     }
@@ -998,7 +896,8 @@ fn decode_image_with_limits(bytes: &[u8], max_width: u32, max_height: u32, max_a
     reader.limits(limits);
 
     let img = reader.decode().ok()?;
-    let img = if img.width() > max_width || img.height() > max_height {
+    let resized = img.width() > max_width || img.height() > max_height;
+    let img = if resized {
         img.resize(max_width, max_height, image::imageops::FilterType::Triangle)
     } else {
         img
@@ -1008,40 +907,20 @@ fn decode_image_with_limits(bytes: &[u8], max_width: u32, max_height: u32, max_a
     if width == 0 || height == 0 {
         return None;
     }
-    Some(DecodedImage::from_rgba(width, height, rgba.into_raw()))
+    Some((width, height, rgba.into_raw(), resized))
+}
+
+fn decode_image_with_limits(bytes: &[u8], max_width: u32, max_height: u32, max_alloc: u64) -> Option<DecodedImage> {
+    let (width, height, raw, _) = decode_and_resize(bytes, max_width, max_height, max_alloc)?;
+    Some(DecodedImage::from_rgba(width, height, raw))
 }
 
 /// Validates and downscales a README image, keeping compact compressed bytes in `MediaCache`
 /// instead of a permanent uncompressed RGBA8 buffer.
 pub fn cache_readme_image(bytes: &[u8]) -> Option<DecodedImage> {
-    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
-        return None;
-    }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_DIM);
-    limits.max_image_height = Some(MAX_DECODE_DIM);
-    limits.max_alloc = Some(64 * 1024 * 1024);
-    reader.limits(limits);
-
-    let img = reader.decode().ok()?;
-    let needs_resize = img.width() > MAX_DISPLAY_WIDTH || img.height() > MAX_DISPLAY_HEIGHT;
-    let img = if needs_resize {
-        img.resize(
-            MAX_DISPLAY_WIDTH,
-            MAX_DISPLAY_HEIGHT,
-            image::imageops::FilterType::Triangle,
-        )
-    } else {
-        img
-    };
-    let rgba = img.into_rgba8();
-    let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let raw = rgba.into_raw();
-    if !needs_resize && bytes.len() < raw.len() {
+    let (width, height, raw, resized) =
+        decode_and_resize(bytes, MAX_DISPLAY_WIDTH, MAX_DISPLAY_HEIGHT, 64 * 1024 * 1024)?;
+    if !resized && bytes.len() < raw.len() {
         return Some(DecodedImage::from_compressed(width, height, bytes.to_vec()));
     }
     let mut encoded = Vec::new();
@@ -1085,43 +964,33 @@ fn read_local_image_bytes(base_dir: &Path, rel: &str) -> Option<Vec<u8>> {
         return None;
     }
     let parts: Vec<&str> = clean.split('/').collect();
-    for (idx, part) in parts.iter().enumerate() {
+    for part in &parts[..parts.len() - 1] {
         cur.push(part);
         let meta = std::fs::symlink_metadata(&cur).ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-        if idx + 1 < parts.len() {
-            if !meta.is_dir() {
-                return None;
-            }
-        } else if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             return None;
         }
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(&cur).ok()?;
-    let fd_meta = file.metadata().ok()?;
-    if !fd_meta.is_file() || fd_meta.len() == 0 || fd_meta.len() > MAX_IMAGE_BYTES {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity((fd_meta.len() as usize).min(MAX_IMAGE_BYTES as usize));
-    file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_IMAGE_BYTES {
-        return None;
-    }
-    Some(bytes)
+    cur.push(parts[parts.len() - 1]);
+    addon_shared::read_bounded_no_symlink(&cur, MAX_IMAGE_BYTES, "local image")
+        .ok()
+        .filter(|b| !b.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::make_png;
+
+    fn bullet(prefix: &str, indent: i32, text: &str) -> Block {
+        Block {
+            kind: "bullet",
+            text: text.into(),
+            prefix: prefix.into(),
+            indent,
+            image_url: String::new(),
+        }
+    }
 
     #[test]
     fn parses_headings_lists_code_quotes_tables_and_inline() {
@@ -1166,46 +1035,10 @@ print(x)
             Block::simple("p", "A great addon with snake_case and docs.".into())
         );
         assert_eq!(blocks[4], Block::simple("h2", "Features".into()));
-        assert_eq!(
-            blocks[5],
-            Block {
-                kind: "bullet",
-                text: "First feature".into(),
-                prefix: "•".into(),
-                indent: 0,
-                image_url: String::new(),
-            }
-        );
-        assert_eq!(
-            blocks[6],
-            Block {
-                kind: "bullet",
-                text: "Nested item".into(),
-                prefix: "•".into(),
-                indent: 1,
-                image_url: String::new(),
-            }
-        );
-        assert_eq!(
-            blocks[7],
-            Block {
-                kind: "bullet",
-                text: "Done task".into(),
-                prefix: "[x]".into(),
-                indent: 0,
-                image_url: String::new(),
-            }
-        );
-        assert_eq!(
-            blocks[8],
-            Block {
-                kind: "bullet",
-                text: "Step one".into(),
-                prefix: "1.".into(),
-                indent: 0,
-                image_url: String::new(),
-            }
-        );
+        assert_eq!(blocks[5], bullet("•", 0, "First feature"));
+        assert_eq!(blocks[6], bullet("•", 1, "Nested item"));
+        assert_eq!(blocks[7], bullet("[x]", 0, "Done task"));
+        assert_eq!(blocks[8], bullet("1.", 0, "Step one"));
         assert_eq!(blocks[9], Block::simple("quote", "Note: keep .data/ intact.".into()));
         assert_eq!(blocks[10], Block::simple("code", "local x = 1\nprint(x)".into()));
         assert_eq!(blocks[11].kind, "code");
@@ -1232,209 +1065,128 @@ Read [the guide][g].
 ```
 ";
         let blocks = parse(md);
-        assert_eq!(blocks[0], Block::simple("h1", "C# Guide".into()));
         assert_eq!(
-            blocks[1],
-            Block::simple("p", "Edit <id>.kdl with Vec<String> and __all__ and 2*3*4.".into())
-        );
-        assert_eq!(blocks[2], Block::simple("p", "Literal entity: &lt;tag> — ok.".into()));
-        assert_eq!(blocks[3], Block::simple("p", "Read the guide.".into()));
-        assert_eq!(
-            blocks[4],
-            Block::simple("code", "<!-- keep this comment inside code -->\n<root/>".into())
+            blocks,
+            vec![
+                Block::simple("h1", "C# Guide".into()),
+                Block::simple("p", "Edit <id>.kdl with Vec<String> and __all__ and 2*3*4.".into()),
+                Block::simple("p", "Literal entity: &lt;tag> — ok.".into()),
+                Block::simple("p", "Read the guide.".into()),
+                Block::simple("code", "<!-- keep this comment inside code -->\n<root/>".into()),
+            ]
         );
     }
 
     #[test]
     fn resolves_github_blob_relative_and_local_images_and_decodes_png() {
         let raw_base = "https://raw.githubusercontent.com";
-        assert_eq!(
-            resolve_image_source("./docs/ui.png", raw_base, "alice/addon", "dev", None, &[], false),
-            Some(ImageSource::Remote(
-                "https://raw.githubusercontent.com/alice/addon/refs/heads/dev/docs/ui.png".into()
-            ))
-        );
-        // Multi-byte UTF-8 paths crossing byte indices 7 and 8 must not panic.
-        assert_eq!(
-            resolve_image_source(
-                "aa画像.png",
-                raw_base,
-                "",
-                "",
-                Some(Path::new("/tmp/addon")),
-                &[],
-                false
-            ),
+        let local_base = Path::new("/tmp/addon");
+        let guild_origin = [AllowedOrigin::from_url("https://addons.myguild.example").unwrap()];
+
+        let local = |rel: &str| {
             Some(ImageSource::Local {
-                base_dir: PathBuf::from("/tmp/addon"),
-                rel: "aa画像.png".into(),
+                base_dir: local_base.to_path_buf(),
+                rel: rel.into(),
             })
-        );
-        assert_eq!(
-            resolve_image_source(
-                "日本語.png",
-                raw_base,
-                "",
-                "",
-                Some(Path::new("/tmp/addon")),
-                &[],
-                false
-            ),
-            Some(ImageSource::Local {
-                base_dir: PathBuf::from("/tmp/addon"),
-                rel: "日本語.png".into(),
-            })
-        );
-        // Unsafe branch traversal is rejected.
-        assert_eq!(
-            resolve_image_source(
-                "docs/ui.png",
-                raw_base,
+        };
+        let remote = |u: &str| Some(ImageSource::Remote(u.into()));
+
+        for (raw, repo, branch, dir, extra, expected) in [
+            (
+                "./docs/ui.png",
                 "alice/addon",
-                "../../evil/repo",
+                "dev",
                 None,
-                &[],
-                false
+                &[][..],
+                remote("https://raw.githubusercontent.com/alice/addon/refs/heads/dev/docs/ui.png"),
             ),
-            None
-        );
-        assert_eq!(
-            resolve_image_source(
+            ("aa画像.png", "", "", Some(local_base), &[][..], local("aa画像.png")),
+            ("日本語.png", "", "", Some(local_base), &[][..], local("日本語.png")),
+            ("shots/1.png", "", "", Some(local_base), &[][..], local("shots/1.png")),
+            ("docs/ui.png", "alice/addon", "../../evil/repo", None, &[][..], None),
+            (
                 "https://github.com/alice/addon/blob/main/img/pic.png?raw=true",
-                raw_base,
                 "",
                 "",
                 None,
-                &[],
-                false,
+                &[][..],
+                remote("https://raw.githubusercontent.com/alice/addon/main/img/pic.png"),
             ),
-            Some(ImageSource::Remote(
-                "https://raw.githubusercontent.com/alice/addon/main/img/pic.png".into()
-            ))
-        );
-        assert_eq!(
-            resolve_image_source(
-                "../secret.png",
-                raw_base,
-                "",
-                "",
-                Some(Path::new("/tmp/addon")),
-                &[],
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_image_source("http://evil.example/a.png", raw_base, "", "", None, &[], false),
-            None
-        );
-        assert_eq!(
-            resolve_image_source(
-                "https://tracker.evil.example/pixel.png",
-                raw_base,
-                "",
-                "",
-                None,
-                &[],
-                false
-            ),
-            None
-        );
-        assert_eq!(
-            resolve_image_source(
+            ("../secret.png", "", "", Some(local_base), &[][..], None),
+            ("http://evil.example/a.png", "", "", None, &[][..], None),
+            ("https://tracker.evil.example/pixel.png", "", "", None, &[][..], None),
+            (
                 "https://assets.gaijin.dev/icons/23f289ab-6aaf-495a-8bf4-0ed953bcb6c7.png",
-                raw_base,
                 "",
                 "",
                 None,
-                &[],
-                false,
+                &[][..],
+                remote("https://assets.gaijin.dev/icons/23f289ab-6aaf-495a-8bf4-0ed953bcb6c7.png"),
             ),
-            Some(ImageSource::Remote(
-                "https://assets.gaijin.dev/icons/23f289ab-6aaf-495a-8bf4-0ed953bcb6c7.png".into()
-            ))
-        );
-        assert_eq!(
-            resolve_image_source(
+            (
                 "https://addons.myguild.example/icons/foo.png",
-                raw_base,
                 "",
                 "",
                 None,
-                &[AllowedOrigin::from_url("https://addons.myguild.example").unwrap()],
-                false,
+                &guild_origin[..],
+                remote("https://addons.myguild.example/icons/foo.png"),
             ),
-            Some(ImageSource::Remote(
-                "https://addons.myguild.example/icons/foo.png".into()
-            ))
-        );
+        ] {
+            assert_eq!(
+                resolve_image_source(raw, raw_base, repo, branch, dir, extra, false),
+                expected,
+                "{raw}"
+            );
+        }
+
+        let png = make_png(155, 155);
+        let decoded = decode_image(&png).unwrap();
         assert_eq!(
-            resolve_image_source(
-                "shots/1.png",
-                raw_base,
-                "",
-                "",
-                Some(Path::new("/tmp/addon")),
-                &[],
-                false
-            ),
-            Some(ImageSource::Local {
-                base_dir: PathBuf::from("/tmp/addon"),
-                rel: "shots/1.png".into(),
-            })
+            (decoded.width, decoded.height, decoded.byte_len()),
+            (155, 155, 155 * 155 * 4)
         );
 
-        let decoded = decode_image(include_bytes!("../../client/assets/icon.png")).unwrap();
-        assert_eq!((decoded.width, decoded.height), (155, 155));
-        assert_eq!(decoded.byte_len(), 155 * 155 * 4);
-
-        let cached_readme = cache_readme_image(include_bytes!("../../client/assets/icon.png")).unwrap();
+        let cached_readme = cache_readme_image(&png).unwrap();
         assert_eq!((cached_readme.width, cached_readme.height), (155, 155));
         assert!(matches!(cached_readme.data, ImageData::Compressed(_)));
         assert!(cached_readme.byte_len() < cached_readme.decoded_byte_len());
         assert_eq!(cached_readme.to_rgba_cow().unwrap().len(), 155 * 155 * 4);
 
-        let icon = decode_icon(include_bytes!("../../client/assets/icon.png")).unwrap();
-        assert_eq!((icon.width, icon.height), (MAX_ICON_DIM, MAX_ICON_DIM));
-        assert_eq!(icon.byte_len(), (MAX_ICON_DIM * MAX_ICON_DIM * 4) as usize);
+        let icon = decode_icon(&png).unwrap();
+        assert_eq!(
+            (icon.width, icon.height, icon.byte_len()),
+            (MAX_ICON_DIM, MAX_ICON_DIM, (MAX_ICON_DIM * MAX_ICON_DIM * 4) as usize)
+        );
     }
 
     #[test]
     fn unclosed_markers_stay_linear() {
-        let pathological_img = "![".repeat(25_000);
-        let pathological_lt = "<".repeat(25_000);
         let start = std::time::Instant::now();
-        let blocks1 = parse(&pathological_img);
-        let blocks2 = parse(&pathological_lt);
+        let blocks1 = parse(&"![".repeat(25_000));
+        let blocks2 = parse(&"<".repeat(25_000));
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
-        assert!(!blocks1.is_empty());
-        assert!(!blocks2.is_empty());
+        assert!(!blocks1.is_empty() && !blocks2.is_empty());
     }
 
     #[cfg(unix)]
     #[test]
     fn load_local_image_rejects_intermediate_and_leaf_symlinks() {
+        use crate::test_support::write_file;
         let tmp = tempfile::tempdir().unwrap();
-        let outside = tmp.path().join("outside");
-        let addon = tmp.path().join("addon");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::create_dir_all(&addon).unwrap();
-        let png = include_bytes!("../../client/assets/icon.png");
-        std::fs::write(outside.join("secret.png"), png).unwrap();
-        std::fs::write(addon.join("good.png"), png).unwrap();
+        let (outside, addon) = (tmp.path().join("outside"), tmp.path().join("addon"));
+        let png = make_png(8, 8);
+        write_file(outside.join("secret.png"), &png);
+        write_file(addon.join("good.png"), &png);
 
         assert!(load_local_image(&addon, "good.png").is_some());
-
         std::os::unix::fs::symlink(outside.join("secret.png"), addon.join("leaf.png")).unwrap();
         assert!(load_local_image(&addon, "leaf.png").is_none());
-
         std::os::unix::fs::symlink(&outside, addon.join("docs")).unwrap();
         assert!(load_local_image(&addon, "docs/secret.png").is_none());
     }
 
     #[test]
     fn html_comments_blocks_unclosed_headings_attrs_and_table_images() {
-        // Leading comment followed by HTML paragraph & img must not drop trailing content.
         let md = "\
 <!-- banner -->
 <p align=\"center\">Welcome to <b>My Addon</b></p>
@@ -1464,18 +1216,20 @@ Normal paragraph after unclosed heading.
             blocks
                 .iter()
                 .any(|b| b.kind == "p" && b.text == "Normal paragraph after unclosed heading."),
-            "unclosed <h1> must not leak into next paragraph: {blocks:?}"
+            "{blocks:?}"
         );
         assert!(
             blocks.iter().any(|b| b.kind == "image" && b.image_url == "tbl.png"),
-            "table images must flush at end of table: {blocks:?}"
+            "{blocks:?}"
         );
         let table = blocks.iter().find(|b| b.kind == "code").expect("table block");
         let lines: Vec<&str> = table.text.lines().collect();
         assert!(lines.len() >= 3, "{table:?}");
-        // Column separator `│` and `┼` must align at the same character index.
-        let bar_pos = lines[0].chars().position(|c| c == '│').unwrap();
-        let cross_pos = lines[1].chars().position(|c| c == '┼').unwrap();
-        assert_eq!(bar_pos, cross_pos, "table columns misaligned:\n{}", table.text);
+        assert_eq!(
+            lines[0].chars().position(|c| c == '│'),
+            lines[1].chars().position(|c| c == '┼'),
+            "{}",
+            table.text
+        );
     }
 }

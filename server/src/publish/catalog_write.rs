@@ -46,9 +46,22 @@ pub(super) fn require_exact_disk_addon(catalog_dir: &Path, addon_id: &str) -> Re
 /// Async wrapper for `require_exact_disk_addon` on `spawn_blocking`.
 pub(super) async fn require_exact_disk_addon_async(catalog_dir: PathBuf, addon_id: &str) -> Result<(), PublishError> {
     let raw = addon_id.to_string();
-    tokio::task::spawn_blocking(move || require_exact_disk_addon(&catalog_dir, &raw))
-        .await
-        .map_err(|e| PublishError::internal(e.into()))?
+    run_blocking(move || require_exact_disk_addon(&catalog_dir, &raw)).await
+}
+
+/// Reads and parses a bounded, non-symlink KDL file at `kdl_path`. Returns `Ok(None)` if absent.
+pub(super) fn read_kdl_file(kdl_path: &Path, addon_id: &str) -> anyhow::Result<Option<(String, Config)>> {
+    let Some(bytes) = read_no_symlink_bounded(kdl_path, crate::MAX_KDL_BYTES)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).with_context(|| format!("{} is not valid UTF-8", kdl_path.display()))?;
+    let cfg = addon_shared::config::parse_config(&text, addon_id)
+        .with_context(|| format!("parsing {}", kdl_path.display()))?;
+    Ok(Some((text, cfg)))
+}
+
+pub(super) fn read_catalog_kdl(dir: &Path, addon_id: &str) -> anyhow::Result<Option<(String, Config)>> {
+    read_kdl_file(&dir.join(format!("{addon_id}.kdl")), addon_id)
 }
 
 /// Persists a verified action signature and prunes expired/excess replay-cache entries.
@@ -61,27 +74,30 @@ pub(super) fn record_replay_sig(tx: &mut DbTx<'_>, sig_key: &str, now_ts: i64) -
     Ok(())
 }
 
+fn catalog_zip_stems(catalog_dir: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(catalog_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("zip") {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            path.file_stem().and_then(|s| s.to_str()).map(str::to_string)
+        })
+        .collect()
+}
+
 pub(super) fn resolve_disk_addon_id(catalog_dir: &Path, raw_id: &str) -> Option<String> {
-    let entries = std::fs::read_dir(catalog_dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("zip") {
-            continue;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if stem.eq_ignore_ascii_case(raw_id) {
-            return Some(stem.to_string());
-        }
-    }
-    None
+    catalog_zip_stems(catalog_dir)
+        .into_iter()
+        .find(|stem| stem.eq_ignore_ascii_case(raw_id))
 }
 
 pub(super) fn verify_publisher_key_matches(
@@ -102,6 +118,22 @@ pub(super) fn verify_publisher_key_matches(
     Ok(())
 }
 
+pub(super) fn meta_from_config(cfg: &mut Config, fallback_author: String) -> AddonPublishMeta {
+    AddonPublishMeta {
+        description: cfg.description.take().unwrap_or_default(),
+        long_description: cfg.long_description.take().unwrap_or_default(),
+        release_notes: cfg.release_notes.take().unwrap_or_default(),
+        author: cfg.author.take().unwrap_or(fallback_author),
+        repo: cfg.repo.take().unwrap_or_default(),
+        branch: cfg.branch.take().unwrap_or_default(),
+        tags: std::mem::take(&mut cfg.tags),
+        dependencies: std::mem::take(&mut cfg.dependencies),
+        keywords: std::mem::take(&mut cfg.keywords),
+        library: cfg.library,
+        kofi: cfg.kofi.take(),
+    }
+}
+
 pub(super) struct CatalogAddonOverlay {
     pub(super) sync_files: Vec<PublishedSyncFileSummary>,
     pub(super) require_auth: bool,
@@ -109,82 +141,63 @@ pub(super) struct CatalogAddonOverlay {
     pub(super) warning: String,
 }
 
+impl CatalogAddonOverlay {
+    fn from_config(catalog_dir: &Path, addon_id: &str, cfg: &mut Config) -> Self {
+        let sync_files = sync_summaries_from_config(catalog_dir, addon_id, &cfg.sync);
+        let require_roles = std::mem::take(&mut cfg.require_roles);
+        Self {
+            sync_files,
+            require_auth: cfg.require_auth || !require_roles.is_empty(),
+            require_roles,
+            warning: cfg.warning.take().unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn apply(self, summary: &mut PublishedAddonSummary) {
+        summary.sync_files = self.sync_files;
+        summary.require_auth = self.require_auth;
+        summary.require_roles = self.require_roles;
+        summary.warning = self.warning;
+    }
+}
+
 pub(super) fn read_catalog_addon_overlay(catalog_dir: &Path, addon_id: &str) -> Option<CatalogAddonOverlay> {
-    let kdl_path = catalog_dir.join(format!("{addon_id}.kdl"));
-    let text = match read_no_symlink(&kdl_path) {
-        Ok(Some(b)) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b).ok()?,
-        _ => return None,
-    };
-    let cfg = addon_shared::config::parse_config(&text, addon_id).ok()?;
-    Some(CatalogAddonOverlay {
-        sync_files: sync_summaries_from_config(catalog_dir, addon_id, &cfg.sync),
-        require_auth: cfg.require_auth || !cfg.require_roles.is_empty(),
-        require_roles: cfg.require_roles,
-        warning: cfg.warning.unwrap_or_default(),
-    })
+    let (_, mut cfg) = read_catalog_kdl(catalog_dir, addon_id).ok()??;
+    Some(CatalogAddonOverlay::from_config(catalog_dir, addon_id, &mut cfg))
 }
 
 pub(super) fn scan_untracked_catalog_addons(
     catalog_dir: &Path,
     seen_ids: &HashSet<String>,
 ) -> Vec<PublishedAddonSummary> {
-    let Ok(entries) = std::fs::read_dir(catalog_dir) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("zip") {
+    for id in catalog_zip_stems(catalog_dir) {
+        if !is_valid_id(&id) || seen_ids.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
+        let mut cfg = match read_catalog_kdl(catalog_dir, &id) {
+            Ok(Some((_, cfg))) => cfg,
+            Ok(None) => match addon_shared::config::parse_config("", &id) {
+                Ok(cfg) => cfg,
+                Err(_) => continue,
+            },
+            Err(_) => continue,
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !is_valid_id(id) || seen_ids.iter().any(|s| s.eq_ignore_ascii_case(id)) {
-            continue;
-        }
-        let kdl_path = catalog_dir.join(format!("{id}.kdl"));
-        let kdl_text = match read_no_symlink(&kdl_path) {
-            Ok(Some(b)) if b.len() <= crate::MAX_KDL_BYTES as usize => String::from_utf8(b).unwrap_or_default(),
-            _ => String::new(),
-        };
-        let Ok(cfg) = addon_shared::config::parse_config(&kdl_text, id) else {
-            continue;
-        };
-        let sync_files = sync_summaries_from_config(catalog_dir, id, &cfg.sync);
-        let require_auth = cfg.require_auth || !cfg.require_roles.is_empty();
-        out.push(PublishedAddonSummary {
-            id: id.to_string(),
-            name: cfg.name.unwrap_or_else(|| id.to_string()),
-            version: cfg.version.unwrap_or_default(),
+        let overlay = CatalogAddonOverlay::from_config(catalog_dir, &id, &mut cfg);
+        let mut summary = PublishedAddonRecord {
+            id: id.clone(),
+            name: cfg.name.take().unwrap_or_else(|| id.clone()),
+            version: cfg.version.take().unwrap_or_default(),
             release: cfg.release.unwrap_or(0),
-            path: cfg.path,
-            author: cfg.author.unwrap_or_default(),
-            description: cfg.description.unwrap_or_default(),
-            repo: cfg.repo.unwrap_or_default(),
-            branch: cfg.branch.unwrap_or_default(),
-            tags: cfg.tags,
-            keywords: cfg.keywords,
-            dependencies: cfg.dependencies,
-            library: cfg.library,
-            kofi: cfg.kofi.unwrap_or_default(),
+            path: std::mem::take(&mut cfg.path),
+            meta: meta_from_config(&mut cfg, String::new()),
             owner_id: String::new(),
             owner_name: "Server catalog".into(),
-            is_owner: false,
-            is_collaborator: false,
             collaborators: Vec::new(),
-            pending_collaborators: Vec::new(),
-            sync_files,
-            require_auth,
-            require_roles: cfg.require_roles,
-            warning: cfg.warning.unwrap_or_default(),
-        });
+        }
+        .to_summary(false, false, Vec::new());
+        overlay.apply(&mut summary);
+        out.push(summary);
     }
     out
 }
@@ -273,12 +286,10 @@ pub(super) fn read_history_entries(history_dir: &Path, addon_id: &str) -> anyhow
             continue;
         };
         let kdl_path = history_dir.join(format!("r{release}.kdl"));
-        let version = read_no_symlink(&kdl_path)
+        let version = read_kdl_file(&kdl_path, addon_id)
             .ok()
             .flatten()
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|t| addon_shared::config::parse_config(&t, addon_id).ok())
-            .and_then(|c| c.version)
+            .and_then(|(_, c)| c.version)
             .unwrap_or_default();
         let archived_at = std::fs::symlink_metadata(&zip_path)
             .ok()
@@ -307,96 +318,72 @@ pub(super) struct BuildKdlOptions<'a> {
 }
 
 pub(super) fn build_addon_kdl(r: &PublishedAddonRecord, opts: &BuildKdlOptions<'_>) -> String {
+    use std::fmt::Write as _;
+
     let existing = opts.existing;
-    let new_icon_uploaded = opts.new_icon_uploaded;
-    let min_data_release = opts.min_data_release;
     let mut out = String::new();
-    out.push_str(&format!("name {}\n", kdl_quote(&r.name)));
-    if let Some(alias) = existing.and_then(|c| c.alias.as_deref()) {
-        out.push_str(&format!("alias {}\n", kdl_quote(alias)));
-    }
-    out.push_str(&format!("version {}\n", kdl_quote(&r.version)));
-    out.push_str(&format!("release {}\n", r.release));
-    out.push_str(&format!("path {}\n", kdl_quote(&r.path)));
-    if !r.author.is_empty() {
-        out.push_str(&format!("author {}\n", kdl_quote(&r.author)));
-    }
-    if !r.description.is_empty() {
-        out.push_str(&format!("description {}\n", kdl_quote(&r.description)));
-    }
-    if !r.long_description.is_empty() {
-        out.push_str(&format!("long-description {}\n", kdl_quote(&r.long_description)));
-    }
-    if !r.release_notes.is_empty() {
-        out.push_str(&format!("release-notes {}\n", kdl_quote(&r.release_notes)));
-    }
-    if !r.repo.is_empty() {
-        out.push_str(&format!("repo {}\n", kdl_quote(&r.repo)));
-    }
-    if !r.branch.is_empty() {
-        out.push_str(&format!("branch {}\n", kdl_quote(&r.branch)));
-    }
+    let push_opt = |out: &mut String, key: &str, val: Option<&str>| {
+        if let Some(v) = val {
+            let _ = writeln!(out, "{key} {}", kdl_quote(v));
+        }
+    };
+    let push_str = |out: &mut String, key: &str, val: &str| {
+        if !val.is_empty() {
+            let _ = writeln!(out, "{key} {}", kdl_quote(val));
+        }
+    };
+    let push_list = |out: &mut String, key: &str, items: &[String]| {
+        if !items.is_empty() {
+            let list = items.iter().map(|s| kdl_quote(s)).collect::<Vec<_>>().join(" ");
+            let _ = writeln!(out, "{key} {list}");
+        }
+    };
+
+    let _ = writeln!(out, "name {}", kdl_quote(&r.name));
+    push_opt(&mut out, "alias", existing.and_then(|c| c.alias.as_deref()));
+    let _ = writeln!(out, "version {}", kdl_quote(&r.version));
+    let _ = writeln!(out, "release {}", r.release);
+    let _ = writeln!(out, "path {}", kdl_quote(&r.path));
+    push_str(&mut out, "author", &r.author);
+    push_str(&mut out, "description", &r.description);
+    push_str(&mut out, "long-description", &r.long_description);
+    push_str(&mut out, "release-notes", &r.release_notes);
+    push_str(&mut out, "repo", &r.repo);
+    push_str(&mut out, "branch", &r.branch);
     if r.library {
         out.push_str("library #true\n");
     }
-    if let Some(ref kofi) = r.kofi {
-        out.push_str(&format!("kofi {}\n", kdl_quote(kofi)));
-    }
-    if !r.tags.is_empty() {
-        let list = r.tags.iter().map(|t| kdl_quote(t)).collect::<Vec<_>>().join(" ");
-        out.push_str(&format!("tags {list}\n"));
-    }
-    if !r.dependencies.is_empty() {
-        let list = r
-            .dependencies
-            .iter()
-            .map(|d| kdl_quote(d))
-            .collect::<Vec<_>>()
-            .join(" ");
-        out.push_str(&format!("dependencies {list}\n"));
-    }
-    if !r.keywords.is_empty() {
-        let list = r.keywords.iter().map(|k| kdl_quote(k)).collect::<Vec<_>>().join(" ");
-        out.push_str(&format!("keywords {list}\n"));
-    }
+    push_opt(&mut out, "kofi", r.kofi.as_deref());
+    push_list(&mut out, "tags", &r.tags);
+    push_list(&mut out, "dependencies", &r.dependencies);
+    push_list(&mut out, "keywords", &r.keywords);
+
     // Preserve operator-managed KDL policies and metadata across author updates.
     if let Some(cfg) = existing {
-        if !new_icon_uploaded {
-            if let Some(ref icon) = cfg.icon {
-                out.push_str(&format!("icon {}\n", kdl_quote(icon)));
-            }
+        if !opts.new_icon_uploaded {
+            push_opt(&mut out, "icon", cfg.icon.as_deref());
         }
-        if let Some(ref warning) = cfg.warning {
-            out.push_str(&format!("warning {}\n", kdl_quote(warning)));
-        }
-        if let Some(ref added_at) = cfg.added_at {
-            out.push_str(&format!("added-at {}\n", kdl_quote(added_at)));
-        }
-        if let Some(data_key) = opts.data_key_override.or(cfg.data_key.as_deref()) {
-            out.push_str(&format!("data-key {}\n", kdl_quote(data_key)));
-        }
-        if let Some(min_dr) = min_data_release.or(cfg.min_data_release).filter(|&r| r > 0) {
-            out.push_str(&format!("min-data-release {min_dr}\n"));
-        }
+        push_opt(&mut out, "warning", cfg.warning.as_deref());
+        push_opt(&mut out, "added-at", cfg.added_at.as_deref());
+    }
+    push_opt(
+        &mut out,
+        "data-key",
+        opts.data_key_override
+            .or_else(|| existing.and_then(|c| c.data_key.as_deref())),
+    );
+    if let Some(min_dr) = opts
+        .min_data_release
+        .or_else(|| existing.and_then(|c| c.min_data_release))
+        .filter(|&r| r > 0)
+    {
+        let _ = writeln!(out, "min-data-release {min_dr}");
+    }
+    if let Some(cfg) = existing {
         if cfg.require_auth {
             out.push_str("require-auth #true\n");
         }
-        if !cfg.require_roles.is_empty() {
-            let list = cfg
-                .require_roles
-                .iter()
-                .map(|role| kdl_quote(role))
-                .collect::<Vec<_>>()
-                .join(" ");
-            out.push_str(&format!("require-roles {list}\n"));
-        }
-    } else {
-        if let Some(data_key) = opts.data_key_override {
-            out.push_str(&format!("data-key {}\n", kdl_quote(data_key)));
-        }
-        if let Some(min_dr) = min_data_release.filter(|&r| r > 0) {
-            out.push_str(&format!("min-data-release {min_dr}\n"));
-        }
+        push_list(&mut out, "require-roles", &cfg.require_roles);
     }
     let sync_slice: &[SyncConfigEntry] = opts
         .sync_override
@@ -405,9 +392,9 @@ pub(super) fn build_addon_kdl(r: &PublishedAddonRecord, opts: &BuildKdlOptions<'
     if !sync_slice.is_empty() {
         out.push_str("sync {\n");
         for entry in sync_slice {
-            out.push_str(&format!("    file {}", kdl_quote(&entry.path)));
+            let _ = write!(out, "    file {}", kdl_quote(&entry.path));
             if entry.target != entry.path {
-                out.push_str(&format!(" to={}", kdl_quote(&entry.target)));
+                let _ = write!(out, " to={}", kdl_quote(&entry.target));
             }
             if entry.live {
                 out.push_str(" live=#true");
@@ -497,18 +484,21 @@ pub(super) fn sweep_orphaned_staged_files(staged_dir: &Path, submissions: &[Stor
             .any(|id| s == format!("{id}.zip") || s.starts_with(&format!("{id}.icon.")))
             || active_sync.iter().any(|id| s == format!("{id}_sync"));
         if !keep {
-            let p = entry.path();
-            match std::fs::symlink_metadata(&p) {
-                Ok(m) if m.file_type().is_symlink() => {}
-                Ok(m) if m.is_dir() => {
-                    let _ = remove_dir_no_symlink(&p);
-                }
-                Ok(_) => {
-                    let _ = remove_no_symlink(&p);
-                }
-                Err(_) => {}
-            }
+            remove_path_no_symlink(&entry.path());
         }
+    }
+}
+
+fn remove_path_no_symlink(p: &Path) {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => {}
+        Ok(m) if m.is_dir() => {
+            let _ = remove_dir_no_symlink(p);
+        }
+        Ok(_) => {
+            let _ = remove_no_symlink(p);
+        }
+        Err(_) => {}
     }
 }
 
@@ -518,16 +508,7 @@ pub(super) async fn remove_files_best_effort(paths: Vec<PathBuf>) {
     }
     let _ = tokio::task::spawn_blocking(move || {
         for p in paths {
-            match std::fs::symlink_metadata(&p) {
-                Ok(m) if m.file_type().is_symlink() => {}
-                Ok(m) if m.is_dir() => {
-                    let _ = remove_dir_no_symlink(&p);
-                }
-                Ok(_) => {
-                    let _ = remove_no_symlink(&p);
-                }
-                Err(_) => {}
-            }
+            remove_path_no_symlink(&p);
         }
     })
     .await;
@@ -584,34 +565,7 @@ pub(crate) fn read_no_symlink_bounded(path: &Path, max_bytes: u64) -> anyhow::Re
 }
 
 pub(super) fn write_atomic_file(path: &Path, bytes: &[u8], private_mode: bool) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            bail!("refusing to overwrite symlink {}", path.display());
-        }
-    }
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".publish-tmp-")
-        .tempfile_in(parent)
-        .with_context(|| format!("creating temp file in {}", parent.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if private_mode { 0o600 } else { 0o644 };
-        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = private_mode;
-    tmp.as_file_mut().write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path)
-        .map_err(|e| e.error)
-        .with_context(|| format!("saving {}", path.display()))?;
-    Ok(())
+    crate::signing::write_atomic_with_mode(path, bytes, private_mode)
 }
 
 pub(super) fn random_hex(num_bytes: usize) -> anyhow::Result<String> {
@@ -701,6 +655,47 @@ pub(super) fn copy_atomic_no_symlink(
     Ok(true)
 }
 
+/// Opens a non-symlink regular zip, verifies its size and streaming SHA-256 against `expected_sha`,
+/// and rewinds the descriptor to offset 0 for streaming or archive inspection.
+pub(super) fn open_verified_staged_zip(
+    zip_path: &Path,
+    expected_sha: &str,
+    expected_size: Option<u64>,
+) -> anyhow::Result<(std::fs::File, u64)> {
+    use std::io::{Seek, SeekFrom};
+    let (mut file, len) = open_regular_no_symlink(zip_path)?
+        .ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
+    if len > MAX_PUBLISH_READ_BYTES || expected_size.is_some_and(|exp| len != exp) {
+        bail!("staged zip size mismatch or exceeds limit");
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut hashed: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("hashing {}", zip_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hashed = hashed.saturating_add(n as u64);
+        if hashed > len || hashed > MAX_PUBLISH_READ_BYTES {
+            bail!("staged zip size changed during hash verification");
+        }
+        hasher.update(&buf[..n]);
+    }
+    if hashed != len {
+        bail!("staged zip size changed during hash verification");
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha) {
+        bail!("staged zip hash mismatch");
+    }
+    file.seek(SeekFrom::Start(0))
+        .with_context(|| format!("rewinding {}", zip_path.display()))?;
+    Ok((file, len))
+}
+
 pub(super) fn stream_sha256_no_symlink(path: &Path) -> anyhow::Result<(u64, String)> {
     let (mut file, _) =
         open_regular_no_symlink(path)?.ok_or_else(|| anyhow::anyhow!("{} not found", path.display()))?;
@@ -771,15 +766,11 @@ pub(super) fn catalog_has_id_or_path_collision(dir: &Path, id: &str, folder: &st
             if stem.eq_ignore_ascii_case(id) {
                 return Ok(Some(format!("Addon ID {id:?} is already taken on this server.")));
             }
-            if let Ok(Some(bytes)) = read_no_symlink_bounded(&path, crate::MAX_KDL_BYTES) {
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    if let Ok(cfg) = addon_shared::config::parse_config(text, stem) {
-                        if !cfg.path.is_empty() && cfg.path.eq_ignore_ascii_case(folder) {
-                            return Ok(Some(format!(
-                                "In-game folder {folder:?} is already used by addon {stem:?} on this server."
-                            )));
-                        }
-                    }
+            if let Ok(Some((_, cfg))) = read_kdl_file(&path, stem) {
+                if !cfg.path.is_empty() && cfg.path.eq_ignore_ascii_case(folder) {
+                    return Ok(Some(format!(
+                        "In-game folder {folder:?} is already used by addon {stem:?} on this server."
+                    )));
                 }
             }
         }
@@ -816,36 +807,6 @@ pub(super) fn sanitize_multiline(s: &str, max_bytes: usize) -> String {
         out.push(ch);
     }
     out.trim().to_string()
-}
-
-pub(super) fn is_valid_repo(repo: &str) -> bool {
-    let Some((owner, name)) = repo.split_once('/') else {
-        return false;
-    };
-    if name.contains('/') || owner.is_empty() || name.is_empty() || owner.len() > 64 || name.len() > 100 {
-        return false;
-    }
-    let ok = |part: &str| {
-        !matches!(part, "." | "..")
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    ok(owner) && ok(name)
-}
-
-pub(super) fn is_valid_branch(branch: &str) -> bool {
-    if branch.is_empty()
-        || branch.len() > 128
-        || branch.starts_with('/')
-        || branch.ends_with('/')
-        || branch.contains("..")
-    {
-        return false;
-    }
-    branch
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
 }
 
 pub(super) fn is_valid_kofi(handle: &str) -> bool {

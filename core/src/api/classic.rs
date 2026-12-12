@@ -219,36 +219,11 @@ impl Api {
                 .await
                 .with_context(|| format!("downloading {name} from {base_url}"))?;
             if response.status().is_redirection() {
-                let Some(loc) = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    bail!("{base_url} returned a redirect without a Location header for {name}");
+                let policy = RedirectPolicy::ClassicDownload {
+                    base: &base,
+                    allow_http,
                 };
-                let next = url
-                    .join(loc)
-                    .with_context(|| format!("invalid redirect {loc:?} while downloading {name}"))?;
-                if !next.username().is_empty() || next.password().is_some() {
-                    bail!("download for {name} redirected to a URL with embedded credentials");
-                }
-                match next.scheme() {
-                    "https" => {}
-                    "http" if allow_http && url.scheme() != "https" => {}
-                    "http" => bail!("download for {name} redirected to plain http:// ({next}), which is not allowed"),
-                    other => bail!("download for {name} redirected to unsupported scheme {other:?}"),
-                }
-                let next_host = next.host_str().unwrap_or("");
-                let base_host = base.host_str().unwrap_or("");
-                let is_test_loopback = cfg!(test) && is_loopback_host(base_host) && is_loopback_host(next_host);
-                if !same_origin(&next, &base)
-                    && !is_allowed_github_download_host(next_host)
-                    && !is_allowed_classic_asset_host(base_host, next_host)
-                    && !is_test_loopback
-                {
-                    bail!("download for {name} redirected to disallowed host {next_host:?}");
-                }
-                url = next;
+                url = resolve_redirect(&url, response.headers(), name, &policy)?;
                 continue;
             }
             let spool = read_bounded_spool_with_progress(

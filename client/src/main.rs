@@ -35,9 +35,8 @@ use crate::{
     api::Api,
     app::{App, Shared},
     os_dialogs::{
-        choose_file, choose_folder, file_chooser, open_external_url, open_local_folder, validate_dropped_publish_path,
-        validate_dropped_zip_path, FileDialogSpec, ICON_DIALOG, OPEN_PROFILE_DIALOG, SAVE_PROFILE_DIALOG,
-        SYNC_FILE_DIALOG, ZIP_DIALOG,
+        choose_file, choose_folder, file_chooser, open_external_url, open_local_folder, validate_dropped_path,
+        FileDialogSpec, ICON_DIALOG, OPEN_PROFILE_DIALOG, SAVE_PROFILE_DIALOG, SYNC_FILE_DIALOG, ZIP_DIALOG,
     },
     publish_callbacks::{inspect_publish_source_async, sync_publish_view},
     view_model::{
@@ -81,7 +80,7 @@ struct Ctx {
     preview: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Drawing {
     gpu: bool,
     forced: bool,
@@ -120,10 +119,57 @@ pub(crate) fn show_toast(ui: &AppWindow, text: &str, is_error: bool) {
 }
 
 impl Ctx {
+    fn new(
+        shared: Shared,
+        api: Api,
+        runtime: tokio::runtime::Handle,
+        ui: Option<slint::Weak<AppWindow>>,
+        tray: tray::Tray,
+        drawing: Drawing,
+        preview: bool,
+    ) -> Self {
+        Self {
+            shared,
+            api,
+            runtime,
+            ui: Arc::new(Mutex::new(ui)),
+            tray: Arc::new(tray),
+            drawing,
+            restart_exe: Arc::default(),
+            checking_app_update: Arc::default(),
+            file_dialog_open: Arc::default(),
+            discord_logins: Arc::default(),
+            signing_in: Arc::default(),
+            pending_updates: Arc::default(),
+            pending_profile_import: Arc::default(),
+            grid_columns: Arc::new(AtomicUsize::new(2)),
+            window_size: Arc::default(),
+            notified_updates: Arc::default(),
+            publish_server: Arc::default(),
+            publish_inspect_seq: Arc::default(),
+            changelog_cache: Arc::default(),
+            loading_changelog: Arc::default(),
+            refresh_pending: Arc::default(),
+            snapshot_seq: Arc::default(),
+            window_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
+            auto_collapsed_sidebar: Arc::default(),
+            preview,
+        }
+    }
+
     fn with_ui(&self, f: impl FnOnce(AppWindow) + Send + 'static) {
         if let Some(weak) = self.ui.lock_or_recover().clone() {
             let _ = weak.upgrade_in_event_loop(f);
         }
+    }
+
+    /// Mutates shared `App` state, refreshes the view, and displays the status/toast result.
+    fn apply_and_refresh(&self, f: impl FnOnce(&mut App) -> Result<String>) -> bool {
+        let result = f(&mut self.shared.write_or_recover());
+        let ok = result.is_ok();
+        refresh_view(self);
+        show_result(self, result);
+        ok
     }
 }
 
@@ -224,7 +270,6 @@ fn main() -> Result<()> {
         }
     };
     let accent = u32::from_str_radix(app.settings.accent.trim_start_matches('#'), 16).unwrap_or(0x60cdff);
-    let ui: Arc<Mutex<Option<slint::Weak<AppWindow>>>> = Arc::default();
     let tray = if preview {
         tray::Tray::noop()
     } else {
@@ -244,38 +289,19 @@ fn main() -> Result<()> {
                     tray::TrayEvent::Quit => {
                         let _ = slint::quit_event_loop();
                     }
-                    tray::TrayEvent::Available(_) => {}
                 });
             }
         })
     };
-    let ctx = Ctx {
-        shared: Arc::new(RwLock::new(app)),
+    let ctx = Ctx::new(
+        Arc::new(RwLock::new(app)),
         api,
-        runtime: runtime.handle().clone(),
-        ui,
-        tray: Arc::new(tray),
+        runtime.handle().clone(),
+        None,
+        tray,
         drawing,
-        restart_exe: Arc::default(),
-        checking_app_update: Arc::new(AtomicBool::new(false)),
-        file_dialog_open: Arc::new(AtomicBool::new(false)),
-        discord_logins: Arc::default(),
-        signing_in: Arc::default(),
-        pending_updates: Arc::default(),
-        pending_profile_import: Arc::default(),
-        grid_columns: Arc::new(AtomicUsize::new(2)),
-        window_size: Arc::default(),
-        notified_updates: Arc::default(),
-        publish_server: Arc::default(),
-        publish_inspect_seq: Arc::new(AtomicU64::new(0)),
-        changelog_cache: Arc::default(),
-        loading_changelog: Arc::new(AtomicBool::new(false)),
-        refresh_pending: Arc::new(AtomicBool::new(false)),
-        snapshot_seq: Arc::new(AtomicU64::new(0)),
-        window_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
-        auto_collapsed_sidebar: Arc::new(AtomicBool::new(false)),
         preview,
-    };
+    );
     *ctx_slot.lock_or_recover() = Some(ctx.clone());
 
     if let Some(msg) = &startup_message {
@@ -610,7 +636,7 @@ fn open_window(ctx: &Ctx) {
                         }
                         let c = ctx.clone();
                         ctx.runtime.spawn(async move {
-                            let res = tokio::task::spawn_blocking(move || validate_dropped_publish_path(&dropped))
+                            let res = tokio::task::spawn_blocking(move || validate_dropped_path(&dropped, true))
                                 .await
                                 .unwrap_or_else(|_| Err("Failed to inspect dropped path.".into()));
                             match res {
@@ -626,7 +652,7 @@ fn open_window(ctx: &Ctx) {
                     let dialog_open = ui.get_show_local();
                     let c = ctx.clone();
                     ctx.runtime.spawn(async move {
-                        let res = tokio::task::spawn_blocking(move || validate_dropped_zip_path(&dropped))
+                        let res = tokio::task::spawn_blocking(move || validate_dropped_path(&dropped, false))
                             .await
                             .unwrap_or_else(|_| Err("Failed to inspect dropped file.".into()));
                         c.with_ui(move |ui| match res {
@@ -695,7 +721,11 @@ fn sync_grid_columns(ctx: &Ctx, ui: &AppWindow, sidebar_override: Option<bool>) 
     }
 }
 
-fn spawn_file_dialog(ctx: &Ctx, spec: FileDialogSpec, on_picked: impl FnOnce(Ctx, String) + Send + 'static) {
+fn spawn_os_dialog(
+    ctx: &Ctx,
+    pick: impl FnOnce() -> Option<String> + Send + 'static,
+    on_picked: impl FnOnce(Ctx, String) + Send + 'static,
+) {
     if ctx
         .file_dialog_open
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -705,7 +735,7 @@ fn spawn_file_dialog(ctx: &Ctx, spec: FileDialogSpec, on_picked: impl FnOnce(Ctx
     }
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let picked = choose_file(spec);
+        let picked = pick();
         ctx.file_dialog_open.store(false, Ordering::SeqCst);
         if let Some(path) = picked {
             on_picked(ctx, path);
@@ -713,22 +743,12 @@ fn spawn_file_dialog(ctx: &Ctx, spec: FileDialogSpec, on_picked: impl FnOnce(Ctx
     });
 }
 
+fn spawn_file_dialog(ctx: &Ctx, spec: FileDialogSpec<'static>, on_picked: impl FnOnce(Ctx, String) + Send + 'static) {
+    spawn_os_dialog(ctx, move || choose_file(spec), on_picked);
+}
+
 fn spawn_folder_dialog(ctx: &Ctx, title: &'static str, on_picked: impl FnOnce(Ctx, String) + Send + 'static) {
-    if ctx
-        .file_dialog_open
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let picked = choose_folder(title);
-        ctx.file_dialog_open.store(false, Ordering::SeqCst);
-        if let Some(path) = picked {
-            on_picked(ctx, path);
-        }
-    });
+    spawn_os_dialog(ctx, move || choose_folder(title), on_picked);
 }
 
 /// Drops the window and trims UI/browsing caches; the update timer and tray icon carry on.
@@ -995,6 +1015,80 @@ where
     true
 }
 
+/// Runs up to `max_concurrent` media fetch jobs against a `JoinSet`, aborting and cancelling
+/// in-flight (and optionally unspawned) slots cleanly whenever `gen_rx` changes or the window closes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_bounded_media_fetches<I, Out, Fut>(
+    ctx: &Ctx,
+    gen_rx: &mut tokio::sync::watch::Receiver<u64>,
+    my_gen: u64,
+    max_concurrent: usize,
+    pending: I,
+    cancel_remaining_on_abort: bool,
+    mut spawn_one: impl FnMut(markdown::ImageSource) -> Option<Fut>,
+    mut on_done: impl FnMut(markdown::ImageSource, Out),
+) -> bool
+where
+    I: IntoIterator<Item = markdown::ImageSource>,
+    Out: Send + 'static,
+    Fut: Future<Output = Out> + Send + 'static,
+{
+    let mut pending = pending.into_iter();
+    let mut in_flight: HashSet<markdown::ImageSource> = HashSet::new();
+    let mut tasks: tokio::task::JoinSet<(markdown::ImageSource, Out)> = tokio::task::JoinSet::new();
+
+    let abort_and_cancel =
+        |tasks: &mut tokio::task::JoinSet<_>, in_flight: &mut HashSet<markdown::ImageSource>, pending: I::IntoIter| {
+            tasks.abort_all();
+            let mut cancelled: Vec<markdown::ImageSource> = in_flight.drain().collect();
+            if cancel_remaining_on_abort {
+                cancelled.extend(pending);
+            }
+            if !cancelled.is_empty() {
+                app::cancel_image_fetches(&ctx.shared, &cancelled);
+            }
+        };
+
+    loop {
+        if *gen_rx.borrow() != my_gen || ctx.ui.lock_or_recover().is_none() {
+            abort_and_cancel(&mut tasks, &mut in_flight, pending);
+            return false;
+        }
+        while tasks.len() < max_concurrent {
+            let Some(src) = pending.next() else {
+                break;
+            };
+            let Some(fut) = spawn_one(src.clone()) else {
+                continue;
+            };
+            if *gen_rx.borrow() != my_gen || ctx.ui.lock_or_recover().is_none() {
+                in_flight.insert(src);
+                abort_and_cancel(&mut tasks, &mut in_flight, pending);
+                return false;
+            }
+            in_flight.insert(src.clone());
+            tasks.spawn(async move { (src, fut.await) });
+        }
+        if tasks.is_empty() {
+            return true;
+        }
+        let next_res = tokio::select! {
+            _ = gen_rx.changed() => {
+                abort_and_cancel(&mut tasks, &mut in_flight, pending);
+                return false;
+            }
+            res = tasks.join_next() => res,
+        };
+        let Some(res) = next_res else {
+            return true;
+        };
+        if let Ok((src, out)) = res {
+            in_flight.remove(&src);
+            on_done(src, out);
+        }
+    }
+}
+
 fn spawn_icon_fetches_for(ctx: &Ctx, targets: Vec<markdown::ImageSource>) {
     if targets.is_empty() || ctx.ui.lock_or_recover().is_none() {
         return;
@@ -1004,78 +1098,43 @@ fn spawn_icon_fetches_for(ctx: &Ctx, targets: Vec<markdown::ImageSource>) {
     let ctx = ctx.clone();
     ctx.runtime.clone().spawn(async move {
         const MAX_CONCURRENT_ICONS: usize = 8;
-        let mut pending = targets.into_iter();
-        let mut in_flight: HashSet<markdown::ImageSource> = HashSet::new();
-        let mut tasks = tokio::task::JoinSet::new();
         let mut batch = Vec::new();
         let mut last_flush = std::time::Instant::now();
-
-        loop {
-            if *gen_rx.borrow() != my_gen || ctx.ui.lock_or_recover().is_none() {
-                tasks.abort_all();
-                let cancelled: Vec<markdown::ImageSource> = in_flight.drain().collect();
-                app::cancel_image_fetches(&ctx.shared, &cancelled);
-                return;
-            }
-            while tasks.len() < MAX_CONCURRENT_ICONS {
-                let Some(src) = pending.next() else {
-                    break;
-                };
+        let completed = run_bounded_media_fetches(
+            &ctx,
+            &mut gen_rx,
+            my_gen,
+            MAX_CONCURRENT_ICONS,
+            targets,
+            false,
+            |src| {
                 // Reserve one MediaCache slot lazily right before spawning so >256-icon catalogs
                 // never fill the cache with `Loading` entries or starve expanded-card README images.
-                let reserved = app::begin_image_fetches(&ctx.shared, vec![src]);
-                let Some(src) = reserved.into_iter().next() else {
-                    continue;
-                };
-                if *gen_rx.borrow() != my_gen || ctx.ui.lock_or_recover().is_none() {
-                    app::cancel_image_fetches(&ctx.shared, std::slice::from_ref(&src));
-                    tasks.abort_all();
-                    let cancelled: Vec<markdown::ImageSource> = in_flight.drain().collect();
-                    app::cancel_image_fetches(&ctx.shared, &cancelled);
-                    return;
-                }
-                in_flight.insert(src.clone());
-                let shared = ctx.shared.clone();
-                let api = ctx.api.clone();
-                let ui_slot = ctx.ui.clone();
-                tasks.spawn(async move {
+                let src = app::begin_image_fetches(&ctx.shared, vec![src]).into_iter().next()?;
+                let (shared, api, ui_slot) = (ctx.shared.clone(), ctx.api.clone(), ctx.ui.clone());
+                Some(async move {
                     if ui_slot.lock_or_recover().is_none() {
                         app::cancel_image_fetches(&shared, std::slice::from_ref(&src));
-                        return (src, None);
+                        return None;
                     }
-                    let img = app::finish_icon_fetch(&shared, &api, src.clone()).await;
-                    (src, img)
-                });
-            }
-            if tasks.is_empty() {
-                break;
-            }
-            let next_res = tokio::select! {
-                _ = gen_rx.changed() => {
-                    tasks.abort_all();
-                    let cancelled: Vec<markdown::ImageSource> = in_flight.drain().collect();
-                    app::cancel_image_fetches(&ctx.shared, &cancelled);
-                    return;
-                }
-                res = tasks.join_next() => res,
-            };
-            let Some(res) = next_res else {
-                break;
-            };
-            if let Ok((src, img)) = res {
-                in_flight.remove(&src);
+                    app::finish_icon_fetch(&shared, &api, src).await
+                })
+            },
+            |src, img| {
                 if let Some(img) = img {
                     batch.push((src, img));
                 }
-            }
-            if !batch.is_empty() && (batch.len() >= 12 || last_flush.elapsed() >= std::time::Duration::from_millis(40))
-            {
-                let to_patch = std::mem::take(&mut batch);
-                last_flush = std::time::Instant::now();
-                ctx.with_ui(move |ui| view_model::patch_icons(&ui, to_patch));
-            }
-        }
-        if !batch.is_empty() && *gen_rx.borrow() == my_gen && ctx.ui.lock_or_recover().is_some() {
+                if !batch.is_empty()
+                    && (batch.len() >= 12 || last_flush.elapsed() >= std::time::Duration::from_millis(40))
+                {
+                    let to_patch = std::mem::take(&mut batch);
+                    last_flush = std::time::Instant::now();
+                    ctx.with_ui(move |ui| view_model::patch_icons(&ui, to_patch));
+                }
+            },
+        )
+        .await;
+        if completed && !batch.is_empty() && *gen_rx.borrow() == my_gen && ctx.ui.lock_or_recover().is_some() {
             ctx.with_ui(move |ui| view_model::patch_icons(&ui, batch));
         }
     });
@@ -1112,29 +1171,7 @@ fn refresh_view_coalesced(ctx: &Ctx) {
     });
 }
 
-/// Synchronously applies the latest snapshot directly on the UI thread (avoids 1-frame stale flashes).
-fn refresh_view_sync(ctx: &Ctx, ui: &AppWindow) {
-    let mut snapshot = {
-        let app = ctx.shared.read_or_recover();
-        ctx.snapshot_seq.fetch_add(1, Ordering::SeqCst);
-        app.snapshot()
-    };
-    if ctx.auto_collapsed_sidebar.load(Ordering::Relaxed) {
-        snapshot.sidebar_open = false;
-    }
-    let cols = ctx.grid_columns.load(Ordering::Relaxed).clamp(1, 4);
-    let signing_in = ctx.signing_in.lock_or_recover().clone();
-    let was_expanded = !ui.get_expanded_key().is_empty();
-    apply(ui, snapshot, cols, &signing_in);
-    if was_expanded && ui.get_expanded_key().is_empty() {
-        ctx.shared.write_or_recover().set_expanded_key(String::new());
-    }
-}
-
-fn refresh_view_returning_icons(ctx: &Ctx) -> Option<Vec<markdown::ImageSource>> {
-    if ctx.ui.lock_or_recover().is_none() {
-        return None;
-    }
+fn take_view_snapshot(ctx: &Ctx) -> (app::Snapshot, u64, usize, HashSet<String>) {
     let (mut snapshot, seq) = {
         let app = ctx.shared.read_or_recover();
         let seq = ctx.snapshot_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1143,19 +1180,42 @@ fn refresh_view_returning_icons(ctx: &Ctx) -> Option<Vec<markdown::ImageSource>>
     if ctx.auto_collapsed_sidebar.load(Ordering::Relaxed) {
         snapshot.sidebar_open = false;
     }
-    let targets = std::mem::take(&mut snapshot.icon_targets);
     let cols = ctx.grid_columns.load(Ordering::Relaxed).clamp(1, 4);
     let signing_in = ctx.signing_in.lock_or_recover().clone();
+    (snapshot, seq, cols, signing_in)
+}
+
+fn apply_snapshot_to_ui(
+    ui: &AppWindow,
+    shared: &Shared,
+    snapshot: app::Snapshot,
+    cols: usize,
+    signing_in: &HashSet<String>,
+) {
+    let was_expanded = !ui.get_expanded_key().is_empty();
+    apply(ui, snapshot, cols, signing_in);
+    if was_expanded && ui.get_expanded_key().is_empty() {
+        shared.write_or_recover().set_expanded_key(String::new());
+    }
+}
+
+/// Synchronously applies the latest snapshot directly on the UI thread (avoids 1-frame stale flashes).
+fn refresh_view_sync(ctx: &Ctx, ui: &AppWindow) {
+    let (snapshot, _, cols, signing_in) = take_view_snapshot(ctx);
+    apply_snapshot_to_ui(ui, &ctx.shared, snapshot, cols, &signing_in);
+}
+
+fn refresh_view_returning_icons(ctx: &Ctx) -> Option<Vec<markdown::ImageSource>> {
+    if ctx.ui.lock_or_recover().is_none() {
+        return None;
+    }
+    let (mut snapshot, seq, cols, signing_in) = take_view_snapshot(ctx);
+    let targets = std::mem::take(&mut snapshot.icon_targets);
     let shared = ctx.shared.clone();
     let snapshot_seq = ctx.snapshot_seq.clone();
     ctx.with_ui(move |ui| {
-        if snapshot_seq.load(Ordering::SeqCst) != seq {
-            return;
-        }
-        let was_expanded = !ui.get_expanded_key().is_empty();
-        apply(&ui, snapshot, cols, &signing_in);
-        if was_expanded && ui.get_expanded_key().is_empty() {
-            shared.write_or_recover().set_expanded_key(String::new());
+        if snapshot_seq.load(Ordering::SeqCst) == seq {
+            apply_snapshot_to_ui(&ui, &shared, snapshot, cols, &signing_in);
         }
     });
     Some(targets)

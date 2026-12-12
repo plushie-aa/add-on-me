@@ -376,6 +376,18 @@ async fn authenticate_request(state: &AppState, headers: &HeaderMap) -> Result<O
     Ok(auth.authenticate_optional(headers).await?)
 }
 
+fn require_publish_and_auth(state: &AppState) -> Result<(&Arc<PublishService>, &Arc<DiscordAuth>), ApiError> {
+    let publish = state
+        .publish
+        .as_ref()
+        .ok_or(ApiError::NotFound("publishing is not enabled on this server"))?;
+    let auth = state
+        .auth
+        .as_ref()
+        .ok_or(ApiError::NotFound("Discord auth is required for publishing"))?;
+    Ok((publish, auth))
+}
+
 /// Extractor that authenticates a publish caller BEFORE Axum reads any request body,
 /// using fresh guild-role verification (short TTL, zero outage grace, fails closed on Discord outage).
 struct PublishFreshMember(Arc<PublishService>, VerifiedMember);
@@ -384,12 +396,7 @@ impl FromRequestParts<AppState> for PublishFreshMember {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let Some(ref publish) = state.publish else {
-            return Err(ApiError::NotFound("publishing is not enabled on this server"));
-        };
-        let Some(ref auth) = state.auth else {
-            return Err(ApiError::NotFound("Discord auth is required for publishing"));
-        };
+        let (publish, auth) = require_publish_and_auth(state)?;
         let member = auth.authenticate_fresh(&parts.headers).await?;
         Ok(PublishFreshMember(publish.clone(), member))
     }
@@ -402,12 +409,7 @@ impl FromRequestParts<AppState> for PublishReadMember {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let Some(ref publish) = state.publish else {
-            return Err(ApiError::NotFound("publishing is not enabled on this server"));
-        };
-        let Some(ref auth) = state.auth else {
-            return Err(ApiError::NotFound("Discord auth is required for publishing"));
-        };
+        let (publish, auth) = require_publish_and_auth(state)?;
         let member = auth
             .authenticate_optional(&parts.headers)
             .await?
@@ -425,6 +427,35 @@ fn check_addon_policy(
         return Ok(());
     };
     Ok(auth.check_addon_access(member, policy)?)
+}
+
+async fn enforce_addon_policy(
+    state: &AppState,
+    headers: &HeaderMap,
+    pre_member: Option<VerifiedMember>,
+    policy: &AccessPolicy,
+) -> Result<bool, ApiError> {
+    let restricted = addon_requires_auth(state, policy);
+    if restricted {
+        let member = match pre_member {
+            Some(m) => Some(m),
+            None => authenticate_request(state, headers).await?,
+        };
+        check_addon_policy(state, member.as_ref(), policy)?;
+    }
+    Ok(restricted)
+}
+
+fn safe_disposition_name(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if clean.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
 }
 
 async fn auth_info(State(state): State<AppState>, headers: HeaderMap) -> Json<AuthInfo> {
@@ -474,31 +505,24 @@ async fn upload_timeout(req: Request, next: Next) -> Response {
     }
 }
 
-/// Pre-body guard for `POST /api/publish/submit`: enforces auth, publish role, rate limit, linked key,
-/// and acquires a concurrency semaphore permit BEFORE Axum buffers up to 48 MiB of JSON body.
-struct PublishSubmitGuard(Arc<PublishService>, VerifiedMember, UploadPermit);
+/// Pre-body guard for large publish uploads: enforces auth, publish role, rate limit, linked key,
+/// and acquires a concurrency semaphore permit BEFORE Axum buffers the JSON body.
+struct PublishUploadGuard<const SYNC_UPSERT: bool>(Arc<PublishService>, VerifiedMember, UploadPermit);
 
-impl FromRequestParts<AppState> for PublishSubmitGuard {
+type PublishSubmitGuard = PublishUploadGuard<false>;
+type PublishSyncUpsertGuard = PublishUploadGuard<true>;
+
+impl<const SYNC_UPSERT: bool> FromRequestParts<AppState> for PublishUploadGuard<SYNC_UPSERT> {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         let PublishFreshMember(publish, member) = PublishFreshMember::from_request_parts(parts, state).await?;
-        let permit = publish.acquire_submit_precheck(&member).await?;
-        Ok(PublishSubmitGuard(publish, member, permit))
-    }
-}
-
-/// Pre-body guard for `POST /api/publish/addon/sync/upsert`: enforces auth, publish role, rate limit,
-/// and acquires a concurrency semaphore permit BEFORE Axum buffers up to 12 MiB of JSON body.
-struct PublishSyncUpsertGuard(Arc<PublishService>, VerifiedMember, UploadPermit);
-
-impl FromRequestParts<AppState> for PublishSyncUpsertGuard {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
-        let PublishFreshMember(publish, member) = PublishFreshMember::from_request_parts(parts, state).await?;
-        let permit = publish.acquire_sync_upsert_precheck(&member).await?;
-        Ok(PublishSyncUpsertGuard(publish, member, permit))
+        let permit = if SYNC_UPSERT {
+            publish.acquire_sync_upsert_precheck(&member).await?
+        } else {
+            publish.acquire_submit_precheck(&member).await?
+        };
+        Ok(PublishUploadGuard(publish, member, permit))
     }
 }
 
@@ -518,7 +542,7 @@ where
 
 async fn publish_submit(
     State(state): State<AppState>,
-    PublishSubmitGuard(publish, member, permit): PublishSubmitGuard,
+    PublishUploadGuard(publish, member, permit): PublishSubmitGuard,
     Json(req): Json<PublishSubmitRequest>,
 ) -> Result<Json<addon_shared::publish::PublishSubmitResponse>, ApiError> {
     run_uncancellable(async move { publish.submit_with_permit(&state, &member, req, permit).await }).await
@@ -564,15 +588,7 @@ async fn publish_review_download(
     UrlPath(id): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let (filename, file, len) = publish.staged_submission_zip_file(&member, &id).await?;
-    let safe_name: String = filename
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    let disp_name = if safe_name.is_empty() {
-        "submission.zip"
-    } else {
-        safe_name.as_str()
-    };
+    let disp_name = safe_disposition_name(&filename, "submission.zip");
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip".to_string()),
@@ -636,7 +652,7 @@ async fn publish_addon_rollback(
 
 async fn publish_sync_file_upsert(
     State(state): State<AppState>,
-    PublishSyncUpsertGuard(publish, member, permit): PublishSyncUpsertGuard,
+    PublishUploadGuard(publish, member, permit): PublishSyncUpsertGuard,
     Json(req): Json<PublishSyncFileUpsertRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
     run_uncancellable(async move { publish.upsert_sync_file_with_permit(&state, &member, req, permit).await }).await
@@ -650,24 +666,35 @@ async fn publish_sync_file_remove(
     run_uncancellable(async move { publish.remove_sync_file(&state, &member, req).await }).await
 }
 
+fn discord_oauth_context<'a>(
+    state: &'a AppState,
+    headers: &HeaderMap,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+) -> Result<(&'a DiscordAuth, Option<std::net::IpAddr>), (StatusCode, &'static str)> {
+    let Some(ref auth) = state.auth else {
+        return Err((StatusCode::NOT_FOUND, "Discord auth is not enabled"));
+    };
+    if auth.dev_member().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "This server is running with --dev-auth (automatic loopback login); refresh the source instead of signing in with Discord.",
+        ));
+    }
+    let peer_ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
+    let ip = auth.resolve_client_ip(peer_ip, headers);
+    Ok((auth, ip))
+}
+
 async fn auth_discord_start(
     State(state): State<AppState>,
     headers: HeaderMap,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<DiscordStartRequest>,
 ) -> Response {
-    let Some(ref auth) = state.auth else {
-        return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
+    let (auth, ip) = match discord_oauth_context(&state, &headers, connect) {
+        Ok(pair) => pair,
+        Err(err) => return err.into_response(),
     };
-    if auth.dev_member().is_some() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "This server is running with --dev-auth (automatic loopback login); refresh the source instead of signing in with Discord.",
-        )
-            .into_response();
-    }
-    let peer_ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let ip = auth.resolve_client_ip(peer_ip, &headers);
     if let Err(st) = auth.check_ip_rate_limit("start", ip) {
         return (st, "too many auth requests").into_response();
     }
@@ -690,18 +717,10 @@ async fn auth_discord_callback(
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    let Some(ref auth) = state.auth else {
-        return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
+    let (auth, ip) = match discord_oauth_context(&state, &headers, connect) {
+        Ok(pair) => pair,
+        Err(err) => return err.into_response(),
     };
-    if auth.dev_member().is_some() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "This server is running with --dev-auth (automatic loopback login); refresh the source instead of signing in with Discord.",
-        )
-            .into_response();
-    }
-    let peer_ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let ip = auth.resolve_client_ip(peer_ip, &headers);
     if let Err(st) = auth.check_ip_rate_limit("callback", ip) {
         return (st, "too many auth requests").into_response();
     }
@@ -728,18 +747,10 @@ async fn auth_discord_poll(
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<DiscordPollRequest>,
 ) -> Response {
-    let Some(ref auth) = state.auth else {
-        return (StatusCode::NOT_FOUND, "Discord auth is not enabled").into_response();
+    let (auth, ip) = match discord_oauth_context(&state, &headers, connect) {
+        Ok(pair) => pair,
+        Err(err) => return err.into_response(),
     };
-    if auth.dev_member().is_some() {
-        return (
-            StatusCode::BAD_REQUEST,
-            "This server is running with --dev-auth (automatic loopback login); refresh the source instead of signing in with Discord.",
-        )
-            .into_response();
-    }
-    let peer_ip = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
-    let ip = auth.resolve_client_ip(peer_ip, &headers);
     if let Err(st) = auth.check_poll_rate_limit_for_ip(&req.login_id, ip) {
         return (st, "too many auth requests").into_response();
     }
@@ -787,53 +798,34 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
             let info_refs: Vec<&AddonInfo> = entries.iter().map(|(i, _)| i).collect();
             check_signatures(&state, &info_refs).await;
             let public_json = Some(serialize_public_listing(&info_refs)?);
-            if !skipped_any {
-                if let Some(dir_stamp) = dir_stamp {
-                    let file_stamps = Arc::new(collect_listing_stamps(&state, &info_refs).await);
-                    let mut by_id = std::collections::HashMap::with_capacity(entries.len());
-                    for (info, policy) in &entries {
-                        if let Ok(raw) = serde_json::to_vec(info) {
-                            by_id.insert(info.id.clone(), (axum::body::Bytes::from(raw), policy.clone()));
-                        }
+            if let (false, Some(dir_stamp)) = (skipped_any, dir_stamp) {
+                let file_stamps = Arc::new(collect_listing_stamps(&state, &info_refs).await);
+                let mut by_id = std::collections::HashMap::with_capacity(entries.len());
+                for (info, policy) in &entries {
+                    if let Ok(raw) = serde_json::to_vec(info) {
+                        by_id.insert(info.id.clone(), (axum::body::Bytes::from(raw), policy.clone()));
                     }
-                    let cached_addons = if state.auth.is_none() { Vec::new() } else { entries };
-                    let built = Arc::new(CachedListing {
-                        built_at: Instant::now(),
-                        verified_elapsed_ms: AtomicU64::new(0),
-                        dir_stamp,
-                        file_stamps,
-                        addons: cached_addons,
-                        by_id,
-                        public_json,
-                        filtered_cache: std::sync::RwLock::default(),
-                    });
-                    state.store_listing_cache(built.clone());
-                    Some(built)
-                } else {
-                    if state.auth.is_none() {
-                        if let Some(ref pub_listing) = public_json {
-                            return Ok(cached_json_response(
-                                &headers,
-                                &pub_listing.json,
-                                pub_listing.gzip.as_ref(),
-                                &pub_listing.etag,
-                                false,
-                            ));
-                        }
-                    }
-                    return filter_and_respond(&state, &headers, member.as_ref(), &entries);
                 }
+                let cached_addons = if state.auth.is_none() { Vec::new() } else { entries };
+                let built = Arc::new(CachedListing {
+                    built_at: Instant::now(),
+                    verified_elapsed_ms: AtomicU64::new(0),
+                    dir_stamp,
+                    file_stamps,
+                    addons: cached_addons,
+                    by_id,
+                    public_json,
+                    filtered_cache: std::sync::RwLock::default(),
+                });
+                state.store_listing_cache(built.clone());
+                Some(built)
             } else {
-                state.clear_listing_cache();
+                if skipped_any {
+                    state.clear_listing_cache();
+                }
                 if state.auth.is_none() {
                     if let Some(ref pub_listing) = public_json {
-                        return Ok(cached_json_response(
-                            &headers,
-                            &pub_listing.json,
-                            pub_listing.gzip.as_ref(),
-                            &pub_listing.etag,
-                            false,
-                        ));
+                        return Ok(cached_listing_response(&headers, pub_listing, false));
                     }
                 }
                 return filter_and_respond(&state, &headers, member.as_ref(), &entries);
@@ -844,17 +836,15 @@ async fn list_addons(State(state): State<AppState>, headers: HeaderMap) -> Resul
     let listing = cached_hit.expect("cached listing built above");
     if state.auth.is_none() {
         if let Some(ref pub_listing) = listing.public_json {
-            return Ok(cached_json_response(
-                &headers,
-                &pub_listing.json,
-                pub_listing.gzip.as_ref(),
-                &pub_listing.etag,
-                false,
-            ));
+            return Ok(cached_listing_response(&headers, pub_listing, false));
         }
     }
 
     filter_and_respond_cached(&state, &headers, member.as_ref(), &listing)
+}
+
+fn cached_listing_response(headers: &HeaderMap, listing: &CachedPublicListing, vary_auth: bool) -> Response {
+    cached_json_response(headers, &listing.json, listing.gzip.as_ref(), &listing.etag, vary_auth)
 }
 
 fn filter_and_respond_cached(
@@ -876,23 +866,11 @@ fn filter_and_respond_cached(
     }
     if all_visible {
         if let Some(ref full) = listing.public_json {
-            return Ok(cached_json_response(
-                headers,
-                &full.json,
-                full.gzip.as_ref(),
-                &full.etag,
-                true,
-            ));
+            return Ok(cached_listing_response(headers, full, true));
         }
     }
     if let Some(hit) = listing.filtered_cache.read().unwrap().get(&mask).cloned() {
-        return Ok(cached_json_response(
-            headers,
-            &hit.json,
-            hit.gzip.as_ref(),
-            &hit.etag,
-            true,
-        ));
+        return Ok(cached_listing_response(headers, &hit, true));
     }
     let visible: Vec<&AddonInfo> = listing
         .addons
@@ -909,13 +887,7 @@ fn filter_and_respond_cached(
         }
         fc.insert(mask, Arc::clone(&built));
     }
-    Ok(cached_json_response(
-        headers,
-        &built.json,
-        built.gzip.as_ref(),
-        &built.etag,
-        true,
-    ))
+    Ok(cached_listing_response(headers, &built, true))
 }
 
 fn filter_and_respond(
@@ -932,14 +904,16 @@ fn filter_and_respond(
     json_with_etag(headers, &visible, state.auth.is_some())
 }
 
-async fn get_client_release(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let vary_auth = state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates);
-    if vary_auth {
-        let member = authenticate_request(&state, &headers).await?;
-        if member.is_none() {
-            return Err(AuthFailure::Unauthorized("Discord sign-in required").into());
-        }
+async fn check_client_updates_auth(state: &AppState, headers: &HeaderMap) -> Result<bool, ApiError> {
+    let gated = state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates);
+    if gated && authenticate_request(state, headers).await?.is_none() {
+        return Err(AuthFailure::Unauthorized("Discord sign-in required").into());
     }
+    Ok(gated)
+}
+
+async fn get_client_release(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let vary_auth = check_client_updates_auth(&state, &headers).await?;
     let Some((release, _)) = load_client_release(&state).await? else {
         return Err(ApiError::NotFound("no client release"));
     };
@@ -1067,13 +1041,7 @@ async fn download_client_binary(
     headers: HeaderMap,
     UrlPath(target): UrlPath<String>,
 ) -> Result<Response, ApiError> {
-    let restricted = state.auth.as_ref().is_some_and(|a| a.config().auth_client_updates);
-    if restricted {
-        let member = authenticate_request(&state, &headers).await?;
-        if member.is_none() {
-            return Err(AuthFailure::Unauthorized("Discord sign-in required").into());
-        }
-    }
+    let restricted = check_client_updates_auth(&state, &headers).await?;
     if !is_valid_target(&target) {
         return Err(ApiError::NotFound("client target not found"));
     }
@@ -1098,15 +1066,7 @@ async fn download_client_binary(
     };
     let len = opened_meta.len();
     let raw_name = file_path.file_name().and_then(|n| n.to_str()).unwrap_or("add-on-me");
-    let safe_name: String = raw_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    let filename = if safe_name.is_empty() {
-        "add-on-me"
-    } else {
-        safe_name.as_str()
-    };
+    let filename = safe_disposition_name(raw_name, "add-on-me");
     tracing::info!(target = %target, bytes = len, "download client");
     let mut res = (
         [
@@ -1151,13 +1111,7 @@ async fn get_addon(
         let Some((json, policy)) = cached.by_id.get(&id) else {
             return Err(ADDON_NOT_FOUND);
         };
-        if addon_requires_auth(&state, policy) {
-            let member = match pre_member {
-                Some(m) => Some(m),
-                None => authenticate_request(&state, &headers).await?,
-            };
-            check_addon_policy(&state, member.as_ref(), policy)?;
-        }
+        enforce_addon_policy(&state, &headers, pre_member, policy).await?;
         return Ok((
             [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
             json.clone(),
@@ -1168,23 +1122,20 @@ async fn get_addon(
     // Check per-addon auth policy BEFORE hashing the zip inside `load_info_with_policy`.
     if state.auth.is_some() {
         let config = read_config(&path, &id).await?;
-        let policy = policy_of(&config);
-        if addon_requires_auth(&state, &policy) {
-            let member = match pre_member {
-                Some(m) => Some(m),
-                None => authenticate_request(&state, &headers).await?,
-            };
-            check_addon_policy(&state, member.as_ref(), &policy)?;
-        }
+        enforce_addon_policy(&state, &headers, pre_member, &policy_of(&config)).await?;
     }
     let (info, _) = load_info_with_policy(&state, &id, &path, &meta).await?;
     check_signatures(&state, &[&info]).await;
     Ok(Json(info).into_response())
 }
 
-async fn publisher_key(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let key_path = state.dir.join(PUBLISHER_KEY_FILE);
-    match read_cached_small_file(&state, key_path, MAX_SIG_BYTES, "publisher key").await? {
+async fn serve_key_file(
+    state: &AppState,
+    path: PathBuf,
+    label: &'static str,
+    not_found: &'static str,
+) -> Result<Response, ApiError> {
+    match read_cached_small_file(state, path, MAX_SIG_BYTES, label).await? {
         Some(bytes) => Ok((
             [(
                 header::CONTENT_TYPE,
@@ -1193,38 +1144,31 @@ async fn publisher_key(State(state): State<AppState>) -> Result<Response, ApiErr
             bytes,
         )
             .into_response()),
-        None => Err(ApiError::NotFound("no publisher key")),
+        None => Err(ApiError::NotFound(not_found)),
     }
 }
 
+async fn publisher_key(State(state): State<AppState>) -> Result<Response, ApiError> {
+    serve_key_file(
+        &state,
+        state.dir.join(PUBLISHER_KEY_FILE),
+        "publisher key",
+        "no publisher key",
+    )
+    .await
+}
+
 async fn data_key(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let key_path = state.dir.join(DATA_KEY_FILE);
-    match read_cached_small_file(&state, key_path, MAX_SIG_BYTES, "data key").await? {
-        Some(bytes) => Ok((
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; charset=utf-8"),
-            )],
-            bytes,
-        )
-            .into_response()),
-        None => Err(ApiError::NotFound("no data key")),
-    }
+    serve_key_file(&state, state.dir.join(DATA_KEY_FILE), "data key", "no data key").await
 }
 
 async fn client_publisher_key(State(state): State<AppState>) -> Result<Response, ApiError> {
     let dedicated = state.dir.join(CLIENT_DIR).join(CLIENT_PUBLISHER_KEY_FILE);
-    if let Some(bytes) = read_cached_small_file(&state, dedicated, MAX_SIG_BYTES, "client publisher key").await? {
-        return Ok((
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; charset=utf-8"),
-            )],
-            bytes,
-        )
-            .into_response());
+    match serve_key_file(&state, dedicated, "client publisher key", "no client publisher key").await {
+        Ok(res) => Ok(res),
+        Err(ApiError::NotFound(_)) => publisher_key(State(state)).await,
+        Err(e) => Err(e),
     }
-    publisher_key(State(state)).await
 }
 
 async fn download_addon(
@@ -1239,49 +1183,25 @@ async fn download_addon(
             .await
             .and_then(|c| c.by_id.get(&id).map(|(_, p)| p.clone()));
         if let Some(policy) = cached_policy {
-            if addon_requires_auth(&state, &policy) {
-                restricted = true;
-                let member = match pre_member {
-                    Some(m) => Some(m),
-                    None => authenticate_request(&state, &headers).await?,
-                };
-                check_addon_policy(&state, member.as_ref(), &policy)?;
-            }
-            let Some(pair) = open_verified_addon_zip(&state, &id)
+            restricted = enforce_addon_policy(&state, &headers, pre_member, &policy).await?;
+            open_verified_addon_zip(&state, &id)
                 .await
                 .with_context(|| format!("opening {id}.zip"))?
-            else {
-                return Err(ADDON_NOT_FOUND);
-            };
-            pair
+                .ok_or(ADDON_NOT_FOUND)?
         } else {
             let (path, expected_meta) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
             let config = read_config(&path, &id).await?;
-            let policy = policy_of(&config);
-            if addon_requires_auth(&state, &policy) {
-                restricted = true;
-                let member = match pre_member {
-                    Some(m) => Some(m),
-                    None => authenticate_request(&state, &headers).await?,
-                };
-                check_addon_policy(&state, member.as_ref(), &policy)?;
-            }
-            let Some(pair) = open_verified_regular_file(&path, &expected_meta)
+            restricted = enforce_addon_policy(&state, &headers, pre_member, &policy_of(&config)).await?;
+            open_verified_regular_file(&path, &expected_meta)
                 .await
                 .with_context(|| format!("opening {}", path.display()))?
-            else {
-                return Err(ADDON_NOT_FOUND);
-            };
-            pair
+                .ok_or(ADDON_NOT_FOUND)?
         }
     } else {
-        let Some(pair) = open_verified_addon_zip(&state, &id)
+        open_verified_addon_zip(&state, &id)
             .await
             .with_context(|| format!("opening {id}.zip"))?
-        else {
-            return Err(ADDON_NOT_FOUND);
-        };
-        pair
+            .ok_or(ADDON_NOT_FOUND)?
     };
     // Take the length from the open file and cap the stream to that exact length.
     let len = opened_meta.len();
@@ -1364,14 +1284,7 @@ async fn download_addon_icon(
         return Err(ADDON_NOT_FOUND);
     }
     if let Some((bytes, content_type, policy)) = state.try_cached_icon(&id).await {
-        let restricted = addon_requires_auth(&state, &policy);
-        if restricted {
-            let member = match pre_member {
-                Some(m) => Some(m),
-                None => authenticate_request(&state, &headers).await?,
-            };
-            check_addon_policy(&state, member.as_ref(), &policy)?;
-        }
+        let restricted = enforce_addon_policy(&state, &headers, pre_member, &policy).await?;
         let len = bytes.len() as u64;
         return Ok(icon_response(Body::from(bytes), len, content_type, restricted));
     }
@@ -1384,14 +1297,7 @@ async fn download_addon_icon(
         .map(|m| FileStamp::of(&m));
     let config = read_config(&zip_path, &id).await?;
     let policy = policy_of(&config);
-    let restricted = addon_requires_auth(&state, &policy);
-    if restricted {
-        let member = match pre_member {
-            Some(m) => Some(m),
-            None => authenticate_request(&state, &headers).await?,
-        };
-        check_addon_policy(&state, member.as_ref(), &policy)?;
-    }
+    let restricted = enforce_addon_policy(&state, &headers, pre_member, &policy).await?;
     let Some((icon_file, expected_meta, content_type)) = resolve_addon_icon(&state, &id, config.icon.as_deref()).await
     else {
         return Err(ApiError::NotFound("icon not found"));
@@ -1446,15 +1352,7 @@ async fn download_synced_file(
     let (zip_path, _) = find(&state, &id).await?.ok_or(ADDON_NOT_FOUND)?;
     let wanted = clean_rel_path(&path).ok_or(ADDON_NOT_FOUND)?;
     let config = read_config(&zip_path, &id).await?;
-    let policy = policy_of(&config);
-    let restricted = addon_requires_auth(&state, &policy);
-    if restricted {
-        let member = match pre_member {
-            Some(m) => Some(m),
-            None => authenticate_request(&state, &headers).await?,
-        };
-        check_addon_policy(&state, member.as_ref(), &policy)?;
-    }
+    let restricted = enforce_addon_policy(&state, &headers, pre_member, &policy_of(&config)).await?;
     if !config.sync.iter().any(|e| e.path == wanted) {
         return Err(ApiError::NotFound("file not found"));
     }

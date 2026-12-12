@@ -1,122 +1,28 @@
 use super::*;
 
 impl PublishService {
-    pub async fn request_collaborator(
+    fn validate_collaborator_request(
         &self,
-        auth: Option<&DiscordAuth>,
+        st: &PersistedState,
         member: &VerifiedMember,
-        req: CollaboratorActionRequest,
-    ) -> Result<CollaboratorActionResponse, PublishError> {
-        self.check_can_submit(member)?;
-        self.check_user_rate_limit("collab", &member.user.id, 30, Duration::from_secs(600))?;
-        let addon_id = req.addon_id.trim().to_string();
-        if !is_valid_id(&addon_id) {
-            return Err(PublishError::bad_request("Invalid addon ID."));
-        }
-        let collab_id = req.collaborator_id.trim().to_string();
-        if !is_valid_discord_snowflake(&collab_id) {
-            return Err(PublishError::bad_request(
-                "Collaborator must be a valid 15–22 digit Discord user ID.",
-            ));
-        }
-        if collab_id == member.user.id {
-            return Err(PublishError::bad_request("You are already the owner of this addon."));
-        }
-
-        // Pre-verify ownership, limits, and author signature BEFORE calling Discord Bot API.
-        {
-            let st_pre = self.state.read().await;
-            self.verify_owner_collab_signature(
-                &st_pre,
-                member,
-                &SignedAction {
-                    action: "request",
-                    addon_id: &addon_id,
-                    target: &collab_id,
-                    timestamp: req.timestamp,
-                    signature: &req.signature,
-                },
-            )?;
-            let addon = st_pre
-                .addons
-                .get(&addon_id)
-                .ok_or_else(|| PublishError::not_found(format!("Published addon {addon_id:?} not found.")))?;
-            if addon.owner_id != member.user.id {
-                return Err(PublishError::forbidden(
-                    "Only the addon owner can request or remove collaborators.",
-                ));
-            }
-            let addon_pending = st_pre
-                .collaborator_requests
-                .iter()
-                .filter(|r| r.addon_id == addon_id && r.status == "pending")
-                .count();
-            if addon.collaborators.len().saturating_add(addon_pending) >= MAX_COLLABORATORS_PER_ADDON {
-                return Err(PublishError::bad_request(format!(
-                    "An addon can have at most {MAX_COLLABORATORS_PER_ADDON} collaborators (including pending requests)."
-                )));
-            }
-            if addon.collaborators.iter().any(|c| c.discord_id == collab_id) {
-                return Err(PublishError::conflict(
-                    "That Discord user is already an approved collaborator on this addon.",
-                ));
-            }
-            if st_pre
-                .collaborator_requests
-                .iter()
-                .any(|r| r.addon_id == addon_id && r.collaborator_id == collab_id && r.status == "pending")
-            {
-                return Err(PublishError::conflict(
-                    "A collaborator request for that Discord user is already pending review.",
-                ));
-            }
-            let owner_pending = st_pre
-                .collaborator_requests
-                .iter()
-                .filter(|r| r.owner_id == member.user.id && r.status == "pending")
-                .count();
-            if owner_pending >= MAX_PENDING_COLLAB_PER_OWNER {
-                return Err(PublishError::too_many_requests(format!(
-                    "You already have {MAX_PENDING_COLLAB_PER_OWNER} pending collaborator requests."
-                )));
-            }
-        }
-
-        let verified_name = if let Some(auth) = auth {
-            match auth.lookup_guild_member_username(&collab_id).await {
-                Ok(Some(name)) => Some(name),
-                Ok(None) => {
-                    return Err(PublishError::bad_request(
-                        "That Discord user is not a member of this server's Discord guild.",
-                    ));
-                }
-                Err(_) => {
-                    return Err(PublishError::service_unavailable(
-                        "Could not verify Discord guild membership right now; please retry shortly.",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-
-        let _guard = self.write_lock.lock().await;
-        let mut st = self.snapshot_state().await;
+        addon_id: &str,
+        collab_id: &str,
+        req: &CollaboratorActionRequest,
+    ) -> Result<(String, String), PublishError> {
         let sig_key = self.verify_owner_collab_signature(
-            &st,
+            st,
             member,
             &SignedAction {
                 action: "request",
-                addon_id: &addon_id,
-                target: &collab_id,
+                addon_id,
+                target: collab_id,
                 timestamp: req.timestamp,
                 signature: &req.signature,
             },
         )?;
-
         let addon = st
             .addons
-            .get(&addon_id)
+            .get(addon_id)
             .ok_or_else(|| PublishError::not_found(format!("Published addon {addon_id:?} not found.")))?;
         if addon.owner_id != member.user.id {
             return Err(PublishError::forbidden(
@@ -157,12 +63,52 @@ impl PublishService {
                 "You already have {MAX_PENDING_COLLAB_PER_OWNER} pending collaborator requests."
             )));
         }
+        Ok((sig_key, addon.name.clone()))
+    }
+
+    pub async fn request_collaborator(
+        &self,
+        auth: Option<&DiscordAuth>,
+        member: &VerifiedMember,
+        req: CollaboratorActionRequest,
+    ) -> Result<CollaboratorActionResponse, PublishError> {
+        self.check_can_submit(member)?;
+        self.check_user_rate_limit("collab", &member.user.id, 30, Duration::from_secs(600))?;
+        let addon_id = req.addon_id.trim().to_string();
+        if !is_valid_id(&addon_id) {
+            return Err(PublishError::bad_request("Invalid addon ID."));
+        }
+        let collab_id = req.collaborator_id.trim().to_string();
+        if !is_valid_discord_snowflake(&collab_id) {
+            return Err(PublishError::bad_request(
+                "Collaborator must be a valid 15–22 digit Discord user ID.",
+            ));
+        }
+        if collab_id == member.user.id {
+            return Err(PublishError::bad_request("You are already the owner of this addon."));
+        }
+
+        // Pre-verify ownership, limits, and author signature BEFORE calling Discord Bot API.
+        {
+            let st_pre = self.state.read().await;
+            self.validate_collaborator_request(&st_pre, member, &addon_id, &collab_id, &req)?;
+        }
+
+        let verified_name = lookup_guild_username(
+            auth,
+            &collab_id,
+            "That Discord user is not a member of this server's Discord guild.",
+        )
+        .await?;
+
+        let _guard = self.write_lock.lock().await;
+        let mut st = self.snapshot_state().await;
+        let (sig_key, addon_name) = self.validate_collaborator_request(&st, member, &addon_id, &collab_id, &req)?;
 
         let request_id = random_hex(12).map_err(PublishError::internal)?;
         let collab_name = verified_name
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| sanitize_single_line(&req.collaborator_name, 64));
-        let addon_name = addon.name.clone();
         let new_req = CollaboratorRequestInfo {
             request_id: request_id.clone(),
             addon_id: addon_id.clone(),
@@ -194,16 +140,14 @@ impl PublishService {
         })
         .await
         .map_err(PublishError::internal)?;
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: "collab_requested",
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(addon_id),
-            target_id: Some(collab_id.clone()),
-            outcome: "pending_review",
-            detail: format!("request_id={request_id}"),
-        })
+        self.audit(
+            "collab_requested",
+            member,
+            Some(&addon_id),
+            Some(&collab_id),
+            "pending_review",
+            format!("request_id={request_id}"),
+        )
         .await;
 
         Ok(CollaboratorActionResponse {
@@ -300,16 +244,14 @@ impl PublishService {
         .await
         .map_err(PublishError::internal)?;
         remove_files_best_effort(cleanup_paths).await;
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: "collab_removed",
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(addon_id),
-            target_id: Some(collab_id.clone()),
-            outcome: "removed",
-            detail: String::new(),
-        })
+        self.audit(
+            "collab_removed",
+            member,
+            Some(&addon_id),
+            Some(&collab_id),
+            "removed",
+            "",
+        )
         .await;
 
         Ok(CollaboratorActionResponse {
@@ -347,16 +289,14 @@ impl PublishService {
             self.commit_tx(st, move |tx| tx.upsert_collab_request(&cr_for_db))
                 .await
                 .map_err(PublishError::internal)?;
-            self.append_audit_log(AuditEntry {
-                timestamp: format_utc_timestamp_secs(now_unix_secs()),
-                action: "review_collab_rejected",
-                actor_id: member.user.id.clone(),
-                actor_name: member.user.username.clone(),
-                addon_id: Some(cr.addon_id.clone()),
-                target_id: Some(cr.collaborator_id.clone()),
-                outcome: "rejected",
-                detail: note,
-            })
+            self.audit(
+                "review_collab_rejected",
+                member,
+                Some(&cr.addon_id),
+                Some(&cr.collaborator_id),
+                "rejected",
+                note,
+            )
             .await;
             return Ok(ReviewDecisionResponse {
                 status: "rejected".into(),
@@ -415,16 +355,14 @@ impl PublishService {
         })
         .await
         .map_err(PublishError::internal)?;
-        self.append_audit_log(AuditEntry {
-            timestamp: format_utc_timestamp_secs(now_unix_secs()),
-            action: "review_collab_approved",
-            actor_id: member.user.id.clone(),
-            actor_name: member.user.username.clone(),
-            addon_id: Some(cr.addon_id.clone()),
-            target_id: Some(cr.collaborator_id.clone()),
-            outcome: "approved",
-            detail: note,
-        })
+        self.audit(
+            "review_collab_approved",
+            member,
+            Some(&cr.addon_id),
+            Some(&cr.collaborator_id),
+            "approved",
+            note,
+        )
         .await;
 
         Ok(ReviewDecisionResponse {

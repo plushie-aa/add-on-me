@@ -2,7 +2,7 @@
 
 import { Theme, Colors, SidebarSourceItem } from "theme.slint";
 import { SourceAvatar } from "icons.slint";
-import { ScrollView, SoftButton } from "controls.slint";
+import { ScrollView, SoftButton, VCenter } from "controls.slint";
 
 component SidebarRow inherits Rectangle {
     in property <SidebarSourceItem> item;
@@ -21,8 +21,7 @@ component SidebarRow inherits Rectangle {
         padding-right: 8px;
         spacing: 8px;
         alignment: start;
-        VerticalLayout {
-            alignment: center;
+        VCenter {
             Rectangle {
                 width: 3px;
                 height: 15px;
@@ -30,8 +29,7 @@ component SidebarRow inherits Rectangle {
                 background: item.selected ? Theme.accent : transparent;
             }
         }
-        VerticalLayout {
-            alignment: center;
+        VCenter {
             SourceAvatar {
                 kind: item.kind;
                 is-classic: item.is-classic;
@@ -52,8 +50,7 @@ component SidebarRow inherits Rectangle {
             vertical-alignment: center;
             overflow: elide;
         }
-        if item.updates > 0: VerticalLayout {
-            alignment: center;
+        if item.updates > 0: VCenter {
             Rectangle {
                 height: 16px;
                 border-radius: 5px;
@@ -141,16 +138,16 @@ export component SourcesSidebar inherits Rectangle {
             SoftButton {
                 horizontal-stretch: 1;
                 text: "+ Server";
+                size: "sm";
                 height: 30px;
-                text-size: 12px;
                 pad-x: 6px;
                 clicked => { root.open-add-source(); }
             }
             SoftButton {
                 horizontal-stretch: 1;
                 text: "Zip / URL";
+                size: "sm";
                 height: 30px;
-                text-size: 12px;
                 pad-x: 6px;
                 clicked => { root.open-install-local(); }
             }

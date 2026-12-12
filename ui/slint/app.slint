@@ -8,7 +8,7 @@ import {
     PublishDraftSyncItem
 } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
-import { ScrollView, AccentButton, SoftButton, SourcesSidebar, MarkdownView } from "components.slint";
+import { ScrollView, AccentButton, SoftButton, SourcesSidebar, MarkdownView, VCenter } from "components.slint";
 import { AppTitleBar, WindowResizeHandles } from "title_bar.slint";
 import { AppStatusFooter, StatusPopover, ToastBanner, ZipDropOverlay } from "status_bar.slint";
 import { AddonsToolbar, AddonsEmptyState } from "addons_toolbar.slint";
@@ -64,14 +64,19 @@ export component AppWindow inherits Window {
     in property <[string]> sort-names;
     in-out property <int> sort-index;
     in-out property <bool> sort-descending;
-    in-out property <bool> installed-first;
     in-out property <bool> grid-view;
     in-out property <bool> sidebar-open: true;
     in property <string> selected-source: "__all__";
     changed selected-source => { root.hover-tip = ""; }
     in property <string> selected-source-name;
     in property <[SidebarSourceItem]> sidebar-sources;
-    property <length> content-width: root.width - ((!root.show-settings && !root.show-publish && root.sidebar-open) ? 224px : 0px);
+    property <bool> on-addons-page: !root.show-settings && !root.show-publish;
+    property <bool> blocking-modal-open: root.show-bundled-prompt || root.show-autostart-prompt
+        || root.show-profile-import || SettingsState.color-picker-open;
+    property <bool> other-modal-open: root.show-local || root.show-readme || root.show-update-preview
+        || root.blocking-modal-open || PublishState.inspect-modal-open;
+    property <bool> any-modal-open: root.other-modal-open || root.show-shortcuts;
+    property <length> content-width: root.width - ((root.on-addons-page && root.sidebar-open) ? 224px : 0px);
     in-out property <bool> compact-window: false;
     changed compact-window => { root.hover-tip = ""; }
     in-out property <int> filter-index: 0;
@@ -203,7 +208,6 @@ export component AppWindow inherits Window {
     callback toggle-search-tag(string);
     callback set-filter(int);
     callback set-sort(int, bool);
-    callback set-installed-first(bool);
     callback set-view-mode(bool); // true = grid, false = list
     callback install-local(string);
     callback install-github(string, string, string);
@@ -303,16 +307,12 @@ export component AppWindow inherits Window {
     // Shortcuts: Ctrl+F search, Ctrl+B sidebar, Ctrl+1..9 source, F5/Ctrl+R refresh, ?/F1 shortcuts, Esc close.
     main-focus := FocusScope {
         key-pressed(event) => {
-            if (event.text == "?" || event.text == Key.F1)
-                && !root.show-local && !root.show-readme && !root.show-update-preview
-                && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt
-                && !PublishState.inspect-modal-open && !SettingsState.color-picker-open
-            {
+            if (event.text == "?" || event.text == Key.F1) && !root.other-modal-open {
                 root.show-shortcuts = !root.show-shortcuts;
                 return accept;
             }
             if event.modifiers.control && (event.text == "f" || event.text == "F") {
-                if !root.busy && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-profile-import && !SettingsState.color-picker-open {
+                if !root.busy && !root.blocking-modal-open {
                     root.hover-tip = "";
                     root.show-settings = false;
                     root.show-publish = false;
@@ -326,13 +326,13 @@ export component AppWindow inherits Window {
                 }
             }
             if event.modifiers.control && (event.text == "b" || event.text == "B") {
-                if !root.show-settings && !root.show-publish && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-shortcuts && !PublishState.inspect-modal-open && !SettingsState.color-picker-open {
+                if root.on-addons-page && !root.any-modal-open {
                     root.sidebar-open = !root.sidebar-open;
                     root.set-sidebar-open(root.sidebar-open);
                     return accept;
                 }
             }
-            if event.modifiers.control && !root.show-settings && !root.show-publish && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-shortcuts && !PublishState.inspect-modal-open && !SettingsState.color-picker-open {
+            if event.modifiers.control && root.on-addons-page && !root.any-modal-open {
                 if event.text == "1" { root.select-source-index(0); return accept; }
                 if event.text == "2" { root.select-source-index(1); return accept; }
                 if event.text == "3" { root.select-source-index(2); return accept; }
@@ -344,7 +344,7 @@ export component AppWindow inherits Window {
                 if event.text == "9" { root.select-source-index(8); return accept; }
             }
             if event.text == Key.F5 || (event.modifiers.control && (event.text == "r" || event.text == "R")) {
-                if !root.busy && !root.show-local && !root.show-readme && !root.show-update-preview && !root.show-profile-import && !root.show-bundled-prompt && !root.show-autostart-prompt && !root.show-shortcuts && !PublishState.inspect-modal-open && !SettingsState.color-picker-open {
+                if !root.busy && !root.any-modal-open {
                     root.refresh();
                     return accept;
                 }
@@ -477,8 +477,7 @@ export component AppWindow inherits Window {
                     padding-left: 16px;
                     padding-right: 14px;
                     spacing: 10px;
-                    VerticalLayout {
-                        alignment: center;
+                    VCenter {
                         Rectangle {
                             background: Theme.accent.with-alpha(0.22);
                             border-radius: 999px;
@@ -506,8 +505,7 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                         overflow: elide;
                     }
-                    VerticalLayout {
-                        alignment: center;
+                    VCenter {
                         SoftButton {
                             text: "Changelog";
                             clicked => {
@@ -519,16 +517,14 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    VerticalLayout {
-                        alignment: center;
+                    VCenter {
                         AccentButton {
                             text: "Update & restart";
                             enabled: !root.busy;
                             clicked => { SettingsState.apply-app-update(); }
                         }
                     }
-                    VerticalLayout {
-                        alignment: center;
+                    VCenter {
                         SoftButton {
                             text: "Dismiss";
                             enabled: !root.busy;
@@ -545,7 +541,7 @@ export component AppWindow inherits Window {
 
                 // Addons page: optional left SourcesSidebar + main content column.
                 HorizontalLayout {
-                    visible: !root.show-settings && !root.show-publish;
+                    visible: root.on-addons-page;
                     if root.sidebar-open: SourcesSidebar {
                         horizontal-stretch: 0;
                         items: root.sidebar-sources;
@@ -647,8 +643,8 @@ export component AppWindow inherits Window {
                                             alignment: center;
                                             SoftButton {
                                                 text: item.title;
+                                                size: "sm";
                                                 height: 28px;
-                                                text-size: 12px;
                                                 pad-x: 14px;
                                                 clicked => {
                                                     if item.kind == "load-prev" {
@@ -835,7 +831,7 @@ export component AppWindow inherits Window {
     }
 
     // ---- Full-window drag-and-drop overlay on the Addons page
-    if root.dragging-file && !root.show-local && !root.show-publish && !root.show-settings: ZipDropOverlay { }
+    if root.dragging-file && root.on-addons-page && !root.show-local: ZipDropOverlay { }
 
     // ---- Modal overlay dialogs (conditionally mounted so closed dialogs use zero widget RAM)
     if root.show-local: InstallLocalDialog {

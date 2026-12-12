@@ -68,20 +68,85 @@ pub fn parse_config(text: &str, id: &str) -> anyhow::Result<Config> {
     parse_config_with_default_path(text, id, id)
 }
 
+fn doc_field(doc: &KdlDocument, key: &str) -> anyhow::Result<Option<String>> {
+    match doc.get(key) {
+        None => Ok(None),
+        Some(node) => node
+            .get(0)
+            .and_then(value_to_string)
+            .map(Some)
+            .with_context(|| format!("{key} needs a quoted value, like: {key} \"...\"")),
+    }
+}
+
+fn doc_bool_field(doc: &KdlDocument, key: &str) -> anyhow::Result<bool> {
+    match doc.get(key) {
+        None => Ok(false),
+        Some(node) => node
+            .get(0)
+            .and_then(KdlValue::as_bool)
+            .with_context(|| format!("{key} needs #true or #false, like: {key} #true")),
+    }
+}
+
+fn collect_string_entries(
+    doc: &KdlDocument,
+    key: &str,
+    example: &str,
+    sort: bool,
+    mut validate: impl FnMut(&str) -> anyhow::Result<String>,
+) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for node in doc.nodes().iter().filter(|n| n.name().value() == key) {
+        for entry in node.entries() {
+            let raw = entry
+                .value()
+                .as_string()
+                .filter(|_| entry.name().is_none())
+                .with_context(|| format!("{example} (found {entry})"))?;
+            let item = validate(raw)?;
+            if sort || !out.iter().any(|existing| existing == &item) {
+                out.push(item);
+            }
+        }
+    }
+    if sort {
+        out.sort();
+        out.dedup();
+    }
+    Ok(out)
+}
+
+fn validate_opt_expires_at(raw: Option<String>) -> anyhow::Result<Option<String>> {
+    let Some(ts) = raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if crate::parse_utc_timestamp_secs(&ts).is_none() {
+        anyhow::bail!("expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\"");
+    }
+    Ok(Some(ts))
+}
+
+fn edit_kdl_doc(text: &str, edit: impl FnOnce(&mut KdlDocument, &str) -> bool) -> String {
+    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let Ok(mut doc) = text.parse::<KdlDocument>() else {
+        return text.to_string();
+    };
+    if !edit(&mut doc, line_ending) {
+        return text.to_string();
+    }
+    let mut out = doc.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(line_ending);
+    }
+    out
+}
+
 /// Parses `<id>.kdl`, defaulting an omitted `path` node to `default_path` (e.g. a local folder's
 /// actual mixed-case name rather than the lowercased addon ID).
 pub fn parse_config_with_default_path(text: &str, id: &str, default_path: &str) -> anyhow::Result<Config> {
     let doc: KdlDocument = text.parse().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let field = |key: &str| -> anyhow::Result<Option<String>> {
-        match doc.get(key) {
-            None => Ok(None),
-            Some(node) => node
-                .get(0)
-                .and_then(value_to_string)
-                .map(Some)
-                .with_context(|| format!("{key} needs a quoted value, like: {key} \"...\"")),
-        }
-    };
+    let field = |key: &str| doc_field(&doc, key);
     let non_empty_trimmed = |key: &str| -> anyhow::Result<Option<String>> {
         Ok(field(key)?.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
     };
@@ -123,14 +188,12 @@ pub fn parse_config_with_default_path(text: &str, id: &str, default_path: &str) 
             .with_context(|| format!("{default_path:?} can't be used as the addon's folder; set path"))?,
     };
 
-    let mut tags = Vec::new();
-    for node in doc.nodes().iter().filter(|n| n.name().value() == "tags") {
-        for entry in node.entries() {
-            let raw = entry
-                .value()
-                .as_string()
-                .filter(|_| entry.name().is_none())
-                .with_context(|| format!("tags are quoted words, like: tags \"ui\" \"combat\" (found {entry})"))?;
+    let tags = collect_string_entries(
+        &doc,
+        "tags",
+        "tags are quoted words, like: tags \"ui\" \"combat\"",
+        true,
+        |raw| {
             let tag = raw.trim().to_lowercase();
             if tag.is_empty()
                 || tag.len() > MAX_TAG_LEN
@@ -138,11 +201,9 @@ pub fn parse_config_with_default_path(text: &str, id: &str, default_path: &str) 
             {
                 anyhow::bail!("tag {raw:?} is not allowed: tags are 1 to {MAX_TAG_LEN} letters, digits, '-' or '_'");
             }
-            tags.push(tag);
-        }
-    }
-    tags.sort();
-    tags.dedup();
+            Ok(tag)
+        },
+    )?;
 
     let author = non_empty_trimmed("author")?;
 
@@ -184,18 +245,12 @@ pub fn parse_config_with_default_path(text: &str, id: &str, default_path: &str) 
         None => None,
     };
 
-    let mut dependencies = Vec::new();
-    for node in doc.nodes().iter().filter(|n| n.name().value() == "dependencies") {
-        for entry in node.entries() {
-            let raw = entry
-                .value()
-                .as_string()
-                .filter(|_| entry.name().is_none())
-                .with_context(|| {
-                    format!(
-                        "dependencies are quoted addon folder names, like: dependencies \"CoreLib\" (found {entry})"
-                    )
-                })?;
+    let dependencies = collect_string_entries(
+        &doc,
+        "dependencies",
+        "dependencies are quoted addon folder names, like: dependencies \"CoreLib\"",
+        false,
+        |raw| {
             let dep = raw.trim();
             if dep.is_empty()
                 || dep.len() > 100
@@ -207,43 +262,29 @@ pub fn parse_config_with_default_path(text: &str, id: &str, default_path: &str) 
             {
                 anyhow::bail!("dependency {raw:?} is not a safe addon folder name");
             }
-            if !dependencies.iter().any(|existing| existing == dep) {
-                dependencies.push(dep.to_string());
-            }
-        }
-    }
+            Ok(dep.to_string())
+        },
+    )?;
 
-    let mut keywords = Vec::new();
-    for node in doc.nodes().iter().filter(|n| n.name().value() == "keywords") {
-        for entry in node.entries() {
-            let raw = entry
-                .value()
-                .as_string()
-                .filter(|_| entry.name().is_none())
-                .with_context(|| {
-                    format!("keywords are quoted words, like: keywords \"dps\" \"raid\" (found {entry})")
-                })?;
+    let keywords = collect_string_entries(
+        &doc,
+        "keywords",
+        "keywords are quoted words, like: keywords \"dps\" \"raid\"",
+        true,
+        |raw| {
             let kw = raw.trim().to_lowercase();
             if kw.is_empty() || kw.len() > MAX_KEYWORD_LEN || kw.chars().any(char::is_control) {
                 anyhow::bail!(
                     "keyword {raw:?} is not allowed: keywords are 1 to {MAX_KEYWORD_LEN} characters with no control characters"
                 );
             }
-            keywords.push(kw);
-        }
-    }
-    keywords.sort();
-    keywords.dedup();
+            Ok(kw)
+        },
+    )?;
 
     let warning = non_empty_trimmed("warning")?;
 
-    let library = match doc.get("library") {
-        None => false,
-        Some(node) => node
-            .get(0)
-            .and_then(KdlValue::as_bool)
-            .context("library needs #true or #false, like: library #true")?,
-    };
+    let library = doc_bool_field(&doc, "library")?;
 
     let kofi = match non_empty_trimmed("kofi")? {
         Some(raw) => {
@@ -300,35 +341,21 @@ pub fn parse_config_with_default_path(text: &str, id: &str, default_path: &str) 
 
     let min_data_release = u64_field("min-data-release", "5")?.filter(|&r| r > 0);
 
-    let mut require_auth = match doc.get("require-auth") {
-        None => false,
-        Some(node) => node
-            .get(0)
-            .and_then(KdlValue::as_bool)
-            .context("require-auth needs #true or #false, like: require-auth #true")?,
-    };
+    let mut require_auth = doc_bool_field(&doc, "require-auth")?;
 
-    let mut require_roles = Vec::new();
-    for node in doc.nodes().iter().filter(|n| n.name().value() == "require-roles") {
-        for entry in node.entries() {
-            let raw = entry
-                .value()
-                .as_string()
-                .filter(|_| entry.name().is_none())
-                .with_context(|| {
-                    format!(
-                        "require-roles takes quoted Discord role IDs, like: require-roles \"123456789012345678\" (found {entry})"
-                    )
-                })?;
+    let require_roles = collect_string_entries(
+        &doc,
+        "require-roles",
+        "require-roles takes quoted Discord role IDs, like: require-roles \"123456789012345678\"",
+        false,
+        |raw| {
             let role = raw.trim();
             if !is_valid_discord_snowflake(role) {
                 anyhow::bail!("require-roles entry {raw:?} is not a valid Discord role ID (15-22 digits)");
             }
-            if !require_roles.iter().any(|existing| existing == role) {
-                require_roles.push(role.to_string());
-            }
-        }
-    }
+            Ok(role.to_string())
+        },
+    )?;
     if !require_roles.is_empty() {
         require_auth = true;
     }
@@ -435,30 +462,17 @@ pub fn parse_data_signature_file(text: &str) -> anyhow::Result<DataSignatureFile
         .filter(|s| !s.is_empty())
         .context("data signature file must include signature \"<base64>\"")?
         .to_string();
-    let expires_at = match doc
-        .get("expires-at")
-        .and_then(|n| n.get(0))
-        .and_then(KdlValue::as_string)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(ts) => {
-            if crate::parse_utc_timestamp_secs(ts).is_none() {
-                anyhow::bail!("expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\"");
-            }
-            Some(ts.to_string())
-        }
-        None => None,
-    };
+    let expires_at = validate_opt_expires_at(
+        doc.get("expires-at")
+            .and_then(|n| n.get(0))
+            .and_then(KdlValue::as_string)
+            .map(str::to_string),
+    )?;
     Ok(DataSignatureFile {
         release,
         signature,
         expires_at,
     })
-}
-
-pub fn format_data_signature_file(release: u64, signature: &str) -> String {
-    format_data_signature_file_with_expiry(release, signature, None)
 }
 
 pub fn format_data_signature_file_with_expiry(release: u64, signature: &str, expires_at: Option<&str>) -> String {
@@ -491,18 +505,8 @@ pub struct ClientReleaseConfig {
 
 pub fn parse_client_release_config(text: &str) -> anyhow::Result<ClientReleaseConfig> {
     let doc: KdlDocument = text.parse().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let field = |key: &str| -> anyhow::Result<Option<String>> {
-        match doc.get(key) {
-            None => Ok(None),
-            Some(node) => node
-                .get(0)
-                .and_then(value_to_string)
-                .map(Some)
-                .with_context(|| format!("{key} needs a quoted value, like: {key} \"...\"")),
-        }
-    };
 
-    let version = field("version")?
+    let version = doc_field(&doc, "version")?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .context("version is required, like: version \"0.2.0\"")?;
@@ -519,19 +523,8 @@ pub fn parse_client_release_config(text: &str) -> anyhow::Result<ClientReleaseCo
         .filter(|&n| n >= 1)
         .context("release must be a positive whole number (>= 1), like: release 2")?;
 
-    let notes = field("notes")?.unwrap_or_default();
-    let expires_at = match field("expires-at")?
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        Some(ts) => {
-            if crate::parse_utc_timestamp_secs(&ts).is_none() {
-                anyhow::bail!("expires-at {ts:?} must be a UTC ISO-8601 timestamp like \"2027-01-01T00:00:00Z\"");
-            }
-            Some(ts)
-        }
-        None => None,
-    };
+    let notes = doc_field(&doc, "notes")?.unwrap_or_default();
+    let expires_at = validate_opt_expires_at(doc_field(&doc, "expires-at")?)?;
 
     let mut targets: Vec<(String, String)> = Vec::new();
     for node in doc.nodes().iter().filter(|n| n.name().value() == "target") {
@@ -579,7 +572,7 @@ pub fn extract_kdl_declared_id(text: &str) -> Option<String> {
 /// Replaces the first top-level node named `key` (or appends `replacement` if absent) using `kdl::KdlDocument`.
 pub fn set_kdl_top_level_node(text: &str, key: &str, replacement: &str) -> String {
     let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let Ok(mut doc) = text.parse::<KdlDocument>() else {
+    if text.parse::<KdlDocument>().is_err() {
         let mut fallback = text.to_string();
         if !fallback.is_empty() && !fallback.ends_with('\n') {
             fallback.push_str(line_ending);
@@ -587,97 +580,81 @@ pub fn set_kdl_top_level_node(text: &str, key: &str, replacement: &str) -> Strin
         fallback.push_str(replacement);
         fallback.push_str(line_ending);
         return fallback;
-    };
-    let Ok(rep_doc) = format!("{replacement}{line_ending}").parse::<KdlDocument>() else {
-        return text.to_string();
-    };
-    let Some(mut new_node) = rep_doc.into_iter().next() else {
-        return text.to_string();
-    };
-
-    if let Some(pos) = doc.nodes().iter().position(|n| n.name().value() == key) {
-        let existing = &mut doc.nodes_mut()[pos];
-        if let Some(old_fmt) = existing.format().cloned() {
-            let mut fmt = new_node.format().cloned().unwrap_or_default();
-            fmt.leading = old_fmt.leading;
-            if !old_fmt.after_ty_name.is_empty() {
-                fmt.after_ty_name = old_fmt.after_ty_name;
-            }
-            if !old_fmt.trailing.is_empty() {
-                fmt.trailing = old_fmt.trailing;
-            }
-            fmt.terminator = old_fmt.terminator;
-            new_node.set_format(fmt);
-        }
-        *existing = new_node;
-    } else {
-        if !doc.nodes().is_empty() && !doc.to_string().ends_with('\n') {
-            let mut fmt = new_node.format().cloned().unwrap_or_default();
-            if !fmt.leading.starts_with('\n') && !fmt.leading.starts_with("\r\n") {
-                fmt.leading = format!("{line_ending}{}", fmt.leading);
-            }
-            new_node.set_format(fmt);
-        }
-        doc.nodes_mut().push(new_node);
     }
-
-    let mut out = doc.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push_str(line_ending);
-    }
-    out
+    edit_kdl_doc(text, |doc, le| {
+        let Ok(rep_doc) = format!("{replacement}{le}").parse::<KdlDocument>() else {
+            return false;
+        };
+        let Some(mut new_node) = rep_doc.into_iter().next() else {
+            return false;
+        };
+        if let Some(pos) = doc.nodes().iter().position(|n| n.name().value() == key) {
+            let existing = &mut doc.nodes_mut()[pos];
+            if let Some(old_fmt) = existing.format().cloned() {
+                let mut fmt = new_node.format().cloned().unwrap_or_default();
+                fmt.leading = old_fmt.leading;
+                if !old_fmt.after_ty_name.is_empty() {
+                    fmt.after_ty_name = old_fmt.after_ty_name;
+                }
+                if !old_fmt.trailing.is_empty() {
+                    fmt.trailing = old_fmt.trailing;
+                }
+                fmt.terminator = old_fmt.terminator;
+                new_node.set_format(fmt);
+            }
+            *existing = new_node;
+        } else {
+            if !doc.nodes().is_empty() && !doc.to_string().ends_with('\n') {
+                let mut fmt = new_node.format().cloned().unwrap_or_default();
+                if !fmt.leading.starts_with('\n') && !fmt.leading.starts_with("\r\n") {
+                    fmt.leading = format!("{le}{}", fmt.leading);
+                }
+                new_node.set_format(fmt);
+            }
+            doc.nodes_mut().push(new_node);
+        }
+        true
+    })
 }
 
 /// Removes all top-level nodes named `key` from KDL text while preserving formatting/comments.
 pub fn remove_kdl_top_level_nodes(text: &str, key: &str) -> String {
-    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let Ok(mut doc) = text.parse::<KdlDocument>() else {
-        return text.to_string();
-    };
-    doc.nodes_mut().retain(|n| n.name().value() != key);
-    let mut out = doc.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push_str(line_ending);
-    }
-    out
+    edit_kdl_doc(text, |doc, _| {
+        doc.nodes_mut().retain(|n| n.name().value() != key);
+        true
+    })
 }
 
 /// Replaces (or removes when `entries` is empty) all top-level `sync` blocks in KDL text using `kdl::KdlDocument`.
 pub fn set_kdl_sync_block(text: &str, entries: &[SyncConfigEntry]) -> String {
-    let line_ending = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let Ok(mut doc) = text.parse::<KdlDocument>() else {
-        return text.to_string();
-    };
-    doc.nodes_mut().retain(|n| n.name().value() != "sync");
-    if !entries.is_empty() {
-        let mut block = String::from("sync {\n");
-        for entry in entries {
-            block.push_str(&format!("    file {}", crate::kdl_quote(&entry.path)));
-            if entry.target != entry.path {
-                block.push_str(&format!(" to={}", crate::kdl_quote(&entry.target)));
-            }
-            if entry.live {
-                block.push_str(" live=#true");
-            }
-            block.push('\n');
-        }
-        block.push_str("}\n");
-        if let Ok(sync_doc) = block.parse::<KdlDocument>() {
-            if let Some(mut sync_node) = sync_doc.into_iter().next() {
-                if !doc.nodes().is_empty() && !doc.to_string().ends_with('\n') {
-                    let mut fmt = sync_node.format().cloned().unwrap_or_default();
-                    fmt.leading = format!("{line_ending}{}", fmt.leading);
-                    sync_node.set_format(fmt);
+    edit_kdl_doc(text, |doc, le| {
+        doc.nodes_mut().retain(|n| n.name().value() != "sync");
+        if !entries.is_empty() {
+            let mut block = String::from("sync {\n");
+            for entry in entries {
+                block.push_str(&format!("    file {}", crate::kdl_quote(&entry.path)));
+                if entry.target != entry.path {
+                    block.push_str(&format!(" to={}", crate::kdl_quote(&entry.target)));
                 }
-                doc.nodes_mut().push(sync_node);
+                if entry.live {
+                    block.push_str(" live=#true");
+                }
+                block.push('\n');
+            }
+            block.push_str("}\n");
+            if let Ok(sync_doc) = block.parse::<KdlDocument>() {
+                if let Some(mut sync_node) = sync_doc.into_iter().next() {
+                    if !doc.nodes().is_empty() && !doc.to_string().ends_with('\n') {
+                        let mut fmt = sync_node.format().cloned().unwrap_or_default();
+                        fmt.leading = format!("{le}{}", fmt.leading);
+                        sync_node.set_format(fmt);
+                    }
+                    doc.nodes_mut().push(sync_node);
+                }
             }
         }
-    }
-    let mut out = doc.to_string();
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push_str(line_ending);
-    }
-    out
+        true
+    })
 }
 
 #[cfg(test)]

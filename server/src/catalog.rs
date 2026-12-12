@@ -12,9 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use addon_shared::config::{
-    parse_client_release_config, parse_config, parse_data_signature_file, Config, DataSignatureFile,
-};
+use addon_shared::config::{parse_client_release_config, parse_config, parse_data_signature_file, Config};
 use addon_shared::{
     clean_rel_path, has_live_sync, icon_path, is_valid_id, parse_public_key, verify, verify_client_release_at,
     verify_data_at, AddonInfo, ClientRelease, ClientTarget, SyncFile,
@@ -360,18 +358,12 @@ impl AppState {
 
     /// Clears the cached catalog listing and evicts any mutated file paths from the SHA-256 cache.
     pub(crate) fn invalidate_catalog_cache(&self, mutated_paths: &[PathBuf]) {
-        if !mutated_paths.is_empty() {
-            let mut hashes = self.hashes.lock().unwrap();
-            for path in mutated_paths {
-                hashes.remove(path);
-            }
-        }
-        self.clear_listing_cache();
+        self.invalidate_catalog_cache_with_prefix(mutated_paths, None);
     }
 
     /// Clears both the catalog listing cache and all cached hashes under `prefix` (e.g. an addon's sync dir).
     pub(crate) fn invalidate_catalog_cache_with_prefix(&self, mutated_paths: &[PathBuf], dir_prefix: Option<&Path>) {
-        {
+        if !mutated_paths.is_empty() || dir_prefix.is_some() {
             let mut hashes = self.hashes.lock().unwrap();
             for path in mutated_paths {
                 hashes.remove(path);
@@ -685,9 +677,9 @@ fn scan_with_policies_sync(state: &AppState) -> anyhow::Result<Vec<ScannedAddonE
                 id,
                 path,
                 meta,
-                &root_entries,
-                shared_data_key.as_ref().map(|opt| opt.as_deref()),
-                &hash_snapshot,
+                Some(&root_entries),
+                Some(shared_data_key.as_ref().map(|opt| opt.as_deref())),
+                Some(&hash_snapshot),
                 &mut new_hashes,
                 &mut buf,
             );
@@ -738,16 +730,7 @@ fn scan_with_policies_sync(state: &AppState) -> anyhow::Result<Vec<ScannedAddonE
     {
         let mut hashes = state.hashes.lock().unwrap();
         hashes.retain(|path, _| path.starts_with(&client_dir) || live_paths.contains(path));
-        for (p, ch) in all_new_hashes {
-            if hashes.len() >= MAX_HASH_CACHE_ENTRIES && !hashes.contains_key(&p) {
-                let remove_n = (MAX_HASH_CACHE_ENTRIES / 4).max(1);
-                let keys: Vec<PathBuf> = hashes.keys().take(remove_n).cloned().collect();
-                for k in keys {
-                    hashes.remove(&k);
-                }
-            }
-            hashes.insert(p, ch);
-        }
+        insert_hashes(&mut hashes, all_new_hashes);
     }
     found.sort_by_cached_key(|(path, result)| match result {
         Ok((info, _)) => (false, info.name.to_lowercase(), info.id.clone()),
@@ -847,19 +830,14 @@ async fn read_bounded_text_with_stamp(
 }
 
 pub(crate) async fn read_bounded_text(path: &Path, max_bytes: u64, what: &str) -> anyhow::Result<Option<String>> {
-    let path = path.to_path_buf();
-    let what = what.to_string();
-    tokio::task::spawn_blocking(move || read_bounded_text_sync(&path, max_bytes, &what))
-        .await
-        .context("bounded text read task failed")?
+    Ok(read_bounded_text_with_stamp(path, max_bytes, what)
+        .await?
+        .map(|(text, _)| text))
 }
 
-/// Resolves `rel` under `base`, rejecting symlinks along the path, and returns leaf metadata.
-pub(crate) async fn check_no_symlinks_under_meta(base: &Path, rel: &str) -> anyhow::Result<(PathBuf, Metadata)> {
+fn check_no_symlinks_under_meta_sync(base: &Path, rel: &str) -> anyhow::Result<(PathBuf, Metadata)> {
     let clean = clean_rel_path(rel).ok_or_else(|| anyhow::anyhow!("unsafe relative path {rel:?}"))?;
-    let base_meta = tokio::fs::symlink_metadata(base)
-        .await
-        .with_context(|| format!("inspecting {}", base.display()))?;
+    let base_meta = std::fs::symlink_metadata(base).with_context(|| format!("inspecting {}", base.display()))?;
     if base_meta.file_type().is_symlink() {
         anyhow::bail!("refusing to follow symlink folder {}", base.display());
     }
@@ -871,9 +849,7 @@ pub(crate) async fn check_no_symlinks_under_meta(base: &Path, rel: &str) -> anyh
     let mut leaf_meta = None;
     for (idx, part) in parts.iter().enumerate() {
         cur.push(part);
-        let meta = tokio::fs::symlink_metadata(&cur)
-            .await
-            .with_context(|| format!("inspecting {}", cur.display()))?;
+        let meta = std::fs::symlink_metadata(&cur).with_context(|| format!("inspecting {}", cur.display()))?;
         if meta.file_type().is_symlink() {
             anyhow::bail!("refusing to follow symlink {}", cur.display());
         }
@@ -889,6 +865,15 @@ pub(crate) async fn check_no_symlinks_under_meta(base: &Path, rel: &str) -> anyh
     }
     let meta = leaf_meta.ok_or_else(|| anyhow::anyhow!("unsafe relative path {rel:?}"))?;
     Ok((cur, meta))
+}
+
+/// Resolves `rel` under `base`, rejecting symlinks along the path, and returns leaf metadata.
+pub(crate) async fn check_no_symlinks_under_meta(base: &Path, rel: &str) -> anyhow::Result<(PathBuf, Metadata)> {
+    let base = base.to_path_buf();
+    let rel = rel.to_string();
+    tokio::task::spawn_blocking(move || check_no_symlinks_under_meta_sync(&base, &rel))
+        .await
+        .context("symlink check task failed")?
 }
 
 pub(crate) async fn check_no_symlinks_under(base: &Path, rel: &str) -> anyhow::Result<PathBuf> {
@@ -998,9 +983,7 @@ pub(crate) async fn check_signatures(state: &AppState, addons: &[&AddonInfo]) {
     let key_path_display = key_path.display().to_string();
     let warnings = tokio::task::spawn_blocking(move || {
         let mut out: Vec<(String, String)> = Vec::new();
-        let now_unix = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
+        let now_unix = addon_shared::now_unix_secs();
         for info in &owned_addons {
             if let Err(problem) = verify(info, &key) {
                 let release = hex::encode(Sha256::digest(addon_shared::signing_payload(info)));
@@ -1075,23 +1058,6 @@ pub(crate) async fn read_config(zip_path: &Path, id: &str) -> anyhow::Result<Con
     parse_config(&text, id).with_context(|| format!("in {}", config_path.display()))
 }
 
-async fn read_signature(zip_path: &Path) -> anyhow::Result<Option<String>> {
-    let sig_path = zip_path.with_extension("sig");
-    Ok(read_bounded_text(&sig_path, MAX_SIG_BYTES, "addon signature")
-        .await?
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty()))
-}
-
-async fn read_data_signature(zip_path: &Path) -> anyhow::Result<Option<DataSignatureFile>> {
-    let sig_path = zip_path.with_extension("data.sig");
-    let Some(text) = read_bounded_text(&sig_path, MAX_SIG_BYTES, "addon data signature").await? else {
-        return Ok(None);
-    };
-    let parsed = parse_data_signature_file(&text).with_context(|| format!("in {}", sig_path.display()))?;
-    Ok(Some(parsed))
-}
-
 async fn load_info(state: &AppState, id: &str, path: &Path, meta: &Metadata) -> anyhow::Result<AddonInfo> {
     Ok(load_info_with_policy(state, id, path, meta).await?.0)
 }
@@ -1102,23 +1068,23 @@ fn load_info_with_policy_sync(
     id: &str,
     path: &Path,
     meta: &Metadata,
-    root_entries: &HashSet<String>,
-    shared_data_key: Result<Option<&str>, &String>,
-    hash_snapshot: &HashMap<PathBuf, CachedHash>,
+    root_entries: Option<&HashSet<String>>,
+    shared_data_key: Option<Result<Option<&str>, &String>>,
+    hash_snapshot: Option<&HashMap<PathBuf, CachedHash>>,
     new_hashes: &mut Vec<(PathBuf, CachedHash)>,
     hash_buf: &mut [u8],
 ) -> anyhow::Result<(AddonInfo, AccessPolicy)> {
     let id_lower = id.to_ascii_lowercase();
-    let kdl_name_lower = format!("{id_lower}.kdl");
+    let root_has = |name_lower: &str| root_entries.is_none_or(|e| e.contains(name_lower));
     let config_path = path.with_extension("kdl");
-    let config_text = if root_entries.contains(&kdl_name_lower) {
+    let config_text = if root_has(&format!("{id_lower}.kdl")) {
         read_bounded_text_sync(&config_path, MAX_KDL_BYTES, "addon config")?.unwrap_or_default()
     } else {
         String::new()
     };
     let config = parse_config(&config_text, id).with_context(|| format!("in {}", config_path.display()))?;
     let policy = policy_of(&config);
-    let (zip_size, sha256) = sha256_cached_sync(path, meta, hash_snapshot, new_hashes, hash_buf)?;
+    let (zip_size, sha256) = sha256_cached_sync(state, path, meta, hash_snapshot, new_hashes, hash_buf)?;
 
     let mut sync = Vec::with_capacity(config.sync.len());
     let sync_root = files_dir(state, id);
@@ -1126,24 +1092,17 @@ fn load_info_with_policy_sync(
     for entry in &config.sync {
         let file = &entry.path;
         let target = &entry.target;
-        let file_path = check_no_symlinks_under_sync(&sync_root, file).with_context(|| {
+        let (file_path, file_meta) = check_no_symlinks_under_meta_sync(&sync_root, file).with_context(|| {
             format!(
                 "the config syncs {file}, but {} is invalid or missing",
                 sync_root.join(file).display()
             )
         })?;
-        let file_meta = std::fs::symlink_metadata(&file_path)
-            .with_context(|| format!("the config syncs {file}, but {} is missing", file_path.display()))?;
-        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
-            anyhow::bail!(
-                "the config syncs {file}, but {} is not a regular file",
-                file_path.display()
-            );
-        }
         if entry.live {
             has_live = true;
         }
-        let (file_size, file_sha256) = sha256_cached_sync(&file_path, &file_meta, hash_snapshot, new_hashes, hash_buf)?;
+        let (file_size, file_sha256) =
+            sha256_cached_sync(state, &file_path, &file_meta, hash_snapshot, new_hashes, hash_buf)?;
         sync.push(SyncFile {
             path: file.clone(),
             target: target.clone(),
@@ -1157,39 +1116,37 @@ fn load_info_with_policy_sync(
         match config.data_key {
             Some(k) => Some(k),
             None => match shared_data_key {
-                Ok(opt) => opt.map(str::to_string),
-                Err(why) => anyhow::bail!("{why}"),
+                Some(Ok(opt)) => opt.map(str::to_string),
+                Some(Err(why)) => anyhow::bail!("{why}"),
+                None => read_bounded_text_sync(&state.dir.join(DATA_KEY_FILE), MAX_SIG_BYTES, "data key")?
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| parse_public_key(t).is_some()),
             },
         }
     } else {
         config.data_key
     };
-    let (data_release, data_expires_at, data_signature) = if has_live {
-        let data_sig_lower = format!("{id_lower}.data.sig");
-        if root_entries.contains(&data_sig_lower) {
-            let sig_path = path.with_extension("data.sig");
-            match read_bounded_text_sync(&sig_path, MAX_SIG_BYTES, "addon data signature")? {
-                Some(text) => {
-                    let sig = parse_data_signature_file(&text).with_context(|| format!("in {}", sig_path.display()))?;
-                    (Some(sig.release), sig.expires_at, Some(sig.signature))
-                }
-                None => (None, None, None),
+    let (data_release, data_expires_at, data_signature) = if has_live && root_has(&format!("{id_lower}.data.sig")) {
+        let sig_path = path.with_extension("data.sig");
+        match read_bounded_text_sync(&sig_path, MAX_SIG_BYTES, "addon data signature")? {
+            Some(text) => {
+                let sig = parse_data_signature_file(&text).with_context(|| format!("in {}", sig_path.display()))?;
+                (Some(sig.release), sig.expires_at, Some(sig.signature))
             }
-        } else {
-            (None, None, None)
+            None => (None, None, None),
         }
     } else {
         (None, None, None)
     };
 
-    let has_subdir = root_entries.contains(&id_lower);
+    let has_subdir = root_has(&id_lower);
     let long_description = match config.long_description {
         Some(text) => text,
         None => {
             const MAX_README_BYTES: u64 = 512 * 1024;
             let mut readme = None;
             if has_subdir {
-                if let Ok(rp) = check_no_symlinks_under_sync(&sync_root, "README.md") {
+                if let Ok((rp, _)) = check_no_symlinks_under_meta_sync(&sync_root, "README.md") {
                     if let Ok(Some(text)) = read_bounded_text_sync(&rp, MAX_README_BYTES, "README.md") {
                         if !text.trim().is_empty() {
                             readme = Some(text);
@@ -1197,14 +1154,11 @@ fn load_info_with_policy_sync(
                     }
                 }
             }
-            if readme.is_none() {
-                let md_lower = format!("{id_lower}.md");
-                if root_entries.contains(&md_lower) {
-                    let flat = state.dir.join(format!("{id}.md"));
-                    if let Ok(Some(text)) = read_bounded_text_sync(&flat, MAX_README_BYTES, "README.md") {
-                        if !text.trim().is_empty() {
-                            readme = Some(text);
-                        }
+            if readme.is_none() && root_has(&format!("{id_lower}.md")) {
+                let flat = state.dir.join(format!("{id}.md"));
+                if let Ok(Some(text)) = read_bounded_text_sync(&flat, MAX_README_BYTES, "README.md") {
+                    if !text.trim().is_empty() {
+                        readme = Some(text);
                     }
                 }
             }
@@ -1212,20 +1166,16 @@ fn load_info_with_policy_sync(
         }
     };
 
-    let icon = if resolve_addon_icon_fast_sync(state, id, &id_lower, config.icon.as_deref(), has_subdir, root_entries)
-        .is_some()
-    {
+    let icon = if resolve_addon_icon_sync(state, id, config.icon.as_deref(), root_entries).is_some() {
         Some(icon_path(id))
     } else {
         config.icon.filter(|raw| {
-            let trimmed = raw.trim();
-            let lower = trimmed.to_ascii_lowercase();
+            let lower = raw.trim().to_ascii_lowercase();
             lower.starts_with("https://") || lower.starts_with("http://")
         })
     };
 
-    let sig_lower = format!("{id_lower}.sig");
-    let signature = if root_entries.contains(&sig_lower) {
+    let signature = if root_has(&format!("{id_lower}.sig")) {
         read_bounded_text_sync(&path.with_extension("sig"), MAX_SIG_BYTES, "addon signature")?
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
@@ -1275,25 +1225,22 @@ fn load_info_with_policy_sync(
     ))
 }
 
-fn resolve_addon_icon_fast_sync(
+fn resolve_addon_icon_sync(
     state: &AppState,
     id: &str,
-    id_lower: &str,
     configured: Option<&str>,
-    has_subdir: bool,
-    root_entries: &HashSet<String>,
+    root_entries: Option<&HashSet<String>>,
 ) -> Option<(PathBuf, Metadata, &'static str)> {
+    let id_lower = id.to_ascii_lowercase();
+    let has_subdir = root_entries.is_none_or(|e| e.contains(&id_lower));
     let configured = configured.map(str::trim).filter(|s| !s.is_empty());
     if let Some(raw) = configured {
         let lower = raw.to_ascii_lowercase();
-        if lower.starts_with("https://") || lower.starts_with("http://") {
-            return None;
-        }
-        if !has_subdir {
+        if lower.starts_with("https://") || lower.starts_with("http://") || !has_subdir {
             return None;
         }
         let rel = clean_rel_path(raw)?;
-        let path = check_no_symlinks_under_sync(&files_dir(state, id), &rel).ok()?;
+        let (path, _) = check_no_symlinks_under_meta_sync(&files_dir(state, id), &rel).ok()?;
         let (meta, mime) = validate_icon_file_sync(&path)?;
         return Some((path, meta, mime));
     }
@@ -1301,7 +1248,7 @@ fn resolve_addon_icon_fast_sync(
         let sub = files_dir(state, id);
         for ext in ICON_EXTENSIONS {
             let rel = format!("icon.{ext}");
-            if let Ok(path) = check_no_symlinks_under_sync(&sub, &rel) {
+            if let Ok((path, _)) = check_no_symlinks_under_meta_sync(&sub, &rel) {
                 if let Some((meta, mime)) = validate_icon_file_sync(&path) {
                     return Some((path, meta, mime));
                 }
@@ -1310,8 +1257,7 @@ fn resolve_addon_icon_fast_sync(
     }
     if !id.eq_ignore_ascii_case("icon") {
         for ext in ICON_EXTENSIONS {
-            let flat_lower = format!("{id_lower}.{ext}");
-            if root_entries.contains(&flat_lower) {
+            if root_entries.is_none_or(|e| e.contains(&format!("{id_lower}.{ext}"))) {
                 let flat = state.dir.join(format!("{id}.{ext}"));
                 if let Some((meta, mime)) = validate_icon_file_sync(&flat) {
                     return Some((flat, meta, mime));
@@ -1323,17 +1269,26 @@ fn resolve_addon_icon_fast_sync(
 }
 
 fn sha256_cached_sync(
+    state: &AppState,
     path: &Path,
     meta: &Metadata,
-    hash_snapshot: &HashMap<PathBuf, CachedHash>,
+    hash_snapshot: Option<&HashMap<PathBuf, CachedHash>>,
     new_hashes: &mut Vec<(PathBuf, CachedHash)>,
     buf: &mut [u8],
 ) -> anyhow::Result<(u64, String)> {
     let stamp = FileStamp::of(meta);
-    if let Some(c) = hash_snapshot.get(path) {
-        if c.stamp == stamp {
-            return Ok((c.stamp.size, c.sha256.clone()));
-        }
+    let cached = match hash_snapshot {
+        Some(snap) => snap.get(path).filter(|c| c.stamp == stamp).cloned(),
+        None => state
+            .hashes
+            .lock()
+            .unwrap()
+            .get(path)
+            .filter(|c| c.stamp == stamp)
+            .cloned(),
+    };
+    if let Some(c) = cached {
+        return Ok((c.stamp.size, c.sha256));
     }
     let (actual_stamp, sha256) = sha256_file_with_stamp_buf(path, buf)?;
     let size = actual_stamp.size;
@@ -1347,171 +1302,40 @@ fn sha256_cached_sync(
     Ok((size, sha256))
 }
 
+fn insert_hashes(hashes: &mut HashMap<PathBuf, CachedHash>, new_hashes: Vec<(PathBuf, CachedHash)>) {
+    for (p, ch) in new_hashes {
+        if hashes.len() >= MAX_HASH_CACHE_ENTRIES && !hashes.contains_key(&p) {
+            let remove_n = (MAX_HASH_CACHE_ENTRIES / 4).max(1);
+            let keys: Vec<PathBuf> = hashes.keys().take(remove_n).cloned().collect();
+            for k in keys {
+                hashes.remove(&k);
+            }
+        }
+        hashes.insert(p, ch);
+    }
+}
+
 pub(crate) async fn load_info_with_policy(
     state: &AppState,
     id: &str,
     path: &Path,
     meta: &Metadata,
 ) -> anyhow::Result<(AddonInfo, AccessPolicy)> {
-    let config = read_config(path, id).await?;
-    let policy = policy_of(&config);
-    let (zip_size, sha256) = sha256_cached(state, path, meta).await?;
-    let mut sync = Vec::new();
-    let sync_root = files_dir(state, id);
-    let mut has_live = false;
-    for entry in &config.sync {
-        let file = &entry.path;
-        let target = &entry.target;
-        let file_path = check_no_symlinks_under(&sync_root, file).await.with_context(|| {
-            format!(
-                "the config syncs {file}, but {} is invalid or missing",
-                sync_root.join(file).display()
-            )
-        })?;
-        let file_meta = tokio::fs::symlink_metadata(&file_path)
-            .await
-            .with_context(|| format!("the config syncs {file}, but {} is missing", file_path.display()))?;
-        if file_meta.file_type().is_symlink() || !file_meta.is_file() {
-            anyhow::bail!(
-                "the config syncs {file}, but {} is not a regular file",
-                file_path.display()
-            );
-        }
-        if entry.live {
-            has_live = true;
-        }
-        let (file_size, file_sha256) = sha256_cached(state, &file_path, &file_meta).await?;
-        sync.push(SyncFile {
-            path: file.clone(),
-            target: target.clone(),
-            size: file_size,
-            sha256: file_sha256,
-            live: entry.live,
-        });
-    }
-    let data_key = if has_live {
-        match config.data_key {
-            Some(k) => Some(k),
-            None => read_bounded_text(&state.dir.join(DATA_KEY_FILE), MAX_SIG_BYTES, "data key")
-                .await?
-                .map(|t| t.trim().to_string())
-                .filter(|t| parse_public_key(t).is_some()),
-        }
-    } else {
-        config.data_key
-    };
-    let (data_release, data_expires_at, data_signature) = if has_live {
-        match read_data_signature(path).await? {
-            Some(sig) => (Some(sig.release), sig.expires_at, Some(sig.signature)),
-            None => (None, None, None),
-        }
-    } else {
-        (None, None, None)
-    };
-    let long_description = match config.long_description {
-        Some(text) => text,
-        None => read_addon_readme(state, id).await?.unwrap_or_default(),
-    };
-    let icon = if resolve_addon_icon(state, id, config.icon.as_deref()).await.is_some() {
-        Some(icon_path(id))
-    } else {
-        config.icon.filter(|raw| {
-            let trimmed = raw.trim();
-            let lower = trimmed.to_ascii_lowercase();
-            lower.starts_with("https://") || lower.starts_with("http://")
-        })
-    };
-    Ok((
-        AddonInfo {
-            id: id.to_string(),
-            name: config.name.unwrap_or_else(|| id.to_string()),
-            alias: config.alias.unwrap_or_default(),
-            version: config.version.unwrap_or_else(|| sha256[..8].to_string()),
-            release: config.release,
-            description: config.description.unwrap_or_default(),
-            long_description,
-            release_notes: config.release_notes,
-            path: config.path,
-            tags: config.tags,
-            author: config.author.unwrap_or_default(),
-            repo: config.repo.unwrap_or_default(),
-            branch: config.branch.unwrap_or_default(),
-            icon,
-            dependencies: config.dependencies,
-            keywords: config.keywords,
-            warning: config.warning,
-            library: config.library,
-            kofi: config.kofi,
-            added_at: config.added_at,
-            published_at: config.published_at,
-            commit: config.commit,
-            downloads: config.downloads,
-            like_percentage: config.like_percentage,
-            votes: config.votes,
-            size: zip_size,
-            sha256,
-            sync,
-            data_key,
-            min_data_release: config.min_data_release,
-            data_release,
-            data_expires_at,
-            data_signature,
-            restricted: addon_requires_auth(state, &policy),
-            signature: read_signature(path).await?,
-        },
-        policy,
-    ))
-}
-
-fn check_no_symlinks_under_sync(base: &Path, rel: &str) -> anyhow::Result<PathBuf> {
-    let clean = clean_rel_path(rel).ok_or_else(|| anyhow::anyhow!("unsafe relative path {rel:?}"))?;
-    let base_meta = std::fs::symlink_metadata(base).with_context(|| format!("inspecting {}", base.display()))?;
-    if base_meta.file_type().is_symlink() {
-        anyhow::bail!("refusing to follow symlink folder {}", base.display());
-    }
-    if !base_meta.is_dir() {
-        anyhow::bail!("{} is not a directory", base.display());
-    }
-    let mut cur = base.to_path_buf();
-    let parts: Vec<&str> = clean.split('/').collect();
-    for (idx, part) in parts.iter().enumerate() {
-        cur.push(part);
-        let meta = std::fs::symlink_metadata(&cur).with_context(|| format!("inspecting {}", cur.display()))?;
-        if meta.file_type().is_symlink() {
-            anyhow::bail!("refusing to follow symlink {}", cur.display());
-        }
-        if idx + 1 == parts.len() {
-            if !meta.is_file() {
-                anyhow::bail!("{} is not a regular file", cur.display());
-            }
-        } else if !meta.is_dir() {
-            anyhow::bail!("{} is not a directory", cur.display());
-        }
-    }
-    Ok(cur)
-}
-
-async fn read_addon_readme(state: &AppState, id: &str) -> anyhow::Result<Option<String>> {
-    const MAX_README_BYTES: u64 = 512 * 1024;
-    let sub = files_dir(state, id);
-    let flat = state.dir.join(format!("{id}.md"));
+    let state = state.clone();
+    let id = id.to_string();
+    let path = path.to_path_buf();
+    let meta = meta.clone();
     tokio::task::spawn_blocking(move || {
-        if let Ok(path) = check_no_symlinks_under_sync(&sub, "README.md") {
-            if let Ok(Some(text)) = read_bounded_text_sync(&path, MAX_README_BYTES, "README.md") {
-                if !text.trim().is_empty() {
-                    return Ok(Some(text));
-                }
-            }
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut new_hashes = Vec::new();
+        let res = load_info_with_policy_sync(&state, &id, &path, &meta, None, None, None, &mut new_hashes, &mut buf)?;
+        if !new_hashes.is_empty() {
+            insert_hashes(&mut state.hashes.lock().unwrap(), new_hashes);
         }
-        if let Ok(Some(text)) = read_bounded_text_sync(&flat, MAX_README_BYTES, "README.md") {
-            if !text.trim().is_empty() {
-                return Ok(Some(text));
-            }
-        }
-        Ok(None)
+        Ok(res)
     })
     .await
-    .context("readme read task failed")?
+    .context("addon info load task failed")?
 }
 
 fn icon_ext_and_mime(path: &Path) -> Option<(&'static str, &'static str)> {
@@ -1588,12 +1412,25 @@ pub(crate) async fn open_verified_addon_zip(
     .map_err(std::io::Error::other)?
 }
 
+fn has_valid_icon_header(file: &mut std::fs::File, ext: &str) -> std::io::Result<bool> {
+    let mut header = [0u8; 12];
+    let mut read_total = 0usize;
+    while read_total < header.len() {
+        let n = file.read(&mut header[read_total..])?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    Ok(addon_shared::has_valid_image_magic(ext, &header[..read_total]))
+}
+
 /// Opens a regular non-symlink icon file, checks size + image magic bytes, and rewinds to byte 0.
 pub(crate) async fn open_verified_icon_file(
     path: &Path,
     expected_meta: &Metadata,
 ) -> std::io::Result<Option<(tokio::fs::File, Metadata)>> {
-    use std::io::{Read, Seek};
+    use std::io::Seek;
     let Some((ext, _)) = icon_ext_and_mime(path) else {
         return Ok(None);
     };
@@ -1604,19 +1441,7 @@ pub(crate) async fn open_verified_icon_file(
             return Ok(None);
         };
         let len = opened_meta.len();
-        if len == 0 || len > MAX_ICON_BYTES {
-            return Ok(None);
-        }
-        let mut header = [0u8; 12];
-        let mut read_total = 0usize;
-        while read_total < header.len() {
-            let n = file.read(&mut header[read_total..])?;
-            if n == 0 {
-                break;
-            }
-            read_total += n;
-        }
-        if !addon_shared::has_valid_image_magic(ext, &header[..read_total]) {
+        if len == 0 || len > MAX_ICON_BYTES || !has_valid_icon_header(&mut file, ext)? {
             return Ok(None);
         }
         file.seek(std::io::SeekFrom::Start(0))?;
@@ -1656,19 +1481,7 @@ fn validate_icon_file_sync(path: &Path) -> Option<(Metadata, &'static str)> {
     }
     let (mut file, opened_meta) = open_verified_regular_file_sync(path, &meta).ok()??;
     let len = opened_meta.len();
-    if len == 0 || len > MAX_ICON_BYTES {
-        return None;
-    }
-    let mut header = [0u8; 12];
-    let mut read_total = 0usize;
-    while read_total < header.len() {
-        let n = file.read(&mut header[read_total..]).ok()?;
-        if n == 0 {
-            break;
-        }
-        read_total += n;
-    }
-    if !addon_shared::has_valid_image_magic(ext, &header[..read_total]) {
+    if len == 0 || len > MAX_ICON_BYTES || !has_valid_icon_header(&mut file, ext).ok()? {
         return None;
     }
     Some((opened_meta, mime))
@@ -1681,42 +1494,16 @@ pub(crate) async fn resolve_addon_icon(
     configured: Option<&str>,
 ) -> Option<(PathBuf, Metadata, &'static str)> {
     let configured = configured.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    if let Some(ref raw) = configured {
-        let lower = raw.to_ascii_lowercase();
-        if lower.starts_with("https://") || lower.starts_with("http://") {
-            return None;
-        }
+    if configured.as_deref().is_some_and(|raw| {
+        raw.to_ascii_lowercase().starts_with("https://") || raw.to_ascii_lowercase().starts_with("http://")
+    }) {
+        return None;
     }
-    let sub = files_dir(state, id);
-    let dir = (*state.dir).clone();
+    let st = state.clone();
     let id = id.to_string();
-    tokio::task::spawn_blocking(move || {
-        if let Some(raw) = configured {
-            let rel = clean_rel_path(&raw)?;
-            let path = check_no_symlinks_under_sync(&sub, &rel).ok()?;
-            let (meta, mime) = validate_icon_file_sync(&path)?;
-            return Some((path, meta, mime));
-        }
-        for ext in ICON_EXTENSIONS {
-            let rel = format!("icon.{ext}");
-            if let Ok(path) = check_no_symlinks_under_sync(&sub, &rel) {
-                if let Some((meta, mime)) = validate_icon_file_sync(&path) {
-                    return Some((path, meta, mime));
-                }
-            }
-        }
-        if !id.eq_ignore_ascii_case("icon") {
-            for ext in ICON_EXTENSIONS {
-                let flat = dir.join(format!("{id}.{ext}"));
-                if let Some((meta, mime)) = validate_icon_file_sync(&flat) {
-                    return Some((flat, meta, mime));
-                }
-            }
-        }
-        None
-    })
-    .await
-    .ok()?
+    tokio::task::spawn_blocking(move || resolve_addon_icon_sync(&st, &id, configured.as_deref(), None))
+        .await
+        .ok()?
 }
 
 /// Resolves the optional server emblem: configured `--icon` / `icon` file, or `<dir>/icon.<ext>`.
@@ -1913,23 +1700,16 @@ async fn sha256_cached(state: &AppState, path: &Path, meta: &Metadata) -> anyhow
     let owned = path.to_path_buf();
     let (actual_stamp, sha256) = tokio::task::spawn_blocking(move || sha256_file_with_stamp(&owned)).await??;
     let size = actual_stamp.size;
-    {
-        let mut hashes = state.hashes.lock().unwrap();
-        if hashes.len() >= MAX_HASH_CACHE_ENTRIES && !hashes.contains_key(path) {
-            let remove_n = (MAX_HASH_CACHE_ENTRIES / 4).max(1);
-            let keys: Vec<PathBuf> = hashes.keys().take(remove_n).cloned().collect();
-            for k in keys {
-                hashes.remove(&k);
-            }
-        }
-        hashes.insert(
+    insert_hashes(
+        &mut state.hashes.lock().unwrap(),
+        vec![(
             path.to_path_buf(),
             CachedHash {
                 stamp: actual_stamp,
                 sha256: sha256.clone(),
             },
-        );
-    }
+        )],
+    );
     Ok((size, sha256))
 }
 

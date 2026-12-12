@@ -50,12 +50,10 @@ async fn fetch_source_list(
     }
 }
 
+type SourceFetchResult = (Source, Option<addon_shared::AuthInfo>, Result<Vec<RemoteAddon>, String>);
+
 /// Fetches all `sources` concurrently, preserving their input order.
-async fn fetch_all_sources(
-    shared: &Shared,
-    api: &Api,
-    sources: &[Source],
-) -> Result<Vec<(Source, Option<addon_shared::AuthInfo>, Result<Vec<RemoteAddon>, String>)>> {
+async fn fetch_all_sources(shared: &Shared, api: &Api, sources: &[Source]) -> Result<Vec<SourceFetchResult>> {
     let mut tasks = tokio::task::JoinSet::new();
     for source in sources.iter().cloned() {
         let (allowed, token, allow_http) = {
@@ -109,6 +107,44 @@ pub async fn rescan_detected_async(shared: &Shared) {
     app.aac_api_cache.lock_or_recover().dir_results.clear();
 }
 
+fn apply_refresh_results(app: &mut App, sources: &[Source], results: Vec<SourceFetchResult>) -> Result<String> {
+    app.last_refreshed = Some(std::time::Instant::now());
+    let mut found = 0usize;
+    let mut rejected = 0usize;
+    let mut failed = Vec::new();
+    for (source, auth_info, result) in results {
+        app.apply_auth_info(&source, auth_info);
+        match &result {
+            Ok(list) => found += list.len(),
+            Err(e) => failed.push(format!("{}: {e}", source.name)),
+        }
+        app.store_remote(&source.url, result);
+        if let Some(Ok(list)) = app.remote.get(&source.url) {
+            rejected += app
+                .trust_for_list(&source, list)
+                .iter()
+                .filter(|t| matches!(t, Trust::Rejected(_)))
+                .count();
+        }
+    }
+    if failed.len() == sources.len() {
+        bail!("{}", failed.join("; "));
+    }
+    let plural = if found == 1 { "" } else { "s" };
+    let mut message = if sources.len() == 1 {
+        format!("{} offers {found} addon{plural}.", sources[0].name)
+    } else {
+        format!("{} sources offer {found} addon{plural}.", sources.len() - failed.len())
+    };
+    if rejected > 0 {
+        message += &format!(" {rejected} of them can't be trusted and won't be installed.");
+    }
+    if !failed.is_empty() {
+        message += &format!(" Not reachable: {}.", failed.join("; "));
+    }
+    Ok(message)
+}
+
 /// Fetches the selected source's addon list.
 pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
     rescan_detected_async(shared).await;
@@ -135,48 +171,8 @@ pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
     }
     let results = fetch_all_sources(shared, api, &sources).await?;
     let mut app = shared.write_or_recover();
-    app.last_refreshed = Some(std::time::Instant::now());
     app.media.write_or_recover().clear_on_refresh();
-    let mut found = 0;
-    let mut rejected = 0;
-    let mut failed = Vec::new();
-    for (source, auth_info, result) in results {
-        app.apply_auth_info(&source, auth_info);
-        match &result {
-            Ok(list) => {
-                found += list.len();
-            }
-            Err(e) => failed.push(format!("{}: {e}", source.name)),
-        }
-        app.store_remote(&source.url, result);
-        if let Some(Ok(list)) = app.remote.get(&source.url) {
-            rejected += app
-                .trust_for_list(&source, list)
-                .iter()
-                .filter(|t| matches!(t, Trust::Rejected(_)))
-                .count();
-        }
-    }
-    let plural = |n: usize| if n == 1 { "" } else { "s" };
-    let mut message = if sources.len() == 1 {
-        format!("{} offers {found} addon{}.", sources[0].name, plural(found))
-    } else {
-        format!(
-            "{} sources offer {found} addon{}.",
-            sources.len() - failed.len(),
-            plural(found)
-        )
-    };
-    if rejected > 0 {
-        message += &format!(" {rejected} of them can't be trusted and won't be installed.");
-    }
-    if failed.len() == sources.len() {
-        bail!("{}", failed.join("; "));
-    }
-    if !failed.is_empty() {
-        message += &format!(" Not reachable: {}.", failed.join("; "));
-    }
-    Ok(message)
+    apply_refresh_results(&mut app, &sources, results)
 }
 
 pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<String> {
@@ -206,40 +202,8 @@ pub async fn refresh_source(shared: &Shared, api: &Api, key: &str) -> Result<Str
     };
     let results = fetch_all_sources(shared, api, std::slice::from_ref(&source)).await?;
     let mut app = shared.write_or_recover();
-    app.last_refreshed = Some(std::time::Instant::now());
     app.media.write_or_recover().clear_failed_images();
-    let mut found = 0usize;
-    let mut rejected = 0usize;
-    for (src, auth_info, result) in results {
-        app.apply_auth_info(&src, auth_info);
-        match &result {
-            Ok(list) => {
-                found = list.len();
-            }
-            Err(e) => {
-                let err_msg = e.clone();
-                app.store_remote(&src.url, result);
-                bail!("{}: {err_msg}", src.name);
-            }
-        }
-        app.store_remote(&src.url, result);
-        if let Some(Ok(list)) = app.remote.get(&src.url) {
-            rejected = app
-                .trust_for_list(&src, list)
-                .iter()
-                .filter(|t| matches!(t, Trust::Rejected(_)))
-                .count();
-        }
-    }
-    let mut msg = format!(
-        "{} offers {found} addon{}.",
-        source.name,
-        if found == 1 { "" } else { "s" }
-    );
-    if rejected > 0 {
-        msg += &format!(" {rejected} of them can't be trusted and won't be installed.");
-    }
-    Ok(msg)
+    apply_refresh_results(&mut app, std::slice::from_ref(&source), results)
 }
 
 /// Result of probing a candidate or existing server URL for its protocol, key, and auth status.

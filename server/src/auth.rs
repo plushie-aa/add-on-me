@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use addon_shared::{
@@ -359,8 +359,7 @@ pub struct DiscordAuth {
 }
 
 impl DiscordAuth {
-    pub fn new(config: DiscordAuthConfig) -> anyhow::Result<Self> {
-        config.validate()?;
+    fn from_config(config: DiscordAuthConfig, dev_member: Option<VerifiedMember>) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
@@ -374,7 +373,7 @@ impl DiscordAuth {
             config,
             hmac_inner_init,
             hmac_outer_init,
-            dev_member: None,
+            dev_member,
             trusted_proxies: Vec::new(),
             http,
             members: std::sync::RwLock::default(),
@@ -387,6 +386,11 @@ impl DiscordAuth {
             cache_misses: AtomicU64::new(0),
             discord_429_total: AtomicU64::new(0),
         })
+    }
+
+    pub fn new(config: DiscordAuthConfig) -> anyhow::Result<Self> {
+        config.validate()?;
+        Self::from_config(config, None)
     }
 
     /// Creates a development-only local auth provider that authenticates every request as `user` with `roles`
@@ -422,34 +426,32 @@ impl DiscordAuth {
             discord_api_base: "http://127.0.0.1:1".into(),
             discord_authorize_base: "http://127.0.0.1:1".into(),
         };
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(8))
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build()
-            .context("initializing HTTP client")?;
-        let (hmac_inner_init, hmac_outer_init) = precompute_hmac_sha256_states(&cfg.session_secret);
-        Ok(DiscordAuth {
-            config: cfg,
-            hmac_inner_init,
-            hmac_outer_init,
-            dev_member: Some(VerifiedMember {
+        Self::from_config(
+            cfg,
+            Some(VerifiedMember {
                 user: AuthUser { id: user.id, username },
                 roles,
             }),
-            trusted_proxies: Vec::new(),
-            http,
-            members: std::sync::RwLock::default(),
-            member_locks: tokio::sync::Mutex::default(),
-            discord_backoff_until: Mutex::default(),
-            pending: Mutex::default(),
-            rate_limits: Mutex::default(),
-            guild_roles: Mutex::default(),
-            cache_hits: AtomicU64::new(0),
-            cache_misses: AtomicU64::new(0),
-            discord_429_total: AtomicU64::new(0),
-        })
+        )
+    }
+
+    fn is_in_backoff(&self) -> bool {
+        self.discord_backoff_until
+            .lock()
+            .unwrap()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_rate_limit(&self, headers: &reqwest::header::HeaderMap) {
+        self.discord_429_total.fetch_add(1, Ordering::Relaxed);
+        let secs = headers
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(1.0, 60.0))
+            .unwrap_or(5.0);
+        *self.discord_backoff_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs_f64(secs));
     }
 
     /// Periodically prunes expired member/login/rate-limit caches and shrinks oversized hash maps.
@@ -459,30 +461,22 @@ impl DiscordAuth {
         {
             let mut members = self.members.write().unwrap();
             members.retain(|_, m| now.duration_since(m.fetched_at) < member_max_age);
-            if members.capacity() > 64 && members.len() * 4 < members.capacity() {
-                members.shrink_to(64);
-            }
+            shrink_map(&mut members);
         }
         {
             let mut locks = self.member_locks.lock().await;
             locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-            if locks.capacity() > 64 && locks.len() * 4 < locks.capacity() {
-                locks.shrink_to(64);
-            }
+            shrink_map(&mut locks);
         }
         {
             let mut pending = self.pending.lock().unwrap();
             pending.retain(|_, p| now.duration_since(p.created_at) < PENDING_LOGIN_TTL);
-            if pending.capacity() > 64 && pending.len() * 4 < pending.capacity() {
-                pending.shrink_to(64);
-            }
+            shrink_map(&mut pending);
         }
         {
             let mut rl = self.rate_limits.lock().unwrap();
             rl.retain(|_, (started, _)| now.duration_since(*started) < AUTH_RATE_WINDOW);
-            if rl.capacity() > 64 && rl.len() * 4 < rl.capacity() {
-                rl.shrink_to(64);
-            }
+            shrink_map(&mut rl);
         }
     }
 
@@ -497,21 +491,21 @@ impl DiscordAuth {
             return Vec::new();
         }
         let ttl = self.config.role_cache_ttl.max(Duration::from_secs(60));
+        let cached = || {
+            self.guild_roles
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default()
+        };
         if let Some((fetched_at, roles)) = self.guild_roles.lock().unwrap().as_ref() {
             if fetched_at.elapsed() < ttl {
                 return roles.clone();
             }
         }
-        if let Some(until) = *self.discord_backoff_until.lock().unwrap() {
-            if Instant::now() < until {
-                return self
-                    .guild_roles
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|(_, r)| r.clone())
-                    .unwrap_or_default();
-            }
+        if self.is_in_backoff() {
+            return cached();
         }
         let url = format!(
             "{}/guilds/{}/roles",
@@ -525,17 +519,6 @@ impl DiscordAuth {
             #[serde(default)]
             position: i32,
         }
-        if let Some(until) = *self.discord_backoff_until.lock().unwrap() {
-            if Instant::now() < until {
-                return self
-                    .guild_roles
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|(_, r)| r.clone())
-                    .unwrap_or_default();
-            }
-        }
         let Ok(res) = self
             .http
             .get(&url)
@@ -543,41 +526,14 @@ impl DiscordAuth {
             .send()
             .await
         else {
-            return self
-                .guild_roles
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|(_, r)| r.clone())
-                .unwrap_or_default();
+            return cached();
         };
         if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            self.discord_429_total.fetch_add(1, Ordering::Relaxed);
-            let secs = res
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .filter(|s| s.is_finite() && *s > 0.0)
-                .map(|s| s.clamp(1.0, 60.0))
-                .unwrap_or(5.0);
-            *self.discord_backoff_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs_f64(secs));
-            return self
-                .guild_roles
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|(_, r)| r.clone())
-                .unwrap_or_default();
+            self.record_rate_limit(res.headers());
+            return cached();
         }
         if !res.status().is_success() {
-            return self
-                .guild_roles
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|(_, r)| r.clone())
-                .unwrap_or_default();
+            return cached();
         }
         if res.content_length().is_some_and(|n| n > 2 * 1024 * 1024) {
             return Vec::new();
@@ -1018,16 +974,14 @@ impl DiscordAuth {
                 Some(dev.clone()),
             );
         }
+        let mut info = AuthInfo {
+            enabled: true,
+            provider: Some("discord".into()),
+            required: self.config.require_auth_all,
+            ..AuthInfo::default()
+        };
         let Some(raw) = headers.get(axum::http::header::AUTHORIZATION) else {
-            return (
-                AuthInfo {
-                    enabled: true,
-                    provider: Some("discord".into()),
-                    required: self.config.require_auth_all,
-                    ..AuthInfo::default()
-                },
-                None,
-            );
+            return (info, None);
         };
         let Some(claims) = raw
             .to_str()
@@ -1035,92 +989,46 @@ impl DiscordAuth {
             .and_then(|v| v.strip_prefix("Bearer ").map(str::trim))
             .and_then(|t| self.verify_session_token(t))
         else {
-            return (
-                AuthInfo {
-                    enabled: true,
-                    provider: Some("discord".into()),
-                    required: self.config.require_auth_all,
-                    status: Some("unauthorized".into()),
-                    message: Some("invalid or expired session token".into()),
-                    ..AuthInfo::default()
-                },
-                None,
-            );
+            info.status = Some("unauthorized".into());
+            info.message = Some("invalid or expired session token".into());
+            return (info, None);
         };
         let user = AuthUser {
             id: claims.sub.clone(),
             username: claims.usr.clone(),
         };
         match self.resolve_member_roles(&claims.sub).await {
-            Ok(roles) => {
+            Ok(roles)
                 if !self.config.required_roles.is_empty()
-                    && !roles.iter().any(|r| self.config.required_roles.contains(r))
-                {
-                    (
-                        AuthInfo {
-                            enabled: true,
-                            provider: Some("discord".into()),
-                            required: self.config.require_auth_all,
-                            user: Some(user),
-                            status: Some("forbidden".into()),
-                            message: Some("missing required Discord role".into()),
-                            ..AuthInfo::default()
-                        },
-                        None,
-                    )
-                } else {
-                    let member = VerifiedMember {
-                        user: user.clone(),
-                        roles,
-                    };
-                    (
-                        AuthInfo {
-                            enabled: true,
-                            provider: Some("discord".into()),
-                            required: self.config.require_auth_all,
-                            user: Some(user),
-                            status: Some("ok".into()),
-                            ..AuthInfo::default()
-                        },
-                        Some(member),
-                    )
-                }
+                    && !roles.iter().any(|r| self.config.required_roles.contains(r)) =>
+            {
+                info.user = Some(user);
+                info.status = Some("forbidden".into());
+                info.message = Some("missing required Discord role".into());
+                (info, None)
             }
-            Err(AuthFailure::Forbidden(msg)) => (
-                AuthInfo {
-                    enabled: true,
-                    provider: Some("discord".into()),
-                    required: self.config.require_auth_all,
-                    user: Some(user),
-                    status: Some("forbidden".into()),
-                    message: Some(msg.into()),
-                    ..AuthInfo::default()
-                },
-                None,
-            ),
-            Err(AuthFailure::Unavailable(msg)) => (
-                AuthInfo {
-                    enabled: true,
-                    provider: Some("discord".into()),
-                    required: self.config.require_auth_all,
-                    user: Some(user),
-                    status: Some("unavailable".into()),
-                    message: Some(msg.into()),
-                    ..AuthInfo::default()
-                },
-                None,
-            ),
-            Err(AuthFailure::Unauthorized(msg)) => (
-                AuthInfo {
-                    enabled: true,
-                    provider: Some("discord".into()),
-                    required: self.config.require_auth_all,
-                    status: Some("unauthorized".into()),
-                    message: Some(msg.into()),
-                    ..AuthInfo::default()
-                },
-                None,
-            ),
+            Ok(roles) => {
+                let member = VerifiedMember {
+                    user: user.clone(),
+                    roles,
+                };
+                info.user = Some(user);
+                info.status = Some("ok".into());
+                (info, Some(member))
+            }
+            Err(err) => {
+                let (status, include_user) = match err {
+                    AuthFailure::Forbidden(_) => ("forbidden", true),
+                    AuthFailure::Unavailable(_) => ("unavailable", true),
+                    AuthFailure::Unauthorized(_) => ("unauthorized", false),
+                };
+                if include_user {
+                    info.user = Some(user);
+                }
+                info.status = Some(status.into());
+                info.message = Some(err.message().into());
+                (info, None)
+            }
         }
     }
 
@@ -1195,12 +1103,7 @@ impl DiscordAuth {
             #[serde(default)]
             user: Option<MemberUser>,
         }
-        if self
-            .discord_backoff_until
-            .lock()
-            .unwrap()
-            .is_some_and(|until| Instant::now() < until)
-        {
+        if self.is_in_backoff() {
             return Err(AuthFailure::Unavailable(
                 "temporarily backing off from Discord API rate limit",
             ));
@@ -1239,16 +1142,7 @@ impl DiscordAuth {
             }
             reqwest::StatusCode::NOT_FOUND => Ok(None),
             reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                self.discord_429_total.fetch_add(1, Ordering::Relaxed);
-                let secs = res
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<f64>().ok())
-                    .filter(|s| s.is_finite() && *s > 0.0)
-                    .map(|s| s.clamp(1.0, 60.0))
-                    .unwrap_or(5.0);
-                *self.discord_backoff_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs_f64(secs));
+                self.record_rate_limit(res.headers());
                 Err(AuthFailure::Unavailable("Discord API rate limited member lookup"))
             }
             _ => Err(AuthFailure::Unavailable("Discord API rejected member lookup")),
@@ -1319,12 +1213,7 @@ impl DiscordAuth {
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
 
-        let in_backoff = self
-            .discord_backoff_until
-            .lock()
-            .unwrap()
-            .is_some_and(|until| Instant::now() < until);
-        let live_result = if in_backoff {
+        let live_result = if self.is_in_backoff() {
             Err(())
         } else {
             self.fetch_guild_member_live(user_id).await
@@ -1379,16 +1268,7 @@ impl DiscordAuth {
                 Ok(None)
             }
             reqwest::StatusCode::TOO_MANY_REQUESTS => {
-                self.discord_429_total.fetch_add(1, Ordering::Relaxed);
-                let secs = res
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.trim().parse::<f64>().ok())
-                    .filter(|s| s.is_finite() && *s > 0.0)
-                    .map(|s| s.clamp(1.0, 60.0))
-                    .unwrap_or(5.0);
-                *self.discord_backoff_until.lock().unwrap() = Some(Instant::now() + Duration::from_secs_f64(secs));
+                self.record_rate_limit(res.headers());
                 Err(())
             }
             _ => Err(()),
@@ -1421,7 +1301,7 @@ impl DiscordAuth {
     }
 
     pub fn sign_session_token(&self, user: &AuthUser) -> String {
-        let now = unix_now_secs();
+        let now = addon_shared::now_unix_secs().max(0) as u64;
         let claims = SessionClaims {
             sub: user.id.clone(),
             usr: user.username.clone(),
@@ -1453,7 +1333,7 @@ impl DiscordAuth {
         if !is_valid_discord_snowflake(&claims.sub) || claims.gid != self.config.guild_id {
             return None;
         }
-        let now = unix_now_secs();
+        let now = addon_shared::now_unix_secs().max(0) as u64;
         if now >= claims.exp || claims.iat > now.saturating_add(60) {
             return None;
         }
@@ -1461,11 +1341,10 @@ impl DiscordAuth {
     }
 }
 
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > 64 && map.len() * 4 < map.capacity() {
+        map.shrink_to(64);
+    }
 }
 
 fn random_hex_32() -> Result<String, getrandom::Error> {

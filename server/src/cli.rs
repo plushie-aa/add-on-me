@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Opt<T>(Option<T>);
 
-use crate::server_config::{load_server_config, ConfigSecrets, ServerFileConfig};
+use crate::server_config::{load_server_config, ConfigSecrets, Redacted, ServerFileConfig};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -191,13 +191,13 @@ struct ServeCliArgs {
     #[arg(long, env = "ADDON_SERVER_BIND", value_name = "ADDRESS")]
     pub(crate) bind: Option<SocketAddr>,
     /// Maximum total concurrent connections (default: 512)
-    #[arg(long, env = "ADDON_SERVER_MAX_CONNECTIONS", value_name = "N", value_parser = parse_opt_positive_usize)]
+    #[arg(long, env = "ADDON_SERVER_MAX_CONNECTIONS", value_name = "N", value_parser = parse_opt_max_connections)]
     pub(crate) max_connections: Option<Opt<usize>>,
     /// Maximum concurrent connections per peer IP (default: 32; 0 behind a reverse proxy)
-    #[arg(long, env = "ADDON_SERVER_MAX_CONNECTIONS_PER_IP", value_name = "N", value_parser = parse_opt_usize)]
+    #[arg(long, env = "ADDON_SERVER_MAX_CONNECTIONS_PER_IP", value_name = "N", value_parser = parse_opt::<usize>)]
     pub(crate) max_connections_per_ip: Option<Opt<usize>>,
     /// Trusted reverse-proxy IP address or CIDR subnet (repeatable, or comma-separated env)
-    #[arg(long, env = "ADDON_TRUSTED_PROXIES", value_delimiter = ',', value_name = "IP_OR_CIDR", value_parser = parse_opt_trusted_proxy)]
+    #[arg(long, env = "ADDON_TRUSTED_PROXIES", value_delimiter = ',', value_name = "IP_OR_CIDR", value_parser = parse_opt::<TrustedProxyNet>)]
     trusted_proxy: Vec<Opt<TrustedProxyNet>>,
     /// Certificate chain for HTTPS, PEM
     #[arg(long, env = "ADDON_SERVER_TLS_CERT", value_name = "FILE")]
@@ -294,19 +294,19 @@ struct ServeCliArgs {
     #[arg(long, env = "PUBLISH_STATE_DIR", value_name = "FOLDER")]
     pub(crate) publish_dir: Option<PathBuf>,
     /// Max published addons per author (default: 20, 0 = unlimited)
-    #[arg(long, env = "PUBLISH_MAX_ADDONS_PER_USER", value_name = "N", value_parser = parse_opt_usize)]
+    #[arg(long, env = "PUBLISH_MAX_ADDONS_PER_USER", value_name = "N", value_parser = parse_opt::<usize>)]
     publish_max_addons_per_user: Option<Opt<usize>>,
     /// Max total published addons (default: 500, 0 = unlimited)
-    #[arg(long, env = "PUBLISH_MAX_TOTAL_ADDONS", value_name = "N", value_parser = parse_opt_usize)]
+    #[arg(long, env = "PUBLISH_MAX_TOTAL_ADDONS", value_name = "N", value_parser = parse_opt::<usize>)]
     publish_max_total_addons: Option<Opt<usize>>,
     /// Max live+staged MiB per author (default: 256, 0 = unlimited)
-    #[arg(long, env = "PUBLISH_MAX_USER_STORAGE_MIB", value_name = "N", value_parser = parse_opt_u64)]
+    #[arg(long, env = "PUBLISH_MAX_USER_STORAGE_MIB", value_name = "N", value_parser = parse_opt::<u64>)]
     publish_max_user_storage_mib: Option<Opt<u64>>,
     /// Max total catalog+staged+history MiB (default: 4096, 0 = unlimited)
-    #[arg(long, env = "PUBLISH_MAX_TOTAL_STORAGE_MIB", value_name = "N", value_parser = parse_opt_u64)]
+    #[arg(long, env = "PUBLISH_MAX_TOTAL_STORAGE_MIB", value_name = "N", value_parser = parse_opt::<u64>)]
     publish_max_total_storage_mib: Option<Opt<u64>>,
     /// Expire abandoned pending submissions after N hours (default: 336)
-    #[arg(long, env = "PUBLISH_PENDING_TTL_HOURS", value_name = "N", value_parser = parse_opt_u64)]
+    #[arg(long, env = "PUBLISH_PENDING_TTL_HOURS", value_name = "N", value_parser = parse_opt::<u64>)]
     publish_pending_ttl_hours: Option<Opt<u64>>,
     /// Optional Discord webhook URL for moderator review & catalog alerts (prefer PUBLISH_WEBHOOK_URL_FILE, PUBLISH_WEBHOOK_URL, or mode-0600 addon-server.kdl)
     #[arg(long, env = "PUBLISH_WEBHOOK_URL", value_name = "URL")]
@@ -314,6 +314,34 @@ struct ServeCliArgs {
     /// Bearer token for Prometheus /metrics (prefer ADDON_METRICS_TOKEN_FILE, ADDON_METRICS_TOKEN, or mode-0600 addon-server.kdl over CLI flags)
     #[arg(long, env = "ADDON_METRICS_TOKEN", value_name = "TOKEN")]
     pub(crate) metrics_token: Option<String>,
+}
+
+fn parse_opt<T: std::str::FromStr>(raw: &str) -> Result<Opt<T>, String>
+where
+    T::Err: std::fmt::Display,
+{
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Opt(None));
+    }
+    trimmed.parse::<T>().map(|v| Opt(Some(v))).map_err(|e| e.to_string())
+}
+
+fn parse_opt_range<T: std::str::FromStr + PartialOrd>(
+    raw: &str,
+    min: T,
+    max: Option<T>,
+    msg: &str,
+) -> Result<Opt<T>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Opt(None));
+    }
+    let n: T = trimmed.parse().map_err(|_| msg.to_string())?;
+    if n < min || max.is_some_and(|m| n > m) {
+        return Err(msg.to_string());
+    }
+    Ok(Opt(Some(n)))
 }
 
 fn parse_opt_bool(raw: &str) -> Result<Opt<bool>, String> {
@@ -328,76 +356,26 @@ fn parse_opt_bool(raw: &str) -> Result<Opt<bool>, String> {
     }
 }
 
-fn parse_opt_usize(raw: &str) -> Result<Opt<usize>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Opt(None));
-    }
-    trimmed
-        .parse::<usize>()
-        .map(|n| Opt(Some(n)))
-        .map_err(|_| format!("invalid integer value {raw:?}"))
-}
-
-fn parse_opt_u64(raw: &str) -> Result<Opt<u64>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Opt(None));
-    }
-    trimmed
-        .parse::<u64>()
-        .map(|n| Opt(Some(n)))
-        .map_err(|_| format!("invalid integer value {raw:?}"))
-}
-
-fn parse_opt_positive_usize(raw: &str) -> Result<Opt<usize>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Opt(None));
-    }
-    let n: usize = trimmed
-        .parse()
-        .map_err(|_| "--max-connections must be at least 1".to_string())?;
-    if n < 1 {
-        return Err("--max-connections must be at least 1".to_string());
-    }
-    Ok(Opt(Some(n)))
+fn parse_opt_max_connections(raw: &str) -> Result<Opt<usize>, String> {
+    parse_opt_range(raw, 1, None, "--max-connections must be at least 1")
 }
 
 fn parse_opt_discord_cache_secs(raw: &str) -> Result<Opt<u64>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Opt(None));
-    }
-    let n: u64 = trimmed
-        .parse()
-        .map_err(|_| "discord cache seconds must be between 5 and 86400".to_string())?;
-    if !(5..=86_400).contains(&n) {
-        return Err("discord cache seconds must be between 5 and 86400".to_string());
-    }
-    Ok(Opt(Some(n)))
+    parse_opt_range(
+        raw,
+        5,
+        Some(86_400),
+        "discord cache seconds must be between 5 and 86400",
+    )
 }
 
 fn parse_opt_discord_grace_secs(raw: &str) -> Result<Opt<u64>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Opt(None));
-    }
-    let n: u64 = trimmed
-        .parse()
-        .map_err(|_| "discord grace seconds must be between 0 and 86400".to_string())?;
-    if n > 86_400 {
-        return Err("discord grace seconds must be between 0 and 86400".to_string());
-    }
-    Ok(Opt(Some(n)))
-}
-
-fn parse_opt_trusted_proxy(raw: &str) -> Result<Opt<TrustedProxyNet>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(Opt(None));
-    }
-    trimmed.parse::<TrustedProxyNet>().map(|net| Opt(Some(net)))
+    parse_opt_range(
+        raw,
+        0,
+        Some(86_400),
+        "discord grace seconds must be between 0 and 86400",
+    )
 }
 
 fn unwrap_opt<T>(v: Option<Opt<T>>) -> Option<T> {
@@ -538,7 +516,7 @@ pub(crate) struct PublishQuotaFlags {
     pub(crate) pending_ttl: Option<Duration>,
 }
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct ServeArgs {
     pub(crate) config_loaded_from: Option<PathBuf>,
     pub(crate) dir: PathBuf,
@@ -565,68 +543,26 @@ pub(crate) struct ServeArgs {
     pub(crate) publish_review_updates: bool,
     pub(crate) publish_dir: Option<PathBuf>,
     pub(crate) publish_quotas: PublishQuotaFlags,
-    pub(crate) publish_webhook_url: Option<Zeroizing<String>>,
+    pub(crate) publish_webhook_url: Option<Redacted<Zeroizing<String>>>,
     pub(crate) trusted_proxies: Vec<TrustedProxyNet>,
-    pub(crate) metrics_token: Option<Zeroizing<String>>,
+    pub(crate) metrics_token: Option<Redacted<Zeroizing<String>>>,
     pub(crate) dev_auth: bool,
     pub(crate) dev_user: Option<String>,
     pub(crate) dev_user_id: Option<String>,
     pub(crate) dev_no_reviewer: bool,
 }
 
-impl std::fmt::Debug for ServeArgs {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServeArgs")
-            .field("config_loaded_from", &self.config_loaded_from)
-            .field("dir", &self.dir)
-            .field("icon", &self.icon)
-            .field("bind", &self.bind)
-            .field("tls", &self.tls)
-            .field("max_connections", &self.max_connections)
-            .field("max_connections_per_ip", &self.max_connections_per_ip)
-            .field("discord_guild", &self.discord_guild)
-            .field("discord_guild_from_cfg", &self.discord_guild_from_cfg)
-            .field("discord_roles", &self.discord_roles)
-            .field("require_auth", &self.require_auth)
-            .field("auth_client_updates", &self.auth_client_updates)
-            .field("public_url", &self.public_url)
-            .field("public_url_from_cfg", &self.public_url_from_cfg)
-            .field("discord_cache_secs", &self.discord_cache_secs)
-            .field("discord_grace_secs", &self.discord_grace_secs)
-            .field("discord_client_id_from_cfg", &self.discord_client_id_from_cfg)
-            .field("cfg_secrets", &self.cfg_secrets)
-            .field("publish_key", &self.publish_key)
-            .field("publish_data_key", &self.publish_data_key)
-            .field("publish_reviewer_roles", &self.publish_reviewer_roles)
-            .field("publish_allowed_roles", &self.publish_allowed_roles)
-            .field("publish_review_updates", &self.publish_review_updates)
-            .field("publish_dir", &self.publish_dir)
-            .field("publish_quotas", &self.publish_quotas)
-            .field(
-                "publish_webhook_url",
-                &self.publish_webhook_url.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("trusted_proxies", &self.trusted_proxies)
-            .field("metrics_token", &self.metrics_token.as_ref().map(|_| "[REDACTED]"))
-            .field("dev_auth", &self.dev_auth)
-            .field("dev_user", &self.dev_user)
-            .field("dev_user_id", &self.dev_user_id)
-            .field("dev_no_reviewer", &self.dev_no_reviewer)
-            .finish()
-    }
+fn resolve_expires_at(expires_at: Option<String>, expires_in_days: Option<u64>) -> Option<String> {
+    expires_at.or_else(|| {
+        expires_in_days
+            .map(|days| addon_shared::format_utc_timestamp_secs(addon_shared::now_unix_secs() + (days as i64) * 86_400))
+    })
 }
 
-fn resolve_expires_at(expires_at: Option<String>, expires_in_days: Option<u64>) -> Option<String> {
-    if let Some(ts) = expires_at {
-        return Some(ts);
-    }
-    expires_in_days.map(|days| {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        addon_shared::format_utc_timestamp_secs(now + (days as i64) * 86_400)
-    })
+fn resolve_dir(arg: Option<PathBuf>, cfg: &mut ServerFileConfig) -> PathBuf {
+    non_empty_path(arg)
+        .or_else(|| cfg.dir.take())
+        .unwrap_or_else(|| PathBuf::from("addons"))
 }
 
 pub(crate) fn parse_args_with_options(
@@ -651,9 +587,7 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
     let defaults = Limits::default();
     match sub {
         SubCmd::Serve(s) => {
-            let dir = non_empty_path(s.dir)
-                .or_else(|| cfg.dir.take())
-                .unwrap_or_else(|| PathBuf::from("addons"));
+            let dir = resolve_dir(s.dir, &mut cfg);
             let bind = s.bind.or(cfg.bind).unwrap_or_else(|| "127.0.0.1:3000".parse().unwrap());
             let max_connections = unwrap_opt(s.max_connections)
                 .or(cfg.max_connections)
@@ -740,9 +674,9 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
                     .unwrap_or(false),
                 publish_dir: non_empty_path(s.publish_dir).or_else(|| cfg.publish_dir.take()),
                 publish_quotas,
-                publish_webhook_url: non_empty_str(s.publish_webhook_url).map(Zeroizing::new),
+                publish_webhook_url: non_empty_str(s.publish_webhook_url).map(|v| Redacted(Zeroizing::new(v))),
                 trusted_proxies: merge_unique_proxies(s.trusted_proxy, &cfg.trusted_proxies),
-                metrics_token: non_empty_str(s.metrics_token).map(Zeroizing::new),
+                metrics_token: non_empty_str(s.metrics_token).map(|v| Redacted(Zeroizing::new(v))),
                 dev_auth,
                 dev_user: non_empty_str(s.dev_user),
                 dev_user_id: non_empty_str(s.dev_user_id),
@@ -768,9 +702,7 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
             if json_out.is_some() && !client {
                 bail!("--json-out requires --client");
             }
-            let dir = non_empty_path(dir)
-                .or_else(|| cfg.dir.take())
-                .unwrap_or_else(|| PathBuf::from("addons"));
+            let dir = resolve_dir(dir, &mut cfg);
             Ok(Command::Sign {
                 key: non_empty_path(key),
                 dir,
@@ -796,9 +728,7 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
             expires_at,
             ids,
         } => {
-            let dir = non_empty_path(dir)
-                .or_else(|| cfg.dir.take())
-                .unwrap_or_else(|| PathBuf::from("addons"));
+            let dir = resolve_dir(dir, &mut cfg);
             Ok(Command::SignData {
                 key: non_empty_path(key),
                 dir,
@@ -816,9 +746,7 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
             expires_in_days,
             replace_key,
         } => {
-            let dir = non_empty_path(dir)
-                .or_else(|| cfg.dir.take())
-                .unwrap_or_else(|| PathBuf::from("addons"));
+            let dir = resolve_dir(dir, &mut cfg);
             Ok(Command::WatchData {
                 key: non_empty_path(key),
                 dir,
@@ -829,9 +757,7 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
             })
         }
         SubCmd::Verify { dir, publish_dir } => {
-            let dir = non_empty_path(dir)
-                .or_else(|| cfg.dir.take())
-                .unwrap_or_else(|| PathBuf::from("addons"));
+            let dir = resolve_dir(dir, &mut cfg);
             let publish_dir = non_empty_path(publish_dir).or_else(|| cfg.publish_dir.take());
             Ok(Command::Verify { dir, publish_dir })
         }
@@ -847,9 +773,7 @@ fn build_command(sub: SubCmd, mut cfg: ServerFileConfig) -> anyhow::Result<Comma
             check_api,
             api_spec,
         } => {
-            let dir = non_empty_path(dir)
-                .or_else(|| cfg.dir.take())
-                .unwrap_or_else(|| PathBuf::from("addons"));
+            let dir = resolve_dir(dir, &mut cfg);
             let api_spec = non_empty_path(api_spec);
             Ok(Command::Pack {
                 options: PackOptions {

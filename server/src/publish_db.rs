@@ -6,7 +6,7 @@ use std::{
     sync::Mutex,
 };
 
-use addon_shared::publish::{CollaboratorInfo, CollaboratorRequestInfo};
+use addon_shared::publish::{AddonPublishMeta, CollaboratorInfo, CollaboratorRequestInfo};
 use anyhow::{bail, Context};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 
@@ -155,7 +155,7 @@ impl PublishDb {
             })?;
             for row in rows {
                 let (id, name, version, release, path, owner_id, owner_name, meta_json, collab_json) = row?;
-                let meta: AddonMetadataBlob = serde_json::from_str(&meta_json)
+                let meta: AddonPublishMeta = serde_json::from_str(&meta_json)
                     .with_context(|| format!("parsing addon metadata_json for {id}"))?;
                 let collaborators: Vec<CollaboratorInfo> = serde_json::from_str(&collab_json)
                     .with_context(|| format!("parsing collaborators_json for {id}"))?;
@@ -167,17 +167,7 @@ impl PublishDb {
                         version,
                         release: release.max(0) as u64,
                         path,
-                        description: meta.description,
-                        long_description: meta.long_description,
-                        release_notes: meta.release_notes,
-                        author: meta.author,
-                        repo: meta.repo,
-                        branch: meta.branch,
-                        tags: meta.tags,
-                        dependencies: meta.dependencies,
-                        keywords: meta.keywords,
-                        library: meta.library,
-                        kofi: meta.kofi,
+                        meta,
                         owner_id,
                         owner_name,
                         collaborators,
@@ -320,20 +310,7 @@ impl DbTx<'_> {
     }
 
     pub(crate) fn upsert_addon(&mut self, addon: &PublishedAddonRecord) -> anyhow::Result<()> {
-        let meta = AddonMetadataBlob {
-            description: addon.description.clone(),
-            long_description: addon.long_description.clone(),
-            release_notes: addon.release_notes.clone(),
-            author: addon.author.clone(),
-            repo: addon.repo.clone(),
-            branch: addon.branch.clone(),
-            tags: addon.tags.clone(),
-            dependencies: addon.dependencies.clone(),
-            keywords: addon.keywords.clone(),
-            library: addon.library,
-            kofi: addon.kofi.clone(),
-        };
-        let meta_json = serde_json::to_string(&meta)?;
+        let meta_json = serde_json::to_string(&addon.meta)?;
         let collab_json = serde_json::to_string(&addon.collaborators)?;
         self.tx.execute(
             "INSERT INTO published_addons
@@ -470,32 +447,6 @@ impl DbTx<'_> {
         )?;
         Ok(())
     }
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct AddonMetadataBlob {
-    #[serde(default)]
-    description: String,
-    #[serde(default)]
-    long_description: String,
-    #[serde(default)]
-    release_notes: String,
-    #[serde(default)]
-    author: String,
-    #[serde(default)]
-    repo: String,
-    #[serde(default)]
-    branch: String,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    dependencies: Vec<String>,
-    #[serde(default)]
-    keywords: Vec<String>,
-    #[serde(default)]
-    library: bool,
-    #[serde(default)]
-    kofi: Option<String>,
 }
 
 fn init_schema(conn: &Connection) -> anyhow::Result<()> {

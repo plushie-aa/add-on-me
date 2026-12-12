@@ -1,5 +1,23 @@
 use super::*;
 
+pub(crate) fn format_executable_warning(exec_paths: &[&str]) -> Option<String> {
+    if exec_paths.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&str> = exec_paths.to_vec();
+    sorted.sort_unstable();
+    let preview: Vec<&str> = sorted.iter().take(5).copied().collect();
+    let suffix = if sorted.len() > 5 {
+        format!(" (+{} more)", sorted.len() - 5)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Warning: directory contains executables ({}{suffix}) — only install/run if you trust this author.",
+        preview.join(", ")
+    ))
+}
+
 pub(crate) fn is_disallowed_native_executable(rel: &str) -> bool {
     let Some(ext) = Path::new(rel).extension().and_then(|e| e.to_str()) else {
         return false;
@@ -35,19 +53,22 @@ pub(crate) fn is_disallowed_native_executable(rel: &str) -> bool {
     )
 }
 
+fn enclosed_rel_path(path: &Path) -> String {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 fn collect_zip_entry_paths<R: Read + std::io::Seek>(archive: &mut ZipArchive<R>) -> anyhow::Result<Vec<String>> {
     let mut paths = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).context("reading zip entry")?;
         if let Some(enclosed) = entry.enclosed_name() {
-            let rel = enclosed
-                .components()
-                .filter_map(|c| match c {
-                    std::path::Component::Normal(s) => s.to_str(),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("/");
+            let rel = enclosed_rel_path(&enclosed);
             if !rel.is_empty() {
                 paths.push(rel);
             }
@@ -88,6 +109,59 @@ pub(super) struct ValidatedZip {
     pub(super) main_lua: main_lua::MainLuaInfo,
 }
 
+fn add_unpacked_bytes(total: &mut u64, delta: u64) -> anyhow::Result<()> {
+    *total = total.saturating_add(delta);
+    if *total > MAX_UNPACKED_BYTES {
+        bail!("zip unpacks to more than {} MiB", MAX_UNPACKED_BYTES / (1024 * 1024));
+    }
+    Ok(())
+}
+
+fn register_dir_prefixes(
+    rel: &str,
+    dir_path: &str,
+    seen_files_lower: &HashSet<String>,
+    seen_dirs_lower: &mut HashSet<String>,
+) -> anyhow::Result<()> {
+    let mut prefix = String::new();
+    for seg in dir_path.split('/').filter(|s| !s.is_empty()) {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(&seg.to_ascii_lowercase());
+        if seen_files_lower.contains(&prefix) {
+            bail!("zip has a file/directory collision at {rel:?}");
+        }
+        seen_dirs_lower.insert(prefix.clone());
+    }
+    Ok(())
+}
+
+fn read_validated_lua_entry(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    idx: usize,
+    label: &str,
+    total_unpacked: &mut u64,
+) -> anyhow::Result<Vec<u8>> {
+    let mut entry = archive
+        .by_index(idx)
+        .with_context(|| format!("reading {label} from zip"))?;
+    let declared = entry.size();
+    if declared > main_lua::MAX_MAIN_LUA_BYTES as u64 {
+        bail!("{label} exceeds maximum Lua script size");
+    }
+    let mut bytes = Vec::with_capacity((declared as usize).min(64 * 1024));
+    let limit = (main_lua::MAX_MAIN_LUA_BYTES as u64).min(declared) + 1;
+    Read::take(&mut entry, limit)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {label} from zip"))?;
+    if bytes.len() as u64 != declared {
+        bail!("{label} in zip has mismatched uncompressed size");
+    }
+    add_unpacked_bytes(total_unpacked, bytes.len() as u64)?;
+    Ok(bytes)
+}
+
 pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<ValidatedZip> {
     let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("not a valid zip file")?;
     if archive.has_duplicate_names() {
@@ -105,10 +179,7 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
 
     for i in 0..archive.len() {
         let entry = archive.by_index(i).context("reading zip entry")?;
-        declared_unpacked = declared_unpacked.saturating_add(entry.size());
-        if declared_unpacked > MAX_UNPACKED_BYTES {
-            bail!("zip unpacks to more than {} MiB", MAX_UNPACKED_BYTES / (1024 * 1024));
-        }
+        add_unpacked_bytes(&mut declared_unpacked, entry.size())?;
         let raw_name = String::from_utf8_lossy(entry.name_raw()).into_owned();
         if entry.is_symlink() {
             bail!("zip contains a symbolic link ({raw_name}), which is not allowed");
@@ -122,14 +193,7 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
         let Some(enclosed) = entry.enclosed_name() else {
             bail!("zip contains an unsafe path: {raw_name:?}");
         };
-        let rel = enclosed
-            .components()
-            .filter_map(|c| match c {
-                std::path::Component::Normal(s) => s.to_str(),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("/");
+        let rel = enclosed_rel_path(&enclosed);
         if rel.is_empty() || clean_rel_path(&rel).as_deref() != Some(rel.as_str()) {
             bail!("zip contains an invalid path: {raw_name:?}");
         }
@@ -146,37 +210,14 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
         }
         let low = rel.to_ascii_lowercase();
         if entry.is_dir() {
-            if seen_files_lower.contains(&low) {
-                bail!("zip has a file/directory collision at {rel:?}");
-            }
-            let mut prefix = String::new();
-            for seg in rel.split('/') {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(&seg.to_ascii_lowercase());
-                if seen_files_lower.contains(&prefix) {
-                    bail!("zip has a file/directory collision at {rel:?}");
-                }
-                seen_dirs_lower.insert(prefix.clone());
-            }
+            register_dir_prefixes(&rel, &rel, &seen_files_lower, &mut seen_dirs_lower)?;
             all_dirs.push(rel);
         } else {
             if !seen_files_lower.insert(low.clone()) || seen_dirs_lower.contains(&low) {
                 bail!("zip contains duplicate or colliding file/directory names ({rel:?})");
             }
-            // Register every parent directory segment and check for prefix collisions.
-            let mut prefix = String::new();
-            let parts: Vec<&str> = rel.split('/').collect();
-            for seg in &parts[..parts.len().saturating_sub(1)] {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(&seg.to_ascii_lowercase());
-                if seen_files_lower.contains(&prefix) {
-                    bail!("zip has a file/directory collision at {rel:?}");
-                }
-                seen_dirs_lower.insert(prefix.clone());
+            if let Some((parent, _)) = rel.rsplit_once('/') {
+                register_dir_prefixes(&rel, parent, &seen_files_lower, &mut seen_dirs_lower)?;
             }
             if let Some((top, file)) = rel.split_once('/') {
                 if file.eq_ignore_ascii_case("main.lua") {
@@ -214,34 +255,7 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
     }
 
     let mut actual_unpacked: u64 = 0;
-    let read_lua = |archive: &mut ZipArchive<Cursor<&[u8]>>,
-                    idx: usize,
-                    label: &str,
-                    total_unpacked: &mut u64|
-     -> anyhow::Result<Vec<u8>> {
-        let mut entry = archive
-            .by_index(idx)
-            .with_context(|| format!("reading {label} from zip"))?;
-        let declared = entry.size();
-        if declared > main_lua::MAX_MAIN_LUA_BYTES as u64 {
-            bail!("{label} exceeds maximum Lua script size");
-        }
-        let mut bytes = Vec::with_capacity((declared as usize).min(64 * 1024));
-        let limit = (main_lua::MAX_MAIN_LUA_BYTES as u64).min(declared) + 1;
-        Read::take(&mut entry, limit)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("reading {label} from zip"))?;
-        if bytes.len() as u64 != declared {
-            bail!("{label} in zip has mismatched uncompressed size");
-        }
-        *total_unpacked = total_unpacked.saturating_add(bytes.len() as u64);
-        if *total_unpacked > MAX_UNPACKED_BYTES {
-            bail!("zip unpacks to more than {} MiB", MAX_UNPACKED_BYTES / (1024 * 1024));
-        }
-        Ok(bytes)
-    };
-
-    let main_bytes = read_lua(&mut archive, roots[&root_name], "main.lua", &mut actual_unpacked)?;
+    let main_bytes = read_validated_lua_entry(&mut archive, roots[&root_name], "main.lua", &mut actual_unpacked)?;
     let mut sub_files = Vec::new();
     let mut extra_lints: Vec<(String, main_lua::ScriptLint)> = Vec::new();
     let mut total_lua_bytes: u64 = main_bytes.len() as u64;
@@ -257,15 +271,16 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
             sub_files.push(sub.to_string());
             continue;
         }
-        if !main_lua::is_skipped_addon_subpath(sub) {
+        let skipped = main_lua::is_skipped_addon_subpath(sub);
+        if !skipped {
             sub_files.push(sub.to_string());
         }
-        if !main_lua::is_skipped_addon_subpath(sub) && main_lua::is_lua_rel_path(sub) {
+        if !skipped && main_lua::is_lua_rel_path(sub) {
             lua_script_count += 1;
             if lua_script_count > MAX_LUA_SCRIPTS {
                 bail!("zip contains more than {MAX_LUA_SCRIPTS} Lua scripts");
             }
-            let bytes = read_lua(&mut archive, *idx, rel, &mut actual_unpacked)?;
+            let bytes = read_validated_lua_entry(&mut archive, *idx, rel, &mut actual_unpacked)?;
             total_lua_bytes = total_lua_bytes.saturating_add(bytes.len() as u64);
             if total_lua_bytes > MAX_TOTAL_LUA_BYTES {
                 bail!(
@@ -289,30 +304,15 @@ pub(super) fn validate_publish_zip(zip_bytes: &[u8]) -> anyhow::Result<Validated
             if copied != declared {
                 bail!("{rel} in zip has mismatched uncompressed size");
             }
-            actual_unpacked = actual_unpacked.saturating_add(copied);
-            if actual_unpacked > MAX_UNPACKED_BYTES {
-                bail!("zip unpacks to more than {} MiB", MAX_UNPACKED_BYTES / (1024 * 1024));
-            }
+            add_unpacked_bytes(&mut actual_unpacked, copied)?;
         }
     }
 
     let mut main_lua = main_lua::finalize_addon_validation(&root_name, &main_bytes, &sub_files, extra_lints)
         .map_err(|why| anyhow::anyhow!("invalid ArcheAge Classic addon ({why})"))?;
-    if !exec_paths.is_empty() {
-        exec_paths.sort();
-        let preview: Vec<&str> = exec_paths.iter().take(5).map(String::as_str).collect();
-        let suffix = if exec_paths.len() > 5 {
-            format!(" (+{} more)", exec_paths.len() - 5)
-        } else {
-            String::new()
-        };
-        main_lua.warnings.insert(
-            0,
-            format!(
-                "Warning: directory contains executables ({}{suffix}) — only install/run if you trust this author.",
-                preview.join(", ")
-            ),
-        );
+    let exec_refs: Vec<&str> = exec_paths.iter().map(String::as_str).collect();
+    if let Some(msg) = format_executable_warning(&exec_refs) {
+        main_lua.warnings.insert(0, msg);
     }
 
     Ok(ValidatedZip { root_name, main_lua })
@@ -339,12 +339,36 @@ fn normalize_diff_key(rel: &str) -> String {
     }
 }
 
-fn read_archive_for_diff<R: Read + std::io::Seek>(
+fn bytes_to_utf8_lossy(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn preview_budget(total_preview_bytes: usize) -> usize {
+    MAX_INSPECT_FILE_PREVIEW_BYTES.min(MAX_INSPECT_TOTAL_PREVIEW_BYTES.saturating_sub(total_preview_bytes))
+}
+
+fn truncate_preview(text: &str, total_preview_bytes: &mut usize) -> (Option<String>, bool) {
+    let budget = preview_budget(*total_preview_bytes);
+    if text.len() <= budget {
+        *total_preview_bytes = total_preview_bytes.saturating_add(text.len());
+        (Some(text.to_string()), false)
+    } else if budget > 0 {
+        let cut = text.floor_char_boundary(budget);
+        *total_preview_bytes = total_preview_bytes.saturating_add(cut);
+        (Some(text[..cut].to_string()), true)
+    } else {
+        (None, true)
+    }
+}
+
+fn sorted_zip_file_entries<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
-) -> anyhow::Result<BTreeMap<String, ArchiveEntrySnapshot>> {
-    let mut items: Vec<(String, usize)> = Vec::new();
-    for i in 0..archive.len().min(MAX_ZIP_ENTRIES) {
-        let entry = archive.by_index(i).context("reading live zip entry")?;
+    limit: usize,
+    ctx: &'static str,
+) -> anyhow::Result<Vec<(String, usize)>> {
+    let mut items = Vec::new();
+    for i in 0..archive.len().min(limit) {
+        let entry = archive.by_index(i).context(ctx)?;
         if entry.is_dir() {
             continue;
         }
@@ -355,7 +379,13 @@ fn read_archive_for_diff<R: Read + std::io::Seek>(
         items.push((rel, i));
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(items)
+}
 
+fn read_archive_for_diff<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+) -> anyhow::Result<BTreeMap<String, ArchiveEntrySnapshot>> {
+    let items = sorted_zip_file_entries(archive, MAX_ZIP_ENTRIES, "reading live zip entry")?;
     let mut total_unpacked: u64 = 0;
     let mut map = BTreeMap::new();
     let mut buf = [0u8; 8192];
@@ -439,14 +469,9 @@ fn read_zip_entry_text_bounded<R: Read + std::io::Seek>(
         if n == 0 {
             break;
         }
-        if out.len() < max_bytes {
-            let take = n.min(max_bytes - out.len());
-            out.extend_from_slice(&buf[..take]);
-            if take < n {
-                truncated = true;
-                break;
-            }
-        } else {
+        let take = n.min(max_bytes.saturating_sub(out.len()));
+        out.extend_from_slice(&buf[..take]);
+        if take < n {
             truncated = true;
             break;
         }
@@ -454,8 +479,7 @@ fn read_zip_entry_text_bounded<R: Read + std::io::Seek>(
     if truncated {
         trim_incomplete_utf8_tail(&mut out);
     }
-    let text = String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    Ok((text, truncated))
+    Ok((bytes_to_utf8_lossy(out), truncated))
 }
 
 fn compute_unified_diff(
@@ -544,98 +568,90 @@ pub(super) fn inspect_zip_files_with_diff(
     inspect_submission_files_with_diff(zip_path, expected_sha, live_zip_path, None, &[], None)
 }
 
-pub(super) fn inspect_submission_files_with_diff(
-    zip_path: &Path,
-    expected_sha: &str,
-    live_zip_path: Option<&Path>,
-    sync_dir: Option<&Path>,
-    sync_meta: &[StagedSyncFile],
-    live_catalog: Option<(&Path, &str)>,
-) -> anyhow::Result<(Vec<SubmissionFileEntry>, Option<SubmissionDiffSummary>)> {
-    use std::io::{BufReader, Seek, SeekFrom};
+#[derive(Default)]
+struct EntryDiffResult {
+    change: String,
+    diff: Vec<SubmissionDiffLine>,
+    diff_truncated: bool,
+}
 
-    let (mut staged_file, staged_len) = open_regular_no_symlink(zip_path)?
-        .ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
-    if staged_len > MAX_PUBLISH_READ_BYTES {
-        bail!("staged zip exceeds inspection size limit");
-    }
-    {
-        let mut hasher = Sha256::new();
-        let mut buf = [0u8; 64 * 1024];
-        let mut hashed: u64 = 0;
-        loop {
-            let n = staged_file
-                .read(&mut buf)
-                .with_context(|| format!("hashing staged zip {}", zip_path.display()))?;
-            if n == 0 {
-                break;
-            }
-            hashed = hashed.saturating_add(n as u64);
-            if hashed > MAX_PUBLISH_READ_BYTES {
-                bail!("staged zip exceeds inspection size limit");
-            }
-            hasher.update(&buf[..n]);
-        }
-        let actual_sha = hex::encode(hasher.finalize());
-        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-            bail!("staged zip hash mismatch");
-        }
-        staged_file.seek(SeekFrom::Start(0)).context("rewinding staged zip")?;
-    }
+enum DiffTextPair {
+    Texts(String, String),
+    Truncated,
+    Binary,
+}
 
-    let mut live_archive = match live_zip_path {
-        Some(path) => match open_regular_no_symlink(path)? {
-            Some((f, len)) if len <= MAX_PUBLISH_READ_BYTES => {
-                Some(ZipArchive::new(BufReader::new(f)).context("opening live zip for diff")?)
-            }
-            Some(_) => bail!("live zip exceeds inspection size limit"),
-            None => None,
-        },
-        None => None,
+fn classify_and_diff_entry(
+    new_sha256: &str,
+    live_sha256: Option<&str>,
+    remaining_diff_lines: &mut usize,
+    summary: &mut SubmissionDiffSummary,
+    load_texts: impl FnOnce(bool) -> anyhow::Result<DiffTextPair>,
+) -> anyhow::Result<EntryDiffResult> {
+    let Some(old_sha) = live_sha256 else {
+        summary.files_added += 1;
+        return Ok(EntryDiffResult {
+            change: "added".into(),
+            ..Default::default()
+        });
     };
-    let mut live_entries = match live_archive.as_mut() {
-        Some(arch) => Some(read_archive_for_diff(arch)?),
-        None => None,
+    if old_sha.eq_ignore_ascii_case(new_sha256) {
+        summary.files_unchanged += 1;
+        return Ok(EntryDiffResult {
+            change: "unchanged".into(),
+            ..Default::default()
+        });
+    }
+    summary.files_modified += 1;
+    let (diff, diff_truncated) = match load_texts(*remaining_diff_lines > 0)? {
+        DiffTextPair::Binary => (Vec::new(), false),
+        DiffTextPair::Truncated => (Vec::new(), true),
+        DiffTextPair::Texts(old_text, new_text) => {
+            compute_unified_diff(&old_text, &new_text, remaining_diff_lines, summary)
+        }
     };
-    let mut summary = live_entries.as_ref().map(|_| SubmissionDiffSummary::default());
-    let mut remaining_diff_lines = MAX_DIFF_TOTAL_LINES;
+    Ok(EntryDiffResult {
+        change: "modified".into(),
+        diff,
+        diff_truncated,
+    })
+}
 
-    let mut archive = ZipArchive::new(BufReader::new(staged_file)).context("opening staged zip")?;
+struct InspectDiffState<R: Read + std::io::Seek> {
+    live_archive: Option<ZipArchive<R>>,
+    live_entries: Option<BTreeMap<String, ArchiveEntrySnapshot>>,
+    summary: Option<SubmissionDiffSummary>,
+    remaining_diff_lines: usize,
+    total_preview_bytes: usize,
+}
+
+fn inspect_staged_zip_entries<R1: Read + std::io::Seek, R2: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R1>,
+    state: &mut InspectDiffState<R2>,
+    out: &mut Vec<SubmissionFileEntry>,
+) -> anyhow::Result<()> {
     if archive.len() > MAX_ZIP_ENTRIES {
         bail!("staged zip exceeds maximum entry count ({MAX_ZIP_ENTRIES})");
     }
-    let mut items: Vec<(String, usize)> = Vec::new();
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).context("reading zip entry")?;
-        if entry.is_dir() {
-            continue;
-        }
-        let rel = entry
-            .enclosed_name()
-            .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
-            .unwrap_or_else(|| String::from_utf8_lossy(entry.name_raw()).into_owned());
-        items.push((rel, i));
-    }
-    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let items = sorted_zip_file_entries(archive, MAX_ZIP_ENTRIES, "reading zip entry")?;
+    out.reserve(items.len());
 
-    let mut total_preview_bytes: usize = 0;
-    let mut out = Vec::with_capacity(items.len());
+    let mut buf = [0u8; 8192];
     for (rel, idx) in items {
         let mut entry = archive.by_index(idx).context("reading zip entry")?;
         let size = entry.size();
         let is_text = is_previewable_text_path(&rel);
+        let max_preview = if is_text {
+            preview_budget(state.total_preview_bytes)
+        } else {
+            0
+        };
+        let collect_diff_text = state.live_entries.is_some() && is_text && state.remaining_diff_lines > 0;
         let mut hasher = Sha256::new();
         let mut preview_buf = Vec::new();
         let mut truncated = false;
         let mut diff_buf = Vec::new();
         let mut diff_too_large = false;
-        let max_preview = if is_text {
-            MAX_INSPECT_FILE_PREVIEW_BYTES.min(MAX_INSPECT_TOTAL_PREVIEW_BYTES.saturating_sub(total_preview_bytes))
-        } else {
-            0
-        };
-        let collect_diff_text = live_entries.is_some() && is_text && remaining_diff_lines > 0;
-        let mut buf = [0u8; 8192];
         loop {
             let n = entry.read(&mut buf).context("reading staged zip file")?;
             if n == 0 {
@@ -643,13 +659,9 @@ pub(super) fn inspect_submission_files_with_diff(
             }
             hasher.update(&buf[..n]);
             if is_text {
-                if preview_buf.len() < max_preview {
-                    let take = n.min(max_preview - preview_buf.len());
-                    preview_buf.extend_from_slice(&buf[..take]);
-                    if take < n {
-                        truncated = true;
-                    }
-                } else {
+                let take = n.min(max_preview.saturating_sub(preview_buf.len()));
+                preview_buf.extend_from_slice(&buf[..take]);
+                if take < n {
                     truncated = true;
                 }
             }
@@ -667,52 +679,37 @@ pub(super) fn inspect_submission_files_with_diff(
             if truncated {
                 trim_incomplete_utf8_tail(&mut preview_buf);
             }
-            total_preview_bytes = total_preview_bytes.saturating_add(preview_buf.len());
-            let text =
-                String::from_utf8(preview_buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-            Some(text)
+            state.total_preview_bytes = state.total_preview_bytes.saturating_add(preview_buf.len());
+            Some(bytes_to_utf8_lossy(preview_buf))
         } else {
             None
         };
 
-        let mut change = String::new();
-        let mut diff = Vec::new();
-        let mut diff_truncated = false;
-        if let (Some(live_map), Some(sum)) = (live_entries.as_mut(), summary.as_mut()) {
-            let key = normalize_diff_key(&rel);
-            match live_map.remove(&key) {
-                None => {
-                    change = "added".into();
-                    sum.files_added += 1;
+        let diff_res = if let (Some(live_map), Some(sum)) = (state.live_entries.as_mut(), state.summary.as_mut()) {
+            let live = live_map.remove(&normalize_diff_key(&rel));
+            let live_sha = live.as_ref().map(|l| l.sha256.as_str());
+            let live_archive = &mut state.live_archive;
+            classify_and_diff_entry(&sha256, live_sha, &mut state.remaining_diff_lines, sum, |has_budget| {
+                if !is_text {
+                    return Ok(DiffTextPair::Binary);
                 }
-                Some(live) if live.sha256.eq_ignore_ascii_case(&sha256) => {
-                    change = "unchanged".into();
-                    sum.files_unchanged += 1;
+                let live = live.as_ref().expect("present when modified");
+                if !has_budget || diff_too_large || live.diff_too_large {
+                    return Ok(DiffTextPair::Truncated);
                 }
-                Some(live) => {
-                    change = "modified".into();
-                    sum.files_modified += 1;
-                    if is_text {
-                        if remaining_diff_lines == 0 || diff_too_large || live.diff_too_large {
-                            diff_truncated = true;
-                        } else if let Some(live_arch) = live_archive.as_mut() {
-                            let (old_text, old_trunc) =
-                                read_zip_entry_text_bounded(live_arch, live.zip_index, MAX_DIFF_FILE_BYTES)?;
-                            if old_trunc {
-                                diff_truncated = true;
-                            } else {
-                                let new_text = String::from_utf8(diff_buf)
-                                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                                let (lines, was_trunc) =
-                                    compute_unified_diff(&old_text, &new_text, &mut remaining_diff_lines, sum);
-                                diff = lines;
-                                diff_truncated = was_trunc;
-                            }
-                        }
-                    }
+                let Some(live_arch) = live_archive.as_mut() else {
+                    return Ok(DiffTextPair::Binary);
+                };
+                let (old_text, old_trunc) =
+                    read_zip_entry_text_bounded(live_arch, live.zip_index, MAX_DIFF_FILE_BYTES)?;
+                if old_trunc {
+                    return Ok(DiffTextPair::Truncated);
                 }
-            }
-        }
+                Ok(DiffTextPair::Texts(old_text, bytes_to_utf8_lossy(diff_buf)))
+            })?
+        } else {
+            EntryDiffResult::default()
+        };
 
         out.push(SubmissionFileEntry {
             path: rel,
@@ -720,157 +717,179 @@ pub(super) fn inspect_submission_files_with_diff(
             sha256,
             preview,
             truncated,
-            change,
-            diff,
-            diff_truncated,
+            change: diff_res.change,
+            diff: diff_res.diff,
+            diff_truncated: diff_res.diff_truncated,
         });
     }
+    Ok(())
+}
 
-    if let (Some(remaining_live), Some(sum)) = (live_entries, summary.as_mut()) {
-        for (_, live) in remaining_live {
-            sum.files_removed += 1;
-            let (preview, truncated) = if live.is_text {
-                if live.size == 0 {
-                    (Some(String::new()), false)
-                } else {
-                    let budget = MAX_INSPECT_FILE_PREVIEW_BYTES
-                        .min(MAX_INSPECT_TOTAL_PREVIEW_BYTES.saturating_sub(total_preview_bytes));
-                    if budget > 0 {
-                        if let Some(live_arch) = live_archive.as_mut() {
-                            let (text, was_trunc) = read_zip_entry_text_bounded(live_arch, live.zip_index, budget)?;
-                            total_preview_bytes = total_preview_bytes.saturating_add(text.len());
-                            (Some(text), was_trunc)
-                        } else {
-                            (None, live.diff_too_large)
-                        }
-                    } else {
-                        (None, true)
-                    }
-                }
-            } else {
-                (None, false)
-            };
-            out.push(SubmissionFileEntry {
-                path: live.path,
-                size: live.size,
-                sha256: live.sha256,
-                preview,
-                truncated,
-                change: "removed".into(),
-                diff: Vec::new(),
-                diff_truncated: false,
-            });
-        }
-    }
-
-    if let Some(sdir) = sync_dir {
-        let live_sync_map: HashMap<String, String> = if let Some((cat_dir, addon_id)) = live_catalog {
-            let kdl_path = cat_dir.join(format!("{addon_id}.kdl"));
-            read_no_symlink(&kdl_path)
-                .ok()
-                .flatten()
-                .filter(|b| b.len() <= crate::MAX_KDL_BYTES as usize)
-                .and_then(|b| String::from_utf8(b).ok())
-                .and_then(|text| addon_shared::config::parse_config(&text, addon_id).ok())
-                .map(|cfg| {
-                    cfg.sync
-                        .into_iter()
-                        .map(|e| (e.target.to_ascii_lowercase(), e.path))
-                        .collect()
-                })
-                .unwrap_or_default()
+fn append_removed_live_entries<R: Read + std::io::Seek>(
+    state: &mut InspectDiffState<R>,
+    out: &mut Vec<SubmissionFileEntry>,
+) -> anyhow::Result<()> {
+    let (Some(remaining_live), Some(sum)) = (state.live_entries.take(), state.summary.as_mut()) else {
+        return Ok(());
+    };
+    for (_, live) in remaining_live {
+        sum.files_removed += 1;
+        let (preview, truncated) = if !live.is_text {
+            (None, false)
+        } else if live.size == 0 {
+            (Some(String::new()), false)
         } else {
-            HashMap::new()
+            let budget = preview_budget(state.total_preview_bytes);
+            if budget == 0 {
+                (None, true)
+            } else if let Some(live_arch) = state.live_archive.as_mut() {
+                let (text, was_trunc) = read_zip_entry_text_bounded(live_arch, live.zip_index, budget)?;
+                state.total_preview_bytes = state.total_preview_bytes.saturating_add(text.len());
+                (Some(text), was_trunc)
+            } else {
+                (None, live.diff_too_large)
+            }
+        };
+        out.push(SubmissionFileEntry {
+            path: live.path,
+            size: live.size,
+            sha256: live.sha256,
+            preview,
+            truncated,
+            change: "removed".into(),
+            diff: Vec::new(),
+            diff_truncated: false,
+        });
+    }
+    Ok(())
+}
+
+fn inspect_staged_sync_files<R: Read + std::io::Seek>(
+    sdir: &Path,
+    sync_meta: &[StagedSyncFile],
+    live_catalog: Option<(&Path, &str)>,
+    state: &mut InspectDiffState<R>,
+    out: &mut Vec<SubmissionFileEntry>,
+) -> anyhow::Result<()> {
+    let live_sync_map: HashMap<String, String> = live_catalog
+        .and_then(|(cat_dir, addon_id)| read_catalog_kdl(cat_dir, addon_id).ok().flatten())
+        .map(|(_, cfg)| {
+            cfg.sync
+                .into_iter()
+                .map(|e| (e.target.to_ascii_lowercase(), e.path))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for sf in sync_meta {
+        let sf_path = sdir.join(&sf.staged_name);
+        let bytes = read_no_symlink(&sf_path)?
+            .ok_or_else(|| anyhow::anyhow!("staged sync file {} missing", sf_path.display()))?;
+        let actual = hex::encode(Sha256::digest(&bytes));
+        if !actual.eq_ignore_ascii_case(&sf.sha256) {
+            bail!("staged sync file hash mismatch for {:?}", sf.target);
+        }
+        let new_utf8 = (!bytes.contains(&0))
+            .then(|| std::str::from_utf8(&bytes).ok())
+            .flatten();
+        let (preview, truncated) = match new_utf8 {
+            Some(text) => truncate_preview(text, &mut state.total_preview_bytes),
+            None => (None, false),
         };
 
-        for sf in sync_meta {
-            let sf_path = sdir.join(&sf.staged_name);
-            let bytes = read_no_symlink(&sf_path)?
-                .ok_or_else(|| anyhow::anyhow!("staged sync file {} missing", sf_path.display()))?;
-            let actual = hex::encode(Sha256::digest(&bytes));
-            if !actual.eq_ignore_ascii_case(&sf.sha256) {
-                bail!("staged sync file hash mismatch for {:?}", sf.target);
-            }
-            let new_utf8 = (!bytes.contains(&0))
-                .then(|| std::str::from_utf8(&bytes).ok())
-                .flatten();
-            let (preview, truncated) = match new_utf8 {
-                Some(text) => {
-                    let budget = MAX_INSPECT_FILE_PREVIEW_BYTES
-                        .min(MAX_INSPECT_TOTAL_PREVIEW_BYTES.saturating_sub(total_preview_bytes));
-                    if text.len() <= budget {
-                        total_preview_bytes = total_preview_bytes.saturating_add(text.len());
-                        (Some(text.to_string()), false)
-                    } else if budget > 0 {
-                        let cut = text.floor_char_boundary(budget);
-                        total_preview_bytes = total_preview_bytes.saturating_add(cut);
-                        (Some(text[..cut].to_string()), true)
-                    } else {
-                        (None, true)
-                    }
-                }
-                None => (None, false),
-            };
-
-            let mut change = String::new();
-            let mut diff = Vec::new();
-            let mut diff_truncated = false;
-            if let Some(sum) = summary.as_mut() {
-                let live_bytes = live_catalog.and_then(|(cat_dir, addon_id)| {
-                    let live_rel = live_sync_map
-                        .get(&sf.target.to_ascii_lowercase())
-                        .map(String::as_str)
-                        .unwrap_or(sf.target.as_str());
-                    read_no_symlink(&cat_dir.join(addon_id).join(live_rel)).ok().flatten()
-                });
-                match live_bytes {
-                    None => {
-                        change = "added".into();
-                        sum.files_added += 1;
-                    }
-                    Some(old_bytes) => {
-                        let old_sha = hex::encode(Sha256::digest(&old_bytes));
-                        if old_sha.eq_ignore_ascii_case(&sf.sha256) {
-                            change = "unchanged".into();
-                            sum.files_unchanged += 1;
-                        } else {
-                            change = "modified".into();
-                            sum.files_modified += 1;
-                            if let Some(new_text) = new_utf8 {
-                                if remaining_diff_lines == 0
-                                    || bytes.len() > MAX_DIFF_FILE_BYTES
-                                    || old_bytes.len() > MAX_DIFF_FILE_BYTES
-                                {
-                                    diff_truncated = true;
-                                } else if !old_bytes.contains(&0) {
-                                    if let Ok(old_text) = std::str::from_utf8(&old_bytes) {
-                                        let (lines, was_trunc) =
-                                            compute_unified_diff(old_text, new_text, &mut remaining_diff_lines, sum);
-                                        diff = lines;
-                                        diff_truncated = was_trunc;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let tag = if sf.live { "[sync live]" } else { "[sync]" };
-            out.push(SubmissionFileEntry {
-                path: format!("{tag} {}", sf.target),
-                size: sf.size,
-                sha256: sf.sha256.clone(),
-                preview,
-                truncated,
-                change,
-                diff,
-                diff_truncated,
+        let diff_res = if let Some(sum) = state.summary.as_mut() {
+            let live_bytes = live_catalog.and_then(|(cat_dir, addon_id)| {
+                let live_rel = live_sync_map
+                    .get(&sf.target.to_ascii_lowercase())
+                    .map(String::as_str)
+                    .unwrap_or(sf.target.as_str());
+                read_no_symlink(&cat_dir.join(addon_id).join(live_rel)).ok().flatten()
             });
-        }
+            let old_sha = live_bytes.as_deref().map(|b| hex::encode(Sha256::digest(b)));
+            classify_and_diff_entry(
+                &sf.sha256,
+                old_sha.as_deref(),
+                &mut state.remaining_diff_lines,
+                sum,
+                |has_budget| {
+                    let Some(new_text) = new_utf8 else {
+                        return Ok(DiffTextPair::Binary);
+                    };
+                    let old_bytes = live_bytes.as_deref().expect("present when modified");
+                    if !has_budget || bytes.len() > MAX_DIFF_FILE_BYTES || old_bytes.len() > MAX_DIFF_FILE_BYTES {
+                        return Ok(DiffTextPair::Truncated);
+                    }
+                    match (!old_bytes.contains(&0))
+                        .then(|| std::str::from_utf8(old_bytes).ok())
+                        .flatten()
+                    {
+                        Some(old_text) => Ok(DiffTextPair::Texts(old_text.to_string(), new_text.to_string())),
+                        None => Ok(DiffTextPair::Binary),
+                    }
+                },
+            )?
+        } else {
+            EntryDiffResult::default()
+        };
+
+        let tag = if sf.live { "[sync live]" } else { "[sync]" };
+        out.push(SubmissionFileEntry {
+            path: format!("{tag} {}", sf.target),
+            size: sf.size,
+            sha256: sf.sha256.clone(),
+            preview,
+            truncated,
+            change: diff_res.change,
+            diff: diff_res.diff,
+            diff_truncated: diff_res.diff_truncated,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn inspect_submission_files_with_diff(
+    zip_path: &Path,
+    expected_sha: &str,
+    live_zip_path: Option<&Path>,
+    sync_dir: Option<&Path>,
+    sync_meta: &[StagedSyncFile],
+    live_catalog: Option<(&Path, &str)>,
+) -> anyhow::Result<(Vec<SubmissionFileEntry>, Option<SubmissionDiffSummary>)> {
+    use std::io::BufReader;
+
+    let (staged_file, _) = open_verified_staged_zip(zip_path, expected_sha, None)?;
+    let mut live_archive = match live_zip_path {
+        Some(path) => match open_regular_no_symlink(path)? {
+            Some((f, len)) if len <= MAX_PUBLISH_READ_BYTES => {
+                Some(ZipArchive::new(BufReader::new(f)).context("opening live zip for diff")?)
+            }
+            Some(_) => bail!("live zip exceeds inspection size limit"),
+            None => None,
+        },
+        None => None,
+    };
+    let live_entries = match live_archive.as_mut() {
+        Some(arch) => Some(read_archive_for_diff(arch)?),
+        None => None,
+    };
+    let summary = live_entries.as_ref().map(|_| SubmissionDiffSummary::default());
+    let mut state = InspectDiffState {
+        live_archive,
+        live_entries,
+        summary,
+        remaining_diff_lines: MAX_DIFF_TOTAL_LINES,
+        total_preview_bytes: 0,
+    };
+
+    let mut archive = ZipArchive::new(BufReader::new(staged_file)).context("opening staged zip")?;
+    let mut out = Vec::new();
+    inspect_staged_zip_entries(&mut archive, &mut state, &mut out)?;
+    append_removed_live_entries(&mut state, &mut out)?;
+    if let Some(sdir) = sync_dir {
+        inspect_staged_sync_files(sdir, sync_meta, live_catalog, &mut state, &mut out)?;
     }
 
-    if summary.is_some() {
+    if state.summary.is_some() {
         out.sort_by(|a, b| {
             change_sort_rank(&a.change)
                 .cmp(&change_sort_rank(&b.change))
@@ -878,7 +897,7 @@ pub(super) fn inspect_submission_files_with_diff(
         });
     }
 
-    Ok((out, summary))
+    Ok((out, state.summary))
 }
 
 fn is_previewable_text_path(rel: &str) -> bool {

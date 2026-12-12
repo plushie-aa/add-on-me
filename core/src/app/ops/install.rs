@@ -78,39 +78,10 @@ pub(crate) async fn apply_from(
         }
         installer::check_addon_path(&info.path, &paths).with_context(|| info.name.clone())?;
         let token = app.credentials.get(&source.url);
-        let record = existing.unwrap_or_else(|| ManagedAddon {
-            id: info.id.clone(),
-            name: info.name.clone(),
-            alias: info.alias.clone(),
-            description: info.description.clone(),
-            long_description: info.long_description.clone(),
-            version: String::new(),
-            release: None,
-            data_release: None,
-            published_at: None,
-            added_at: info.added_at.clone(),
-            commit: None,
-            path: info.path.clone(),
-            tags: info.tags.clone(),
-            keywords: info.keywords.clone(),
-            dependencies: info.dependencies.clone(),
-            author: info.author.clone(),
-            repo: info.repo.clone(),
-            branch: info.branch.clone(),
-            icon: info.icon.clone(),
-            warning: info.warning.clone(),
-            library: info.library,
-            kofi: info.kofi.clone(),
-            downloads: info.downloads,
-            like_percentage: info.like_percentage,
-            votes: info.votes,
-            disabled: false,
-            sha256: String::new(),
-            source: source.clone(),
-            install_dir: dest,
-            files: Vec::new(),
-            synced: Vec::new(),
-            sync_disabled: pre_disabled,
+        let record = existing.unwrap_or_else(|| {
+            let mut m = ManagedAddon::from_info(info, source.clone(), dest, Vec::new(), Vec::new());
+            m.sync_disabled = pre_disabled;
+            m
         });
         (record, others, paths, app.settings.allow_http, token)
     };
@@ -493,17 +464,7 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                     || m.path != remote.info.path
                     || (source.kind == SourceKind::Classic && m.version != remote.info.version);
                 let (download_size, summary, release_notes) = if zip_needed {
-                    let notes_raw = remote
-                        .info
-                        .release_notes
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let summary = notes_raw
-                        .and_then(first_changelog_line)
-                        .or_else(|| first_changelog_line(&remote.info.long_description))
-                        .unwrap_or_else(|| "New release".into());
-                    let release_notes = notes_raw.map(|n| truncate_notes(n, 4000)).unwrap_or_default();
+                    let (summary, release_notes) = release_summary_and_notes(&remote.info);
                     (remote.info.size, summary, release_notes)
                 } else {
                     let changed_sync: Vec<&addon_shared::SyncFile> = remote
@@ -563,17 +524,7 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
                     .collect()
             };
             for (remote, old_ver) in cam_matches {
-                let notes_raw = remote
-                    .info
-                    .release_notes
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let summary = notes_raw
-                    .and_then(first_changelog_line)
-                    .or_else(|| first_changelog_line(&remote.info.long_description))
-                    .unwrap_or_else(|| "New release".into());
-                let release_notes = notes_raw.map(|n| truncate_notes(n, 4000)).unwrap_or_default();
+                let (summary, release_notes) = release_summary_and_notes(&remote.info);
                 pending.push(PendingUpdate {
                     id: remote.info.id.clone(),
                     name: remote.info.name.clone(),
@@ -611,6 +562,16 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
     rescan_detected_async(shared).await;
     pending.sort_by_key(|p| p.name.to_lowercase());
     Ok((pending, warnings))
+}
+
+fn release_summary_and_notes(info: &AddonInfo) -> (String, String) {
+    let notes_raw = info.release_notes.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let summary = notes_raw
+        .and_then(first_changelog_line)
+        .or_else(|| first_changelog_line(&info.long_description))
+        .unwrap_or_else(|| "New release".into());
+    let release_notes = notes_raw.map(|n| truncate_notes(n, 4000)).unwrap_or_default();
+    (summary, release_notes)
 }
 
 fn truncate_notes(text: &str, max_chars: usize) -> String {
@@ -1091,6 +1052,17 @@ pub async fn set_all_enabled(shared: &Shared, enabled: bool) -> Result<String> {
     }
 }
 
+async fn remove_addon_dir(dir: PathBuf, folder: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        addons_txt::check_readable(&dir).context("checking addons.txt")?;
+        installer::uninstall_dir(&dir, &folder)?;
+        addons_txt::remove(&dir, &folder).context("updating addons.txt")?;
+        Ok(())
+    })
+    .await
+    .context("the removal task failed")?
+}
+
 /// Removes a managed or detected addon from `addons.txt` and disk.
 pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
     let (managed, detected_opt) = {
@@ -1114,16 +1086,7 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
         if !dir.is_dir() {
             bail!("The folder {} is not there, so nothing was removed.", dir.display());
         }
-        let folder = d.folder.clone();
-        let dir_for_task = dir.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            addons_txt::check_readable(&dir_for_task).context("checking addons.txt")?;
-            installer::uninstall_dir(&dir_for_task, &folder)?;
-            addons_txt::remove(&dir_for_task, &folder).context("updating addons.txt")?;
-            Ok(())
-        })
-        .await
-        .context("the removal task failed")??;
+        remove_addon_dir(dir.clone(), d.folder.clone()).await?;
         sort_addons_txt_for(shared, &dir).await;
         rescan_detected_async(shared).await;
         let display = match &d.origin {
@@ -1146,16 +1109,7 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
         );
     }
     if !addon.path.is_empty() {
-        let addon_path = addon.path.clone();
-        let dir_for_task = dir.clone();
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            addons_txt::check_readable(&dir_for_task).context("checking addons.txt")?;
-            installer::uninstall_dir(&dir_for_task, &addon_path)?;
-            addons_txt::remove(&dir_for_task, &addon_path).context("updating addons.txt")?;
-            Ok(())
-        })
-        .await
-        .context("the removal task failed")??;
+        remove_addon_dir(dir.clone(), addon.path.clone()).await?;
         {
             let mut app = shared.write_or_recover();
             app.settings.remove_addon(id);

@@ -47,7 +47,7 @@ impl SourceKind {
 }
 
 /// A remote or local addon source.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Source {
     pub name: String,
     /// Base URL without trailing slash (or `file://` + path for local zips).
@@ -64,9 +64,7 @@ impl Source {
         Source {
             name: "This computer".into(),
             url: format!("file://{}", path.display()),
-            key: None,
-            kind: SourceKind::Signed,
-            auto_update: false,
+            ..Source::default()
         }
     }
 
@@ -78,9 +76,7 @@ impl Source {
         Source {
             name: "GitHub".into(),
             url: canonical_url,
-            key: None,
-            kind: SourceKind::Signed,
-            auto_update: false,
+            ..Source::default()
         }
     }
 
@@ -90,7 +86,7 @@ impl Source {
 }
 
 /// An addon installed and tracked by this manager.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ManagedAddon {
     pub id: String,
     pub name: String,
@@ -156,6 +152,27 @@ impl ManagedAddon {
         } else {
             self.sync_disabled.retain(|t| !t.eq_ignore_ascii_case(target));
         }
+    }
+
+    /// Builds a new [`ManagedAddon`] populated with metadata from `info` (leaving version, release, and sha256 unset until committed).
+    pub fn from_info(
+        info: &addon_shared::AddonInfo,
+        source: Source,
+        install_dir: PathBuf,
+        files: Vec<String>,
+        synced: Vec<SyncedFile>,
+    ) -> Self {
+        let mut addon = ManagedAddon {
+            id: info.id.clone(),
+            path: info.path.clone(),
+            source,
+            install_dir,
+            files,
+            synced,
+            ..ManagedAddon::default()
+        };
+        addon.apply_metadata(info);
+        addon
     }
 
     /// Copies catalog/config metadata from `info` (preserving release, sha256, source, path, files).
@@ -517,9 +534,8 @@ pub fn default_classic_source() -> Source {
     Source {
         name: "ArcheAge Classic".into(),
         url: crate::api::CLASSIC_CATALOG_URL.into(),
-        key: None,
         kind: SourceKind::Classic,
-        auto_update: false,
+        ..Source::default()
     }
 }
 

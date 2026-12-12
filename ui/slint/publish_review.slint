@@ -1,10 +1,11 @@
 // Publish Studio Tab 2 (Author Key) & Tab 3 (Moderator Review Queue).
 
 import { Theme, Colors } from "theme.slint";
-import { SettingsState, PublishState } from "state.slint";
+import { PublishState } from "state.slint";
 import {
-    AccentButton, SoftButton, LineEdit, Badge, Card, FieldLabel,
-    PackageWarningsBox, SubmissionFileList, SubmissionDiffBody
+    AccentButton, SoftButton, CopyButton, LineEdit, Badge, Card, FieldLabel,
+    PackageWarningsBox, VCenter, SubCard,
+    SubmissionInspectBar, SubmissionFileHeader, SubmissionFileList, SubmissionDiffBody
 } from "components.slint";
 
 component ReviewDecisionBar inherits HorizontalLayout {
@@ -113,9 +114,10 @@ export component PublishKeyTab inherits Card {
                     overflow: elide;
                 }
             }
-            if PublishState.local-author-key != "": SoftButton {
-                text: SettingsState.copied-tag == "author-key" ? "Copied" : "Copy";
-                clicked => { root.copy-text(PublishState.local-author-key, "author-key"); }
+            if PublishState.local-author-key != "": CopyButton {
+                value: PublishState.local-author-key;
+                tag: "author-key";
+                copy-text(v, t) => { root.copy-text(v, t); }
             }
         }
     }
@@ -186,267 +188,132 @@ export component PublishReviewTab inherits VerticalLayout {
                 color: Colors.muted;
                 font-size: 13px;
             }
-            for sub in PublishState.pending-reviews: Rectangle {
-                background: Colors.inset;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: Colors.border;
+            for sub in PublishState.pending-reviews: SubCard {
+                gap: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: sub.name + " (" + sub.addon-id + ") v" + sub.version;
+                        color: Colors.text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    VCenter {
+                        Badge {
+                            text: sub.is-update ? "Update" : "New addon";
+                            tint: sub.is-update ? Colors.attention : Theme.accent;
+                        }
+                    }
+                    if sub.sync-count > 0: VCenter {
+                        Badge {
+                            text: sub.sync-count + (sub.sync-count == 1 ? " synced file" : " synced files");
+                            tint: Colors.ok;
+                        }
+                    }
+                    VCenter { Badge { text: sub.size; tint: Colors.muted; } }
+                }
+                Text {
+                    text: "Submitted by @" + sub.submitter-name + " (" + sub.submitter-id + ")  ·  Folder: " + sub.path;
+                    color: Colors.muted;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                if sub.description != "": Text {
+                    text: sub.description;
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                if sub.notes != "": Text {
+                    text: "Author notes: " + sub.notes;
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                if sub.warning-lines.length > 0 || sub.warnings != "": PackageWarningsBox {
+                    warning-lines: sub.warning-lines;
+                    fallback-text: sub.warnings;
+                }
                 VerticalLayout {
-                    padding: 12px;
                     spacing: 6px;
                     HorizontalLayout {
+                        alignment: root.wide ? stretch : start;
                         spacing: 8px;
-                        Text {
-                            horizontal-stretch: 1;
-                            text: sub.name + " (" + sub.addon-id + ") v" + sub.version;
-                            color: Colors.text;
-                            font-size: 14px;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Badge {
-                                text: sub.is-update ? "Update" : "New addon";
-                                tint: sub.is-update ? Colors.attention : Theme.accent;
+                        SoftButton {
+                            text: PublishState.inspect-submission-id == sub.submission-id ? "Hide files" : "Inspect files";
+                            height: 30px;
+                            enabled: !root.busy;
+                            clicked => {
+                                if PublishState.inspect-submission-id == sub.submission-id {
+                                    PublishState.inspect-submission-id = "";
+                                    PublishState.inspect-files = [];
+                                    PublishState.inspect-modal-open = false;
+                                } else {
+                                    PublishState.inspect-submission-id = sub.submission-id;
+                                    PublishState.inspect-selected = 0;
+                                    PublishState.inspect-submission(sub.submission-id);
+                                }
                             }
                         }
-                        if sub.sync-count > 0: VerticalLayout {
-                            alignment: center;
-                            Badge {
-                                text: sub.sync-count + (sub.sync-count == 1 ? " synced file" : " synced files");
-                                tint: Colors.ok;
-                            }
+                        if root.can-browse: SoftButton {
+                            text: "Download .zip";
+                            height: 30px;
+                            enabled: !root.busy;
+                            clicked => { PublishState.download-submission(sub.submission-id, sub.addon-id, sub.version); }
                         }
-                        VerticalLayout {
-                            alignment: center;
-                            Badge {
-                                text: sub.size;
-                                tint: Colors.muted;
-                            }
+                        if root.wide: Rectangle { horizontal-stretch: 1; }
+                        if root.wide: ReviewDecisionBar {
+                            submission-id: sub.submission-id;
+                            busy: root.busy;
+                            show-confirm-prompt: true;
                         }
                     }
-                    Text {
-                        text: "Submitted by @" + sub.submitter-name + " (" + sub.submitter-id + ")  ·  Folder: " + sub.path;
+                    if !root.wide: HorizontalLayout {
+                        alignment: start;
+                        ReviewDecisionBar {
+                            submission-id: sub.submission-id;
+                            busy: root.busy;
+                            show-confirm-prompt: false;
+                        }
+                    }
+                }
+                if PublishState.inspect-submission-id == sub.submission-id: SubCard {
+                    fill: Colors.card;
+                    if PublishState.inspect-loading: Text {
+                        text: "Loading staged archive contents…";
                         color: Colors.muted;
-                        font-size: 11px;
-                        wrap: word-wrap;
-                    }
-                    if sub.description != "": Text {
-                        text: sub.description;
-                        color: Colors.text-soft;
                         font-size: 12px;
-                        wrap: word-wrap;
                     }
-                    if sub.notes != "": Text {
-                        text: "Author notes: " + sub.notes;
-                        color: Colors.text-soft;
+                    if !PublishState.inspect-loading && PublishState.inspect-files.length == 0: Text {
+                        text: "No files returned for this submission.";
+                        color: Colors.muted;
                         font-size: 12px;
-                        wrap: word-wrap;
                     }
-                    if sub.warning-lines.length > 0 || sub.warnings != "": PackageWarningsBox {
-                        warning-lines: sub.warning-lines;
-                        fallback-text: sub.warnings;
-                    }
-                    VerticalLayout {
-                        spacing: 6px;
-                        HorizontalLayout {
-                            alignment: root.wide ? stretch : start;
-                            spacing: 8px;
-                            SoftButton {
-                                text: PublishState.inspect-submission-id == sub.submission-id ? "Hide files" : "Inspect files";
-                                height: 30px;
-                                enabled: !root.busy;
-                                clicked => {
-                                    if PublishState.inspect-submission-id == sub.submission-id {
-                                        PublishState.inspect-submission-id = "";
-                                        PublishState.inspect-files = [];
-                                        PublishState.inspect-modal-open = false;
-                                    } else {
-                                        PublishState.inspect-submission-id = sub.submission-id;
-                                        PublishState.inspect-selected = 0;
-                                        PublishState.inspect-submission(sub.submission-id);
-                                    }
-                                }
-                            }
-                            if root.can-browse: SoftButton {
-                                text: "Download .zip";
-                                height: 30px;
-                                enabled: !root.busy;
-                                clicked => { PublishState.download-submission(sub.submission-id, sub.addon-id, sub.version); }
-                            }
-                            if root.wide: Rectangle { horizontal-stretch: 1; }
-                            if root.wide: ReviewDecisionBar {
-                                submission-id: sub.submission-id;
-                                busy: root.busy;
-                                show-confirm-prompt: true;
-                            }
+                    if !PublishState.inspect-loading && PublishState.inspect-files.length > 0: VerticalLayout {
+                        spacing: 8px;
+                        SubmissionInspectBar { modal: false; }
+                        SubmissionFileList {
+                            show-meta: true;
+                            height: min(
+                                150px,
+                                ((PublishState.inspect-is-update && PublishState.inspect-changed-only)
+                                    ? PublishState.inspect-changed-count
+                                    : PublishState.inspect-files.length) * 28px + 4px
+                            );
                         }
-                        if !root.wide: HorizontalLayout {
-                            alignment: start;
-                            ReviewDecisionBar {
-                                submission-id: sub.submission-id;
-                                busy: root.busy;
-                                show-confirm-prompt: false;
+                        if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length: VerticalLayout {
+                            spacing: 4px;
+                            SubmissionFileHeader {
+                                modal: false;
+                                copy-text(v, t) => { root.copy-text(v, t); }
                             }
-                        }
-                    }
-                    if PublishState.inspect-submission-id == sub.submission-id: Rectangle {
-                        background: Colors.card;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: Colors.border;
-                        VerticalLayout {
-                            padding: 12px;
-                            spacing: 8px;
-                            if PublishState.inspect-loading: Text {
-                                text: "Loading staged archive contents…";
-                                color: Colors.muted;
-                                font-size: 12px;
-                            }
-                            if !PublishState.inspect-loading && PublishState.inspect-files.length == 0: Text {
-                                text: "No files returned for this submission.";
-                                color: Colors.muted;
-                                font-size: 12px;
-                            }
-                            if !PublishState.inspect-loading && PublishState.inspect-files.length > 0: VerticalLayout {
-                                spacing: 8px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    FieldLabel {
-                                        text: "Staged Archive Files (" + PublishState.inspect-files.length + ")";
-                                        vertical-alignment: center;
-                                    }
-                                    if PublishState.inspect-diff-summary != "": Rectangle {
-                                        background: Theme.accent.with-alpha(0.12);
-                                        border-radius: 4px;
-                                        HorizontalLayout {
-                                            padding-left: 7px;
-                                            padding-right: 7px;
-                                            padding-top: 2px;
-                                            padding-bottom: 2px;
-                                            Text {
-                                                text: PublishState.inspect-diff-summary;
-                                                color: Colors.text-soft;
-                                                font-size: 11px;
-                                                vertical-alignment: center;
-                                            }
-                                        }
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    if PublishState.inspect-files.length > 1: HorizontalLayout {
-                                        spacing: 4px;
-                                        SoftButton {
-                                            text: "↑ Prev";
-                                            height: 24px;
-                                            text-size: 11px;
-                                            pad-x: 7px;
-                                            clicked => { PublishState.step-inspect-file(-1); }
-                                        }
-                                        SoftButton {
-                                            text: "↓ Next";
-                                            height: 24px;
-                                            text-size: 11px;
-                                            pad-x: 7px;
-                                            clicked => { PublishState.step-inspect-file(1); }
-                                        }
-                                    }
-                                    SoftButton {
-                                        text: "Expand";
-                                        height: 24px;
-                                        text-size: 11px;
-                                        pad-x: 8px;
-                                        clicked => { PublishState.inspect-modal-open = true; }
-                                    }
-                                    if PublishState.inspect-is-update && PublishState.inspect-changed-count > 0: HorizontalLayout {
-                                        spacing: 4px;
-                                        SoftButton {
-                                            text: "Changed (" + PublishState.inspect-changed-count + ")";
-                                            height: 24px;
-                                            text-size: 11px;
-                                            pad-x: 8px;
-                                            enabled: !PublishState.inspect-changed-only;
-                                            clicked => {
-                                                PublishState.inspect-changed-only = true;
-                                                PublishState.step-inspect-file(0);
-                                            }
-                                        }
-                                        SoftButton {
-                                            text: "All (" + PublishState.inspect-files.length + ")";
-                                            height: 24px;
-                                            text-size: 11px;
-                                            pad-x: 8px;
-                                            enabled: PublishState.inspect-changed-only;
-                                            clicked => { PublishState.inspect-changed-only = false; }
-                                        }
-                                    }
-                                }
-                                SubmissionFileList {
-                                    show-meta: true;
-                                    height: min(
-                                        150px,
-                                        ((PublishState.inspect-is-update && PublishState.inspect-changed-only)
-                                            ? PublishState.inspect-changed-count
-                                            : PublishState.inspect-files.length) * 28px + 4px
-                                    );
-                                }
-                                if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length: VerticalLayout {
-                                    spacing: 4px;
-                                    HorizontalLayout {
-                                        spacing: 8px;
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            text: PublishState.inspect-files[PublishState.inspect-selected].path
-                                                + (PublishState.inspect-files[PublishState.inspect-selected].change != ""
-                                                    ? " [" + PublishState.inspect-files[PublishState.inspect-selected].change + "]"
-                                                    : "")
-                                                + "  ·  sha256: "
-                                                + PublishState.inspect-files[PublishState.inspect-selected].sha256;
-                                            color: Colors.muted;
-                                            font-family: "monospace";
-                                            font-size: 11px;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                        }
-                                        if PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-files[PublishState.inspect-selected].has-preview: HorizontalLayout {
-                                            spacing: 4px;
-                                            SoftButton {
-                                                text: "Diff";
-                                                height: 24px;
-                                                text-size: 11px;
-                                                pad-x: 8px;
-                                                enabled: !PublishState.inspect-show-diff;
-                                                clicked => { PublishState.inspect-show-diff = true; }
-                                            }
-                                            SoftButton {
-                                                text: "Full file";
-                                                height: 24px;
-                                                text-size: 11px;
-                                                pad-x: 8px;
-                                                enabled: PublishState.inspect-show-diff;
-                                                clicked => { PublishState.inspect-show-diff = false; }
-                                            }
-                                        }
-                                        if PublishState.inspect-files[PublishState.inspect-selected].has-preview: SoftButton {
-                                            text: SettingsState.copied-tag == "inspect-inline" ? "Copied" : "Copy";
-                                            height: 24px;
-                                            text-size: 11px;
-                                            pad-x: 8px;
-                                            clicked => { root.copy-text(PublishState.inspect-files[PublishState.inspect-selected].preview, "inspect-inline"); }
-                                        }
-                                    }
-                                    if PublishState.inspect-files[PublishState.inspect-selected].change == "removed" && PublishState.inspect-files[PublishState.inspect-selected].has-preview: Text {
-                                        text: "Removed in this update (showing previous live file):";
-                                        color: Colors.error;
-                                        font-size: 11px;
-                                    }
-                                    SubmissionDiffBody {
-                                        fill-height: false;
-                                        diff-height: 260px;
-                                        preview-height: 240px;
-                                    }
-                                }
+                            SubmissionDiffBody {
+                                fill-height: false;
+                                diff-height: 260px;
+                                preview-height: 240px;
                             }
                         }
                     }
@@ -463,44 +330,37 @@ export component PublishReviewTab inherits VerticalLayout {
                 color: Colors.muted;
                 font-size: 13px;
             }
-            for req in PublishState.pending-collab-reviews: Rectangle {
-                background: Colors.inset;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: Colors.border;
-                VerticalLayout {
-                    padding: 12px;
-                    spacing: 6px;
-                    Text {
-                        text: req.addon-name + " (" + req.addon-id + ")";
-                        color: Colors.text;
-                        font-size: 14px;
-                        font-weight: 600;
-                        overflow: elide;
+            for req in PublishState.pending-collab-reviews: SubCard {
+                gap: 6px;
+                Text {
+                    text: req.addon-name + " (" + req.addon-id + ")";
+                    color: Colors.text;
+                    font-size: 14px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    text: "Owner @" + req.owner-name + " requests collaborator "
+                        + (req.collaborator-name != "" ? req.collaborator-name + " (" + req.collaborator-id + ")" : req.collaborator-id);
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    SoftButton {
+                        text: "Reject";
+                        danger: true;
+                        height: 30px;
+                        enabled: !root.busy;
+                        clicked => { PublishState.review-collaborator(req.request-id, false, PublishState.review-note); }
                     }
-                    Text {
-                        text: "Owner @" + req.owner-name + " requests collaborator "
-                            + (req.collaborator-name != "" ? req.collaborator-name + " (" + req.collaborator-id + ")" : req.collaborator-id);
-                        color: Colors.text-soft;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                    HorizontalLayout {
-                        alignment: end;
-                        spacing: 8px;
-                        SoftButton {
-                            text: "Reject";
-                            danger: true;
-                            height: 30px;
-                            enabled: !root.busy;
-                            clicked => { PublishState.review-collaborator(req.request-id, false, PublishState.review-note); }
-                        }
-                        AccentButton {
-                            text: "Approve collaborator";
-                            height: 30px;
-                            enabled: !root.busy;
-                            clicked => { PublishState.review-collaborator(req.request-id, true, PublishState.review-note); }
-                        }
+                    AccentButton {
+                        text: "Approve collaborator";
+                        height: 30px;
+                        enabled: !root.busy;
+                        clicked => { PublishState.review-collaborator(req.request-id, true, PublishState.review-note); }
                     }
                 }
             }

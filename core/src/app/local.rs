@@ -189,8 +189,6 @@ fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Spool, installe
             .version
             .or(lua_meta.version)
             .unwrap_or_else(|| sha256[..8].to_string()),
-        // Release numbers are for signed server releases; ignored here.
-        release: None,
         description: config.description.or(lua_meta.description).unwrap_or_default(),
         long_description: config.long_description.unwrap_or_default(),
         release_notes: config.release_notes,
@@ -213,14 +211,7 @@ fn read_local_zip_scanned(zip_path: &Path) -> Result<(AddonInfo, Spool, installe
         votes: config.votes,
         size,
         sha256,
-        sync: Vec::new(),
-        data_key: None,
-        min_data_release: None,
-        data_release: None,
-        data_expires_at: None,
-        data_signature: None,
-        restricted: false,
-        signature: None,
+        ..AddonInfo::default()
     };
     Ok((info, spool, scanned))
 }
@@ -397,39 +388,15 @@ pub async fn install_github(
     let info = AddonInfo {
         id: id.clone(),
         name: lua_meta.name.unwrap_or_else(|| target.repo_name.clone()),
-        alias: String::new(),
         version,
-        release: None,
         description: lua_meta.description.unwrap_or_default(),
-        long_description: String::new(),
-        release_notes: None,
         path: folder,
-        tags: Vec::new(),
         author: lua_meta.author.unwrap_or_default(),
         repo: target.repo.clone(),
         branch: target.branch_hint().to_string(),
-        icon: None,
-        dependencies: Vec::new(),
-        keywords: Vec::new(),
-        warning: None,
-        library: false,
-        kofi: None,
-        added_at: None,
-        published_at: None,
-        commit: None,
-        downloads: None,
-        like_percentage: None,
-        votes: None,
         size,
         sha256,
-        sync: Vec::new(),
-        data_key: None,
-        min_data_release: None,
-        data_release: None,
-        data_expires_at: None,
-        data_signature: None,
-        restricted: false,
-        signature: None,
+        ..AddonInfo::default()
     };
     let remote = RemoteAddon::from_signed(info.clone());
     let outcome = apply_from(shared, api, &source, &remote, true, Some(spool), Some(scanned)).await?;

@@ -3,8 +3,9 @@
 import { Theme, Colors, MarkdownBlock, UpdatePreviewItem } from "theme.slint";
 import { SettingsState, PublishState } from "state.slint";
 import {
-    ScrollView, Spinner, AccentButton, SoftButton, LineEdit, CheckBox, Badge, ModalDialog, MarkdownView,
-    DropZone, SubmissionFileList, SubmissionDiffBody
+    ScrollView, Spinner, AccentButton, SoftButton, LineEdit, CheckBox, Badge, SegmentedControl,
+    ModalDialog, MarkdownView, DropZone, VCenter, SubCard, AlertBanner,
+    SubmissionInspectBar, SubmissionFileHeader, SubmissionFileList, SubmissionDiffBody
 } from "components.slint";
 
 // Local .zip install pane with auto-focusing path input.
@@ -148,128 +149,59 @@ export component InstallLocalDialog inherits ModalDialog {
     card-border-width: root.dragging-file && root.install-mode == 0 ? 2px : 1px;
     card-border-color: root.dragging-file && root.install-mode == 0 ? Theme.accent : Colors.border;
 
-    public function focus-path() {
-        dialog-focus.focus();
-        root.focus-seq += 1;
-    }
-
-    init => {
-        root.focus-path();
-    }
-
-    dialog-focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Escape && !root.busy {
-                root.close-requested();
-                return accept;
+    VerticalLayout {
+        spacing: 12px;
+        HorizontalLayout {
+            alignment: start;
+            SegmentedControl {
+                options: ["Local .zip file", "GitHub URL"];
+                current-index: root.install-mode;
+                enabled: !root.busy;
+                selected(idx) => {
+                    root.install-mode = idx;
+                    root.focus-seq += 1;
+                }
             }
-            reject
         }
-        VerticalLayout {
-            spacing: 12px;
-            // Mode selector: Local .zip vs GitHub URL.
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: start;
-                Rectangle {
-                    height: 28px;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: root.install-mode == 0 ? Theme.accent.with-alpha(0.75) : Colors.border;
-                    background: root.install-mode == 0 ? Theme.accent.with-alpha(0.2) : Colors.subtle-fill;
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        Text {
-                            text: "Local .zip file";
-                            color: root.install-mode == 0 ? Theme.accent : Colors.text-soft;
-                            font-size: 12px;
-                            font-weight: root.install-mode == 0 ? 600 : 500;
-                            vertical-alignment: center;
-                        }
-                    }
-                    TouchArea {
-                        enabled: !root.busy;
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.install-mode = 0;
-                            root.focus-seq += 1;
-                        }
-                    }
-                }
-                Rectangle {
-                    height: 28px;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: root.install-mode == 1 ? Theme.accent.with-alpha(0.75) : Colors.border;
-                    background: root.install-mode == 1 ? Theme.accent.with-alpha(0.2) : Colors.subtle-fill;
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        Text {
-                            text: "GitHub URL";
-                            color: root.install-mode == 1 ? Theme.accent : Colors.text-soft;
-                            font-size: 12px;
-                            font-weight: root.install-mode == 1 ? 600 : 500;
-                            vertical-alignment: center;
-                        }
-                    }
-                    TouchArea {
-                        enabled: !root.busy;
-                        mouse-cursor: pointer;
-                        clicked => {
-                            root.install-mode = 1;
-                            root.focus-seq += 1;
-                        }
-                    }
-                }
-            }
 
-            if root.open && root.install-mode == 0: LocalZipForm {
-                busy: root.busy;
-                can-browse: root.can-browse;
-                dragging-file: root.dragging-file;
-                focus-seq: root.focus-seq;
-                local-zip <=> root.local-zip;
-                browse => { root.browse(); }
-                install-local(p) => { root.install-local(p); }
-            }
+        if root.open && root.install-mode == 0: LocalZipForm {
+            busy: root.busy;
+            can-browse: root.can-browse;
+            dragging-file: root.dragging-file;
+            focus-seq: root.focus-seq;
+            local-zip <=> root.local-zip;
+            browse => { root.browse(); }
+            install-local(p) => { root.install-local(p); }
+        }
 
-            if root.open && root.install-mode == 1: GithubUrlForm {
-                busy: root.busy;
-                focus-seq: root.focus-seq;
-                github-url <=> root.github-url;
-                github-branch <=> root.github-branch;
-                github-folder <=> root.github-folder;
-                install-github(u, b, f) => { root.install-github(u, b, f); }
-            }
+        if root.open && root.install-mode == 1: GithubUrlForm {
+            busy: root.busy;
+            focus-seq: root.focus-seq;
+            github-url <=> root.github-url;
+            github-branch <=> root.github-branch;
+            github-folder <=> root.github-folder;
+            install-github(u, b, f) => { root.install-github(u, b, f); }
+        }
 
-            if root.local-error != "": Rectangle {
-                background: Colors.error.with-alpha(0.12);
-                border-radius: 8px;
-                HorizontalLayout {
-                    padding: 10px;
-                    Text { text: root.local-error; color: Colors.error; wrap: word-wrap; }
-                }
-            }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                padding-top: 4px;
-                if root.busy: VerticalLayout {
-                    alignment: center;
-                    Spinner { indeterminate: true; width: 16px; height: 16px; }
-                }
-                SoftButton { text: "Cancel"; enabled: !root.busy; clicked => { root.close-requested(); } }
-                AccentButton {
-                    text: root.busy ? "Installing…" : "Install";
-                    enabled: !root.busy && (root.install-mode == 1 ? root.github-url != "" : root.local-zip != "");
-                    clicked => {
-                        if root.install-mode == 1 {
-                            root.install-github(root.github-url, root.github-branch, root.github-folder);
-                        } else {
-                            root.install-local(root.local-zip);
-                        }
+        if root.local-error != "": AlertBanner {
+            tone: Colors.error;
+            stroke-alpha: 0.0;
+            Text { text: root.local-error; color: Colors.error; wrap: word-wrap; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 4px;
+            if root.busy: VCenter { Spinner { indeterminate: true; width: 16px; height: 16px; } }
+            SoftButton { text: "Cancel"; enabled: !root.busy; clicked => { root.close-requested(); } }
+            AccentButton {
+                text: root.busy ? "Installing…" : "Install";
+                enabled: !root.busy && (root.install-mode == 1 ? root.github-url != "" : root.local-zip != "");
+                clicked => {
+                    if root.install-mode == 1 {
+                        root.install-github(root.github-url, root.github-branch, root.github-folder);
+                    } else {
+                        root.install-local(root.local-zip);
                     }
                 }
             }
@@ -283,43 +215,26 @@ export component ReadmeDialog inherits ModalDialog {
     max-dialog-width: 740px;
     max-dialog-height: 560px;
 
-    public function focus-dialog() {
-        readme-focus.focus();
-    }
-
-    init => {
-        readme-focus.focus();
-    }
-
-    readme-focus := FocusScope {
+    VerticalLayout {
         vertical-stretch: 1;
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                root.close-requested();
-                return accept;
-            }
-            reject
-        }
-        VerticalLayout {
-            spacing: 12px;
-            Rectangle { height: 1px; background: Colors.border; }
-            ScrollView {
-                vertical-stretch: 1;
-                VerticalLayout {
-                    padding: 4px;
-                    padding-right: 12px;
-                    alignment: start;
-                    MarkdownView {
-                        blocks: root.blocks;
-                        max-blocks: 0;
-                        max-image-height: 420px;
-                    }
+        spacing: 12px;
+        Rectangle { height: 1px; background: Colors.border; }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 4px;
+                padding-right: 12px;
+                alignment: start;
+                MarkdownView {
+                    blocks: root.blocks;
+                    max-blocks: 0;
+                    max-image-height: 420px;
                 }
             }
-            HorizontalLayout {
-                alignment: end;
-                SoftButton { text: "Close"; clicked => { root.close-requested(); } }
-            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            SoftButton { text: "Close"; clicked => { root.close-requested(); } }
         }
     }
 }
@@ -343,177 +258,151 @@ export component UpdatePreviewDialog inherits ModalDialog {
     max-dialog-height: 480px;
     closable: !root.busy;
 
-    public function focus-dialog() {
-        preview-focus.focus();
-    }
-
-    init => {
-        preview-focus.focus();
-    }
-
-    preview-focus := FocusScope {
+    VerticalLayout {
         vertical-stretch: 1;
-        key-pressed(event) => {
-            if event.text == Key.Escape && !root.busy {
-                root.close-requested();
-                return accept;
+        spacing: 10px;
+        if root.note != "": AlertBanner {
+            radius: 6px;
+            pad: 8px;
+            stroke-alpha: 0.4;
+            Text {
+                text: root.note;
+                color: Colors.attention;
+                font-size: 12px;
+                wrap: word-wrap;
             }
-            reject
         }
-        VerticalLayout {
-            spacing: 10px;
-            if root.note != "": Rectangle {
-                background: Colors.attention.with-alpha(0.12);
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: Colors.attention.with-alpha(0.4);
-                HorizontalLayout {
-                    padding: 8px;
-                    Text {
-                        text: root.note;
-                        color: Colors.attention;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                    }
-                }
+        if root.items.length > 1: HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            SoftButton {
+                text: "Select all";
+                height: 24px;
+                enabled: !root.busy && root.selected-count < root.items.length;
+                clicked => { root.select-all(true); }
             }
-            if root.items.length > 1: HorizontalLayout {
+            SoftButton {
+                text: "Select none";
+                height: 24px;
+                enabled: !root.busy && root.selected-count > 0;
+                clicked => { root.select-all(false); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.selected-count + " of " + root.items.length + " selected"
+                    + (root.total-size != "" ? " · " + root.total-size : "");
+                color: Colors.muted;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle { height: 1px; background: Colors.border; }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
                 spacing: 8px;
+                padding-right: 8px;
                 alignment: start;
-                SoftButton {
-                    text: "Select all";
-                    height: 24px;
-                    enabled: !root.busy && root.selected-count < root.items.length;
-                    clicked => { root.select-all(true); }
-                }
-                SoftButton {
-                    text: "Select none";
-                    height: 24px;
-                    enabled: !root.busy && root.selected-count > 0;
-                    clicked => { root.select-all(false); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                Text {
-                    text: root.selected-count + " of " + root.items.length + " selected"
-                        + (root.total-size != "" ? " · " + root.total-size : "");
-                    color: Colors.muted;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
-            }
-            Rectangle { height: 1px; background: Colors.border; }
-            ScrollView {
-                vertical-stretch: 1;
-                VerticalLayout {
-                    spacing: 8px;
-                    padding-right: 8px;
-                    alignment: start;
-                    for u[i] in root.items: Rectangle {
-                        background: u.selected ? Colors.inset : Colors.window;
-                        border-radius: 8px;
-                        border-width: 1px;
-                        border-color: u.selected ? Theme.accent.with-alpha(0.35) : Colors.border;
-                        row-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            enabled: !root.busy;
-                            clicked => { root.toggle-item(i); }
+                for u[i] in root.items: Rectangle {
+                    background: u.selected ? Colors.inset : Colors.window;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: u.selected ? Theme.accent.with-alpha(0.35) : Colors.border;
+                    row-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        enabled: !root.busy;
+                        clicked => { root.toggle-item(i); }
+                    }
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+                        VCenter {
+                            CheckBox {
+                                checked: u.selected;
+                                enabled: !root.busy;
+                                toggled => { root.toggle-item(i); }
+                            }
                         }
-                        HorizontalLayout {
-                            padding: 10px;
-                            spacing: 10px;
-                            VerticalLayout {
-                                alignment: center;
-                                CheckBox {
-                                    checked: u.selected;
-                                    enabled: !root.busy;
-                                    toggled => { root.toggle-item(i); }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: u.name;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: u.selected ? Colors.text : Colors.muted;
+                                    vertical-alignment: center;
+                                }
+                                Badge {
+                                    text: u.old-version != "" && u.old-version != u.new-version
+                                        ? u.old-version + " → " + u.new-version
+                                        : u.new-version;
+                                    tint: Colors.attention;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                if u.size != "": Text {
+                                    text: u.size;
+                                    color: Colors.muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
                                 }
                             }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 4px;
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: u.name;
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        color: u.selected ? Colors.text : Colors.muted;
-                                        vertical-alignment: center;
-                                    }
-                                    Badge {
-                                        text: u.old-version != "" && u.old-version != u.new-version
-                                            ? u.old-version + " → " + u.new-version
-                                            : u.new-version;
-                                        tint: Colors.attention;
-                                    }
-                                    Rectangle { horizontal-stretch: 1; }
-                                    if u.size != "": Text {
-                                        text: u.size;
-                                        color: Colors.muted;
-                                        font-size: 12px;
-                                        vertical-alignment: center;
-                                    }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                if u.source-name != "": Text {
+                                    text: u.source-name;
+                                    color: Colors.muted;
+                                    font-size: 11px;
                                 }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    if u.source-name != "": Text {
-                                        text: u.source-name;
-                                        color: Colors.muted;
-                                        font-size: 11px;
-                                    }
-                                    if u.summary != "" && u.release-notes-blocks.length == 0: Text {
-                                        text: u.summary;
-                                        color: Colors.text-soft;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                        horizontal-stretch: 1;
-                                    }
+                                if u.summary != "" && u.release-notes-blocks.length == 0: Text {
+                                    text: u.summary;
+                                    color: Colors.text-soft;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
                                 }
-                                if u.release-notes-blocks.length > 0: Rectangle {
-                                    background: Colors.window;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: Colors.border;
-                                    VerticalLayout {
-                                        padding: 8px;
-                                        spacing: 4px;
-                                        Text {
-                                            text: "Release notes";
-                                            color: Theme.accent;
-                                            font-size: 11px;
-                                            font-weight: 700;
-                                        }
-                                        MarkdownView {
-                                            blocks: u.release-notes-blocks;
-                                            compact: true;
-                                            max-blocks: 12;
-                                        }
-                                    }
+                            }
+                            if u.release-notes-blocks.length > 0: SubCard {
+                                fill: Colors.window;
+                                radius: 6px;
+                                pad: 8px;
+                                gap: 4px;
+                                Text {
+                                    text: "Release notes";
+                                    color: Theme.accent;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                }
+                                MarkdownView {
+                                    blocks: u.release-notes-blocks;
+                                    compact: true;
+                                    max-blocks: 12;
                                 }
                             }
                         }
                     }
                 }
             }
-            HorizontalLayout {
-                spacing: 8px;
-                alignment: end;
-                padding-top: 4px;
-                SoftButton {
-                    text: "Cancel";
-                    enabled: !root.busy;
-                    clicked => { root.close-requested(); }
-                }
-                AccentButton {
-                    text: root.selected-count == 0
-                        ? "Select updates"
-                        : root.selected-count == 1
-                            ? "Update 1 addon" + (root.total-size != "" ? " (" + root.total-size + ")" : "")
-                            : "Update " + root.selected-count + " addons" + (root.total-size != "" ? " (" + root.total-size + ")" : "");
-                    enabled: !root.busy && root.selected-count > 0;
-                    clicked => { root.confirm(); }
-                }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 4px;
+            SoftButton {
+                text: "Cancel";
+                enabled: !root.busy;
+                clicked => { root.close-requested(); }
+            }
+            AccentButton {
+                text: root.selected-count == 0
+                    ? "Select updates"
+                    : root.selected-count == 1
+                        ? "Update 1 addon" + (root.total-size != "" ? " (" + root.total-size + ")" : "")
+                        : "Update " + root.selected-count + " addons" + (root.total-size != "" ? " (" + root.total-size + ")" : "");
+                enabled: !root.busy && root.selected-count > 0;
+                clicked => { root.confirm(); }
             }
         }
     }
@@ -535,27 +424,20 @@ component ReviewChangesBody inherits VerticalLayout {
     vertical-stretch: 1;
     spacing: 12px;
 
-    Rectangle {
-        background: (root.warning-tone ? Colors.attention : Theme.accent).with-alpha(0.12);
-        border-radius: 8px;
-        border-width: 1px;
-        border-color: (root.warning-tone ? Colors.attention : Theme.accent).with-alpha(0.45);
-        VerticalLayout {
-            padding: 10px;
-            spacing: 4px;
-            Text {
-                text: root.banner-heading;
-                color: root.warning-tone ? Colors.attention : Colors.text;
-                font-size: 12px;
-                font-weight: 600;
-                wrap: word-wrap;
-            }
-            Text {
-                text: root.banner-body;
-                color: Colors.text-soft;
-                font-size: 12px;
-                wrap: word-wrap;
-            }
+    AlertBanner {
+        tone: root.warning-tone ? Colors.attention : Theme.accent;
+        Text {
+            text: root.banner-heading;
+            color: root.warning-tone ? Colors.attention : Colors.text;
+            font-size: 12px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.banner-body;
+            color: Colors.text-soft;
+            font-size: 12px;
+            wrap: word-wrap;
         }
     }
     Text {
@@ -570,20 +452,15 @@ component ReviewChangesBody inherits VerticalLayout {
             spacing: 6px;
             padding-right: 8px;
             alignment: start;
-            for item in root.items: Rectangle {
-                background: Colors.inset;
-                border-radius: 6px;
-                border-width: 1px;
-                border-color: Colors.border;
-                HorizontalLayout {
-                    padding: 8px;
-                    Text {
-                        text: item;
-                        color: Colors.text-soft;
-                        font-size: 12px;
-                        wrap: word-wrap;
-                        horizontal-stretch: 1;
-                    }
+            for item in root.items: SubCard {
+                radius: 6px;
+                pad: 8px;
+                gap: 0px;
+                Text {
+                    text: item;
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
                 }
             }
         }
@@ -649,37 +526,19 @@ export component ProfileImportDialog inherits ModalDialog {
     accent-color: root.has-unpinned-sources ? Colors.attention : Theme.accent;
     card-border-color: root.has-unpinned-sources ? Colors.attention.with-alpha(0.55) : Colors.border;
 
-    public function focus-dialog() {
-        profile-focus.focus();
-    }
-
-    init => {
-        profile-focus.focus();
-    }
-
-    profile-focus := FocusScope {
-        vertical-stretch: 1;
-        key-pressed(event) => {
-            if event.text == Key.Escape && !root.busy {
-                root.close-requested();
-                return accept;
-            }
-            reject
-        }
-        ReviewChangesBody {
-            warning-tone: root.has-unpinned-sources;
-            banner-heading: root.has-unpinned-sources
-                ? "Only import profiles from someone you trust."
-                : "Review the sources and addons this profile will add.";
-            banner-body: "Importing a profile can add remote addon servers and install Lua addons into your game folder. Check every source URL and addon below before continuing.";
-            list-heading: "Planned changes:";
-            items: root.items;
-            cancel-label: "Cancel";
-            confirm-label: "Import profile";
-            busy: root.busy;
-            cancel-clicked => { root.close-requested(); }
-            confirm-clicked => { root.confirm(); }
-        }
+    ReviewChangesBody {
+        warning-tone: root.has-unpinned-sources;
+        banner-heading: root.has-unpinned-sources
+            ? "Only import profiles from someone you trust."
+            : "Review the sources and addons this profile will add.";
+        banner-body: "Importing a profile can add remote addon servers and install Lua addons into your game folder. Check every source URL and addon below before continuing.";
+        list-heading: "Planned changes:";
+        items: root.items;
+        cancel-label: "Cancel";
+        confirm-label: "Import profile";
+        busy: root.busy;
+        cancel-clicked => { root.close-requested(); }
+        confirm-clicked => { root.confirm(); }
     }
 }
 
@@ -738,60 +597,51 @@ export component ShortcutsDialog inherits ModalDialog {
         { keys: "Tab  /  Enter / Space", desc: "Move focus and activate buttons or switches" },
     ];
 
-    public function focus-dialog() {
-        sc-focus.focus();
-    }
-
-    init => {
-        sc-focus.focus();
-    }
-
-    sc-focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Escape || event.text == "?" || event.text == Key.F1 {
-                root.close-requested();
-                return accept;
-            }
-            reject
+    key-pressed(event) => {
+        if event.text == "?" || event.text == Key.F1 {
+            root.close-requested();
+            return accept;
         }
-        VerticalLayout {
-            spacing: 8px;
-            Rectangle { height: 1px; background: Colors.border; }
-            for row in root.shortcuts: HorizontalLayout {
-                spacing: 12px;
-                padding-top: 2px;
-                padding-bottom: 2px;
-                Rectangle {
-                    width: 138px;
-                    height: 24px;
-                    border-radius: 5px;
-                    background: Colors.inset;
-                    border-width: 1px;
-                    border-color: Colors.border;
-                    Text {
-                        text: row.keys;
-                        color: Theme.accent;
-                        font-family: "monospace";
-                        font-size: 11px;
-                        font-weight: 700;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                }
+        reject
+    }
+
+    VerticalLayout {
+        spacing: 8px;
+        Rectangle { height: 1px; background: Colors.border; }
+        for row in root.shortcuts: HorizontalLayout {
+            spacing: 12px;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            Rectangle {
+                width: 138px;
+                height: 24px;
+                border-radius: 5px;
+                background: Colors.inset;
+                border-width: 1px;
+                border-color: Colors.border;
                 Text {
-                    horizontal-stretch: 1;
-                    text: row.desc;
-                    color: Colors.text-soft;
-                    font-size: 12px;
+                    text: row.keys;
+                    color: Theme.accent;
+                    font-family: "monospace";
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
                     vertical-alignment: center;
-                    wrap: word-wrap;
                 }
             }
-            HorizontalLayout {
-                alignment: end;
-                padding-top: 6px;
-                SoftButton { text: "Close"; clicked => { root.close-requested(); } }
+            Text {
+                horizontal-stretch: 1;
+                text: row.desc;
+                color: Colors.text-soft;
+                font-size: 12px;
+                vertical-alignment: center;
+                wrap: word-wrap;
             }
+        }
+        HorizontalLayout {
+            alignment: end;
+            padding-top: 6px;
+            SoftButton { text: "Close"; clicked => { root.close-requested(); } }
         }
     }
 }
@@ -804,162 +654,62 @@ export component InspectDiffDialog inherits ModalDialog {
     max-dialog-width: 960px;
     max-dialog-height: 680px;
 
-    public function focus-dialog() {
-        diff-focus.focus();
-    }
-
-    init => {
-        diff-focus.focus();
-    }
-
-    diff-focus := FocusScope {
-        vertical-stretch: 1;
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                root.close-requested();
-                return accept;
-            }
-            if event.text == Key.DownArrow || event.text == "j" || event.text == "J" {
-                PublishState.step-inspect-file(1);
-                return accept;
-            }
-            if event.text == Key.UpArrow || event.text == "k" || event.text == "K" {
-                PublishState.step-inspect-file(-1);
-                return accept;
-            }
-            reject
+    key-pressed(event) => {
+        if event.text == Key.DownArrow || event.text == "j" || event.text == "J" {
+            PublishState.step-inspect-file(1);
+            return accept;
         }
-        VerticalLayout {
+        if event.text == Key.UpArrow || event.text == "k" || event.text == "K" {
+            PublishState.step-inspect-file(-1);
+            return accept;
+        }
+        reject
+    }
+
+    VerticalLayout {
+        vertical-stretch: 1;
+        spacing: 10px;
+        SubmissionInspectBar {
+            modal: true;
+            copy-text(v, t) => { root.copy-text(v, t); }
+        }
+        HorizontalLayout {
             vertical-stretch: 1;
             spacing: 10px;
-            HorizontalLayout {
-                spacing: 8px;
-                SoftButton {
-                    text: "← Prev file";
-                    height: 26px;
-                    text-size: 12px;
-                    pad-x: 9px;
-                    enabled: PublishState.inspect-files.length > 1;
-                    clicked => { PublishState.step-inspect-file(-1); }
-                }
-                SoftButton {
-                    text: "Next file →";
-                    height: 26px;
-                    text-size: 12px;
-                    pad-x: 9px;
-                    enabled: PublishState.inspect-files.length > 1;
-                    clicked => { PublishState.step-inspect-file(1); }
-                }
-                if PublishState.inspect-is-update && PublishState.inspect-changed-count > 0: HorizontalLayout {
-                    spacing: 4px;
-                    SoftButton {
-                        text: "Changed (" + PublishState.inspect-changed-count + ")";
-                        height: 26px;
-                        text-size: 11px;
-                        pad-x: 8px;
-                        enabled: !PublishState.inspect-changed-only;
-                        clicked => { PublishState.inspect-changed-only = true; PublishState.step-inspect-file(0); }
-                    }
-                    SoftButton {
-                        text: "All (" + PublishState.inspect-files.length + ")";
-                        height: 26px;
-                        text-size: 11px;
-                        pad-x: 8px;
-                        enabled: PublishState.inspect-changed-only;
-                        clicked => { PublishState.inspect-changed-only = false; }
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length && PublishState.inspect-files[PublishState.inspect-selected].has-diff && PublishState.inspect-files[PublishState.inspect-selected].has-preview: HorizontalLayout {
-                    spacing: 4px;
-                    SoftButton {
-                        text: "Diff";
-                        height: 26px;
-                        text-size: 11px;
-                        pad-x: 8px;
-                        enabled: !PublishState.inspect-show-diff;
-                        clicked => { PublishState.inspect-show-diff = true; }
-                    }
-                    SoftButton {
-                        text: "Full file";
-                        height: 26px;
-                        text-size: 11px;
-                        pad-x: 8px;
-                        enabled: PublishState.inspect-show-diff;
-                        clicked => { PublishState.inspect-show-diff = false; }
-                    }
-                }
-                if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length && PublishState.inspect-files[PublishState.inspect-selected].has-preview: SoftButton {
-                    text: SettingsState.copied-tag == "inspect-modal" ? "Copied" : "Copy";
-                    height: 26px;
-                    text-size: 11px;
-                    pad-x: 8px;
-                    clicked => { root.copy-text(PublishState.inspect-files[PublishState.inspect-selected].preview, "inspect-modal"); }
+            // Left file sidebar
+            Rectangle {
+                width: 230px;
+                background: Colors.inset;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                SubmissionFileList {
+                    width: 100%;
+                    height: 100%;
+                    show-meta: false;
+                    pad: 4px;
                 }
             }
-            HorizontalLayout {
-                vertical-stretch: 1;
-                spacing: 10px;
-                // Left file sidebar
-                Rectangle {
-                    width: 230px;
-                    background: Colors.inset;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: Colors.border;
-                    SubmissionFileList {
-                        width: 100%;
-                        height: 100%;
-                        show-meta: false;
-                        pad: 4px;
-                    }
-                }
-                // Right diff / full-file viewer
-                Rectangle {
-                    horizontal-stretch: 1;
-                    background: Colors.window;
-                    border-radius: 6px;
-                    border-width: 1px;
-                    border-color: Colors.border;
-                    if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length: VerticalLayout {
-                        HorizontalLayout {
-                            padding: 8px;
-                            padding-bottom: 4px;
-                            spacing: 6px;
-                            Text {
-                                horizontal-stretch: 1;
-                                text: "[" + PublishState.inspect-files[PublishState.inspect-selected].change + "]  "
-                                    + PublishState.inspect-files[PublishState.inspect-selected].path
-                                    + "  ·  " + PublishState.inspect-files[PublishState.inspect-selected].size
-                                    + "  ·  sha256: " + PublishState.inspect-files[PublishState.inspect-selected].sha256;
-                                color: Colors.muted;
-                                font-family: "monospace";
-                                font-size: 11px;
-                                overflow: elide;
-                            }
-                        }
-                        if PublishState.inspect-files[PublishState.inspect-selected].change == "removed": HorizontalLayout {
-                            padding-left: 8px;
-                            padding-right: 8px;
-                            padding-bottom: 4px;
-                            Text {
-                                text: "Removed in this update.";
-                                color: Colors.error;
-                                font-size: 11px;
-                            }
-                        }
-                        Rectangle { height: 1px; background: Colors.border; }
-                        SubmissionDiffBody {
-                            vertical-stretch: 1;
-                            fill-height: true;
-                        }
+            // Right diff / full-file viewer
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Colors.window;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length: VerticalLayout {
+                    SubmissionFileHeader { modal: true; }
+                    Rectangle { height: 1px; background: Colors.border; }
+                    SubmissionDiffBody {
+                        vertical-stretch: 1;
+                        fill-height: true;
                     }
                 }
             }
-            HorizontalLayout {
-                alignment: end;
-                SoftButton { text: "Close"; clicked => { root.close-requested(); } }
-            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            SoftButton { text: "Close"; clicked => { root.close-requested(); } }
         }
     }
 }
@@ -972,21 +722,8 @@ export component ColorPickerDialog inherits ModalDialog {
         : "Pick colour";
     max-dialog-width: 390px;
 
-    init => {
-        picker-focus.focus();
-    }
-
-    picker-focus := FocusScope {
-        key-pressed(event) => {
-            if event.text == Key.Escape {
-                root.close-requested();
-                return accept;
-            }
-            reject
-        }
-
-        VerticalLayout {
-            spacing: 14px;
+    VerticalLayout {
+        spacing: 14px;
 
         // Circular HSV color wheel with live brightness scrim and draggable crosshair thumb.
         HorizontalLayout {
@@ -1156,7 +893,6 @@ export component ColorPickerDialog inherits ModalDialog {
                 text: "Apply colour";
                 clicked => { SettingsState.picker-apply(); }
             }
-        }
         }
     }
 }

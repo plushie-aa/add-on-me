@@ -202,36 +202,24 @@ impl App {
                     allow_http: idx.allow_http_images,
                 });
                 Row {
-                    source_url: String::new(),
                     id: d.folder.clone(),
                     name,
                     alias,
                     author,
                     description,
-                    tags: Vec::new(),
-                    keywords: Vec::new(),
                     warning: main_lua_problem.or_else(|| d.lua_warnings(false)).unwrap_or_default(),
-                    library: false,
                     icon,
                     icon_source,
                     version,
                     status,
                     tone,
-                    unsigned: false,
-                    restricted: false,
                     disabled: !d.in_addons_txt,
-                    has_live_sync: false,
                     dependents,
                     note,
-                    action: String::new(),
                     installed: true,
                     folder_path: local_dir.display().to_string(),
-                    size: 0,
-                    downloads: 0,
-                    like_percentage: None,
-                    votes: 0,
-                    added_at: None,
                     details: self.detected_details(d, None, "", idx),
+                    ..Row::default()
                 }
             })
             .collect()
@@ -292,26 +280,21 @@ impl App {
             icon,
             icon_source,
             version,
-            status: String::new(),
-            tone: Tone::Muted,
-            unsigned: false,
-            restricted: false,
             disabled,
             has_live_sync,
             dependents,
             note: join_note([self.place(m)]),
-            action: String::new(),
             installed: true,
             folder_path: if m.path.is_empty() {
                 m.install_dir.display().to_string()
             } else {
                 m.install_dir.join(&m.path).display().to_string()
             },
-            size: 0,
             downloads: m.downloads.unwrap_or(0),
             like_percentage: m.like_percentage,
             votes: m.votes.unwrap_or(0),
             added_at: m.added_at.clone(),
+            ..Row::default()
         }
     }
 
