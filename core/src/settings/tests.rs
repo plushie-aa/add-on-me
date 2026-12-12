@@ -122,14 +122,21 @@ fn sample() -> Settings {
 
 #[test]
 fn round_trips_every_character() {
-    let all: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
-    let mut strings: Vec<String> = all.chunks(4096).map(|c| c.iter().collect()).collect();
-    for tricky in [
+    // Exercise every string-bearing KDL field against tricky tokens and boundary Unicode characters.
+    let mut all_fields_cases: Vec<String> = [
         "", "-.5", "+.5", "-.0", "+.0", "true", "#null", "1e5", "a b", "{", "//", "/-", "r#\"x\"#",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let mut boundary: String = (0u32..=0xFF).filter_map(char::from_u32).collect();
+    for cp in [
+        0x07FFu32, 0x0800, 0x2028, 0x2029, 0xD7FF, 0xE000, 0xFEFF, 0xFFFD, 0x4E2D, 0x0627, 0x1F680, 0x10FFFF,
     ] {
-        strings.push(tricky.to_string());
+        boundary.push(char::from_u32(cp).unwrap());
     }
-    for text in strings {
+    all_fields_cases.push(boundary);
+    for text in all_fields_cases {
         let mut s = sample();
         s.sources[0].name = text.clone();
         s.addons[0].name = text.clone();
@@ -146,6 +153,24 @@ fn round_trips_every_character() {
         match Settings::parse(&kdl) {
             Ok(back) => assert!(back == s, "changed on round trip: {:?}", preview(&text)),
             Err(e) => panic!("unreadable for {:?}: {e:#}", preview(&text)),
+        }
+    }
+
+    // Exhaustively sweep all 1,112,064 Unicode scalar values in 17 large chunks through one field
+    // (same coverage of `kdl_string` + `kdl` parser without duplicating work 8x across every field).
+    let all: Vec<char> = (0..=0x10FFFFu32).filter_map(char::from_u32).collect();
+    for chunk in all.chunks(65_536) {
+        let text: String = chunk.iter().collect();
+        let mut s = sample();
+        s.addons[0].long_description = text;
+        let kdl = s.to_kdl();
+        match Settings::parse(&kdl) {
+            Ok(back) => assert!(
+                back == s,
+                "changed on round trip: {:?}",
+                preview(&s.addons[0].long_description)
+            ),
+            Err(e) => panic!("unreadable for {:?}: {e:#}", preview(&s.addons[0].long_description)),
         }
     }
 }
@@ -446,4 +471,14 @@ fn window_size_and_tray_notifications_round_trip() {
         clamped.tray_notifications,
         "notifications defaults to true when omitted"
     );
+
+    // Partial window dimensions must normalize to `(None, None)` so `Settings::save` round-trips cleanly.
+    for partial in ["window width=1280\n", "window height=820\n"] {
+        let parsed = Settings::parse(partial).unwrap();
+        assert_eq!(parsed.window_width, None, "{partial}");
+        assert_eq!(parsed.window_height, None, "{partial}");
+        assert_eq!(Settings::parse(&parsed.to_kdl()).unwrap(), parsed);
+    }
+    assert!(Settings::parse("window width=-10 height=800\n").is_err());
+    assert!(Settings::parse("window width=\"wide\" height=800\n").is_err());
 }

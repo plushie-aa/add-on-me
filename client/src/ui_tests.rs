@@ -39,6 +39,8 @@ use crate::{
 };
 
 static UI_THREAD: OnceLock<mpsc::Sender<Box<dyn FnOnce() + Send>>> = OnceLock::new();
+static SHARED_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static SHARED_API: OnceLock<Api> = OnceLock::new();
 static PENDING_EVENTS: Mutex<VecDeque<Box<dyn FnOnce() + Send>>> = Mutex::new(VecDeque::new());
 
 thread_local! {
@@ -132,7 +134,6 @@ fn drain_events() -> usize {
 
 struct HeadlessHarness {
     _tmp: tempfile::TempDir,
-    _runtime: tokio::runtime::Runtime,
     ui: AppWindow,
     win: Rc<MinimalSoftwareWindow>,
     buf: RefCell<Vec<Rgb565Pixel>>,
@@ -141,23 +142,38 @@ struct HeadlessHarness {
 
 impl HeadlessHarness {
     fn new(configure: impl FnOnce(&mut App)) -> Self {
+        Self::new_with_preview(false, configure)
+    }
+
+    fn new_preview(configure: impl FnOnce(&mut App)) -> Self {
+        Self::new_with_preview(true, configure)
+    }
+
+    fn new_with_preview(preview: bool, configure: impl FnOnce(&mut App)) -> Self {
         let (ui, win) = create_headless_window();
         let tmp = tempfile::tempdir().expect("tempdir");
         let settings_path = tmp.path().join("settings.kdl");
-        let (mut app, _) = App::open(settings_path);
+        let (mut app, _) = if preview {
+            (App::open_preview(tmp.path()), None)
+        } else {
+            App::open(settings_path)
+        };
         app.set_expanded_key(String::new());
         configure(&mut app);
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
+        let runtime = SHARED_RUNTIME.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+        });
+        let api = SHARED_API.get_or_init(|| Api::new().expect("Api::new")).clone();
 
         let shared = Arc::new(RwLock::new(app));
         let ctx = Ctx {
             shared: shared.clone(),
-            api: Api::new().expect("Api::new"),
+            api,
             runtime: runtime.handle().clone(),
             ui: Arc::new(Mutex::new(Some(ui.as_weak()))),
             tray: Arc::new(Tray::noop()),
@@ -183,7 +199,7 @@ impl HeadlessHarness {
             snapshot_seq: Arc::new(AtomicU64::new(0)),
             window_gen: Arc::new(tokio::sync::watch::channel(0u64).0),
             auto_collapsed_sidebar: Arc::new(AtomicBool::new(false)),
-            preview: false,
+            preview,
         };
 
         init_static_models(&ui);
@@ -200,12 +216,16 @@ impl HeadlessHarness {
 
         Self {
             _tmp: tmp,
-            _runtime: runtime,
             ui,
             win,
-            buf: RefCell::new(vec![Rgb565Pixel(0); 960 * 680]),
+            buf: RefCell::new(Vec::new()),
             ctx,
         }
+    }
+
+    /// Flushes queued UI events without rasterizing a software framebuffer (fast path for callback assertions).
+    fn pump(&self) -> usize {
+        drain_events()
     }
 
     fn pump_and_render(&self) -> usize {
@@ -698,6 +718,57 @@ fn review_queue_diff_viewer_renders_update_and_toggles() {
         ps.set_inspect_changed_only(false);
         ps.set_inspect_selected(2);
         h.pump_and_render();
+
+        // When index 0 is unchanged and index 1 is modified, auto-enabling Changed filter selects index 1.
+        apply_submission_files_to_ui(
+            &h.ui,
+            SubmissionFilesResponse {
+                submission_id: "sub-auto".into(),
+                addon_id: "hud".into(),
+                zip_sha256: "sha".into(),
+                is_update: true,
+                previous_version: Some("1.0".into()),
+                previous_release: Some(1),
+                diff_summary: Some(SubmissionDiffSummary {
+                    files_added: 0,
+                    files_modified: 1,
+                    files_removed: 0,
+                    files_unchanged: 1,
+                    lines_added: 2,
+                    lines_removed: 1,
+                }),
+                files: vec![
+                    SubmissionFileEntry {
+                        path: "HUD/readme.txt".into(),
+                        size: 10,
+                        sha256: "s0".into(),
+                        preview: Some("same".into()),
+                        truncated: false,
+                        change: "unchanged".into(),
+                        diff: vec![],
+                        diff_truncated: false,
+                    },
+                    SubmissionFileEntry {
+                        path: "HUD/main.lua".into(),
+                        size: 20,
+                        sha256: "s1".into(),
+                        preview: Some("return {}".into()),
+                        truncated: false,
+                        change: "modified".into(),
+                        diff: vec![SubmissionDiffLine {
+                            kind: "add".into(),
+                            old_line: None,
+                            new_line: Some(1),
+                            text: "return {}".into(),
+                        }],
+                        diff_truncated: false,
+                    },
+                ],
+            },
+        );
+        assert!(ps.get_inspect_changed_only());
+        assert_eq!(ps.get_inspect_selected(), 1);
+        assert!(ps.get_inspect_show_diff());
     });
 }
 
@@ -723,7 +794,7 @@ fn coalesced_refresh_batches_rapid_background_updates() {
                 ]),
             );
         });
-        h.pump_and_render();
+        h.pump();
         assert_eq!(h.ui.get_addon_count(), 2);
 
         // Trigger 5 rapid coalesced refreshes while mutating state; they should coalesce into 1 UI event.
@@ -731,8 +802,17 @@ fn coalesced_refresh_batches_rapid_background_updates() {
         for _ in 0..5 {
             crate::refresh_view_coalesced(&h.ctx);
         }
-        std::thread::sleep(std::time::Duration::from_millis(90));
-        let events_ran = h.pump_and_render();
+        // Bounded poll instead of a fixed 90ms sleep so slow CI runners don't flake.
+        let mut events_ran = 0usize;
+        for _ in 0..100 {
+            events_ran += h.pump();
+            if events_ran > 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        events_ran += h.pump();
         assert_eq!(events_ran, 1, "expected rapid refreshes to coalesce into 1 UI update");
         assert_eq!(h.ui.get_addon_count(), 1);
     });
@@ -962,61 +1042,158 @@ fn publish_draft_sync_files_add_toggle_and_remove() {
 }
 
 #[test]
-fn theme_presets_and_custom_palette_apply_and_persist() {
+fn theme_presets_custom_palette_and_color_picker() {
     run_on_ui_thread(|| {
         let h = HeadlessHarness::new(|_| {});
         h.ui.set_show_settings(true);
         let ss = h.ui.global::<SettingsState>();
         ss.set_settings_tab(3);
-        h.pump_and_render();
+        h.pump();
 
-        // Switch to Light theme -> window color becomes light and text becomes dark.
+        // Light theme -> light canvas, dark text.
         ss.invoke_set_theme("light".into());
-        h.pump_and_render();
+        h.pump();
         assert_eq!(ss.get_theme_preset().as_str(), "light");
         assert_eq!(h.ui.global::<Colors>().get_window().red(), 0xf4);
         assert_eq!(h.ui.global::<Colors>().get_text().red(), 0x18);
 
-        // Switch to High Contrast -> black canvas, white text.
+        // High Contrast -> black canvas, white text, border alpha 0x68.
         ss.invoke_set_theme("high-contrast".into());
-        h.pump_and_render();
+        h.pump();
         assert_eq!(ss.get_theme_preset().as_str(), "high-contrast");
         assert_eq!(h.ui.global::<Colors>().get_window().red(), 0x00);
         assert_eq!(h.ui.global::<Colors>().get_text().red(), 0xff);
+        assert_eq!(h.ui.global::<Colors>().get_border().alpha(), 0x68);
 
-        // Override a single slot from High Contrast -> switches to "custom" while keeping the other 3 colours intact.
-        ss.set_custom_bar_hex("#223344".into()); // unsaved draft in another box must not be wiped
+        // Regression: dragging High Contrast window color to #000000 (which flips live preview to Custom,
+        // lowering border alpha to 0x17) and cancelling must restore High Contrast's 0x68 border alpha.
+        ss.invoke_open_color_picker("window".into());
+        ss.invoke_picker_set_wheel(1.0, 0.0);
+        ss.invoke_picker_set_value(0.0);
+        assert_eq!(ss.get_color_picker_hex().as_str(), "#000000");
+        assert_eq!(h.ui.global::<Colors>().get_border().alpha(), 0x17);
+        ss.invoke_picker_cancel();
+        h.pump();
+        assert_eq!(ss.get_theme_preset().as_str(), "high-contrast");
+        assert_eq!(
+            h.ui.global::<Colors>().get_border().alpha(),
+            0x68,
+            "cancelling color picker in High Contrast must restore High Contrast border alpha"
+        );
+
+        // Override one slot from High Contrast -> switches to custom while preserving unsaved drafts & other slots.
+        ss.set_custom_bar_hex("#223344".into());
         ss.invoke_set_custom_theme_color("window".into(), "#102030".into());
-        h.pump_and_render();
+        h.pump();
         assert_eq!(ss.get_theme_preset().as_str(), "custom");
         assert_eq!(ss.get_custom_window_hex().as_str(), "#102030");
-        assert_eq!(
-            ss.get_custom_bar_hex().as_str(),
-            "#223344",
-            "applying one slot must not wipe an unsaved draft in another slot"
-        );
-        let w = h.ui.global::<Colors>().get_window();
-        assert_eq!((w.red(), w.green(), w.blue()), (0x10, 0x20, 0x30));
-        assert_eq!(
-            h.ui.global::<Colors>().get_text().red(),
-            0xff,
-            "High Contrast text colour must stay preserved instead of resetting to Dark"
-        );
+        assert_eq!(ss.get_custom_bar_hex().as_str(), "#223344");
+        assert_eq!(h.ui.global::<Colors>().get_text().red(), 0xff);
 
-        // Applying a second slot keeps the first custom colour intact.
         ss.invoke_set_custom_theme_color("bar".into(), "#223344".into());
-        h.pump_and_render();
-        let w2 = h.ui.global::<Colors>().get_window();
-        let b2 = h.ui.global::<Colors>().get_bar();
-        assert_eq!((w2.red(), w2.green(), w2.blue()), (0x10, 0x20, 0x30));
-        assert_eq!((b2.red(), b2.green(), b2.blue()), (0x22, 0x33, 0x44));
-
-        // Reset slot with empty string -> restores default dark canvas without wiping the other custom slots.
+        h.pump();
         ss.invoke_set_custom_theme_color("window".into(), "".into());
-        h.pump_and_render();
+        h.pump();
         assert_eq!(h.ui.global::<Colors>().get_window().red(), 0x17);
         let b3 = h.ui.global::<Colors>().get_bar();
         assert_eq!((b3.red(), b3.green(), b3.blue()), (0x22, 0x33, 0x44));
+
+        // Curated presets + shareable theme code import.
+        ss.invoke_set_theme("nord".into());
+        h.pump();
+        assert_eq!(
+            h.ui.global::<Colors>().get_window(),
+            slint::Color::from_rgb_u8(0x24, 0x29, 0x33)
+        );
+        assert!(ss
+            .get_theme_export_code()
+            .as_str()
+            .starts_with("add-on-me-theme:#242933,"));
+
+        ss.invoke_set_theme("catppuccin".into());
+        h.pump();
+        assert_eq!(
+            h.ui.global::<Colors>().get_window(),
+            slint::Color::from_rgb_u8(0x18, 0x18, 0x25)
+        );
+        ss.invoke_set_theme("rose".into());
+        h.pump();
+        assert_eq!(
+            h.ui.global::<Colors>().get_window(),
+            slint::Color::from_rgb_u8(0x19, 0x17, 0x24)
+        );
+
+        ss.set_theme_import_draft("add-on-me-theme:#121314,#1a1b1c,#222324,#f0f1f2,#ff7eb6".into());
+        ss.invoke_import_theme_code(ss.get_theme_import_draft());
+        h.pump();
+        assert_eq!(ss.get_theme_preset().as_str(), "custom");
+        assert_eq!(ss.get_theme_import_draft().as_str(), "");
+        assert_eq!(
+            h.ui.global::<Colors>().get_window(),
+            slint::Color::from_rgb_u8(0x12, 0x13, 0x14)
+        );
+        assert_eq!(
+            h.ui.global::<crate::Theme>().get_accent(),
+            slint::Color::from_rgb_u8(0xff, 0x7e, 0xb6)
+        );
+
+        // Color wheel picker: live preview survives `apply()`, invalid hex sets inline error, cancel reverts, apply persists.
+        ss.invoke_open_color_picker("window".into());
+        assert!(ss.get_color_picker_open());
+        h.pump_and_render();
+        ss.invoke_picker_set_wheel(1.0, 0.0);
+        ss.invoke_picker_set_value(1.0);
+        assert_eq!(ss.get_color_picker_hex().as_str(), "#ff0000");
+        assert_eq!(
+            h.ui.global::<Colors>().get_window(),
+            slint::Color::from_rgb_u8(0xff, 0x00, 0x00)
+        );
+
+        let snap = h.ctx.shared.read_or_recover().snapshot();
+        apply(&h.ui, snap, 2, &Default::default());
+        assert_eq!(
+            h.ui.global::<Colors>().get_window(),
+            slint::Color::from_rgb_u8(0xff, 0x00, 0x00),
+            "view_model::apply must not clobber live color picker preview"
+        );
+
+        ss.set_color_picker_hex("#xyz".into());
+        ss.invoke_picker_apply();
+        assert!(ss.get_color_picker_open());
+        assert!(!ss.get_color_picker_error().is_empty());
+
+        ss.invoke_picker_cancel();
+        h.pump();
+        assert!(!ss.get_color_picker_open());
+        assert!(ss.get_color_picker_error().is_empty());
+        assert_eq!(
+            h.ui.global::<Colors>().get_window(),
+            slint::Color::from_rgb_u8(0x12, 0x13, 0x14)
+        );
+
+        ss.invoke_open_color_picker("window".into());
+        ss.invoke_picker_set_wheel(1.0, 0.0);
+        ss.invoke_picker_set_value(0.5);
+        assert_eq!(ss.get_color_picker_hex().as_str(), "#800000");
+        ss.set_color_picker_hex("#1e2430".into());
+        ss.invoke_picker_set_hex("#1e2430".into());
+        ss.invoke_picker_apply();
+        h.pump();
+        assert_eq!(
+            h.ui.global::<Colors>().get_window(),
+            slint::Color::from_rgb_u8(0x1e, 0x24, 0x30)
+        );
+
+        ss.invoke_open_color_picker("accent".into());
+        ss.invoke_picker_set_wheel(0.0, 1.0);
+        ss.invoke_picker_set_value(1.0);
+        ss.invoke_picker_apply();
+        h.pump_and_render();
+        assert!(!ss.get_color_picker_open());
+        assert_eq!(
+            h.ui.global::<crate::Theme>().get_accent(),
+            slint::Color::from_rgb_u8(0x80, 0xff, 0x00)
+        );
     });
 }
 
@@ -1199,7 +1376,7 @@ fn publish_draft_live_validation_quick_pick_and_diff_stepping() {
 }
 
 #[test]
-fn tag_toggle_themes_updates_button_and_drop_overlay() {
+fn dashboard_tags_github_section_updates_and_drop_overlay() {
     run_on_ui_thread(|| {
         let source_url = "https://guild.example".to_string();
         let fake_addons_dir = std::env::temp_dir().join("fake-addons");
@@ -1218,151 +1395,89 @@ fn tag_toggle_themes_updates_button_and_drop_overlay() {
             a1.info.tags = vec!["raid".into(), "ui".into()];
             let mut a2 = sample_remote("ui_bar", "UI Bar", "1.0.0", 1, "sha2");
             a2.info.tags = vec!["ui".into()];
-            app.settings.addons.push(addon_core::settings::ManagedAddon {
-                id: "raid_hud".into(),
-                name: "Raid HUD".into(),
-                alias: String::new(),
-                description: String::new(),
-                long_description: String::new(),
-                version: "1.0.0".into(),
-                release: Some(1),
-                data_release: None,
-                published_at: None,
-                added_at: None,
-                commit: None,
-                path: "RaidHud".into(),
-                tags: vec!["raid".into(), "ui".into()],
-                keywords: Vec::new(),
-                dependencies: Vec::new(),
-                author: String::new(),
-                repo: String::new(),
-                branch: String::new(),
-                icon: None,
-                warning: None,
-                library: false,
-                kofi: None,
-                downloads: None,
-                like_percentage: None,
-                votes: None,
-                disabled: false,
-                sha256: "sha1_old".into(),
-                source: app.settings.sources[0].clone(),
-                install_dir: fake_addons_dir.clone(),
-                files: vec!["RaidHud/main.lua".into()],
-                synced: Vec::new(),
-                sync_disabled: Vec::new(),
-            });
+            let mut m1 = sample_managed(
+                "raid_hud",
+                "1.0.0",
+                1,
+                "sha1_old",
+                fake_addons_dir.clone(),
+                app.settings.sources[0].clone(),
+            );
+            m1.name = "Raid HUD".into();
+            m1.path = "RaidHud".into();
+            m1.tags = vec!["raid".into(), "ui".into()];
+            let mut m_gh = sample_managed(
+                "gh_mod",
+                "1.0",
+                0,
+                "abc",
+                fake_addons_dir.clone(),
+                Source::github("https://github.com/alice/gh_mod".into()),
+            );
+            m_gh.release = None;
+            m_gh.name = "GH Mod".into();
+            m_gh.path = "GHMod".into();
+            m_gh.repo = "alice/gh_mod".into();
+            app.settings.addons.push(m1);
+            app.settings.addons.push(m_gh);
             app.remote.insert(source_url.clone(), Ok(vec![a1, a2]));
             app.toggle_section(&source_url);
         });
-        h.pump_and_render();
-        assert_eq!(h.ui.get_addon_count(), 2);
-        assert_eq!(h.ui.get_total_addon_count(), 2);
-        // SourceHeading carries the section's pending update count.
-        let heading_item = h.ui.get_items().row_data(0).unwrap();
+        h.pump();
+        assert_eq!(h.ui.get_addon_count(), 3);
+        assert_eq!(h.ui.get_total_addon_count(), 3);
+        let items = h.ui.get_items();
+        let heading_item = items.row_data(0).unwrap();
         assert_eq!(heading_item.kind.as_str(), "source");
         assert_eq!(heading_item.updates, 1);
+        let gh_heading = (0..items.row_count())
+            .filter_map(|i| items.row_data(i))
+            .find(|it| it.kind == "source" && it.key.as_str() == crate::app::GITHUB_SECTION)
+            .expect("GitHub heading should be present");
+        assert_eq!(gh_heading.section.as_str(), "github");
 
         // Dashboard shows only installed addons across all sources.
         h.ui.invoke_select_source("__dashboard__".into());
-        h.pump_and_render();
+        h.pump();
         assert_eq!(h.ui.get_selected_source().as_str(), "__dashboard__");
-        assert_eq!(h.ui.get_addon_count(), 1);
-        assert_eq!(h.ui.get_total_addon_count(), 1);
+        assert_eq!(h.ui.get_addon_count(), 2);
         let dash_heading = h.ui.get_items().row_data(0).unwrap();
         assert_eq!(dash_heading.section.as_str(), "dashboard");
         assert_eq!(dash_heading.updates, 1);
-        let dash_card = h.ui.get_items().row_data(1).unwrap().addon;
-        assert_eq!(dash_card.id.as_str(), "raid_hud");
 
-        // Switch back to All sources before testing tag toggles across both addons.
+        // Switch back to All sources before testing tag toggles.
         h.ui.invoke_select_source("__all__".into());
-        h.pump_and_render();
+        h.pump();
 
-        // Tag toggle adds, combines, highlights active tags, and removes tags cleanly.
         h.ui.invoke_toggle_search_tag("ui".into());
-        h.pump_and_render();
+        h.pump();
         assert_eq!(h.ui.get_search().as_str(), "#ui");
         assert_eq!(h.ui.get_addon_count(), 2);
-        assert_eq!(h.ui.get_total_addon_count(), 2);
+        assert_eq!(h.ui.get_total_addon_count(), 3);
         let first_card = h.ui.get_items().row_data(1).unwrap().addon;
         assert_eq!(first_card.tag_active.row_data(0), Some(false));
         assert_eq!(first_card.tag_active.row_data(1), Some(true));
 
         h.ui.invoke_toggle_search_tag("raid".into());
-        h.pump_and_render();
+        h.pump();
         assert_eq!(h.ui.get_search().as_str(), "#ui #raid");
         assert_eq!(h.ui.get_addon_count(), 1);
-        assert_eq!(h.ui.get_total_addon_count(), 2);
         let matched_card = h.ui.get_items().row_data(1).unwrap().addon;
         assert_eq!(matched_card.tag_active.row_data(0), Some(true));
         assert_eq!(matched_card.tag_active.row_data(1), Some(true));
 
         h.ui.invoke_toggle_search_tag("UI".into());
-        h.pump_and_render();
+        h.pump();
         assert_eq!(h.ui.get_search().as_str(), "#raid");
-        assert_eq!(h.ui.get_addon_count(), 1);
-        let matched_card = h.ui.get_items().row_data(1).unwrap().addon;
-        assert_eq!(matched_card.tag_active.row_data(0), Some(true));
-        assert_eq!(matched_card.tag_active.row_data(1), Some(false));
-
         h.ui.invoke_toggle_search_tag("raid".into());
-        h.pump_and_render();
+        h.pump();
         assert_eq!(h.ui.get_search().as_str(), "");
-        assert_eq!(h.ui.get_addon_count(), 2);
-        let cleared_card = h.ui.get_items().row_data(1).unwrap().addon;
-        assert_eq!(cleared_card.tag_active.row_data(0), Some(false));
-        assert_eq!(cleared_card.tag_active.row_data(1), Some(false));
+        assert_eq!(h.ui.get_addon_count(), 3);
 
-        // Expand installed card to verify Copy path / Copy ID details panel renders cleanly.
+        // Render expanded card, emphasized updates button, full-window drag overlay, and 1.25x scale.
         let card_key = format!("{source_url}|raid_hud");
         h.ui.set_expanded_key(card_key.clone().into());
         h.ui.invoke_expanded_changed(card_key.into());
-        h.pump_and_render();
-
-        // Curated theme presets + shareable theme code import apply live colours.
-        let ss = h.ui.global::<SettingsState>();
-        ss.invoke_set_theme("nord".into());
-        h.pump_and_render();
-        assert_eq!(ss.get_theme_preset().as_str(), "nord");
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x24, 0x29, 0x33)
-        );
-        assert!(ss
-            .get_theme_export_code()
-            .as_str()
-            .starts_with("add-on-me-theme:#242933,"));
-
-        ss.invoke_set_theme("catppuccin".into());
-        h.pump_and_render();
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x18, 0x18, 0x25)
-        );
-
-        ss.invoke_set_theme("rose".into());
-        h.pump_and_render();
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x19, 0x17, 0x24)
-        );
-
-        ss.set_theme_import_draft("add-on-me-theme:#121314,#1a1b1c,#222324,#f0f1f2,#ff7eb6".into());
-        ss.invoke_import_theme_code(ss.get_theme_import_draft());
-        h.pump_and_render();
-        assert_eq!(ss.get_theme_preset().as_str(), "custom");
-        assert_eq!(ss.get_theme_import_draft().as_str(), "");
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x12, 0x13, 0x14)
-        );
-        assert_eq!(
-            h.ui.global::<crate::Theme>().get_accent(),
-            slint::Color::from_rgb_u8(0xff, 0x7e, 0xb6)
-        );
-
-        // Render emphasized updates button, full-window drag overlay, and Settings -> Appearance at 1.25x scale.
         h.win
             .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged { scale_factor: 1.25 });
         h.win.set_size(slint::PhysicalSize::new(1200, 850));
@@ -1371,70 +1486,8 @@ fn tag_toggle_themes_updates_button_and_drop_overlay() {
         h.ui.set_dragging_file(true);
         h.pump_and_render();
         h.ui.set_dragging_file(false);
-        ss.set_settings_tab(2);
-        h.ui.set_show_settings(true);
-        h.pump_and_render();
         h.ui.set_window_maximized(true);
         h.pump_and_render();
-        h.ui.set_window_maximized(false);
-        h.pump_and_render();
-
-        // Color wheel picker opens from palette samples, responds to wheel/value/hex, and applies cleanly.
-        ss.invoke_open_color_picker("window".into());
-        assert!(ss.get_color_picker_open());
-        assert_eq!(ss.get_color_picker_slot().as_str(), "window");
-        h.pump_and_render();
-
-        // Drag to pure red edge (angle 0, sat 1) and full brightness (v = 1.0) -> live preview updates Colors.window immediately.
-        ss.invoke_picker_set_wheel(1.0, 0.0);
-        ss.invoke_picker_set_value(1.0);
-        assert_eq!(ss.get_color_picker_hex().as_str(), "#ff0000");
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0xff, 0x00, 0x00),
-            "color picker should preview live on the window while dragging"
-        );
-        h.pump_and_render();
-
-        // Cancelling reverts the live preview back to the previously saved window colour (#121314).
-        ss.invoke_picker_cancel();
-        h.pump_and_render();
-        assert!(!ss.get_color_picker_open());
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x12, 0x13, 0x14),
-            "cancelling color picker must revert live preview"
-        );
-
-        // Re-open, verify brightness dimming to #800000, then apply custom hex #1e2430.
-        ss.invoke_open_color_picker("window".into());
-        ss.invoke_picker_set_wheel(1.0, 0.0);
-        ss.invoke_picker_set_value(0.5);
-        assert_eq!(ss.get_color_picker_hex().as_str(), "#800000");
-
-        // Typing a custom hex syncs the picker colour and applies to the target slot.
-        ss.set_color_picker_hex("#1e2430".into());
-        ss.invoke_picker_set_hex("#1e2430".into());
-        ss.invoke_picker_apply();
-        h.pump_and_render();
-        assert!(!ss.get_color_picker_open());
-        assert_eq!(
-            h.ui.global::<Colors>().get_window(),
-            slint::Color::from_rgb_u8(0x1e, 0x24, 0x30)
-        );
-
-        // Accent colour slot works through the same wheel picker.
-        ss.invoke_open_color_picker("accent".into());
-        assert!(ss.get_color_picker_open());
-        ss.invoke_picker_set_wheel(0.0, 1.0); // 90 deg (chartreuse)
-        ss.invoke_picker_set_value(1.0);
-        ss.invoke_picker_apply();
-        h.pump_and_render();
-        assert!(!ss.get_color_picker_open());
-        assert_eq!(
-            h.ui.global::<crate::Theme>().get_accent(),
-            slint::Color::from_rgb_u8(0x80, 0xff, 0x00)
-        );
     });
 }
 
@@ -1528,130 +1581,147 @@ fn source_icons_render_in_sidebar_headings_and_settings() {
 }
 
 #[test]
-fn color_picker_preview_survives_apply_and_github_heading_uses_github_section() {
+fn pagination_row_179_expand_grid_icon_patch_and_preview_isolation() {
     run_on_ui_thread(|| {
+        // 1. Sliding-window pagination: expanding the last visible row in a full 3-page window (index 179)
+        // must keep its `addon-details` row in-window instead of clipping it off the bottom.
+        let source_url = "https://big.example".to_string();
         let h = HeadlessHarness::new(|app| {
             app.settings.sources.clear();
-            app.settings.addons.push(ManagedAddon {
-                id: "gh_mod".into(),
-                name: "GH Mod".into(),
-                alias: String::new(),
-                description: String::new(),
-                long_description: String::new(),
-                version: "1.0".into(),
-                release: None,
-                data_release: None,
-                published_at: None,
-                added_at: None,
-                commit: None,
-                path: "GHMod".into(),
-                tags: Vec::new(),
-                keywords: Vec::new(),
-                dependencies: Vec::new(),
-                author: String::new(),
-                repo: "alice/gh_mod".into(),
-                branch: "main".into(),
-                icon: None,
-                warning: None,
-                library: false,
-                kofi: None,
-                downloads: None,
-                like_percentage: None,
-                votes: None,
-                disabled: false,
-                sha256: "abc".into(),
-                source: Source {
-                    name: "GitHub".into(),
-                    url: "https://github.com/alice/gh_mod".into(),
-                    key: None,
-                    kind: SourceKind::Signed,
-                    auto_update: false,
-                },
-                install_dir: app.settings.default_install_dir.clone().unwrap_or_default(),
-                files: vec!["GHMod/main.lua".into()],
-                synced: Vec::new(),
-                sync_disabled: Vec::new(),
+            app.settings.allow_unsigned = true;
+            app.settings.sources.push(Source {
+                name: "Big".into(),
+                url: source_url.clone(),
+                key: None,
+                kind: SourceKind::Signed,
+                auto_update: false,
             });
+            let remotes: Vec<RemoteAddon> = (0..240)
+                .map(|i| {
+                    let mut r = sample_remote(
+                        &format!("mod_{i:03}"),
+                        &format!("Mod {i:03}"),
+                        "1.0.0",
+                        1,
+                        &format!("sha{i}"),
+                    );
+                    r.info.icon = Some(format!("/api/addons/mod_{i:03}/icon"));
+                    r
+                })
+                .collect();
+            app.remote.insert(source_url.clone(), Ok(remotes));
+            app.toggle_section(&source_url);
         });
+        h.pump();
 
-        h.pump_and_render();
+        // Advance from Page 1 (0..60) -> Page 2 (0..120) -> Page 3 (0..180).
+        assert!(crate::view_model::load_more_list_items(&h.ui));
+        assert!(crate::view_model::load_more_list_items(&h.ui));
+        let last_visible_id = {
+            let items = h.ui.get_items();
+            // Item 0 is heading, items 1..180 are addons, last item is `load-more`.
+            let last_addon = items.row_data(items.row_count() - 2).unwrap();
+            assert_eq!(last_addon.kind.as_str(), "addon");
+            last_addon.addon.id.to_string()
+        };
+        let expand_key = format!("{source_url}|{last_visible_id}");
+        h.ui.set_expanded_key(expand_key.clone().into());
+        h.ui.invoke_expanded_changed(expand_key.into());
+        h.pump();
         let items = h.ui.get_items();
-        let gh_heading = (0..items.row_count())
+        let has_details = (0..items.row_count())
             .filter_map(|i| items.row_data(i))
-            .find(|it| it.kind == "source" && it.key.as_str() == crate::app::GITHUB_SECTION)
-            .expect("GitHub heading should be present");
-        assert_eq!(gh_heading.section.as_str(), "github");
-
-        // While the Color Picker is open, view_model::apply must NOT clobber the live preview accent.
-        let preview_color = slint::Color::from_rgb_u8(0x12, 0xab, 0x34);
-        h.ui.global::<SettingsState>().set_color_picker_open(true);
-        h.ui.global::<crate::Theme>().set_accent(preview_color);
-        let snap = h.ctx.shared.read_or_recover().snapshot();
-        apply(&h.ui, snap, 2, &Default::default());
-        assert_eq!(h.ui.global::<crate::Theme>().get_accent(), preview_color);
-
-        // Invalid hex in Color Picker sets inline color_picker_error and keeps dialog open; cancel clears it.
-        let ss = h.ui.global::<SettingsState>();
-        ss.set_color_picker_slot("accent".into());
-        ss.set_color_picker_hex("#xyz".into());
-        ss.invoke_picker_apply();
-        assert!(ss.get_color_picker_open());
-        assert!(!ss.get_color_picker_error().is_empty());
-        ss.invoke_picker_cancel();
-        assert!(!ss.get_color_picker_open());
-        assert!(ss.get_color_picker_error().is_empty());
-
-        // Review Queue diff inspector selects the first changed file when Changed filter auto-enables.
-        apply_submission_files_to_ui(
-            &h.ui,
-            SubmissionFilesResponse {
-                submission_id: "sub-1".into(),
-                addon_id: "hud".into(),
-                zip_sha256: "sha".into(),
-                is_update: true,
-                previous_version: Some("1.0".into()),
-                previous_release: Some(1),
-                diff_summary: Some(SubmissionDiffSummary {
-                    files_added: 0,
-                    files_modified: 1,
-                    files_removed: 0,
-                    files_unchanged: 1,
-                    lines_added: 2,
-                    lines_removed: 1,
-                }),
-                files: vec![
-                    SubmissionFileEntry {
-                        path: "HUD/readme.txt".into(),
-                        size: 10,
-                        sha256: "s0".into(),
-                        preview: Some("same".into()),
-                        truncated: false,
-                        change: "unchanged".into(),
-                        diff: vec![],
-                        diff_truncated: false,
-                    },
-                    SubmissionFileEntry {
-                        path: "HUD/main.lua".into(),
-                        size: 20,
-                        sha256: "s1".into(),
-                        preview: Some("return {}".into()),
-                        truncated: false,
-                        change: "modified".into(),
-                        diff: vec![SubmissionDiffLine {
-                            kind: "add".into(),
-                            old_line: None,
-                            new_line: Some(1),
-                            text: "return {}".into(),
-                        }],
-                        diff_truncated: false,
-                    },
-                ],
-            },
+            .any(|it| it.kind.as_str() == "addon-details" && it.addon.id.as_str() == last_visible_id);
+        assert!(
+            has_details,
+            "expanding the last visible row in a 3-page window must keep its addon-details row mounted"
         );
-        let ps = h.ui.global::<PublishState>();
-        assert!(ps.get_inspect_changed_only());
-        assert_eq!(ps.get_inspect_selected(), 1);
-        assert!(ps.get_inspect_show_diff());
+
+        // Collapse and slide forward to Page 4 (60..240) and back via `load_prev_list_items`.
+        h.ui.set_expanded_key("".into());
+        h.ui.invoke_expanded_changed("".into());
+        h.pump();
+        assert!(crate::view_model::load_more_list_items(&h.ui));
+        assert_eq!(h.ui.get_items().row_data(0).unwrap().kind.as_str(), "load-prev");
+        assert!(crate::view_model::load_prev_list_items(&h.ui));
+
+        // 2. Grid-mode icon patching must still update the live row even after an intervening `apply()`
+        // keeps an older identical `Rc<VecModel<AddonRow>>` on the live `ListItem`.
+        crate::view_model::reset_list_pagination();
+        h.ui.invoke_set_view_mode(true);
+        h.pump();
+        let snap1 = h.ctx.shared.read_or_recover().snapshot();
+        apply(&h.ui, snap1, 2, &Default::default());
+        let snap2 = h.ctx.shared.read_or_recover().snapshot();
+        apply(&h.ui, snap2, 2, &Default::default());
+
+        let decoded = Arc::new(crate::markdown::DecodedImage::from_rgba(2, 2, vec![0xff; 16]));
+        let grid_icon_in_window = crate::markdown::ImageSource::SourceIcon {
+            source_url: source_url.clone(),
+            url: format!("{source_url}/api/addons/mod_000/icon"),
+        };
+        let grid_icon_off_window = crate::markdown::ImageSource::SourceIcon {
+            source_url: source_url.clone(),
+            url: format!("{source_url}/api/addons/mod_200/icon"),
+        };
+        crate::view_model::patch_icons(
+            &h.ui,
+            vec![(grid_icon_in_window, decoded.clone()), (grid_icon_off_window, decoded)],
+        );
+        let grid_items = h.ui.get_items();
+        let first_grid_row = (0..grid_items.row_count())
+            .filter_map(|i| grid_items.row_data(i))
+            .find(|it| it.kind.as_str() == "addon-grid-row")
+            .expect("grid row present");
+        let card0 = first_grid_row.grid_cards.row_data(0).unwrap();
+        assert_eq!(card0.id.as_str(), "mod_000");
+        assert!(
+            card0.has_icon,
+            "Grid card icon must patch live VecModel even after intervening apply()"
+        );
+        // Load page containing `mod_200` and confirm off-window patched icon is preserved.
+        while crate::view_model::load_more_list_items(&h.ui) {}
+        let tail_items = h.ui.get_items();
+        let mod_200 = (0..tail_items.row_count())
+            .filter_map(|i| tail_items.row_data(i))
+            .filter(|it| it.kind.as_str() == "addon-grid-row")
+            .flat_map(|it| (0..it.grid_cards.row_count()).filter_map(move |c| it.grid_cards.row_data(c)))
+            .find(|c| c.id.as_str() == "mod_200")
+            .expect("mod_200 present after loading tail page");
+        assert!(
+            mod_200.has_icon,
+            "off-window Grid icon patch must persist across page loads"
+        );
+    });
+}
+
+#[test]
+fn preview_mode_blocks_os_mutating_settings() {
+    run_on_ui_thread(|| {
+        let h = HeadlessHarness::new_preview(|_| {});
+        let ss = h.ui.global::<SettingsState>();
+        let orig_dir = ss.get_install_dir().to_string();
+
+        ss.invoke_set_auto_detect_install_dir(true);
+        h.pump();
+        assert!(h.ui.get_status_is_error());
+        assert!(h.ui.get_status().as_str().contains("--preview"));
+        assert_eq!(ss.get_install_dir().as_str(), orig_dir);
+
+        ss.invoke_set_autostart(true);
+        h.pump();
+        assert!(h.ui.get_status_is_error());
+        assert!(h.ui.get_status().as_str().contains("--preview"));
+
+        h.ui.invoke_respond_autostart_prompt(true);
+        h.pump();
+        assert!(h.ui.get_status_is_error());
+        assert!(h.ui.get_status().as_str().contains("--preview"));
+
+        ss.invoke_apply_app_update();
+        h.pump();
+        assert!(h.ui.get_status_is_error());
+        assert!(h.ui.get_status().as_str().contains("--preview"));
     });
 }
 

@@ -525,19 +525,41 @@ async fn connections_per_ip_are_capped() {
     };
     let closed = |mut stream: tokio::net::TcpStream| async move {
         let mut buf = [0u8; 16];
-        let n = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf)).await;
+        let n = tokio::time::timeout(Duration::from_millis(250), stream.read(&mut buf)).await;
         matches!(n, Ok(Ok(0)) | Ok(Err(_)))
     };
-    let _first = connect_from([127, 0, 0, 1]).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Synchronize on a real keep-alive request so `_first` is guaranteed accepted before opening #2.
+    let mut first = connect_from([127, 0, 0, 1]).await;
+    first
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_buf = [0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(2), first.read(&mut resp_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&resp_buf[..n]).starts_with("HTTP/1.1 200"));
+
     assert!(
         closed(connect_from([127, 0, 0, 1]).await).await,
         "second connection from one IP stayed open"
     );
+    // Prove a second IP succeeds immediately with a real request instead of waiting for a timeout.
+    let mut second_ip = connect_from([127, 0, 0, 2]).await;
+    second_ip
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let n2 = tokio::time::timeout(Duration::from_secs(2), second_ip.read(&mut resp_buf))
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
-        !closed(connect_from([127, 0, 0, 2]).await).await,
+        String::from_utf8_lossy(&resp_buf[..n2]).starts_with("HTTP/1.1 200"),
         "connection from another IP was closed"
     );
+    drop(first);
 
     handle.shutdown();
     server.await.unwrap().unwrap();
@@ -550,7 +572,7 @@ async fn idle_connections_are_closed_and_capped() {
     let addr = listener.local_addr().unwrap();
     let limits = Limits {
         max_connections: 1,
-        header_read_timeout: Duration::from_millis(300),
+        header_read_timeout: Duration::from_millis(80),
         ..Limits::default()
     };
     let handle = Handle::new();
@@ -567,19 +589,19 @@ async fn idle_connections_are_closed_and_capped() {
     slow.write_all(b"GET /api/addons HTTP/1.1\r\nHost: x\r\n")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let mut extra = tokio::net::TcpStream::connect(addr).await.unwrap();
     let n = tokio::time::timeout(Duration::from_millis(250), extra.read(&mut buf)).await;
     assert!(
         matches!(n, Ok(Ok(0)) | Ok(Err(_))),
         "extra connection was not closed: {n:?}"
     );
-    let n = tokio::time::timeout(Duration::from_secs(3), slow.read(&mut buf)).await;
+    let n = tokio::time::timeout(Duration::from_secs(2), slow.read(&mut buf)).await;
     assert!(
         matches!(n, Ok(Ok(0)) | Ok(Err(_))),
         "stalled connection was not closed: {n:?}"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
 
     let mut ok = tokio::net::TcpStream::connect(addr).await.unwrap();
     ok.write_all(b"GET /api/addons HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -1230,7 +1252,7 @@ async fn discord_auth_pkce_bot_roles_and_outage_grace() {
             bot_token: "secret-bot-token".into(),
             session_secret: b"0123456789abcdef0123456789abcdef".to_vec(),
             public_url: "https://addons.example.com".into(),
-            role_cache_ttl: Duration::from_millis(60),
+            role_cache_ttl: Duration::from_secs(5),
             outage_grace_ttl: Duration::from_secs(60),
             session_ttl: Duration::from_secs(3600),
             discord_api_base: format!("http://{mock_addr}"),
@@ -1238,7 +1260,7 @@ async fn discord_auth_pkce_bot_roles_and_outage_grace() {
         })
         .unwrap(),
     );
-    let app = router_with_auth(dir.path().to_path_buf(), Some(auth));
+    let app = router_with_auth(dir.path().to_path_buf(), Some(Arc::clone(&auth)));
 
     let anon_list = list(&app).await;
     assert_eq!(
@@ -1399,7 +1421,7 @@ async fn discord_auth_pkce_bot_roles_and_outage_grace() {
         StatusCode::OK
     );
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    auth.expire_role_cache_for_test(false);
     discord_down.store(true, Ordering::SeqCst);
     assert_eq!(
         get_authed(&app, "/api/addons/officer-addon/download", &officer_tok)
@@ -1410,7 +1432,7 @@ async fn discord_auth_pkce_bot_roles_and_outage_grace() {
 
     discord_down.store(false, Ordering::SeqCst);
     member_kicked.store(true, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    auth.expire_role_cache_for_test(false);
     assert_eq!(
         get_authed(&app, "/api/addons/member-addon/download", &member_tok)
             .await
@@ -1441,17 +1463,26 @@ async fn discord_role_lookup_coalescing_and_429_backoff() {
 
     let hits = Arc::new(AtomicUsize::new(0));
     let rate_limited = Arc::new(AtomicBool::new(false));
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+    let first_entered = Arc::new(tokio::sync::Notify::new());
     let mock = Router::new().route(
         "/guilds/111111111111111111/members/{uid}",
         axum::routing::get({
             let hits = hits.clone();
             let rl = rate_limited.clone();
+            let release_gate = release_gate.clone();
+            let first_entered = first_entered.clone();
             move || {
                 let hits = hits.clone();
                 let rl = rl.clone();
+                let release_gate = release_gate.clone();
+                let first_entered = first_entered.clone();
                 async move {
-                    hits.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let hit_no = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if hit_no == 1 {
+                        first_entered.notify_one();
+                        release_gate.notified().await;
+                    }
                     if rl.load(Ordering::SeqCst) {
                         (
                             StatusCode::TOO_MANY_REQUESTS,
@@ -1481,8 +1512,8 @@ async fn discord_role_lookup_coalescing_and_429_backoff() {
             bot_token: "bot".into(),
             session_secret: b"0123456789abcdef0123456789abcdef".to_vec(),
             public_url: "http://127.0.0.1:3000".into(),
-            role_cache_ttl: Duration::from_millis(80),
-            outage_grace_ttl: Duration::from_millis(80),
+            role_cache_ttl: Duration::from_secs(5),
+            outage_grace_ttl: Duration::from_secs(5),
             session_ttl: Duration::from_secs(3600),
             discord_api_base: format!("http://{addr}"),
             discord_authorize_base: format!("http://{addr}/oauth2/authorize"),
@@ -1500,18 +1531,27 @@ async fn discord_role_lookup_coalescing_and_429_backoff() {
     );
 
     let mut set = tokio::task::JoinSet::new();
-    for _ in 0..6 {
+    {
         let a = auth.clone();
         let h = headers.clone();
         set.spawn(async move { a.auth_info(&h).await });
     }
+    // Wait until the first request holds the per-user lookup lock, then spawn 5 concurrent contenders.
+    first_entered.notified().await;
+    for _ in 0..5 {
+        let a = auth.clone();
+        let h = headers.clone();
+        set.spawn(async move { a.auth_info(&h).await });
+    }
+    tokio::task::yield_now().await;
+    release_gate.notify_one();
     while let Some(res) = set.join_next().await {
         let info = res.unwrap();
         assert_eq!(info.status.as_deref(), Some("ok"));
     }
     assert_eq!(hits.load(Ordering::SeqCst), 1, "concurrent lookups should coalesce");
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    auth.expire_role_cache_for_test(true);
     rate_limited.store(true, Ordering::SeqCst);
     let info1 = auth.auth_info(&headers).await;
     assert_eq!(info1.status.as_deref(), Some("unavailable"));
@@ -2962,4 +3002,460 @@ return addon
         "non-live addon should still load: {:?}",
         scanned[0].1
     );
+}
+
+#[tokio::test]
+async fn mixed_case_root_entries_and_parallel_catalog_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_bytes(&[73u8; 32]);
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-icon";
+
+    // Create 18 addons (>= 16 triggers the parallel thread-scoped scan in `scan_with_policies_sync`),
+    // including a mixed-case addon with auth policy, readme, icon, and signature.
+    for i in 0..17 {
+        let id = format!("addon_{i:02}");
+        std::fs::write(dir.path().join(format!("{id}.zip")), format!("zip-{i}")).unwrap();
+        std::fs::write(
+            dir.path().join(format!("{id}.kdl")),
+            format!("name \"Addon {i}\"\nrelease 1\npath \"Addon{i}\"\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(dir.path().join("MyMixedAddon.zip"), b"mixed-zip").unwrap();
+    std::fs::write(
+        dir.path().join("MyMixedAddon.kdl"),
+        "name \"My Mixed Addon\"\nrelease 1\npath \"MyMixedAddon\"\nrequire-auth #true\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("MyMixedAddon.md"), "# Mixed README\n").unwrap();
+    std::fs::create_dir_all(dir.path().join("MyMixedAddon")).unwrap();
+    std::fs::write(dir.path().join("MyMixedAddon/icon.png"), png_bytes).unwrap();
+
+    // Sign all 18 addons (also exercises parallel signing >= 16 workers and deduplicated IDs).
+    let report = sign_addons(dir.path(), &key, &[], false).await.unwrap();
+    assert_eq!(report.len(), 18);
+
+    let state = crate::catalog::AppState::new(dir.path().to_path_buf());
+    let scanned = crate::catalog::scan_with_policies(&state).await.unwrap();
+    assert_eq!(scanned.len(), 18);
+    let mixed = scanned
+        .iter()
+        .find_map(|(_, res)| res.as_ref().ok().filter(|(info, _)| info.id == "MyMixedAddon"))
+        .expect("mixed-case addon present");
+    assert!(mixed.1.require_auth, "require-auth must be loaded for mixed-case ID");
+    assert!(
+        mixed.0.signature.is_some(),
+        "signature must be loaded for mixed-case ID"
+    );
+    assert!(mixed.0.long_description.contains("Mixed README"));
+    assert_eq!(mixed.0.icon.as_deref(), Some("/api/addons/MyMixedAddon/icon"));
+
+    // Duplicate IDs passed to `sign_addons` must be deduplicated without racing or duplicating output.
+    let dup = sign_addons(
+        dir.path(),
+        &key,
+        &["MyMixedAddon".to_string(), "MyMixedAddon".to_string()],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dup.len(), 1);
+}
+
+#[tokio::test]
+async fn cached_server_icon_and_small_file_freshness_rotation_and_symlink_swap() {
+    let dir = tempfile::tempdir().unwrap();
+    let icon_path = dir.path().join("icon.png");
+    let pub_path = dir.path().join(PUBLISHER_KEY_FILE);
+    let png_v1 = b"\x89PNG\r\n\x1a\nicon-version-1";
+    let png_v2 = b"\x89PNG\r\n\x1a\nicon-version-2-longer";
+    std::fs::write(&icon_path, png_v1).unwrap();
+    let k1 = format_public_key(&SigningKey::from_bytes(&[81u8; 32]).verifying_key());
+    let k2 = format_public_key(&SigningKey::from_bytes(&[82u8; 32]).verifying_key());
+    std::fs::write(&pub_path, format!("{k1}\n")).unwrap();
+
+    // Non-zero freshness window caches icon + publisher key; explicit invalidation exposes rotated values.
+    let state = crate::catalog::AppState::new(dir.path().to_path_buf()).with_listing_freshness(Duration::from_secs(30));
+    let e1 = crate::catalog::cached_server_icon(&state).await.expect("icon v1");
+    assert_eq!(e1.bytes.as_deref(), Some(png_v1.as_slice()));
+    let p1 = crate::catalog::read_cached_small_file(&state, pub_path.clone(), 4096, "publisher key")
+        .await
+        .ok()
+        .flatten()
+        .expect("key v1");
+    assert_eq!(p1.as_ref(), format!("{k1}\n").as_bytes());
+
+    // Replace both files on disk: within the 30s freshness window the cache serves v1 without re-stating.
+    std::fs::write(&icon_path, png_v2).unwrap();
+    std::fs::write(&pub_path, format!("{k2}\n")).unwrap();
+    let e1_cached = crate::catalog::cached_server_icon(&state)
+        .await
+        .expect("cached icon v1");
+    assert_eq!(e1_cached.bytes.as_deref(), Some(png_v1.as_slice()));
+    let p1_cached = crate::catalog::read_cached_small_file(&state, pub_path.clone(), 4096, "publisher key")
+        .await
+        .ok()
+        .flatten()
+        .expect("cached key v1");
+    assert_eq!(p1_cached.as_ref(), format!("{k1}\n").as_bytes());
+
+    // Invalidating caches exposes the rotated icon + rotated key.
+    state.clear_listing_cache();
+    let e2 = crate::catalog::cached_server_icon(&state).await.expect("icon v2");
+    assert_eq!(e2.bytes.as_deref(), Some(png_v2.as_slice()));
+    assert_ne!(e1.url_path, e2.url_path);
+    let p2 = crate::catalog::read_cached_small_file(&state, pub_path.clone(), 4096, "publisher key")
+        .await
+        .ok()
+        .flatten()
+        .expect("key v2");
+    assert_eq!(p2.as_ref(), format!("{k2}\n").as_bytes());
+
+    // Zero freshness re-stats on every read and immediately catches rotation + symlink swaps.
+    let state_zero = crate::catalog::AppState::new(dir.path().to_path_buf());
+    let z1 = crate::catalog::cached_server_icon(&state_zero)
+        .await
+        .expect("zero-freshness icon v2");
+    assert_eq!(z1.bytes.as_deref(), Some(png_v2.as_slice()));
+    let zp1 = crate::catalog::read_cached_small_file(&state_zero, pub_path.clone(), 4096, "publisher key")
+        .await
+        .ok()
+        .flatten()
+        .expect("zero-freshness key v2");
+    assert_eq!(zp1.as_ref(), format!("{k2}\n").as_bytes());
+
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let target_png = outside.path().join("outside.png");
+        let target_key = outside.path().join("outside.pub");
+        std::fs::write(&target_png, png_v1).unwrap();
+        std::fs::write(&target_key, format!("{k1}\n")).unwrap();
+        std::fs::remove_file(&icon_path).unwrap();
+        std::fs::remove_file(&pub_path).unwrap();
+        std::os::unix::fs::symlink(&target_png, &icon_path).unwrap();
+        std::os::unix::fs::symlink(&target_key, &pub_path).unwrap();
+        // Zero-freshness state catches the symlink swap automatically on stat mismatch.
+        assert!(crate::catalog::cached_server_icon(&state_zero).await.is_none());
+        assert!(
+            crate::catalog::read_cached_small_file(&state_zero, pub_path.clone(), 4096, "publisher key")
+                .await
+                .is_err()
+        );
+        // Non-zero freshness state catches it once invalidated.
+        state.clear_listing_cache();
+        assert!(crate::catalog::cached_server_icon(&state).await.is_none());
+        assert!(
+            crate::catalog::read_cached_small_file(&state, pub_path.clone(), 4096, "publisher key")
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn rollback_revoked_role_submission_rejection_and_storage_quotas() {
+    use addon_shared::publish::{
+        CollaboratorActionRequest, PublishSubmitRequest, RegisterKeyRequest, ReviewDecisionRequest,
+        RollbackAddonRequest,
+    };
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let catalog_dir = dir.path().join("catalog");
+    let publish_dir = dir.path().join("publish");
+    std::fs::create_dir_all(&catalog_dir).unwrap();
+    let server_key = SigningKey::from_bytes(&[91u8; 32]);
+    let author_key = SigningKey::from_bytes(&[92u8; 32]);
+    let author_pub = format_public_key(&author_key.verifying_key());
+
+    let allowed_role = "555555555555555555".to_string();
+    let reviewer_role = "999999999999999999".to_string();
+    let svc = Arc::new(
+        PublishService::new(PublishConfig {
+            signing_key: server_key,
+            data_signing_key: None,
+            reviewer_roles: vec![reviewer_role.clone()],
+            allowed_roles: vec![allowed_role.clone()],
+            review_updates: false,
+            state_dir: publish_dir.clone(),
+        })
+        .unwrap()
+        .with_quotas(PublishQuotas {
+            max_addons_per_user: 5,
+            max_total_addons: 10,
+            max_user_storage_bytes: 2048,
+            max_total_storage_bytes: 4096,
+            pending_ttl: Duration::from_secs(3600),
+        }),
+    );
+    let app_state = crate::catalog::AppState::new(catalog_dir.clone());
+    let alice_allowed = VerifiedMember {
+        user: addon_shared::AuthUser {
+            id: "111111111111111111".into(),
+            username: "alice".into(),
+        },
+        roles: vec![allowed_role],
+    };
+    let alice_revoked = VerifiedMember {
+        user: alice_allowed.user.clone(),
+        roles: vec![],
+    };
+    let mod_member = VerifiedMember {
+        user: addon_shared::AuthUser {
+            id: "222222222222222222".into(),
+            username: "mod".into(),
+        },
+        roles: vec![reviewer_role],
+    };
+
+    // Register author key.
+    let chal = svc.issue_key_challenge(&alice_allowed).unwrap();
+    let chal_sig = addon_shared::publish::sign_key_registration(&alice_allowed.user.id, &chal.nonce, &author_key);
+    svc.register_key(
+        &alice_allowed,
+        RegisterKeyRequest {
+            challenge_id: chal.challenge_id,
+            public_key: author_pub,
+            signature: chal_sig,
+            replace: false,
+            old_key_signature: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let make_addon_zip = |ver: &str| -> Vec<u8> {
+        let mut cur = std::io::Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(&mut cur);
+        zw.start_file("MyMod/main.lua", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(
+            &mut zw,
+            format!("return {{ name = \"My Mod\", version = \"{ver}\", OnLoad = function() end }}\n").as_bytes(),
+        )
+        .unwrap();
+        zw.finish().unwrap();
+        cur.into_inner()
+    };
+
+    let submit_zip = |id: &str, ver: &str, bytes: &[u8], ts: i64| {
+        let sha = hex::encode(Sha256::digest(bytes));
+        let sig = addon_shared::publish::sign_submit(&alice_allowed.user.id, id, ver, "MyMod", &sha, ts, &author_key);
+        PublishSubmitRequest {
+            id: id.into(),
+            name: "My Mod".into(),
+            version: ver.into(),
+            description: "Desc".into(),
+            long_description: String::new(),
+            path: "MyMod".into(),
+            tags: vec![],
+            author: "alice".into(),
+            repo: String::new(),
+            branch: String::new(),
+            dependencies: vec![],
+            keywords: vec![],
+            library: false,
+            kofi: None,
+            notes: String::new(),
+            zip_base64: B64.encode(bytes),
+            icon_base64: None,
+            icon_ext: None,
+            sync_files: vec![],
+            timestamp: ts,
+            signature: sig,
+        }
+    };
+
+    // 1. Submit + reject -> staged zip is cleaned up and status becomes rejected.
+    let now = addon_shared::now_unix_secs();
+    let z1 = make_addon_zip("1.0.0");
+    let sub1 = svc
+        .submit(&app_state, &alice_allowed, submit_zip("my-mod", "1.0.0", &z1, now))
+        .await
+        .unwrap();
+    let sub1_id = sub1.submission_id.unwrap();
+    assert!(publish_dir.join("staged").join(format!("{sub1_id}.zip")).is_file());
+    let dec = svc
+        .review_submission(
+            &app_state,
+            &mod_member,
+            ReviewDecisionRequest {
+                id: sub1_id.clone(),
+                approve: false,
+                note: "needs work".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec.status, "rejected");
+    assert!(!publish_dir.join("staged").join(format!("{sub1_id}.zip")).exists());
+
+    // 2. Resubmit -> approve v1 -> direct update v2 (archives r1).
+    let sub2 = svc
+        .submit(&app_state, &alice_allowed, submit_zip("my-mod", "1.0.0", &z1, now + 1))
+        .await
+        .unwrap();
+    svc.review_submission(
+        &app_state,
+        &mod_member,
+        ReviewDecisionRequest {
+            id: sub2.submission_id.unwrap(),
+            approve: true,
+            note: "ok".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let z2 = make_addon_zip("2.0.0");
+    let up = svc
+        .submit(&app_state, &alice_allowed, submit_zip("my-mod", "2.0.0", &z2, now + 2))
+        .await
+        .unwrap();
+    assert_eq!(up.release, Some(2));
+
+    // 3. Revoked author must be rejected with 403 Forbidden on rollback.
+    let rb_sig_revoked = addon_shared::publish::sign_addon_manage_action(
+        "rollback",
+        &alice_revoked.user.id,
+        "my-mod",
+        "1",
+        now + 3,
+        &author_key,
+    );
+    let rb_err = svc
+        .rollback_addon(
+            &app_state,
+            &alice_revoked,
+            RollbackAddonRequest {
+                addon_id: "my-mod".into(),
+                target_release: 1,
+                reason: "oops".into(),
+                timestamp: now + 3,
+                signature: rb_sig_revoked,
+            },
+        )
+        .await
+        .expect_err("revoked author must not be allowed to roll back");
+    assert_eq!(rb_err.status, StatusCode::FORBIDDEN);
+
+    // 4. Active owner CAN self-rollback with a valid signature.
+    let rb_sig_ok = addon_shared::publish::sign_addon_manage_action(
+        "rollback",
+        &alice_allowed.user.id,
+        "my-mod",
+        "1",
+        now + 4,
+        &author_key,
+    );
+    let rb_ok = svc
+        .rollback_addon(
+            &app_state,
+            &alice_allowed,
+            RollbackAddonRequest {
+                addon_id: "my-mod".into(),
+                target_release: 1,
+                reason: "revert regression".into(),
+                timestamp: now + 4,
+                signature: rb_sig_ok,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rb_ok.release, Some(3));
+
+    // 5. Collaborator request rejected cleanly.
+    let collab_sig = addon_shared::publish::sign_collaborator_action(
+        "request",
+        &alice_allowed.user.id,
+        "my-mod",
+        "333333333333333333",
+        now + 5,
+        &author_key,
+    );
+    let collab_res = svc
+        .request_collaborator(
+            None,
+            &alice_allowed,
+            CollaboratorActionRequest {
+                addon_id: "my-mod".into(),
+                collaborator_id: "333333333333333333".into(),
+                collaborator_name: "bob".into(),
+                timestamp: now + 5,
+                signature: collab_sig,
+            },
+        )
+        .await
+        .unwrap();
+    let collab_req_id = collab_res.request_id.expect("collab request id");
+    let collab_dec = svc
+        .review_collaborator(
+            &mod_member,
+            ReviewDecisionRequest {
+                id: collab_req_id,
+                approve: false,
+                note: "not approved".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(collab_dec.status, "rejected");
+
+    // 6. Per-user storage byte quota rejects oversized submission.
+    let mut big_cur = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut big_cur);
+        zw.start_file("BigMod/main.lua", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zw, b"return { name = \"Big\", OnLoad = function() end }\n").unwrap();
+        zw.start_file(
+            "BigMod/blob.bin",
+            zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zw, &[0xAB; 2500]).unwrap();
+        zw.finish().unwrap();
+    }
+    let big_bytes = big_cur.into_inner();
+    let big_sha = hex::encode(Sha256::digest(&big_bytes));
+    let big_sig = addon_shared::publish::sign_submit(
+        &alice_allowed.user.id,
+        "big-mod",
+        "1.0.0",
+        "BigMod",
+        &big_sha,
+        now + 6,
+        &author_key,
+    );
+    let quota_err = svc
+        .submit(
+            &app_state,
+            &alice_allowed,
+            PublishSubmitRequest {
+                id: "big-mod".into(),
+                name: "Big".into(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                long_description: String::new(),
+                path: "BigMod".into(),
+                tags: vec![],
+                author: "alice".into(),
+                repo: String::new(),
+                branch: String::new(),
+                dependencies: vec![],
+                keywords: vec![],
+                library: false,
+                kofi: None,
+                notes: String::new(),
+                zip_base64: B64.encode(&big_bytes),
+                icon_base64: None,
+                icon_ext: None,
+                sync_files: vec![],
+                timestamp: now + 6,
+                signature: big_sig,
+            },
+        )
+        .await
+        .expect_err("per-user byte quota must reject oversized submission");
+    assert_eq!(quota_err.status, StatusCode::TOO_MANY_REQUESTS);
 }

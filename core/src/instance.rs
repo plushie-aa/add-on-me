@@ -344,19 +344,14 @@ mod windows_pipe {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
 
     #[test]
     fn second_claim_is_refused_and_wakes_the_first() {
         let dir = tempfile::tempdir().unwrap();
         let settings = dir.path().join("settings.kdl");
-        let shown = Arc::new(AtomicUsize::new(0));
-        let counter = shown.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let first = claim(&settings, true, move || {
-            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(());
         })
         .unwrap();
         assert!(matches!(first, Claim::First(_)));
@@ -364,17 +359,8 @@ mod tests {
         assert!(matches!(claim(&settings, true, || {}).unwrap(), Claim::AlreadyRunning));
         #[cfg(any(unix, windows))]
         {
-            for _ in 0..50 {
-                if shown.load(Ordering::SeqCst) == 1 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            assert_eq!(
-                shown.load(Ordering::SeqCst),
-                1,
-                "the first instance was asked to show itself"
-            );
+            rx.recv_timeout(std::time::Duration::from_secs(1))
+                .expect("the first instance was asked to show itself");
         }
         assert!(matches!(claim(&settings, false, || {}).unwrap(), Claim::AlreadyRunning));
 
@@ -391,10 +377,9 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let settings = dir.path().join("settings.kdl");
-        let shown = Arc::new(AtomicUsize::new(0));
-        let counter = shown.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(2);
         let first = claim_on_runtime(&settings, true, Some(rt.handle()), move || {
-            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(());
         })
         .unwrap();
         assert!(matches!(first, Claim::First(_)));
@@ -404,13 +389,8 @@ mod tests {
         ));
         #[cfg(any(unix, windows))]
         {
-            for _ in 0..50 {
-                if shown.load(Ordering::SeqCst) == 1 {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            assert_eq!(shown.load(Ordering::SeqCst), 1);
+            rx.recv_timeout(std::time::Duration::from_secs(1))
+                .expect("the first instance was asked to show itself");
         }
         drop(first);
         drop(rt);

@@ -987,6 +987,23 @@ impl DiscordAuth {
         self.auth_info_with_member(headers).await.0
     }
 
+    /// Test helper: ages cached member role entries past `role_cache_ttl` (or clears them completely
+    /// when `expire_grace` is true) so tests trigger revalidation deterministically without sleeping.
+    #[doc(hidden)]
+    pub fn expire_role_cache_for_test(&self, expire_grace: bool) {
+        let mut map = self.members.write().unwrap();
+        if expire_grace {
+            map.clear();
+            return;
+        }
+        let shift = self.config.role_cache_ttl + Duration::from_millis(50);
+        for entry in map.values_mut() {
+            if let Some(earlier) = entry.fetched_at.checked_sub(shift) {
+                entry.fetched_at = earlier;
+            }
+        }
+    }
+
     pub async fn auth_info_with_member(&self, headers: &HeaderMap) -> (AuthInfo, Option<VerifiedMember>) {
         if let Some(ref dev) = self.dev_member {
             return (

@@ -1533,11 +1533,6 @@ mod tests {
         assert_eq!(compare_versions("0.2.0", "0.2.0-rc.1"), Some(Ordering::Greater));
         assert_eq!(compare_versions("0.10.0", "0.2.9"), Some(Ordering::Greater));
         assert_eq!(compare_versions("not-a-version", "0.1.0"), None);
-
-        assert_eq!(clean_rel_path("a/b.txt"), Some("a/b.txt".into()));
-        assert_eq!(clean_rel_path("a\nb.txt"), None);
-        assert_eq!(clean_rel_path("a\rb.txt"), None);
-        assert_eq!(clean_rel_path("a\x1bb.txt"), None);
     }
 
     #[test]

@@ -230,6 +230,48 @@ async fn publisher_bump_sign_update_preview_sync_data_and_tamper_lifecycle() {
         .unwrap()
         .contains("v=2"));
 
+    // Same release number with modified zip bytes must be flagged "Changed without a new release".
+    std::fs::write(
+        served.join("my-hud.zip"),
+        make_zip(&[("MyHud/main.lua", "return { name='My HUD', v=20 }")]),
+    )
+    .unwrap();
+    write_file(
+        served.join("my-hud.kdl"),
+        "id \"my-hud\"\nname \"My HUD\"\nversion \"2.0.0\"\nrelease 2\npath \"MyHud\"\ndependencies \"CoreLib\"\nsync {\n  file \"MyHud/motd.txt\"\n}\n",
+    );
+    sign_addons_with_options(&served, &key, &["my-hud".into()], &SignOptions::default())
+        .await
+        .unwrap();
+    app::refresh(&shared, &api).await.unwrap();
+    let changed_row = shared
+        .write_or_recover()
+        .rows()
+        .into_iter()
+        .find(|r| r.id == "my-hud")
+        .unwrap();
+    assert_eq!(changed_row.status, "Changed without a new release");
+    assert!(app::update_all(&shared, &api).await.is_err());
+
+    // Re-signing with a different publisher key must be rejected as "Not trusted".
+    let other_key = SigningKey::from_bytes(&[99u8; 32]);
+    std::fs::remove_file(served.join("publisher.pub")).unwrap();
+    write_file(
+        served.join("my-hud.kdl"),
+        "id \"my-hud\"\nname \"My HUD\"\nversion \"3.0.0\"\nrelease 3\npath \"MyHud\"\ndependencies \"CoreLib\"\nsync {\n  file \"MyHud/motd.txt\"\n}\n",
+    );
+    sign_addons_with_options(&served, &other_key, &["my-hud".into()], &SignOptions::default())
+        .await
+        .unwrap();
+    app::refresh(&shared, &api).await.unwrap();
+    let untrusted_row = shared
+        .write_or_recover()
+        .rows()
+        .into_iter()
+        .find(|r| r.id == "my-hud")
+        .unwrap();
+    assert_eq!(untrusted_row.status, "Not trusted");
+
     let (reopened, err) = App::open(settings_path);
     assert!(err.is_none(), "{err:?}");
     assert_eq!(reopened.settings.addon("my-hud").unwrap().version, "2.0.0");
@@ -481,7 +523,7 @@ async fn discord_role_gated_server_and_client_lifecycle() {
             bot_token: "secret-bot-tok".into(),
             session_secret: b"0123456789abcdef0123456789abcdef".to_vec(),
             public_url: server_url.clone(),
-            role_cache_ttl: Duration::from_millis(50),
+            role_cache_ttl: Duration::from_secs(5),
             outage_grace_ttl: Duration::from_secs(30),
             session_ttl: Duration::from_secs(3600),
             discord_api_base: format!("http://{mock_addr}"),
@@ -497,7 +539,7 @@ async fn discord_role_gated_server_and_client_lifecycle() {
         Transport::DevHttp,
         Limits::default(),
         handle,
-        Some(auth),
+        Some(Arc::clone(&auth)),
     ));
 
     let shared = new_signed_client(tmp.path().join("settings.kdl"), &addons, true);
@@ -544,13 +586,13 @@ async fn discord_role_gated_server_and_client_lifecycle() {
     assert!(addons.join("MemberAddon/main.lua").is_file());
 
     *roles_state.lock().unwrap() = vec![member_role.to_string(), officer_role.to_string()];
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    auth.expire_role_cache_for_test(false);
     app::refresh(&shared, &api).await.unwrap();
     app::install(&shared, &api, &server_url, "officer-addon").await.unwrap();
     assert!(addons.join("OfficerAddon/main.lua").is_file());
 
     roles_state.lock().unwrap().clear();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    auth.expire_role_cache_for_test(false);
     app::refresh(&shared, &api).await.unwrap();
     let remote_ids: Vec<String> = shared
         .write_or_recover()
@@ -700,6 +742,35 @@ async fn live_data_key_delegation_update_tamper_rollback_and_key_rotation() {
     assert_eq!(
         shared.write_or_recover().settings.addon("prices").unwrap().data_release,
         Some(3)
+    );
+
+    // Opting out of a live-synced file must suppress phantom updates, and re-enabling syncs latest data.
+    app::set_file_sync(&shared, &api, &url, "prices", "Prices/prices.json", false)
+        .await
+        .unwrap();
+    write_file(served.join("prices/Prices/prices.json"), r#"{"gold":777}"#);
+    sign_data_addons(&served, &data_key_2, &[], true, false).await.unwrap();
+    app::refresh(&shared, &api).await.unwrap();
+    let opt_out_row = shared
+        .write_or_recover()
+        .rows()
+        .into_iter()
+        .find(|r| r.id == "prices")
+        .unwrap();
+    assert_eq!(
+        opt_out_row.status, "Up to date",
+        "opted-out live data must not trigger phantom update"
+    );
+    app::set_file_sync(&shared, &api, &url, "prices", "Prices/prices.json", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(addons.join("Prices/prices.json")).unwrap(),
+        r#"{"gold":777}"#
+    );
+    assert_eq!(
+        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
+        Some(4)
     );
 }
 
@@ -899,14 +970,30 @@ async fn profile_export_and_import_across_clean_client_with_real_server() {
         !addons_2.join("MyHud/opt.json").exists(),
         "opt-out synced file must remain skipped"
     );
-    let c2 = client_2.write_or_recover();
-    assert_eq!(c2.settings.sources.len(), 1);
-    assert!(c2.settings.sources[0].key.is_some());
-    assert!(c2.settings.addon("core-lib").unwrap().disabled);
-    assert_eq!(
-        c2.settings.addon("my-hud").unwrap().sync_disabled,
-        vec!["MyHud/opt.json"]
+    {
+        let c2 = client_2.write_or_recover();
+        assert_eq!(c2.settings.sources.len(), 1);
+        assert!(c2.settings.sources[0].key.is_some());
+        assert!(c2.settings.addon("core-lib").unwrap().disabled);
+        assert_eq!(
+            c2.settings.addon("my-hud").unwrap().sync_disabled,
+            vec!["MyHud/opt.json"]
+        );
+    }
+
+    // Uppercase source URL in profile must still match the already-configured source case-insensitively.
+    let addons_3 = tmp.path().join("client3_addons");
+    let client_3 = new_signed_client(tmp.path().join("client3.kdl"), &addons_3, true);
+    app::add_source(&client_3, &api, "Guild", &url, "").await.unwrap();
+    let upper_profile = tmp.path().join("upper-profile.kdl");
+    let upper_url = url.to_ascii_uppercase();
+    write_file(
+        upper_profile.clone(),
+        &format!("source \"Guild\" url=\"{upper_url}\"\naddon \"core-lib\" source=\"{upper_url}\"\n"),
     );
+    let imp3 = app::import_profile(&client_3, &api, upper_profile).await.unwrap();
+    assert!(imp3.contains("installed 1 addon"), "{imp3}");
+    assert!(addons_3.join("CoreLib/main.lua").is_file());
 }
 
 #[tokio::test]
@@ -1628,13 +1715,13 @@ async fn local_dev_auth_publishing_without_discord() {
     assert_eq!(sub.status, "pending_review");
     let sub_id = sub.submission_id.unwrap();
 
-    // `verify_dir_with_publish` must pass WHILE the submission with staged synced files is still pending!
+    // `verify_dir_with_publish` must pass while a pending submission zip is staged.
     let verify_pending = addon_server::verify_dir_with_publish(&served_verify, Some(&served_verify.join(".publish")))
         .await
         .unwrap();
     assert!(
         verify_pending.all_ok(),
-        "verify must accept staged _sync dir for pending submission: {verify_pending:?}"
+        "verify must accept staged pending submission: {verify_pending:?}"
     );
 
     let st = app::publish::fetch_publish_status(&shared, &api, &server_url)
@@ -2274,13 +2361,13 @@ async fn publish_auto_detects_and_syncs_kdl_live_files() {
     assert_eq!(sub.status, "pending_review");
     let sub_id = sub.submission_id.unwrap();
 
-    // `verify_dir_with_publish` must pass WHILE the submission with staged synced files is still pending!
+    // `verify_dir_with_publish` must pass while a pending submission zip is staged.
     let verify_pending = addon_server::verify_dir_with_publish(&served_verify, Some(&served_verify.join(".publish")))
         .await
         .unwrap();
     assert!(
         verify_pending.all_ok(),
-        "verify must accept staged _sync dir for pending submission: {verify_pending:?}"
+        "verify must accept staged pending submission: {verify_pending:?}"
     );
 
     // Pending submission summary & reviewer inspector must surface the staged synced files.

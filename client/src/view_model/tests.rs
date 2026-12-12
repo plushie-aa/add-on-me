@@ -22,6 +22,13 @@ fn hsv_rgb_round_trip_and_wheel_image() {
     }
     let img = color_wheel_image();
     assert_eq!((img.size().width, img.size().height), (220, 220));
+    assert_eq!(
+        parse_color("#60cdff"),
+        Some(slint::Color::from_rgb_u8(0x60, 0xcd, 0xff))
+    );
+    assert_eq!(parse_color("#fff"), None);
+    assert_eq!(parse_color("#12345678"), None);
+    assert_eq!(parse_color("#12345g"), None);
 }
 
 #[test]

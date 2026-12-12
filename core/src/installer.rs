@@ -1463,10 +1463,17 @@ pub(crate) mod tests {
     #[test]
     fn refuses_zips_with_too_many_entries() {
         let dir = tempfile::tempdir().unwrap();
-        let names: Vec<String> = (0..=MAX_ENTRIES).map(|i| format!("A/f{i}")).collect();
-        let mut files: Vec<(&str, &str)> = vec![("A/main.lua", "")];
-        files.extend(names.iter().map(|n| (n.as_str(), "")));
-        let err = install_basic(&make_zip(&files), dir.path(), "A")
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            w.start_file("A/main.lua", opts).unwrap();
+            for i in 0..=MAX_ENTRIES {
+                w.start_file(format!("A/f{i}"), opts).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let err = install_basic(&buf.into_inner(), dir.path(), "A")
             .unwrap_err()
             .to_string();
         assert!(err.contains("entries"), "{err}");

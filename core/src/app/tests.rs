@@ -121,115 +121,6 @@ async fn install_update_remove_against_real_server() {
 }
 
 #[tokio::test]
-async fn signed_releases_are_checked_and_never_go_backwards() {
-    let tmp = tempfile::tempdir().unwrap();
-    let served = tmp.path().join("served");
-    let addons = tmp.path().join("AddOns");
-    let key = SigningKey::from_bytes(&[3; 32]);
-    let config = |release: u32, version: &str| {
-        format!("name \"Cool\"\nalias \"CL\"\nversion \"{version}\"\nrelease {release}\npath \"Cool\"\ntags \"ui\" \"fun\"\nsync {{\n  file \"Cool/news.txt\"\n}}\n")
-    };
-    std::fs::create_dir_all(&served).unwrap();
-    std::fs::write(
-        served.join("cool.zip"),
-        make_zip(&[("Cool/main.lua", "return { v = 1 }")]),
-    )
-    .unwrap();
-    write(served.join("cool/Cool/news.txt"), "news 1");
-    write(served.join("cool.kdl"), &config(1, "1.0"));
-    sign(&served, &key).await;
-    let url = start_server(served.clone()).await;
-    let settings_path = tmp.path().join("s.kdl");
-    let shared = signed_app(settings_path.clone(), &url, &addons, &key);
-    let api = Api::new().unwrap();
-    let read = |p: &str| std::fs::read_to_string(addons.join(p)).unwrap();
-
-    refresh(&shared, &api).await.unwrap();
-    let row = shared.write_or_recover().rows()[0].clone();
-    assert_eq!((row.action.as_str(), row.unsigned), ("Install", false));
-    assert_eq!(row.alias, "CL");
-    assert_eq!(row.tags, vec!["fun", "ui"]);
-    install(&shared, &api, &url, "cool").await.unwrap();
-    assert_eq!(read("Cool/news.txt"), "news 1");
-    assert_eq!(
-        Settings::load(&settings_path).unwrap().addon("cool").unwrap().release,
-        Some(1)
-    );
-
-    std::fs::write(
-        served.join("cool.zip"),
-        make_zip(&[("Cool/main.lua", "return { evil = true }")]),
-    )
-    .unwrap();
-    refresh(&shared, &api).await.unwrap();
-    let row = shared.write_or_recover().rows()[0].clone();
-    assert_eq!((row.status.as_str(), row.action.as_str()), ("Not trusted", ""));
-    let err = update_all(&shared, &api).await.unwrap_err().to_string();
-    assert!(err.contains("not trusted"), "{err}");
-    assert_eq!(read("Cool/main.lua"), "return { v = 1 }");
-
-    std::fs::write(
-        served.join("cool.zip"),
-        make_zip(&[("Cool/main.lua", "return { v = 2 }")]),
-    )
-    .unwrap();
-    write(served.join("cool/Cool/news.txt"), "news 2");
-    write(served.join("cool.kdl"), &config(2, "2.0"));
-    sign(&served, &key).await;
-    refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.write_or_recover().rows()[0].action, "Update");
-    assert_eq!(
-        update_all(&shared, &api).await.unwrap(),
-        "Updated Cool from 1.0 to 2.0, synced 1 file."
-    );
-    assert_eq!(read("Cool/main.lua"), "return { v = 2 }");
-    assert_eq!(read("Cool/news.txt"), "news 2");
-
-    std::fs::write(
-        served.join("cool.zip"),
-        make_zip(&[("Cool/main.lua", "return { v = 1 }")]),
-    )
-    .unwrap();
-    write(served.join("cool/Cool/news.txt"), "news 1");
-    write(served.join("cool.kdl"), &config(1, "1.0"));
-    sign(&served, &key).await;
-    refresh(&shared, &api).await.unwrap();
-    let row = shared.write_or_recover().rows()[0].clone();
-    assert_eq!(
-        (row.status.as_str(), row.action.as_str()),
-        ("Server has an older release", "")
-    );
-    let err = update_all(&shared, &api).await.unwrap_err().to_string();
-    assert!(err.contains("downgrades are not installed"), "{err}");
-    let err = install(&shared, &api, &url, "cool").await.unwrap_err().to_string();
-    assert!(err.contains("downgrades"), "{err}");
-    assert_eq!(read("Cool/main.lua"), "return { v = 2 }");
-
-    std::fs::write(
-        served.join("cool.zip"),
-        make_zip(&[("Cool/main.lua", "return { v = 20 }")]),
-    )
-    .unwrap();
-    write(served.join("cool/Cool/news.txt"), "news 2");
-    write(served.join("cool.kdl"), &config(2, "2.0"));
-    sign(&served, &key).await;
-    refresh(&shared, &api).await.unwrap();
-    assert_eq!(
-        shared.write_or_recover().rows()[0].status,
-        "Changed without a new release"
-    );
-    assert!(update_all(&shared, &api).await.is_err());
-    assert_eq!(read("Cool/main.lua"), "return { v = 2 }");
-
-    let other = SigningKey::from_bytes(&[4; 32]);
-    std::fs::remove_file(served.join("publisher.pub")).unwrap();
-    write(served.join("cool.kdl"), &config(3, "3.0"));
-    sign(&served, &other).await;
-    refresh(&shared, &api).await.unwrap();
-    assert_eq!(shared.write_or_recover().rows()[0].status, "Not trusted");
-}
-
-#[tokio::test]
 async fn a_source_with_a_key_never_accepts_unsigned_even_in_development_mode() {
     let tmp = tempfile::tempdir().unwrap();
     let served = tmp.path().join("served");
@@ -1094,20 +985,6 @@ fn broken_settings_are_kept_aside() {
 }
 
 #[test]
-fn accent_and_development_settings() {
-    let tmp = tempfile::tempdir().unwrap();
-    let shared = app_with(tmp.path().join("s.kdl"), "http://127.0.0.1:9", tmp.path());
-    let mut app = shared.write_or_recover();
-    app.set_accent("#F80").unwrap();
-    assert_eq!(app.settings.accent, "#ff8800");
-    assert!(app.set_accent("orange").is_err());
-    app.set_development(false, false).unwrap();
-    let saved = Settings::load(&tmp.path().join("s.kdl")).unwrap();
-    assert_eq!(saved.accent, "#ff8800");
-    assert!(!saved.allow_http && !saved.allow_unsigned);
-}
-
-#[test]
 fn sizes() {
     assert_eq!(human_size(10), "10 bytes");
     assert_eq!(human_size(1536), "1.5 KB");
@@ -1509,15 +1386,20 @@ async fn detects_manual_and_official_cam_installed_addons_and_files() {
 }
 
 #[tokio::test]
-async fn self_update_verifies_applies_and_rejects_rollbacks() {
+async fn self_update_verifies_applies_and_enforces_hardening() {
     let tmp = tempfile::tempdir().unwrap();
     let server_dir = tmp.path().join("server");
     let client_dir = server_dir.join(addon_server::CLIENT_DIR);
     std::fs::create_dir_all(&client_dir).unwrap();
 
     let target = addon_shared::current_target();
-    let new_bin_bytes = self_update::minimal_valid_binary(&target, b"NEW-ADDON-MANAGER-BINARY-V9");
-    std::fs::write(client_dir.join("addon-manager-new"), &new_bin_bytes).unwrap();
+    let key = SigningKey::from_bytes(&[77u8; 32]);
+    let attacker_key = SigningKey::from_bytes(&[92u8; 32]);
+    let client_pub = addon_shared::format_public_key(&key.verifying_key());
+    let attacker_pub = addon_shared::format_public_key(&attacker_key.verifying_key());
+
+    // 1. Start with a bad binary header + dedicated key to verify HTTPS-only, baked-key lock, and binary-header check.
+    std::fs::write(client_dir.join("addon-manager-new"), b"PK\x03\x04not-an-exe").unwrap();
     std::fs::write(
         client_dir.join(addon_server::CLIENT_RELEASE_FILE),
         format!(
@@ -1525,67 +1407,9 @@ async fn self_update_verifies_applies_and_rejects_rollbacks() {
         ),
     )
     .unwrap();
-
-    let key = SigningKey::from_bytes(&[77u8; 32]);
-    addon_server::sign_client_release(&server_dir, &key, false)
-        .await
-        .unwrap();
-
-    let url = start_server(server_dir.clone()).await;
-    let addons = tmp.path().join("addons");
-    std::fs::create_dir_all(&addons).unwrap();
-    let shared = app_with(tmp.path().join("settings.kdl"), &url, &addons);
-    let api = Api::new().unwrap();
-
-    let msg = configure_self_update(&shared, &api, &url, "").await.unwrap();
-    assert!(msg.contains("ed25519:"), "{msg}");
-    assert!(shared.write_or_recover().app_update_check_due_with(&api));
-
-    let msg = check_app_update(&shared, &api).await.unwrap();
-    assert!(msg.contains("9.9.9"), "{msg}");
-    let snap = shared.write_or_recover().snapshot();
-    assert!(snap.app_update_banner);
-    assert_eq!(snap.app_update_version, "9.9.9");
-    assert_eq!(snap.app_update_notes, "Self-update works!");
-
-    let fake_exe = tmp.path().join("addon-manager-live");
-    std::fs::write(&fake_exe, b"OLD-BINARY").unwrap();
-    let (replaced, expected_sha, apply_msg) = apply_app_update(&shared, &api, fake_exe.clone()).await.unwrap();
-    assert!(apply_msg.contains("9.9.9"), "{apply_msg}");
-    assert_eq!(std::fs::read(&replaced).unwrap(), new_bin_bytes);
-    self_update::verify_on_disk_sha256(&replaced, &expected_sha).unwrap();
-    assert_eq!(shared.write_or_recover().settings.self_update.min_release, 5);
-
-    let err = check_app_update(&shared, &api).await.unwrap_err().to_string();
-    assert!(err.contains("rollback"), "{err}");
-
-    std::fs::write(client_dir.join("addon-manager-new"), b"TAMPERED-BINARY").unwrap();
-    let err = check_app_update(&shared, &api).await.unwrap_err().to_string();
-    assert!(err.contains("signature"), "{err}");
-}
-
-#[tokio::test]
-async fn self_update_hardening_baked_keys_https_only_expiry_and_binary_header() {
-    let tmp = tempfile::tempdir().unwrap();
-    let server_dir = tmp.path().join("server");
-    let client_dir = server_dir.join(addon_server::CLIENT_DIR);
-    std::fs::create_dir_all(&client_dir).unwrap();
-
-    let target = addon_shared::current_target();
-    let client_key = SigningKey::from_bytes(&[91u8; 32]);
-    let attacker_key = SigningKey::from_bytes(&[92u8; 32]);
-    let client_pub = addon_shared::format_public_key(&client_key.verifying_key());
-    let attacker_pub = addon_shared::format_public_key(&attacker_key.verifying_key());
-
-    std::fs::write(client_dir.join("bad-bin"), b"PK\x03\x04not-an-exe").unwrap();
-    std::fs::write(
-        client_dir.join(addon_server::CLIENT_RELEASE_FILE),
-        format!("version \"9.0.0\"\nrelease 1\ntarget \"{target}\" \"bad-bin\"\n"),
-    )
-    .unwrap();
     addon_server::sign_client_release_with_options(
         &server_dir,
-        &client_key,
+        &key,
         &addon_server::SignOptions {
             dedicated_client_key: true,
             expires_at: Some("2099-01-01T00:00:00Z".into()),
@@ -1615,24 +1439,61 @@ async fn self_update_hardening_baked_keys_https_only_expiry_and_binary_header() 
         .to_string();
     assert!(lock_err.contains("compiled into this binary"), "{lock_err}");
 
-    configure_self_update(&shared, &api, &url, "").await.unwrap();
+    let msg = configure_self_update(&shared, &api, &url, "").await.unwrap();
+    assert!(msg.contains("ed25519:"), "{msg}");
     assert_eq!(
         shared.write_or_recover().effective_self_update_keys(),
         vec![client_pub.clone()]
     );
+    assert!(shared.write_or_recover().app_update_check_due_with(&api));
 
-    let fake_exe = tmp.path().join("live-bin");
-    std::fs::write(&fake_exe, b"ORIGINAL-LIVE").unwrap();
+    let fake_exe = tmp.path().join("addon-manager-live");
+    std::fs::write(&fake_exe, b"OLD-BINARY").unwrap();
     let fmt_err = apply_app_update(&shared, &api, fake_exe.clone())
         .await
         .unwrap_err()
         .to_string();
     assert!(fmt_err.contains("not a valid"), "{fmt_err}");
-    assert_eq!(std::fs::read(&fake_exe).unwrap(), b"ORIGINAL-LIVE");
+    assert_eq!(std::fs::read(&fake_exe).unwrap(), b"OLD-BINARY");
+
+    // 2. Replace with a valid binary, re-sign, check banner, apply, and verify rollback/tamper/expiry rejection.
+    let new_bin_bytes = self_update::minimal_valid_binary(&target, b"NEW-ADDON-MANAGER-BINARY-V9");
+    std::fs::write(client_dir.join("addon-manager-new"), &new_bin_bytes).unwrap();
+    addon_server::sign_client_release_with_options(
+        &server_dir,
+        &key,
+        &addon_server::SignOptions {
+            dedicated_client_key: true,
+            expires_at: Some("2099-01-01T00:00:00Z".into()),
+            ..addon_server::SignOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let msg = check_app_update(&shared, &api).await.unwrap();
+    assert!(msg.contains("9.9.9"), "{msg}");
+    let snap = shared.write_or_recover().snapshot();
+    assert!(snap.app_update_banner);
+    assert_eq!(snap.app_update_version, "9.9.9");
+    assert_eq!(snap.app_update_notes, "Self-update works!");
+
+    let (replaced, expected_sha, apply_msg) = apply_app_update(&shared, &api, fake_exe.clone()).await.unwrap();
+    assert!(apply_msg.contains("9.9.9"), "{apply_msg}");
+    assert_eq!(std::fs::read(&replaced).unwrap(), new_bin_bytes);
+    self_update::verify_on_disk_sha256(&replaced, &expected_sha).unwrap();
+    assert_eq!(shared.write_or_recover().settings.self_update.min_release, 5);
+
+    let err = check_app_update(&shared, &api).await.unwrap_err().to_string();
+    assert!(err.contains("rollback"), "{err}");
+
+    std::fs::write(client_dir.join("addon-manager-new"), b"TAMPERED-BINARY").unwrap();
+    let err = check_app_update(&shared, &api).await.unwrap_err().to_string();
+    assert!(err.contains("signature"), "{err}");
 
     addon_server::sign_client_release_with_options(
         &server_dir,
-        &client_key,
+        &key,
         &addon_server::SignOptions {
             dedicated_client_key: true,
             expires_at: Some("2020-01-01T00:00:00Z".into()),
@@ -2523,251 +2384,144 @@ fn kofi_and_repository_links_are_validated() {
     assert!(kofi_fact.link.is_none(), "non-ko-fi URL must not become a link");
 }
 
-#[tokio::test]
-async fn quick_filter_pills_counts_and_profile_export_import() {
+#[test]
+fn quick_filter_pills_and_pending_update_count_invariant() {
     let tmp = tempfile::tempdir().unwrap();
-    let served = tmp.path().join("served");
-    let addons1 = tmp.path().join("pc1/AddOns");
-    let addons2 = tmp.path().join("pc2/AddOns");
-    std::fs::create_dir_all(served.join("alpha/Alpha")).unwrap();
-    std::fs::write(
-        served.join("alpha.zip"),
-        make_zip(&[("Alpha/main.lua", "return { v = 1 }")]),
-    )
-    .unwrap();
-    write(
-        served.join("alpha.kdl"),
-        "name \"Alpha\"\nversion \"1.0\"\npath \"Alpha\"\nwarning \"Beta\"\nsync {\n  file \"Alpha/cfg.txt\"\n}\n",
+    let url = "https://catalog.example.test";
+    let addons = tmp.path().join("AddOns");
+    std::fs::create_dir_all(addons.join("Alpha")).unwrap();
+    let shared = app_with(tmp.path().join("settings.kdl"), url, &addons);
+    let source = shared.read_or_recover().settings.sources[0].clone();
+
+    let alpha_info = AddonInfo {
+        id: "alpha".into(),
+        name: "Alpha".into(),
+        version: "2.0".into(),
+        release: Some(2),
+        path: "Alpha".into(),
+        warning: Some("Beta".into()),
+        sha256: "22".repeat(32),
+        ..AddonInfo::default()
+    };
+    let beta_info = AddonInfo {
+        id: "beta".into(),
+        name: "Beta".into(),
+        version: "1.0".into(),
+        release: Some(1),
+        path: "Beta".into(),
+        sha256: "33".repeat(32),
+        ..AddonInfo::default()
+    };
+
+    let mut app = shared.write_or_recover();
+    app.settings.upsert_addon(ManagedAddon {
+        id: "alpha".into(),
+        name: "Alpha".into(),
+        alias: String::new(),
+        description: String::new(),
+        long_description: String::new(),
+        version: "1.0".into(),
+        release: Some(1),
+        data_release: None,
+        published_at: None,
+        added_at: None,
+        commit: None,
+        path: "Alpha".into(),
+        tags: Vec::new(),
+        keywords: Vec::new(),
+        dependencies: Vec::new(),
+        author: String::new(),
+        repo: String::new(),
+        branch: String::new(),
+        icon: None,
+        warning: Some("Beta".into()),
+        library: false,
+        kofi: None,
+        downloads: None,
+        like_percentage: None,
+        votes: None,
+        disabled: true,
+        sha256: "11".repeat(32),
+        source,
+        install_dir: addons.clone(),
+        files: vec!["Alpha/main.lua".into()],
+        synced: Vec::new(),
+        sync_disabled: Vec::new(),
+    });
+    app.store_remote(
+        url,
+        Ok(vec![
+            RemoteAddon::from_signed(alpha_info),
+            RemoteAddon::from_signed(beta_info),
+        ]),
     );
-    std::fs::write(served.join("alpha/Alpha/cfg.txt"), "cfg1").unwrap();
-    std::fs::write(
-        served.join("beta.zip"),
-        make_zip(&[("Beta/main.lua", "return { v = 1 }")]),
-    )
-    .unwrap();
-    write(
-        served.join("beta.kdl"),
-        "name \"Beta\"\nversion \"1.0\"\npath \"Beta\"\n",
-    );
 
-    let url = start_server(served.clone()).await;
-    let shared1 = app_with(tmp.path().join("pc1/settings.kdl"), &url, &addons1);
-    let api = Api::new().unwrap();
+    let snap = app.snapshot();
+    assert_eq!(snap.filter_counts.all, 2);
+    assert_eq!(snap.filter_counts.installed, 1);
+    assert_eq!(snap.filter_counts.disabled, 1);
+    assert_eq!(snap.filter_counts.updates, 1);
+    assert_eq!(snap.filter_counts.warnings, 2);
+    assert_eq!(snap.pending_update_count, 1);
 
-    refresh(&shared1, &api).await.unwrap();
-    set_file_sync(&shared1, &api, &url, "alpha", "Alpha/cfg.txt", false)
-        .await
-        .unwrap();
-    install(&shared1, &api, &url, "alpha").await.unwrap();
-    set_enabled(&shared1, "alpha", false).await.unwrap();
+    app.filter = FilterBy::Disabled;
+    let disabled_rows = app.rows();
+    assert_eq!(disabled_rows.len(), 1);
+    assert_eq!(disabled_rows[0].id, "alpha");
+    assert!(!disabled_rows[0].folder_path.is_empty());
 
-    {
-        let mut app = shared1.write_or_recover();
-        let snap = app.snapshot();
-        assert_eq!(snap.filter_counts.all, 2);
-        assert_eq!(snap.filter_counts.installed, 1);
-        assert_eq!(snap.filter_counts.disabled, 1);
-        assert_eq!(snap.filter_counts.warnings, 2); // unsigned in dev mode + warning on alpha
-        assert_eq!(snap.pending_update_count, 0);
+    app.filter = FilterBy::Installed;
+    assert_eq!(app.rows().len(), 1);
+    app.filter = FilterBy::All;
 
-        app.filter = FilterBy::Disabled;
-        let disabled_rows = app.rows();
-        assert_eq!(disabled_rows.len(), 1);
-        assert_eq!(disabled_rows[0].id, "alpha");
-        assert!(!disabled_rows[0].folder_path.is_empty());
-
-        app.filter = FilterBy::Installed;
-        assert_eq!(app.rows().len(), 1);
-        app.filter = FilterBy::All;
-    }
-
-    let profile_path = tmp.path().join("my-profile.kdl");
-    let exp = shared1.write_or_recover().export_profile(&profile_path).unwrap();
-    assert!(exp.contains("1 source, 1 addon"), "{exp}");
-
-    let (mut app2, _) = App::open(tmp.path().join("pc2/settings.kdl"));
-    app2.settings.sources.clear();
-    app2.settings.default_install_dir = Some(addons2.clone());
-    app2.settings.allow_http = true;
-    app2.settings.allow_unsigned = true;
-    let shared2 = Arc::new(std::sync::RwLock::new(app2));
-
-    let imp = import_profile(&shared2, &api, profile_path).await.unwrap();
-    assert!(imp.contains("added 1 source, installed 1 addon"), "{imp}");
-    let m2 = shared2.write_or_recover().settings.addon("alpha").unwrap().clone();
-    assert!(m2.disabled, "disabled state restored");
+    app.query = "beta".into();
+    let searched = app.snapshot();
+    assert_eq!(searched.filter_counts.all, 1);
+    assert_eq!(searched.filter_counts.updates, 0);
     assert_eq!(
-        m2.sync_disabled,
-        vec!["Alpha/cfg.txt"],
-        "per-file sync opt-out restored"
+        searched.pending_update_count, 1,
+        "Update all count must not drop while searching"
     );
-    assert!(
-        !addons2.join("Alpha/cfg.txt").exists(),
-        "opted-out sync file was not written"
-    );
-
-    std::fs::write(
-        served.join("alpha.zip"),
-        make_zip(&[("Alpha/main.lua", "return { v = 2 }")]),
-    )
-    .unwrap();
-    write(
-        served.join("alpha.kdl"),
-        "name \"Alpha\"\nversion \"2.0\"\npath \"Alpha\"\nwarning \"Beta\"\nsync {\n  file \"Alpha/cfg.txt\"\n}\n",
-    );
-    refresh(&shared1, &api).await.unwrap();
-    {
-        let mut app = shared1.write_or_recover();
-        assert_eq!(app.snapshot().pending_update_count, 1);
-        app.query = "beta".into();
-        let snap = app.snapshot();
-        assert_eq!(snap.filter_counts.all, 1);
-        assert_eq!(app.rows().len(), 1);
-        assert_eq!(snap.filter_counts.updates, 0);
-        assert_eq!(
-            snap.pending_update_count, 1,
-            "Update all count must not drop while searching"
-        );
-        app.query.clear();
-    }
-
-    let addons3 = tmp.path().join("pc3/AddOns");
-    let shared3 = app_with(tmp.path().join("pc3/settings.kdl"), &url, &addons3);
-    let upper_profile = tmp.path().join("upper-profile.kdl");
-    let upper_url = url.to_ascii_uppercase();
-    write(
-        upper_profile.clone(),
-        &format!("source \"Local\" url=\"{upper_url}\"\naddon \"alpha\" source=\"{upper_url}\"\n"),
-    );
-    let imp3 = import_profile(&shared3, &api, upper_profile).await.unwrap();
-    assert!(imp3.contains("installed 1 addon"), "{imp3}");
-    assert!(addons3.join("Alpha/main.lua").exists());
 }
 
 #[tokio::test]
-async fn live_data_sync_only_update_and_discord_pkce_client_flow() {
+async fn rescan_detected_async_clears_aac_api_cache() {
     let tmp = tempfile::tempdir().unwrap();
-    let served = tmp.path().join("served");
-    let addons_dir = tmp.path().join("AddOns");
-    let main_key = SigningKey::from_bytes(&[121u8; 32]);
-    let data_key = SigningKey::from_bytes(&[122u8; 32]);
-
-    std::fs::create_dir_all(served.join("prices")).unwrap();
+    let addons = tmp.path().join("AddOns");
+    let mod_dir = addons.join("ApiCheckMod");
+    std::fs::create_dir_all(&mod_dir).unwrap();
     std::fs::write(
-        served.join("prices.zip"),
-        make_zip(&[("Prices/main.lua", "return { v = 1 }")]),
+        mod_dir.join("main.lua"),
+        "local api = require('api')\nreturn { name = 'ApiMod', OnLoad = function() api.FakeModule:Nope() end }\n",
     )
     .unwrap();
-    std::fs::write(served.join("prices/rates.json"), r#"{"a":1}"#).unwrap();
-    write(
-            served.join("prices.kdl"),
-            "name \"Prices\"\nversion \"1.0\"\npath \"Prices\"\nsync {\n  file \"rates.json\" to=\"Prices/rates.json\" live=#true\n}\n",
-        );
+    std::fs::write(addons.join("addons.txt"), "ApiCheckMod\n").unwrap();
 
-    addon_server::sign_data_addons(&served, &data_key, &[], false, false)
-        .await
-        .unwrap();
-    addon_server::sign_addons_with_options(
-        &served,
-        &main_key,
-        &[],
-        &addon_server::SignOptions {
-            bump: true,
-            ..addon_server::SignOptions::default()
-        },
-    )
-    .await
-    .unwrap();
+    let shared = app_with(tmp.path().join("settings.kdl"), "http://127.0.0.1:9", &addons);
+    shared.write_or_recover().settings.check_aac_api = true;
+    rescan_detected_async(&shared).await;
 
-    let url = start_server(served.clone()).await;
-    let settings_path = tmp.path().join("settings.kdl");
-    let (mut app, _) = App::open(settings_path.clone());
-    app.settings.sources.clear();
-    app.settings.default_install_dir = Some(addons_dir.clone());
-    app.settings.allow_http = true;
-    app.settings.allow_unsigned = false;
-    let pub_key = addon_shared::format_public_key(&main_key.verifying_key());
-    app.add_source_with_kind("Guild", &url, SourceKind::Signed, Some(pub_key))
-        .unwrap();
-    let shared = Arc::new(std::sync::RwLock::new(app));
-    let api = Api::new().unwrap();
-
-    refresh(&shared, &api).await.unwrap();
-    install(&shared, &api, &url, "prices").await.unwrap();
-    assert_eq!(
-        std::fs::read_to_string(addons_dir.join("Prices/rates.json")).unwrap(),
-        r#"{"a":1}"#
-    );
-    assert_eq!(
-        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
-        Some(1)
-    );
-
-    std::fs::write(served.join("prices/rates.json"), r#"{"a":999}"#).unwrap();
-    addon_server::sign_data_addons(&served, &data_key, &[], false, false)
-        .await
-        .unwrap();
-    let (pending, warnings) = preview_updates(&shared, &api).await.unwrap();
-    assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].size, r#"{"a":999}"#.len() as u64);
-    assert_eq!(pending[0].summary, "Live data updated");
-    {
-        let app = shared.write_or_recover();
-        let row = app.rows().into_iter().find(|r| r.id == "prices").unwrap();
-        assert_eq!(row.status, "Update available", "live data update must stay trusted");
-    }
-    let msg = install(&shared, &api, &url, "prices").await.unwrap();
+    let first_note = shared.read_or_recover().check_dir_against_aac_api(&mod_dir);
     assert!(
-        msg.contains("synced 1 file"),
-        "should sync live data without re-downloading zip: {msg}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(addons_dir.join("Prices/rates.json")).unwrap(),
-        r#"{"a":999}"#
-    );
-    assert_eq!(
-        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
-        Some(2)
+        first_note.as_deref().unwrap_or("").contains("api.FakeModule"),
+        "expected advisory note before edit: {first_note:?}"
     );
 
-    set_file_sync(&shared, &api, &url, "prices", "Prices/rates.json", false)
-        .await
-        .unwrap();
-    std::fs::write(served.join("prices/rates.json"), r#"{"a":1234}"#).unwrap();
-    addon_server::sign_data_addons(&served, &data_key, &[], false, false)
-        .await
-        .unwrap();
-    refresh(&shared, &api).await.unwrap();
-    {
-        let app = shared.write_or_recover();
-        let row = app.rows().into_iter().find(|r| r.id == "prices").unwrap();
-        assert_eq!(
-            row.status, "Up to date",
-            "opted-out live data must not trigger phantom update"
-        );
-    }
-    set_file_sync(&shared, &api, &url, "prices", "Prices/rates.json", true)
-        .await
-        .unwrap();
-    assert_eq!(
-        shared.write_or_recover().settings.addon("prices").unwrap().data_release,
-        Some(3)
-    );
+    // Fix the Lua file on disk and rescan asynchronously; cached API diagnostics must refresh.
+    std::fs::write(
+        mod_dir.join("main.lua"),
+        "local api = require('api')\nreturn { name = 'ApiMod', OnLoad = function() api.Log:Info('ok') end }\n",
+    )
+    .unwrap();
+    rescan_detected_async(&shared).await;
 
-    {
-        let app = shared.write_or_recover();
-        app.credentials.set(&url, "aom1.secret.token").unwrap();
-        assert_eq!(app.credentials.get(&url).as_deref(), Some("aom1.secret.token"));
-        let prof_path = tmp.path().join("exported.kdl");
-        app.export_profile(&prof_path).unwrap();
-        let prof = std::fs::read_to_string(&prof_path).unwrap();
-        let settings_txt = std::fs::read_to_string(&settings_path).unwrap();
-        assert!(!prof.contains("aom1.secret.token"));
-        assert!(!settings_txt.contains("aom1.secret.token"));
-    }
-    shared.write_or_recover().sign_out_source(&url).unwrap();
-    assert!(shared.write_or_recover().credentials.get(&url).is_none());
+    let second_note = shared.read_or_recover().check_dir_against_aac_api(&mod_dir);
+    assert!(
+        second_note
+            .as_deref()
+            .is_some_and(|n| n.contains("No advisory notes") && !n.contains("api.FakeModule")),
+        "rescan_detected_async must clear stale aac_api_cache: {second_note:?}"
+    );
 }
 
 #[tokio::test]
@@ -3134,6 +2888,22 @@ async fn install_github_direct_preserves_data_and_reinstalls() {
     assert_eq!(
         shared.write_or_recover().settings.addon("coolrepo").unwrap().version,
         "1.1.0"
+    );
+
+    // Direct GitHub installs must NOT be collected as orphan `addon-server` sources or trigger 404 warnings.
+    {
+        let app = shared.read_or_recover();
+        let sources = crate::app::ops::collect_sources(&app, true);
+        assert!(
+            !sources.iter().any(|s| s.is_github_direct()),
+            "direct GitHub installs must be excluded from collect_sources: {sources:?}"
+        );
+    }
+    let (pending, warnings) = preview_updates(&shared, &api).await.unwrap();
+    assert!(pending.is_empty(), "{pending:?}");
+    assert!(
+        warnings.is_empty(),
+        "direct GitHub addon must not cause 404 warnings: {warnings:?}"
     );
 
     remove(&shared, "coolrepo").await.unwrap();

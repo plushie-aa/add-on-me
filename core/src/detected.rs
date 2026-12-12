@@ -798,4 +798,54 @@ return addon
             Some("# Updated README with more content\n")
         );
     }
+
+    #[test]
+    fn uppercase_main_lua_symlink_invalidation_and_parallel_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let addons = dir.path().join("Addon");
+
+        // 10 folders (>= 8 triggers parallel thread-scoped scan in `scan_cached`), including
+        // one with uppercase `Main.lua` that is NOT listed in `addons.txt`.
+        for i in 0..9 {
+            let folder = addons.join(format!("Mod_{i:02}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("main.lua"),
+                format!("return {{ name = 'Mod {i}', version = '1.{i}', OnLoad = function() end }}\n"),
+            )
+            .unwrap();
+        }
+        let upper_dir = addons.join("UpperMain");
+        fs::create_dir_all(&upper_dir).unwrap();
+        fs::write(
+            upper_dir.join("Main.lua"),
+            "return { name = 'Upper Case', version = '0.9', OnLoad = function() end }\n",
+        )
+        .unwrap();
+
+        let mut cache = ScanCache::default();
+        let found = scan_cached(&addons, None, &mut cache);
+        assert_eq!(found.len(), 10);
+        let upper = found.iter().find(|d| d.folder == "UpperMain").unwrap();
+        assert!(!upper.in_addons_txt);
+        assert_eq!(upper.lua_meta().and_then(|m| m.name.as_deref()), Some("Upper Case"));
+
+        // Replacing `Main.lua` with a symlink must invalidate the cache and report `Invalid`, not `Missing`.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let external = outside.path().join("ext.lua");
+            fs::write(&external, "return { name = 'Escaped', OnLoad = function() end }\n").unwrap();
+            fs::remove_file(upper_dir.join("Main.lua")).unwrap();
+            std::os::unix::fs::symlink(&external, upper_dir.join("Main.lua")).unwrap();
+
+            let rescan = scan_cached(&addons, None, &mut cache);
+            let upper_after = rescan.iter().find(|d| d.folder == "UpperMain").unwrap();
+            assert!(
+                matches!(upper_after.main_lua, MainLuaStatus::Invalid(_)),
+                "symlinked Main.lua must be Invalid, got {:?}",
+                upper_after.main_lua
+            );
+        }
+    }
 }

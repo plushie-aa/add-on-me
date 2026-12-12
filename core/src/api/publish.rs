@@ -493,3 +493,91 @@ fn validate_url_id_segment<'a>(raw: &'a str, label: &str) -> Result<&'a str> {
     }
     Ok(trimmed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use addon_shared::publish::PublishStatus;
+    use axum::{http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+
+    #[test]
+    fn subpath_urls_and_id_segment_validation() {
+        let root_url = publish_segments_url(
+            "https://addons.example.com",
+            &["api", "publish", "review", "sub_1", "files"],
+        )
+        .unwrap();
+        assert_eq!(
+            root_url.as_str(),
+            "https://addons.example.com/api/publish/review/sub_1/files"
+        );
+
+        // Subpath-hosted servers must NOT get a double slash (`//api/publish/...`).
+        let sub_url = publish_segments_url(
+            "https://addons.example.com/guild/addons",
+            &["api", "publish", "addon", "my-mod", "history"],
+        )
+        .unwrap();
+        assert_eq!(
+            sub_url.as_str(),
+            "https://addons.example.com/guild/addons/api/publish/addon/my-mod/history"
+        );
+        assert!(!sub_url.path().contains("//"), "{}", sub_url.path());
+
+        assert_eq!(validate_url_id_segment("  sub_123  ", "id").unwrap(), "sub_123");
+        for bad in ["", "   ", ".", "..", "a/b", r"a\b", "a?b", "a#b", "a\nb", "a\0b"] {
+            assert!(validate_url_id_segment(bad, "id").is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subpath_publish_status_404_fallback_and_redirect_refusal() {
+        let app = Router::new()
+            .route(
+                "/guild/addons/api/publish/status",
+                get(|| async {
+                    Json(PublishStatus {
+                        enabled: true,
+                        is_reviewer: true,
+                        ..PublishStatus::default()
+                    })
+                }),
+            )
+            .route("/disabled/api/publish/status", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/redir/api/publish/status",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "https://evil.example/")],
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api = Api::new().unwrap();
+        let ok = api
+            .publish_status(&format!("http://{addr}/guild/addons"), "tok", true)
+            .await
+            .unwrap();
+        assert!(ok.enabled && ok.is_reviewer);
+
+        // 404 maps cleanly to disabled default status.
+        let disabled = api
+            .publish_status(&format!("http://{addr}/disabled"), "tok", true)
+            .await
+            .unwrap();
+        assert!(!disabled.enabled);
+
+        // Redirects are refused.
+        let err = api
+            .publish_status(&format!("http://{addr}/redir"), "tok", true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("redirected"), "{err}");
+    }
+}
