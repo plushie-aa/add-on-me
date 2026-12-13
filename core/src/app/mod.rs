@@ -986,31 +986,45 @@ impl App {
                 if primary_bundled.is_none() {
                     primary_bundled = Some(live_url.clone());
                 }
-                let already_signed_in = self
-                    .source_auth
-                    .get(&live_url)
-                    .is_some_and(|a| a.user.is_some() && a.status.as_deref() != Some("forbidden"));
-                if already_signed_in {
-                    continue;
-                }
                 if hinted_urls.contains(&live_url.to_ascii_lowercase()) {
-                    self.bundled_discord_hinted.insert(live_url.clone());
-                    if !self.bundled_discord_queue.contains(&live_url) {
-                        self.bundled_discord_queue.push(live_url);
+                    let already_signed_in = self
+                        .source_auth
+                        .get(&live_url)
+                        .is_some_and(|a| a.user.is_some() && a.status.as_deref() != Some("forbidden"));
+                    if !already_signed_in {
+                        self.bundled_discord_hinted.insert(live_url.clone());
+                        if !self.bundled_discord_queue.contains(&live_url) {
+                            self.bundled_discord_queue.push(live_url);
+                        }
                     }
-                } else if let Some(ai) = self.source_auth.get(&live_url) {
-                    if ai.enabled && ai.required && ai.user.is_none() && !self.bundled_discord_queue.contains(&live_url)
-                    {
-                        self.bundled_discord_queue.push(live_url);
-                    }
-                } else if !self.bundled_auth_check_urls.contains(&live_url) {
-                    self.bundled_auth_check_urls.push(live_url);
+                } else {
+                    self.queue_discord_onboarding_check(&live_url);
                 }
             }
             self.bundled_discord_total = self.bundled_discord_queue.len();
             self.bundled_install_banner_url = primary_bundled;
         }
         res
+    }
+
+    /// Watches a newly added signed source so the guided Discord sign-in modal opens
+    /// immediately if `/api/auth/info` reports required Discord authentication.
+    fn queue_discord_onboarding_check(&mut self, url: &str) {
+        let already_signed_in = self
+            .source_auth
+            .get(url)
+            .is_some_and(|a| a.user.is_some() && a.status.as_deref() != Some("forbidden"));
+        if already_signed_in {
+            return;
+        }
+        if let Some(ai) = self.source_auth.get(url) {
+            if ai.enabled && ai.required && ai.user.is_none() && !self.bundled_discord_queue.iter().any(|u| u == url) {
+                self.bundled_discord_queue.push(url.to_string());
+                self.bundled_discord_total = self.bundled_discord_total.max(self.bundled_discord_queue.len());
+            }
+        } else if !self.bundled_auth_check_urls.iter().any(|u| u == url) {
+            self.bundled_auth_check_urls.push(url.to_string());
+        }
     }
 
     /// Dismisses the inline "Install all addons" starter banner for a bundled server.
@@ -1632,6 +1646,7 @@ impl App {
             }
             (SourceKind::Signed, None) => format!("Added {name} without a publisher key (development only)."),
         };
+        let saved_url = url.clone();
         let new_source = Source {
             name,
             url,
@@ -1644,7 +1659,11 @@ impl App {
         } else {
             self.settings.sources.push(new_source);
         }
-        self.save_msg(message)
+        let res = self.save_msg(message);
+        if res.is_ok() && kind == SourceKind::Signed {
+            self.queue_discord_onboarding_check(&saved_url);
+        }
+        res
     }
 
     pub fn set_source_auto_update(&mut self, index: usize, enabled: bool) -> Result<String> {

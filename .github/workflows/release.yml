@@ -11,6 +11,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Use fat LTO on GitHub's 16 GiB CI runners for smaller release binaries while local builds keep `thin`.
+  CARGO_PROFILE_RELEASE_LTO: fat
 
 jobs:
   build-windows:

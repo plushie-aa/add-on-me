@@ -1,6 +1,6 @@
 [package]
 name = "addon-core"
-description = "Core non-GUI addon management, signing, publishing, and self-update library for add on me"
+description = "addon management, signing, publishing, and self-update library for add on me"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

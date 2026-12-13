@@ -25,7 +25,7 @@ const SAFE_IMAGE_HOSTS: &[&str] = &[
     "i.imgur.com",
 ];
 
-/// Exact `(scheme, host, port)` origin allowed for image fetches.
+/// Exact origin allowed for image fetches.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AllowedOrigin {
     pub scheme: String,
@@ -100,7 +100,7 @@ pub enum ImageData {
     Compressed(Vec<u8>),
 }
 
-/// Validated image ready to convert into a Slint `Image` on the UI thread.
+/// Validated image ready to convert into a Slint `Image`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     pub width: u32,

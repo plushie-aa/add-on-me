@@ -3298,4 +3298,60 @@ async fn bundled_onboarding_welcome_inline_autostart_and_install_all_banner() {
     assert!(env.addons.join("RaidHud/main.lua").exists());
     assert!(env.addons.join("LootTrack/main.lua").exists());
     assert!(shared.read_or_recover().snapshot().bundled_install_banner.is_none());
+
+    // Manually added signed sources (and profile-imported sources) also open the guided Discord
+    // sign-in modal when `/api/auth/info` reports required Discord authentication, and stay quiet
+    // when authentication is optional.
+    let (mut manual_app, _) = App::open(env.tmp.path().join("settings_manual.kdl"));
+    manual_app
+        .add_source_with_kind(
+            "Private Guild",
+            "https://private.guild.example",
+            SourceKind::Signed,
+            Some(pub_key.clone()),
+        )
+        .unwrap();
+    manual_app
+        .add_source_with_kind(
+            "Public Guild",
+            "https://public.guild.example",
+            SourceKind::Signed,
+            Some(pub_key),
+        )
+        .unwrap();
+    let priv_src = manual_app
+        .source_by_url("https://private.guild.example")
+        .unwrap()
+        .clone();
+    let pub_src = manual_app
+        .source_by_url("https://public.guild.example")
+        .unwrap()
+        .clone();
+    manual_app.apply_auth_info(
+        &pub_src,
+        Some(addon_shared::AuthInfo {
+            enabled: true,
+            required: false,
+            provider: Some("discord".into()),
+            ..addon_shared::AuthInfo::default()
+        }),
+    );
+    manual_app.apply_auth_info(
+        &priv_src,
+        Some(addon_shared::AuthInfo {
+            enabled: true,
+            required: true,
+            provider: Some("discord".into()),
+            ..addon_shared::AuthInfo::default()
+        }),
+    );
+    manual_app.finish_bundled_auth_check_for(&[priv_src, pub_src]);
+    let manual_prompt = manual_app
+        .snapshot()
+        .bundled_discord_prompt
+        .expect("manually added required-Discord server should open guided sign-in modal");
+    assert_eq!(manual_prompt.source_url, "https://private.guild.example");
+    assert_eq!((manual_prompt.step, manual_prompt.total), (1, 1));
+    manual_app.skip_bundled_discord_prompt();
+    assert!(manual_app.snapshot().bundled_discord_prompt.is_none());
 }

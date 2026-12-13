@@ -1,6 +1,6 @@
 [package]
 name = "addon-server"
-description = "Axum server that hands out addon .zip files"
+description = "Axum server that serves addons"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,6 @@ license.workspace = true
 addon-shared.workspace = true
 anyhow.workspace = true
 axum = "0.8"
-# TLS with rustls on the aws-lc-rs crypto provider (the same one reqwest uses in the client).
 axum-server = { version = "0.9", features = ["tls-rustls"] }
 base64.workspace = true
 clap = { version = "4", features = ["derive", "env"] }

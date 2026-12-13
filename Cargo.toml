@@ -19,12 +19,13 @@ debug = false
 codegen-units = 64
 
 [profile.release]
+opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
 [profile.release.package.addon-ui]
-codegen-units = 16
+opt-level = "z"
 
 [workspace.dependencies]
 addon-shared = { path = "shared" }

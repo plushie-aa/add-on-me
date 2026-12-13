@@ -1,4 +1,4 @@
-//! Manages `addons.txt` load order (one addon folder name per line).
+//! Manages `addons.txt`
 
 use std::{
     collections::HashMap,
