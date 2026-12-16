@@ -88,11 +88,24 @@ impl App {
 
     /// Removes a source without uninstalling its addons.
     pub fn remove_source(&mut self, index: usize) -> Result<String> {
+        if let Some(msg) = &self.save_blocked {
+            bail!("{msg}");
+        }
         if index >= self.settings.sources.len() {
             bail!("no source selected");
         }
         let removed = self.settings.sources.remove(index);
         self.remote.remove(&removed.url);
+        self.source_last_fetched.remove(&removed.url);
+        self.expanded_sections.remove(&removed.url);
+        let expanded_prefix = format!("{}|", removed.url);
+        if self
+            .expanded_key
+            .as_deref()
+            .is_some_and(|k| k.starts_with(&expanded_prefix))
+        {
+            self.expanded_key = None;
+        }
         self.trust_cache.lock_or_recover().remove(&removed.url);
         self.source_trust_cache.lock_or_recover().remove(&removed.url);
         self.remote_tag_cache.lock_or_recover().remove(&removed.url);

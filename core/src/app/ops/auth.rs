@@ -108,19 +108,6 @@ pub async fn poll_discord_login_once(
     Ok(Some(user))
 }
 
-pub(crate) fn collect_sources(app: &App, include_orphans: bool) -> Vec<Source> {
-    let mut sources: Vec<Source> = app.settings.sources.clone();
-    if include_orphans {
-        for m in app
-            .settings
-            .addons
-            .iter()
-            .filter(|m| m.source.local_path().is_none() && !m.source.is_github_direct())
-        {
-            if !sources.iter().any(|s| s.url == m.source.url) {
-                sources.push(m.source.clone());
-            }
-        }
-    }
-    sources
+pub(crate) fn collect_sources(app: &App) -> Vec<Source> {
+    app.settings.sources.clone()
 }

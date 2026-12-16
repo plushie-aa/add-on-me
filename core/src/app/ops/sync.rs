@@ -457,7 +457,7 @@ pub async fn sync_all_changed_files(shared: &Shared, api: &Api) -> (Vec<String>,
             .addons
             .iter()
             .filter_map(|m| {
-                let source = app.source_for(&m.source);
+                let source = app.source_by_url(&m.source.url)?.clone();
                 if source.kind != SourceKind::Signed {
                     return None;
                 }
@@ -540,22 +540,23 @@ pub async fn set_file_sync(
         } else {
             source_url
         };
-        let source = app.source_for(&m.source);
-        let remote_file = app
-            .remote
-            .get(src_url)
-            .and_then(|r| r.as_ref().ok())
-            .and_then(|list| list.iter().find(|r| r.info.id == id))
-            .filter(|r| !matches!(app.trust_uncached(&source, &r.info), Trust::Rejected(_)))
-            .and_then(|r| {
-                r.info
-                    .sync
-                    .iter()
-                    .find(|f| f.target.eq_ignore_ascii_case(target))
-                    .map(|f| (r.info.clone(), f.clone()))
-            });
+        let source = app.source_by_url(src_url).cloned();
+        let remote_file = source.as_ref().and_then(|source| {
+            app.remote
+                .get(src_url)
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|list| list.iter().find(|r| r.info.id == id))
+                .filter(|r| !matches!(app.trust_uncached(source, &r.info), Trust::Rejected(_)))
+                .and_then(|r| {
+                    r.info
+                        .sync
+                        .iter()
+                        .find(|f| f.target.eq_ignore_ascii_case(target))
+                        .map(|f| (source.clone(), r.info.clone(), f.clone()))
+                })
+        });
 
-        let Some((info, sync_file)) = remote_file else {
+        let Some((source, info, sync_file)) = remote_file else {
             m.set_sync_disabled(target, false);
             app.settings.upsert_addon(m);
             app.save()?;

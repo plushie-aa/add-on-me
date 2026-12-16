@@ -525,7 +525,7 @@ impl App {
             bail!("{url} is not an https:// address");
         }
         if !self.settings.allow_http {
-            bail!("{url} uses plain http:// — use https:// or enable \"Allow plain http\" in Settings → Advanced.");
+            bail!("{url} uses plain http://; use https:// or enable \"Allow plain http\" in Settings → Advanced.");
         }
         Ok(())
     }
@@ -624,7 +624,7 @@ impl App {
         if has_local && self.last_check.is_none_or(|t| t.elapsed() >= user_interval) {
             return true;
         }
-        ops::collect_sources(self, true)
+        ops::collect_sources(self)
             .iter()
             .any(|s| self.source_background_poll_due(s, api))
     }

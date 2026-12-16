@@ -571,7 +571,7 @@ pub async fn preview_updates(shared: &Shared, api: &Api) -> Result<(Vec<PendingU
     let (sources, addons) = {
         let app = shared.read_or_recover();
         app.media.write_or_recover().clear_readmes();
-        (collect_sources(&app, true), app.settings.addons.clone())
+        (collect_sources(&app), app.settings.addons.clone())
     };
     let fetched = fetch_all_sources(shared, api, &sources).await?;
     shared.write_or_recover().last_refreshed = Some(std::time::Instant::now());
@@ -774,7 +774,7 @@ async fn update_selected_inner(
         let mut app = shared.write_or_recover();
         let now = std::time::Instant::now();
         app.last_check = Some(now);
-        let all_sources = collect_sources(&app, true);
+        let all_sources = collect_sources(&app);
         let due_sources: Vec<Source> = if background {
             all_sources
                 .into_iter()

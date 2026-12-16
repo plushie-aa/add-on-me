@@ -149,7 +149,7 @@ fn apply_refresh_results(app: &mut App, sources: &[Source], results: Vec<SourceF
 /// Fetches the selected source's addon list.
 pub async fn refresh(shared: &Shared, api: &Api) -> Result<String> {
     rescan_detected_async(shared).await;
-    let sources = collect_sources(&shared.read_or_recover(), false);
+    let sources = collect_sources(&shared.read_or_recover());
     let local = refresh_local(shared).await;
     if sources.is_empty() {
         let mut app = shared.write_or_recover();

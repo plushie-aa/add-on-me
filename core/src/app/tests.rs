@@ -2230,7 +2230,7 @@ async fn install_github_direct_preserves_data_and_reinstalls() {
         "1.1.0"
     );
 
-    let sources = crate::app::ops::collect_sources(&shared.read_or_recover(), true);
+    let sources = crate::app::ops::collect_sources(&shared.read_or_recover());
     assert!(!sources.iter().any(|s| s.is_github_direct()), "{sources:?}");
     let (pending, warnings) = preview_updates(&shared, &env.api).await.unwrap();
     assert!(pending.is_empty() && warnings.is_empty(), "{pending:?} {warnings:?}");
@@ -3698,4 +3698,37 @@ fn cancel_readme_fetch_clears_loading_without_clearing_loaded() {
             .get(&("owner/repo".into(), "main".into())),
         Some(&ReadmeState::Loaded(Some("# Hello".into())))
     );
+}
+
+#[tokio::test]
+async fn removed_source_is_forgotten_during_updates_and_polls() {
+    let env = TestEnv::new();
+    let http_url = "http://127.0.0.1:3000";
+    let source = src("Local dev", http_url);
+    let mut app = env.app(vec![source.clone()], true, true);
+    app.settings.auto_update = true;
+    app.settings
+        .upsert_addon(managed("devaddon", "Dev Addon", source, &env.addons));
+    app.source_last_fetched
+        .insert(http_url.into(), std::time::Instant::now());
+    app.expanded_sections.insert(http_url.into());
+    app.expanded_key = Some(format!("{http_url}|devaddon"));
+    app.save().unwrap();
+
+    // Removing the source forgets all per-source state and disables plain http safely.
+    app.remove_source(0).unwrap();
+    app.settings.allow_http = false;
+    app.last_check = Some(std::time::Instant::now());
+    app.save().unwrap();
+    assert!(!app.source_last_fetched.contains_key(http_url));
+    assert!(!app.expanded_sections.contains(http_url));
+    assert!(app.expanded_key.is_none());
+    assert!(crate::app::ops::collect_sources(&app).is_empty());
+    assert!(!app.background_update_due(&env.api));
+
+    let shared = Arc::new(RwLock::new(app));
+    let (pending, warnings) = preview_updates(&shared, &env.api).await.unwrap();
+    assert!(pending.is_empty() && warnings.is_empty(), "{pending:?} {warnings:?}");
+    let msg = update_all(&shared, &env.api).await.unwrap();
+    assert_eq!(msg, "Everything is up to date.");
 }
