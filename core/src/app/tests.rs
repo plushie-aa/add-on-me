@@ -3355,3 +3355,347 @@ async fn bundled_onboarding_welcome_inline_autostart_and_install_all_banner() {
     manual_app.skip_bundled_discord_prompt();
     assert!(manual_app.snapshot().bundled_discord_prompt.is_none());
 }
+
+#[test]
+fn accept_bundled_preserves_state_on_error_and_queues_only_new_sources() {
+    let env = TestEnv::new();
+    let pub_key = addon_shared::format_public_key(&SigningKey::from_bytes(&[33; 32]).verifying_key());
+    let bundled_path = env.tmp.path().join("add-on-me.kdl");
+    std::fs::write(
+        &bundled_path,
+        format!(
+            r#"
+                source "Existing Guild" url="https://existing.guild.example" key="{pub_key}" require-discord=#true
+                source "Fresh Guild" url="https://fresh.guild.example" key="{pub_key}" require-discord=#true
+            "#
+        ),
+    )
+    .unwrap();
+
+    // Seed settings with "Existing Guild" already configured before opening with bundled config.
+    let mut initial = Settings::first_run();
+    initial.sources.push(Source {
+        name: "Existing Guild".into(),
+        url: "https://existing.guild.example".into(),
+        key: Some(pub_key.clone()),
+        ..Source::default()
+    });
+    initial.save(&env.settings_path).unwrap();
+
+    let (mut app, _) = App::open_with_bundled(env.settings_path.clone(), Some(&bundled_path));
+    assert!(app.pending_bundled.is_some());
+
+    // When save_blocked is set, accept fails without losing pending_bundled or mutating settings.
+    app.save_blocked = Some("settings file is broken".into());
+    assert!(app.accept_bundled_config_with_autostart(Some(false)).is_err());
+    assert!(app.pending_bundled.is_some());
+    assert!(!app.settings.autostart_prompted);
+    assert!(app.source_by_url("https://fresh.guild.example").is_none());
+    assert!(app.bundled_discord_queue.is_empty());
+    assert!(app.bundled_install_banner_url.is_none());
+
+    // Clearing save_blocked lets the retry succeed and queues only the newly added source.
+    app.save_blocked = None;
+    app.accept_bundled_config_with_autostart(Some(false)).unwrap();
+    assert!(app.pending_bundled.is_none());
+    assert!(app.source_by_url("https://fresh.guild.example").is_some());
+    assert_eq!(app.bundled_discord_queue, vec!["https://fresh.guild.example"]);
+    assert_eq!(
+        app.bundled_install_banner_url.as_deref(),
+        Some("https://fresh.guild.example")
+    );
+}
+
+#[tokio::test]
+async fn install_all_preflights_skips_unmanaged_and_counts_dependencies() {
+    let env = TestEnv::new();
+    write_addon(
+        &env.served,
+        "zzz_core_lib",
+        &[("CoreLib/main.lua", "return { lib = true }")],
+        "name \"Core Lib\"\nversion \"1.0\"\npath \"CoreLib\"\n",
+    );
+    write_addon(
+        &env.served,
+        "aaa_raid_ui",
+        &[("RaidUi/main.lua", "return { ui = true }")],
+        "name \"Raid UI\"\nversion \"1.0\"\npath \"RaidUi\"\ndependencies \"zzz_core_lib\"\n",
+    );
+    write_addon(
+        &env.served,
+        "manual_pack",
+        &[("ManualPack/main.lua", "return { from_server = true }")],
+        "name \"Manual Pack\"\nversion \"1.0\"\npath \"ManualPack\"\n",
+    );
+    let url = env.start_server().await;
+    // Place an unmanaged on-disk folder for ManualPack before scanning.
+    write(env.addons.join("ManualPack/main.lua"), "return { manual = true }");
+
+    let shared = env.shared(vec![src("Guild", &url)], true, true);
+    refresh(&shared, &env.api).await.unwrap();
+    {
+        let mut a = shared.write_or_recover();
+        a.bundled_install_banner_url = Some(url.clone());
+        // Duplicate an entry in remote to ensure install_all deduplicates IDs.
+        if let Some(Ok(list)) = a.remote.get_mut(&url) {
+            if let Some(first) = list.first().cloned() {
+                list.push(first);
+            }
+        }
+        // Preflight check 1: save_blocked fails without dismissing the banner.
+        a.save_blocked = Some("blocked".into());
+    }
+    assert!(install_all_from_source(&shared, &env.api, &url).await.is_err());
+    assert_eq!(
+        shared.read_or_recover().bundled_install_banner_url.as_deref(),
+        Some(url.as_str())
+    );
+
+    // Preflight check 2: missing default_install_dir fails without dismissing the banner.
+    {
+        let mut a = shared.write_or_recover();
+        a.save_blocked = None;
+        a.settings.default_install_dir = None;
+    }
+    assert!(install_all_from_source(&shared, &env.api, &url).await.is_err());
+    assert_eq!(
+        shared.read_or_recover().bundled_install_banner_url.as_deref(),
+        Some(url.as_str())
+    );
+
+    // Preflight check 3: disallowed plain HTTP fails without dismissing the banner.
+    {
+        let mut a = shared.write_or_recover();
+        a.settings.default_install_dir = Some(env.addons.clone());
+        a.settings.allow_http = false;
+    }
+    assert!(install_all_from_source(&shared, &env.api, &url).await.is_err());
+    assert_eq!(
+        shared.read_or_recover().bundled_install_banner_url.as_deref(),
+        Some(url.as_str())
+    );
+
+    // With preflight passing: installs raid_ui + core_lib (2 total), skips ManualPack on disk.
+    shared.write_or_recover().settings.allow_http = true;
+    let summary = install_all_from_source(&shared, &env.api, &url).await.unwrap();
+    assert!(summary.contains("Installed 2 addons"), "{summary}");
+    assert_eq!(env.read_addon("ManualPack/main.lua"), "return { manual = true }");
+    assert!(env.addons.join("RaidUi/main.lua").exists());
+    assert!(env.addons.join("CoreLib/main.lua").exists());
+    assert!(shared.read_or_recover().bundled_install_banner_url.is_none());
+}
+
+#[test]
+fn bundled_install_banner_deduplicates_multi_tag_addons_under_sort_by_tag() {
+    let env = TestEnv::new();
+    let url = "https://guild.example";
+    let mut app = env.app(vec![src("Guild", url)], false, true);
+    app.settings.selected_source = Some(url.into());
+    app.settings.sort = SortBy::Tag;
+    app.bundled_install_banner_url = Some(url.into());
+    app.remote.insert(
+        url.into(),
+        Ok(vec![RemoteAddon::from_signed(AddonInfo {
+            id: "multi".into(),
+            name: "Multi Tag".into(),
+            version: "1.0".into(),
+            path: "MultiTag".into(),
+            tags: vec!["ui".into(), "raid".into(), "combat".into()],
+            ..AddonInfo::default()
+        })]),
+    );
+    let snap = app.snapshot();
+    let banner = snap.bundled_install_banner.expect("banner should appear");
+    assert_eq!(banner.count, 1);
+}
+
+#[test]
+fn remote_tag_and_trust_caches_detect_middle_element_mutations() {
+    let env = TestEnv::new();
+    let key = SigningKey::from_bytes(&[44; 32]);
+    let url = "https://signed.example";
+    let source = signed_src("Signed", url, &key);
+    let mut app = env.app(vec![source.clone()], false, false);
+    app.settings.selected_source = Some(url.into());
+
+    let make_signed = |id: &str, tag: &str| {
+        let mut info = AddonInfo {
+            id: id.into(),
+            name: id.into(),
+            version: "1.0".into(),
+            release: Some(1),
+            path: id.into(),
+            tags: vec![tag.into()],
+            sha256: "ab".repeat(32),
+            ..AddonInfo::default()
+        };
+        info.signature = Some(addon_shared::sign(&info, &key));
+        RemoteAddon::from_signed(info)
+    };
+
+    // 5 elements: index 1 is not 0, len/2 (2), or len-1 (4), so old 3-element sampling missed it.
+    let list = vec![
+        make_signed("a0", "alpha"),
+        make_signed("a1", "beta"),
+        make_signed("a2", "gamma"),
+        make_signed("a3", "delta"),
+        make_signed("a4", "epsilon"),
+    ];
+    app.remote.insert(url.into(), Ok(list));
+
+    // Warm both caches.
+    let trusts1 = app.trust_for_list(&source, app.remote.get(url).unwrap().as_ref().unwrap());
+    assert!(trusts1.iter().all(|t| *t == Trust::Signed));
+    let snap1 = app.snapshot();
+    assert!(snap1.top_tags.iter().any(|(t, _)| t == "beta"));
+
+    // Mutate unsampled index 1 in place: tamper with its tag and invalidate its signature.
+    if let Some(Ok(list)) = app.remote.get_mut(url) {
+        list[1].info.tags = vec!["mutated".into()];
+    }
+    let trusts2 = app.trust_for_list(&source, app.remote.get(url).unwrap().as_ref().unwrap());
+    assert!(matches!(trusts2[1], Trust::Rejected(_)), "{trusts2:?}");
+    let snap2 = app.snapshot();
+    assert!(
+        snap2.top_tags.iter().any(|(t, _)| t == "mutated"),
+        "{:?}",
+        snap2.top_tags
+    );
+    assert!(!snap2.top_tags.iter().any(|(t, _)| t == "beta"), "{:?}", snap2.top_tags);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn case_only_folder_rename_migrates_data_and_removes_old_dir_on_unix() {
+    let env = TestEnv::new();
+    write_addon(
+        &env.served,
+        "cool",
+        &[("CoolAddon/main.lua", "return { v = 1 }")],
+        "name \"Cool Addon\"\nversion \"1.0\"\npath \"CoolAddon\"\n",
+    );
+    let url = env.start_server().await;
+    let shared = env.shared_for(&url);
+    refresh(&shared, &env.api).await.unwrap();
+    install(&shared, &env.api, &url, "cool").await.unwrap();
+    write(env.addons.join("CoolAddon/.data/prefs.lua"), "keep_prefs = true");
+
+    // Rename folder differing only by ASCII case.
+    write_addon(
+        &env.served,
+        "cool",
+        &[("cooladdon/main.lua", "return { v = 2 }")],
+        "name \"Cool Addon\"\nversion \"2.0\"\npath \"cooladdon\"\n",
+    );
+    refresh(&shared, &env.api).await.unwrap();
+    install(&shared, &env.api, &url, "cool").await.unwrap();
+
+    assert_eq!(env.read_addon("cooladdon/main.lua"), "return { v = 2 }");
+    assert_eq!(env.read_addon("cooladdon/.data/prefs.lua"), "keep_prefs = true");
+    // On case-sensitive filesystems (Linux), the old-cased folder must not be left orphaned.
+    let probe = env.addons.join("CaseProbe_A");
+    std::fs::create_dir(&probe).unwrap();
+    let case_sensitive = !env.addons.join("caseprobe_a").exists();
+    let _ = std::fs::remove_dir(&probe);
+    if case_sensitive {
+        assert!(!env.addons.join("CoolAddon").exists());
+    }
+}
+
+#[test]
+fn top_tags_includes_orphaned_installed_rows_and_dedups_non_ascii_pair() {
+    let env = TestEnv::new();
+    let url = "https://guild.example";
+    let source = src("Guild", url);
+    let mut app = env.app(vec![source.clone()], false, true);
+    app.settings.selected_source = Some(url.into());
+
+    // Online catalog has one addon with 2 non-ASCII case-equivalent tags ("ÜI" and "üi").
+    app.remote.insert(
+        url.into(),
+        Ok(vec![RemoteAddon::from_signed(AddonInfo {
+            id: "live_one".into(),
+            name: "Live One".into(),
+            version: "1.0".into(),
+            path: "LiveOne".into(),
+            tags: vec!["ÜI".into(), "üi".into()],
+            ..AddonInfo::default()
+        })]),
+    );
+    // Also an installed addon from the same source that is no longer offered by the catalog.
+    let mut retired = managed("retired", "Retired", source, &env.addons);
+    retired.tags = vec!["legacy".into()];
+    app.settings.upsert_addon(retired);
+
+    let snap = app.snapshot();
+    assert!(
+        snap.top_tags.contains(&("legacy".into(), 1)),
+        "expected orphaned addon tag in top_tags: {:?}",
+        snap.top_tags
+    );
+    assert!(
+        snap.top_tags.contains(&("üi".into(), 1)),
+        "expected non-ASCII 2-tag pair counted once, got: {:?}",
+        snap.top_tags
+    );
+}
+
+#[tokio::test]
+async fn set_file_sync_checks_save_blocked_before_mutating() {
+    let env = TestEnv::new();
+    let url = "https://guild.example";
+    let source = src("Guild", url);
+    let shared = env.shared(vec![source.clone()], false, true);
+    {
+        let mut a = shared.write_or_recover();
+        let mut m = managed("cool", "Cool", source, &env.addons);
+        m.synced = vec![crate::settings::SyncedFile {
+            target: "Cool/data.json".into(),
+            sha256: "ab".repeat(32),
+        }];
+        a.settings.upsert_addon(m);
+        a.save().unwrap();
+        a.save_blocked = Some("settings unreadable".into());
+    }
+
+    let err = set_file_sync(&shared, &env.api, url, "cool", "Cool/data.json", false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("settings unreadable"), "{err:#}");
+    let app = shared.read_or_recover();
+    let m = app.settings.addon("cool").unwrap();
+    assert!(!m.is_sync_disabled("Cool/data.json"));
+    assert_eq!(m.synced.len(), 1);
+}
+
+#[test]
+fn cancel_readme_fetch_clears_loading_without_clearing_loaded() {
+    let env = TestEnv::new();
+    let shared = env.shared(vec![], false, false);
+
+    assert!(begin_readme_fetch(&shared, "owner/repo", "main").is_some());
+    // While Loading, a second begin returns None.
+    assert!(begin_readme_fetch(&shared, "owner/repo", "main").is_none());
+
+    // Cancelling clears the Loading slot so a retry can begin.
+    cancel_readme_fetch(&shared, "owner/repo", "main");
+    assert!(begin_readme_fetch(&shared, "owner/repo", "main").is_some());
+
+    // Once Loaded, cancel_readme_fetch must not remove the cached README.
+    {
+        let media = Arc::clone(&shared.read_or_recover().media);
+        media.write_or_recover().insert_readme(
+            ("owner/repo".into(), "main".into()),
+            ReadmeState::Loaded(Some("# Hello".into())),
+        );
+    }
+    cancel_readme_fetch(&shared, "owner/repo", "main");
+    let media = Arc::clone(&shared.read_or_recover().media);
+    assert_eq!(
+        media
+            .read_or_recover()
+            .readmes
+            .get(&("owner/repo".into(), "main".into())),
+        Some(&ReadmeState::Loaded(Some("# Hello".into())))
+    );
+}

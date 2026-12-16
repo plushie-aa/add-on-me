@@ -97,6 +97,13 @@ export component AppWindow inherits Window {
         }
     }
     in-out property <bool> show-autostart-prompt: false;
+    changed show-autostart-prompt => {
+        if root.show-autostart-prompt {
+            root.show-shortcuts = false;
+        } else if !root.any-modal-open {
+            main-focus.focus();
+        }
+    }
     in-out property <bool> show-update-preview: false;
     changed show-update-preview => {
         if !root.show-update-preview {
@@ -109,6 +116,13 @@ export component AppWindow inherits Window {
     in property <int> update-preview-selected-count;
     in property <string> update-preview-total-size;
     in-out property <bool> show-bundled-prompt: false;
+    changed show-bundled-prompt => {
+        if root.show-bundled-prompt {
+            root.show-shortcuts = false;
+        } else if !root.any-modal-open {
+            main-focus.focus();
+        }
+    }
     in property <string> bundled-prompt-path;
     in property <string> bundled-prompt-filename;
     in property <string> bundled-prompt-welcome;
@@ -120,6 +134,13 @@ export component AppWindow inherits Window {
     in property <bool> bundled-prompt-show-autostart: false;
     in-out property <bool> bundled-prompt-autostart-checked: false;
     in-out property <bool> show-bundled-discord-prompt: false;
+    changed show-bundled-discord-prompt => {
+        if root.show-bundled-discord-prompt {
+            root.show-shortcuts = false;
+        } else if !root.any-modal-open {
+            main-focus.focus();
+        }
+    }
     in property <string> bundled-discord-source-url;
     in property <string> bundled-discord-source-name;
     in property <string> bundled-discord-source-initial;
@@ -925,6 +946,39 @@ export component AppWindow inherits Window {
         close-requested => { root.show-update-preview = false; }
     }
 
+    if root.show-profile-import: ProfileImportDialog {
+        profile-path: root.profile-import-path;
+        items: root.profile-import-items;
+        has-unpinned-sources: root.profile-import-unpinned;
+        busy: root.busy;
+        confirm => { root.confirm-import-profile(); }
+        close-requested => {
+            root.show-profile-import = false;
+            root.cancel-import-profile();
+        }
+    }
+
+    if root.show-shortcuts: ShortcutsDialog {
+        close-requested => { root.show-shortcuts = false; }
+    }
+
+    if PublishState.inspect-modal-open: InspectDiffDialog {
+        copy-text(val, tag) => { root.copy-to-clipboard(val, tag); }
+        close-requested => {
+            PublishState.inspect-modal-open = false;
+            main-focus.focus();
+        }
+    }
+
+    if SettingsState.color-picker-open: ColorPickerDialog {
+        close-requested => {
+            SettingsState.picker-cancel();
+        }
+        closed => {
+            main-focus.focus();
+        }
+    }
+
     if root.show-bundled-prompt: BundledConfigDialog {
         config-path: root.bundled-prompt-path;
         config-filename: root.bundled-prompt-filename;
@@ -961,41 +1015,8 @@ export component AppWindow inherits Window {
         skip => { root.skip-bundled-discord(); }
     }
 
-    if root.show-profile-import: ProfileImportDialog {
-        profile-path: root.profile-import-path;
-        items: root.profile-import-items;
-        has-unpinned-sources: root.profile-import-unpinned;
-        busy: root.busy;
-        confirm => { root.confirm-import-profile(); }
-        close-requested => {
-            root.show-profile-import = false;
-            root.cancel-import-profile();
-        }
-    }
-
     if !root.show-bundled-prompt && !root.show-bundled-discord-prompt && root.show-autostart-prompt: AutostartDialog {
         respond(enable) => { root.respond-autostart-prompt(enable); }
-    }
-
-    if root.show-shortcuts: ShortcutsDialog {
-        close-requested => { root.show-shortcuts = false; }
-    }
-
-    if PublishState.inspect-modal-open: InspectDiffDialog {
-        copy-text(val, tag) => { root.copy-to-clipboard(val, tag); }
-        close-requested => {
-            PublishState.inspect-modal-open = false;
-            main-focus.focus();
-        }
-    }
-
-    if SettingsState.color-picker-open: ColorPickerDialog {
-        close-requested => {
-            SettingsState.picker-cancel();
-        }
-        closed => {
-            main-focus.focus();
-        }
     }
 
     // ---- Frameless window perimeter border & invisible resize handles (single conditional)

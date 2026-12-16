@@ -1,5 +1,36 @@
 use super::*;
 
+/// Returns `true` when `dest/old` exists on disk and refers to a different directory than `dest/new`.
+/// Uses filesystem identity (device + inode on Unix, canonical path on Windows) rather than ASCII
+/// case folding so case-only renames migrate `.data/` and remove the old folder on case-sensitive
+/// filesystems without clobbering the newly installed directory on case-insensitive filesystems.
+fn dirs_are_distinct(dest: &Path, old: &str, new: &str) -> bool {
+    if old.is_empty() || old == new {
+        return false;
+    }
+    let old_path = dest.join(old);
+    let Ok(old_meta) = std::fs::symlink_metadata(&old_path) else {
+        return false;
+    };
+    let new_path = dest.join(new);
+    let Ok(new_meta) = std::fs::symlink_metadata(&new_path) else {
+        return true;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (old_meta.dev(), old_meta.ino()) != (new_meta.dev(), new_meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (old_meta, new_meta);
+        match (std::fs::canonicalize(&old_path), std::fs::canonicalize(&new_path)) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => !old.eq_ignore_ascii_case(new),
+        }
+    }
+}
+
 /// Installs or updates `remote` from `source`, syncing files and saving progress incrementally; refuses untrusted or downgraded releases.
 pub async fn apply_remote(
     shared: &Shared,
@@ -42,21 +73,36 @@ fn preflight_remote_trust_and_rollback(app: &App, source: &Source, remote: &Remo
     Ok(())
 }
 
-/// Shared install/update core for remote downloads and local zips (`pre_scanned` skips re-scanning Lua).
-pub(crate) async fn apply_from(
+struct InstallPlan {
+    record: ManagedAddon,
+    owned_by_others: HashMap<String, String>,
+    other_paths: HashMap<String, String>,
+    allow_http: bool,
+    auth_token: Option<String>,
+    targets: Vec<String>,
+    zip_needed: bool,
+}
+
+struct AcquiredArchive {
+    spool: crate::spool::Spool,
+    version: String,
+    sha256: String,
+    published_at: Option<String>,
+    commit: Option<String>,
+}
+
+/// Validates trust, destination paths, `addons.txt`, and sync targets before touching disk.
+async fn prepare_install_plan(
     shared: &Shared,
-    api: &Api,
     source: &Source,
     remote: &RemoteAddon,
     force_zip: bool,
-    local_zip: Option<crate::spool::Spool>,
-    pre_scanned: Option<installer::ScannedArchive>,
-) -> Result<Outcome> {
+    has_local_zip: bool,
+) -> Result<InstallPlan> {
     let info = &remote.info;
-    let mut outcome = Outcome::default();
-    let (mut record, owned_by_others, other_paths, allow_http, auth_token) = {
+    let (record, owned_by_others, other_paths, allow_http, auth_token) = {
         let app = shared.read_or_recover();
-        if local_zip.is_none() {
+        if !has_local_zip {
             preflight_remote_trust_and_rollback(&app, source, remote)?;
         }
         let existing = app.settings.addon(&info.id).cloned();
@@ -123,12 +169,7 @@ pub(crate) async fn apply_from(
     }
 
     {
-        let (d, t, o, od) = (
-            dest.clone(),
-            targets.clone(),
-            owned_by_others.clone(),
-            other_paths.clone(),
-        );
+        let (d, t, o, od) = (dest, targets.clone(), owned_by_others.clone(), other_paths.clone());
         let addon_path = info.path.clone();
         let zip_files = if zip_needed { Vec::new() } else { record.files.clone() };
         let mut ours: Vec<String> = record.synced.iter().map(|s| s.target.clone()).collect();
@@ -151,198 +192,300 @@ pub(crate) async fn apply_from(
         .context("the sync task failed")??;
     }
 
-    let mut effective_version = info.version.clone();
-    let mut effective_sha256 = info.sha256.to_ascii_lowercase();
-    let mut effective_published_at = info.published_at.clone();
-    let mut effective_commit = info.commit.clone();
-    let mut extracted_lua: Option<addon_shared::main_lua::MainLuaInfo> = None;
+    Ok(InstallPlan {
+        record,
+        owned_by_others,
+        other_paths,
+        allow_http,
+        auth_token,
+        targets,
+        zip_needed,
+    })
+}
 
-    if zip_needed {
-        let was_installed = (!record.files.is_empty()).then(|| record.version.clone());
-        let old_path = (!record.path.is_empty() && record.path != info.path).then(|| record.path.clone());
-        // On case-insensitive filesystems (Windows/macOS), a case-only rename refers to the same directory;
-        // never treat it as a separate old directory to delete after installing.
-        let old_dir_distinct = old_path
-            .as_deref()
-            .is_some_and(|old| !old.eq_ignore_ascii_case(&info.path));
-        let mut keep_synced: Vec<String> = record
-            .synced
-            .iter()
-            .map(|s| s.target.clone())
-            .filter(|t| targets.iter().any(|x| x.eq_ignore_ascii_case(t)))
-            .collect();
-        for t in &record.sync_disabled {
-            if !keep_synced.iter().any(|k| k.eq_ignore_ascii_case(t)) {
-                keep_synced.push(t.clone());
+/// Acquires and hash-verifies the addon zip from a local spool, Classic catalog release, or signed server.
+async fn acquire_archive_spool(
+    api: &Api,
+    source: &Source,
+    info: &AddonInfo,
+    auth_token: Option<&str>,
+    allow_http: bool,
+    local_zip: Option<crate::spool::Spool>,
+) -> Result<AcquiredArchive> {
+    let mut version = info.version.clone();
+    let mut sha256 = info.sha256.to_ascii_lowercase();
+    let mut published_at = info.published_at.clone();
+    let mut commit = info.commit.clone();
+
+    let spool = match local_zip {
+        Some(spool) => spool,
+        None if source.kind == SourceKind::Classic => {
+            // Pin the resolved tag before downloading so "latest" can't shift mid-download.
+            let rel = api.classic_release(&source.url, &info.id, "latest").await?;
+            version = rel.tag_name.clone();
+            sha256 = rel.sha256.clone();
+            published_at = rel.published_at.clone();
+            if rel.commit.is_some() {
+                commit = rel.commit.clone();
             }
+            api.download_classic_spool(&source.url, &info.id, &rel, allow_http)
+                .await?
         }
-        let owned_paths = other_paths.clone();
-        let reserved: std::collections::HashSet<String> = targets.iter().cloned().collect();
-        let mut spool = match local_zip {
-            Some(spool) => spool,
-            None if source.kind == SourceKind::Classic => {
-                // Pin the resolved tag before downloading so "latest" can't shift mid-download.
-                let rel = api.classic_release(&source.url, &info.id, "latest").await?;
-                effective_version = rel.tag_name.clone();
-                effective_sha256 = rel.sha256.clone();
-                effective_published_at = rel.published_at.clone();
-                if rel.commit.is_some() {
-                    effective_commit = rel.commit.clone();
-                }
-                api.download_classic_spool(&source.url, &info.id, &rel, allow_http)
-                    .await?
-            }
-            None => {
-                api.download_authed_spool(&source.url, info, auth_token.as_deref(), allow_http)
-                    .await?
-            }
+        None => {
+            api.download_authed_spool(&source.url, info, auth_token, allow_http)
+                .await?
+        }
+    };
+
+    Ok(AcquiredArchive {
+        spool,
+        version,
+        sha256,
+        published_at,
+        commit,
+    })
+}
+
+/// Downloads, extracts, migrates `.data/`, updates `addons.txt`, and saves the updated addon record.
+#[allow(clippy::too_many_arguments)]
+async fn extract_and_commit_zip(
+    shared: &Shared,
+    api: &Api,
+    source: &Source,
+    info: &AddonInfo,
+    plan: &mut InstallPlan,
+    local_zip: Option<crate::spool::Spool>,
+    pre_scanned: Option<installer::ScannedArchive>,
+    outcome: &mut Outcome,
+) -> Result<addon_shared::main_lua::MainLuaInfo> {
+    let dest = plan.record.install_dir.clone();
+    let was_installed = (!plan.record.files.is_empty()).then(|| plan.record.version.clone());
+    let old_path = (!plan.record.path.is_empty() && plan.record.path != info.path).then(|| plan.record.path.clone());
+    // Check filesystem identity so case-only renames migrate `.data/` and remove the old folder
+    // on case-sensitive filesystems without deleting the new folder on case-insensitive ones.
+    let old_dir_distinct = old_path
+        .as_deref()
+        .is_some_and(|old| dirs_are_distinct(&dest, old, &info.path));
+    let mut keep_synced: Vec<String> = plan
+        .record
+        .synced
+        .iter()
+        .map(|s| s.target.clone())
+        .filter(|t| plan.targets.iter().any(|x| x.eq_ignore_ascii_case(t)))
+        .collect();
+    for t in &plan.record.sync_disabled {
+        if !keep_synced.iter().any(|k| k.eq_ignore_ascii_case(t)) {
+            keep_synced.push(t.clone());
+        }
+    }
+    let owned_paths = plan.other_paths.clone();
+    let reserved: std::collections::HashSet<String> = plan.targets.iter().cloned().collect();
+
+    let AcquiredArchive {
+        mut spool,
+        mut version,
+        sha256,
+        published_at,
+        commit,
+    } = acquire_archive_spool(
+        api,
+        source,
+        info,
+        plan.auth_token.as_deref(),
+        plan.allow_http,
+        local_zip,
+    )
+    .await?;
+
+    let mut pending = plan.record.clone();
+    pending.apply_metadata(info);
+    pending.path = info.path.clone();
+    pending
+        .synced
+        .retain(|s| plan.targets.iter().any(|t| t.eq_ignore_ascii_case(&s.target)));
+    pending.version = version.clone();
+    pending.published_at = published_at.clone();
+    pending.commit = commit.clone();
+    // Record `release` only after synced files succeed so failed syncs retry.
+    pending.sha256 = sha256.clone();
+    pending.source = source.clone();
+
+    let dest_for_task = dest.clone();
+    let addon_path = info.path.clone();
+    let old_path_for_task = old_path.clone();
+    let old_prev_dir_for_task = old_dir_distinct.then(|| old_path.clone()).flatten();
+    let shared_for_commit = shared.clone();
+    let addon_name = info.name.clone();
+    let was_fresh = was_installed.is_none();
+    let keep_disabled = pending.disabled;
+    let (files, lua_meta) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let scanned = match pre_scanned {
+            Some(s) => s,
+            None => installer::inspect_zip_reader(&mut spool)?,
         };
-        let mut pending = record.clone();
-        pending.apply_metadata(info);
-        pending.path = info.path.clone();
-        pending
-            .synced
-            .retain(|s| targets.iter().any(|t| t.eq_ignore_ascii_case(&s.target)));
-        pending.version = effective_version.clone();
-        pending.published_at = effective_published_at.clone();
-        pending.commit = effective_commit.clone();
-        // Record `release` only after synced files succeed so failed syncs retry.
-        pending.sha256 = effective_sha256.clone();
-        pending.source = source.clone();
-
-        let dest_for_task = dest.clone();
-        let addon_path = info.path.clone();
-        let old_path_for_task = old_path.clone();
-        let old_prev_dir_for_task = old_dir_distinct.then(|| old_path.clone()).flatten();
-        let shared_for_commit = shared.clone();
-        let addon_name = info.name.clone();
-        let was_fresh = was_installed.is_none();
-        let keep_disabled = pending.disabled;
-        let (files, lua_meta) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let scanned = match pre_scanned {
-                Some(s) => s,
-                None => installer::inspect_zip_reader(&mut spool)?,
-            };
-            let lua_meta = scanned.main_lua().clone();
-            apply_lua_fallbacks(
-                &mut pending.author,
-                &mut pending.version,
-                &mut pending.description,
-                &lua_meta,
-            );
-            let commit = |unpacked: &[String]| -> Result<()> {
-                if keep_disabled {
+        let lua_meta = scanned.main_lua().clone();
+        apply_lua_fallbacks(
+            &mut pending.author,
+            &mut pending.version,
+            &mut pending.description,
+            &lua_meta,
+        );
+        let commit = |unpacked: &[String]| -> Result<()> {
+            if keep_disabled {
+                if let Some(old) = old_path_for_task.as_deref() {
+                    let _ = addons_txt::remove(&dest_for_task, old);
+                }
+            } else {
+                match old_path_for_task.as_deref() {
+                    Some(old) => addons_txt::replace(&dest_for_task, old, &addon_path)?,
+                    None => addons_txt::add(&dest_for_task, &addon_path)?,
+                }
+            }
+            let mut to_save = pending.clone();
+            to_save.files = unpacked.to_vec();
+            if let Err(e) = save_record(&shared_for_commit, &to_save) {
+                // Roll back addons.txt (best effort); the installer will roll back the folder.
+                if !keep_disabled {
                     if let Some(old) = old_path_for_task.as_deref() {
-                        let _ = addons_txt::remove(&dest_for_task, old);
-                    }
-                } else {
-                    match old_path_for_task.as_deref() {
-                        Some(old) => addons_txt::replace(&dest_for_task, old, &addon_path)?,
-                        None => addons_txt::add(&dest_for_task, &addon_path)?,
+                        let _ = addons_txt::replace(&dest_for_task, &addon_path, old);
+                    } else if was_fresh {
+                        let _ = addons_txt::remove(&dest_for_task, &addon_path);
                     }
                 }
-                let mut to_save = pending.clone();
-                to_save.files = unpacked.to_vec();
-                if let Err(e) = save_record(&shared_for_commit, &to_save) {
-                    // Roll back addons.txt (best effort); the installer will roll back the folder.
-                    if !keep_disabled {
-                        if let Some(old) = old_path_for_task.as_deref() {
-                            let _ = addons_txt::replace(&dest_for_task, &addon_path, old);
-                        } else if was_fresh {
-                            let _ = addons_txt::remove(&dest_for_task, &addon_path);
-                        }
-                    }
-                    return Err(e.context(format!("{addon_name} was installed, but")));
-                }
-                Ok(())
-            };
-            let files = installer::install_scanned_reader(
-                &mut spool,
-                scanned,
-                installer::InstallOptions {
-                    dest: &dest_for_task,
-                    addon_path: &addon_path,
-                    previous_path: old_prev_dir_for_task.as_deref(),
-                    keep_synced: &keep_synced,
-                    other_paths: &owned_paths,
-                    reserved: &reserved,
-                    commit: Some(&commit),
-                },
-            )?;
-            Ok((files, lua_meta))
-        })
-        .await
-        .context("the install task failed")??;
-
-        if old_dir_distinct {
-            if let Some(old) = old_path {
-                let d = dest.clone();
-                let _ = tokio::task::spawn_blocking(move || installer::uninstall_dir(&d, &old)).await;
+                return Err(e.context(format!("{addon_name} was installed, but")));
             }
-        }
+            Ok(())
+        };
+        let files = installer::install_scanned_reader(
+            &mut spool,
+            scanned,
+            installer::InstallOptions {
+                dest: &dest_for_task,
+                addon_path: &addon_path,
+                previous_path: old_prev_dir_for_task.as_deref(),
+                keep_synced: &keep_synced,
+                other_paths: &owned_paths,
+                reserved: &reserved,
+                commit: Some(&commit),
+            },
+        )?;
+        Ok((files, lua_meta))
+    })
+    .await
+    .context("the install task failed")??;
 
-        if effective_version.trim().is_empty() {
-            if let Some(ref v) = lua_meta.version {
-                effective_version = v.clone();
-            }
+    if old_dir_distinct {
+        if let Some(old) = old_path {
+            let d = dest.clone();
+            let _ = tokio::task::spawn_blocking(move || installer::uninstall_dir(&d, &old)).await;
         }
-        extracted_lua = Some(lua_meta);
-        record.files = files;
-        record.path = info.path.clone();
-        record
-            .synced
-            .retain(|s| targets.iter().any(|t| t.eq_ignore_ascii_case(&s.target)));
-        record.version = effective_version;
-        record.published_at = effective_published_at;
-        record.commit = effective_commit;
-        record.sha256 = effective_sha256;
-        record.source = source.clone();
-        outcome.zip = Some(was_installed);
     }
 
+    if version.trim().is_empty() {
+        if let Some(ref v) = lua_meta.version {
+            version = v.clone();
+        }
+    }
+    plan.record.files = files;
+    plan.record.path = info.path.clone();
+    plan.record
+        .synced
+        .retain(|s| plan.targets.iter().any(|t| t.eq_ignore_ascii_case(&s.target)));
+    plan.record.version = version;
+    plan.record.published_at = published_at;
+    plan.record.commit = commit;
+    plan.record.sha256 = sha256;
+    plan.record.source = source.clone();
+    outcome.zip = Some(was_installed);
+    Ok(lua_meta)
+}
+
+/// Reconciles server-synced files, applies final metadata/release state, and persists the addon record.
+async fn reconcile_synced_and_finalize(
+    shared: &Shared,
+    api: &Api,
+    source: &Source,
+    info: &AddonInfo,
+    plan: &mut InstallPlan,
+    extracted_lua: Option<addon_shared::main_lua::MainLuaInfo>,
+    outcome: &mut Outcome,
+) -> Result<()> {
     let result = sync_files(
         &SyncFilesCtx {
             api,
             source,
             info,
-            auth_token: auth_token.as_deref(),
-            allow_http,
-            owned_by_others: &owned_by_others,
-            other_paths: &other_paths,
+            auth_token: plan.auth_token.as_deref(),
+            allow_http: plan.allow_http,
+            owned_by_others: &plan.owned_by_others,
+            other_paths: &plan.other_paths,
         },
-        &mut record,
-        &mut outcome,
+        &mut plan.record,
+        outcome,
     )
     .await;
-    record.apply_metadata(info);
+    plan.record.apply_metadata(info);
     if let Some(lua_meta) = &extracted_lua {
         apply_lua_fallbacks(
-            &mut record.author,
-            &mut record.version,
-            &mut record.description,
+            &mut plan.record.author,
+            &mut plan.record.version,
+            &mut plan.record.description,
             lua_meta,
         );
     }
-    if !zip_needed {
+    if !plan.zip_needed {
         if info.published_at.is_some() {
-            record.published_at = info.published_at.clone();
+            plan.record.published_at = info.published_at.clone();
         }
         if info.commit.is_some() {
-            record.commit = info.commit.clone();
+            plan.record.commit = info.commit.clone();
         }
     }
     if result.is_ok() {
-        record.release = info.release;
+        plan.record.release = info.release;
         // Preserve monotonic `data_release` high-water mark (including publisher-signed `min_data_release` floor)
         // even if live files are temporarily removed.
         let floor = info.data_release.into_iter().chain(info.min_data_release).max();
         if let Some(dr) = floor {
-            record.data_release = Some(record.data_release.unwrap_or(0).max(dr));
+            plan.record.data_release = Some(plan.record.data_release.unwrap_or(0).max(dr));
         }
     }
-    record.source = source.clone();
-    save_record(shared, &record)?;
-    result?;
+    plan.record.source = source.clone();
+    save_record(shared, &plan.record)?;
+    result
+}
+
+/// Shared install/update core for remote downloads and local zips (`pre_scanned` skips re-scanning Lua).
+pub(crate) async fn apply_from(
+    shared: &Shared,
+    api: &Api,
+    source: &Source,
+    remote: &RemoteAddon,
+    force_zip: bool,
+    local_zip: Option<crate::spool::Spool>,
+    pre_scanned: Option<installer::ScannedArchive>,
+) -> Result<Outcome> {
+    let info = &remote.info;
+    let mut outcome = Outcome::default();
+    let mut plan = prepare_install_plan(shared, source, remote, force_zip, local_zip.is_some()).await?;
+    let extracted_lua = if plan.zip_needed {
+        Some(
+            extract_and_commit_zip(
+                shared,
+                api,
+                source,
+                info,
+                &mut plan,
+                local_zip,
+                pre_scanned,
+                &mut outcome,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    reconcile_synced_and_finalize(shared, api, source, info, &mut plan, extracted_lua, &mut outcome).await?;
     Ok(outcome)
 }
 
@@ -1160,43 +1303,69 @@ pub async fn remove(shared: &Shared, id: &str) -> Result<String> {
 
 /// Installs every trusted, installable, not-yet-installed addon offered by `source_url`.
 pub async fn install_all_from_source(shared: &Shared, api: &Api, source_url: &str) -> Result<String> {
-    let (source_name, ids): (String, Vec<String>) = {
+    let (source_name, ids, before_installed): (String, Vec<String>, std::collections::HashSet<String>) = {
         let app = shared.read_or_recover();
+        if let Some(msg) = &app.save_blocked {
+            bail!("{msg}");
+        }
+        if app.settings.default_install_dir.is_none() {
+            bail!("Choose an addon folder first (the box above the list), then press Save.");
+        }
         let source = app
             .source_by_url(source_url)
             .cloned()
             .ok_or_else(|| anyhow!("that source is no longer configured"))?;
+        app.check_url_allowed(&source.url)?;
         let list = app
             .remote
             .get(source_url)
             .and_then(|r| r.as_ref().ok())
             .ok_or_else(|| anyhow!("refresh {} before installing its addons", source.name))?;
         let trusts = app.trust_for_list(&source, list);
+        let unmanaged_folders: std::collections::HashSet<String> = app
+            .detected_unmanaged()
+            .into_iter()
+            .map(|d| d.folder.to_ascii_lowercase())
+            .collect();
+        let has_unmanaged = |s: &str| !s.is_empty() && unmanaged_folders.contains(&s.to_ascii_lowercase());
+        let mut seen = std::collections::HashSet::new();
         let ids: Vec<String> = list
             .iter()
             .zip(trusts.iter())
             .filter(|(r, t)| {
-                r.has_release && !matches!(t, Trust::Rejected(_)) && app.settings.addon(&r.info.id).is_none()
+                r.has_release
+                    && !matches!(t, Trust::Rejected(_))
+                    && app.settings.addon(&r.info.id).is_none()
+                    && !has_unmanaged(&r.info.path)
+                    && !has_unmanaged(&r.info.id)
+                    && seen.insert(r.info.id.as_str())
             })
             .map(|(r, _)| r.info.id.clone())
             .collect();
-        (source.name, ids)
+        let before_installed: std::collections::HashSet<String> =
+            app.settings.addons.iter().map(|a| a.id.clone()).collect();
+        (source.name, ids, before_installed)
     };
     shared.write_or_recover().dismiss_bundled_install_banner();
     if ids.is_empty() {
         return Ok(format!("All addons from {source_name} are already installed."));
     }
-    let mut installed_count = 0usize;
     let mut errors = Vec::new();
     for id in ids {
         if shared.read_or_recover().settings.addon(&id).is_some() {
             continue; // already pulled in as a dependency of an earlier addon
         }
-        match install(shared, api, source_url, &id).await {
-            Ok(_) => installed_count += 1,
-            Err(e) => errors.push(format!("{id}: {e:#}")),
+        if let Err(e) = install(shared, api, source_url, &id).await {
+            errors.push(format!("{id}: {e:#}"));
         }
     }
+    let installed_count = shared
+        .read_or_recover()
+        .settings
+        .addons
+        .iter()
+        .filter(|a| !before_installed.contains(&a.id))
+        .count();
     if !errors.is_empty() && installed_count == 0 {
         bail!("Could not install addons from {source_name}: {}", errors.join("; "));
     }

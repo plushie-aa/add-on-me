@@ -1,0 +1,357 @@
+// Settings -> Sources tab: manage configured addon servers, pinned publisher keys, and Discord auth.
+
+import { Theme, Colors, SourceItem } from "../theme.slint";
+import { SettingsState } from "../state.slint";
+import {
+    AccentButton, SoftButton, CopyButton, LineEdit, Switch, Badge, Card,
+    SourceAvatar, DiscordAuthStrip, VCenter, SubCard, AlertBanner
+} from "../components.slint";
+import { SettingsTabScroll } from "common.slint";
+
+export component SettingsSourcesTab inherits SettingsTabScroll {
+    in property <bool> busy;
+    in property <[SourceItem]> sources;
+    callback discord-sign-in(string);
+    callback cancel-discord-sign-in(string);
+    callback discord-sign-out(string);
+    callback copy-text(string, string);
+
+    property <int> renaming-index: -1;
+    property <string> rename-draft;
+
+    Card {
+        title: "Your servers";
+        hint: "Servers to get addons from. Each one's publisher key is pinned when you add it: only addons signed with that key are installed.";
+        for s[i] in root.sources: SubCard {
+            radius: 9px;
+            stroke-width: SettingsState.highlighted-source-url == s.url ? 1.5px : 1px;
+            stroke: SettingsState.highlighted-source-url == s.url ? Theme.accent : Colors.border;
+            pad: 14px;
+            gap: 10px;
+
+            // Row 1: Server icon + name + status badges + management actions
+            HorizontalLayout {
+                spacing: 8px;
+                VCenter {
+                    SourceAvatar {
+                        size: 22px;
+                        kind: "server";
+                        is-classic: s.kind == "classic";
+                        has-icon: s.has-icon;
+                        icon: s.icon;
+                        initial: s.initial;
+                    }
+                }
+                if root.renaming-index != i: HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    alignment: start;
+                    Text {
+                        text: s.name;
+                        font-size: 14px;
+                        font-weight: 700;
+                        color: Colors.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if s.kind == "classic": VCenter { Badge { text: "Catalog"; tint: Theme.accent; } }
+                    if s.insecure: VCenter { Badge { text: "Plain http"; tint: Colors.attention; } }
+                }
+                if root.renaming-index == i: HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Server name";
+                        text <=> root.rename-draft;
+                        accepted => {
+                            if !root.busy && root.rename-draft != "" {
+                                SettingsState.rename-source(i, root.rename-draft);
+                                root.renaming-index = -1;
+                            }
+                        }
+                    }
+                    AccentButton {
+                        text: "Save";
+                        height: 28px;
+                        enabled: !root.busy && root.rename-draft != "";
+                        clicked => {
+                            SettingsState.rename-source(i, root.rename-draft);
+                            root.renaming-index = -1;
+                        }
+                    }
+                    SoftButton {
+                        text: "Cancel";
+                        height: 28px;
+                        clicked => { root.renaming-index = -1; }
+                    }
+                }
+                if root.sources.length > 1: VCenter {
+                    HorizontalLayout {
+                        spacing: 4px;
+                        SoftButton {
+                            text: "↑";
+                            size: "sm";
+                            pad-x: 8px;
+                            enabled: !root.busy && i > 0;
+                            clicked => {
+                                root.renaming-index = -1;
+                                SettingsState.move-source(i, -1);
+                            }
+                        }
+                        SoftButton {
+                            text: "↓";
+                            size: "sm";
+                            pad-x: 8px;
+                            enabled: !root.busy && i + 1 < root.sources.length;
+                            clicked => {
+                                root.renaming-index = -1;
+                                SettingsState.move-source(i, 1);
+                            }
+                        }
+                    }
+                }
+                if root.renaming-index != i: VCenter {
+                    SoftButton {
+                        text: "Rename";
+                        size: "sm";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.rename-draft = s.name;
+                            root.renaming-index = i;
+                        }
+                    }
+                }
+                VCenter {
+                    SoftButton {
+                        text: "Remove";
+                        size: "sm";
+                        enabled: !root.busy;
+                        clicked => {
+                            root.renaming-index = -1;
+                            SettingsState.remove-source(i);
+                        }
+                    }
+                }
+            }
+
+            // Row 2: Full server address on its own quiet line
+            Text {
+                text: s.url;
+                color: Colors.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
+
+            // Row 3: Publisher key / verification strip (single-line elided, never vertical-wrapped)
+            Rectangle {
+                background: Colors.card;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                HorizontalLayout {
+                    padding-top: 6px;
+                    padding-bottom: 6px;
+                    padding-left: 10px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Text {
+                        text: s.kind == "classic" ? "Verification" : "Publisher key";
+                        color: Colors.muted;
+                        font-size: 11px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: s.kind == "classic"
+                            ? "Classic Addon Manager catalog (HTTPS + SHA-256)"
+                            : s.key != ""
+                                ? s.key
+                                : "No publisher key (development only)";
+                        color: (s.kind == "classic" || s.key != "") ? Colors.text-soft : Colors.attention;
+                        font-family: (s.kind != "classic" && s.key != "") ? "monospace" : "";
+                        font-size: 11px;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if s.kind != "classic" && s.key != "": VCenter {
+                        CopyButton {
+                            size: "xs";
+                            pad-x: 9px;
+                            value: s.key;
+                            tag: "source-key:" + s.url;
+                            copy-text(v, t) => { root.copy-text(v, t); }
+                        }
+                    }
+                    if s.kind == "signed": VCenter {
+                        SoftButton {
+                            text: SettingsState.key-update-url == s.url ? "Close" : "Update key";
+                            size: "xs";
+                            pad-x: 9px;
+                            enabled: !root.busy;
+                            clicked => {
+                                if SettingsState.key-update-url == s.url {
+                                    SettingsState.key-update-url = "";
+                                    SettingsState.highlighted-source-url = "";
+                                } else {
+                                    SettingsState.key-update-url = s.url;
+                                    SettingsState.key-update-draft = s.key;
+                                    SettingsState.highlighted-source-url = s.url;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Row 4: Auto-update toggle on the left, Discord account controls on the right
+            HorizontalLayout {
+                spacing: 10px;
+                VCenter {
+                    Switch {
+                        text: "Auto-update addons";
+                        checked: s.auto-update;
+                        controlled: true;
+                        enabled: !root.busy;
+                        toggled => { SettingsState.set-source-auto-update(i, !s.auto-update); }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                if s.auth-enabled: DiscordAuthStrip {
+                    auth-user: s.auth-user;
+                    auth-status: s.auth-status;
+                    signing-in: s.signing-in;
+                    busy: root.busy;
+                    compact: false;
+                    sign-in-label: "Sign in with Discord";
+                    signed-in-prefix: "Discord · @";
+                    sign-in => { root.discord-sign-in(s.url); }
+                    cancel-sign-in => { root.cancel-discord-sign-in(s.url); }
+                    sign-out => { root.discord-sign-out(s.url); }
+                }
+            }
+
+            if SettingsState.key-update-url == s.url: SubCard {
+                fill: Colors.card;
+                radius: 6px;
+                stroke: Theme.accent.with-alpha(0.45);
+                Text {
+                    text: "Review or update pinned publisher key: confirm this key out-of-band with the server operator before saving.";
+                    color: Colors.attention;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "ed25519:…";
+                        text <=> SettingsState.key-update-draft;
+                        accepted => {
+                            if !root.busy && SettingsState.key-update-draft != "" {
+                                SettingsState.update-source-key(s.url, SettingsState.key-update-draft);
+                            }
+                        }
+                    }
+                    SoftButton {
+                        text: SettingsState.probing-source ? "Checking…" : "Fetch from server";
+                        height: 30px;
+                        enabled: !root.busy && !SettingsState.probing-source;
+                        clicked => { SettingsState.probe-existing-source-key(s.url); }
+                    }
+                    AccentButton {
+                        text: "Save key";
+                        height: 30px;
+                        enabled: !root.busy && SettingsState.key-update-draft != "" && SettingsState.key-update-draft != s.key;
+                        clicked => { SettingsState.update-source-key(s.url, SettingsState.key-update-draft); }
+                    }
+                }
+            }
+        }
+        if root.sources.length == 0: Text {
+            text: "No servers yet.";
+            color: Colors.muted;
+        }
+    }
+
+    Card {
+        title: "Add a server";
+        hint: "Enter the server address and optionally test the connection first to inspect its publisher key and Discord auth requirements.";
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Server address, e.g. https://addons.example.org";
+                text <=> SettingsState.new-source-url;
+                accepted => { if !root.busy && SettingsState.new-source-url != "" { SettingsState.test-new-source(); } }
+            }
+            SoftButton {
+                text: SettingsState.probing-source ? "Testing…" : "Test connection";
+                enabled: !root.busy && !SettingsState.probing-source && SettingsState.new-source-url != "";
+                clicked => { SettingsState.test-new-source(); }
+            }
+        }
+        if SettingsState.probe-result-summary != "": AlertBanner {
+            tone: SettingsState.probe-result-error ? Colors.error : Colors.ok;
+            radius: 7px;
+            pad: 12px;
+            gap: 8px;
+            Text {
+                text: SettingsState.probe-result-summary;
+                color: SettingsState.probe-result-error ? Colors.error : Colors.text;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            if SettingsState.probe-result-key != "": HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: SettingsState.probe-result-key;
+                    color: Colors.text-soft;
+                    font-family: "monospace";
+                    font-size: 11px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                SoftButton {
+                    text: "Use this key";
+                    size: "xs";
+                    pad-x: 9px;
+                    clicked => { SettingsState.new-source-key = SettingsState.probe-result-key; }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit { placeholder-text: "Display name (optional)"; width: 180px; text <=> SettingsState.new-source-name; }
+            LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Publisher key (ed25519:…, optional)";
+                text <=> SettingsState.new-source-key;
+                accepted => { if !root.busy && SettingsState.new-source-url != "" { SettingsState.add-source(); } }
+            }
+            AccentButton {
+                text: "Add source";
+                enabled: !root.busy && SettingsState.new-source-url != "";
+                clicked => { SettingsState.add-source(); }
+            }
+        }
+    }
+
+    Card {
+        title: "ArcheAge Classic catalog";
+        hint: "Browse, install and auto-update addons from the Classic Addon Manager catalog (https://aac.gaijin.dev), including automatic dependency installation and addons.txt load-order sorting.";
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            SoftButton {
+                text: SettingsState.has-classic-catalog ? "Already added" : "Add ArcheAge Classic catalog";
+                enabled: !root.busy && !SettingsState.has-classic-catalog;
+                clicked => { SettingsState.add-classic-catalog(); }
+            }
+        }
+    }
+}

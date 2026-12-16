@@ -1,0 +1,158 @@
+// App-specific reusable domain widgets: DiscordAuthStrip, DropZone, and PackageWarningsBox.
+
+import { Theme, Colors } from "theme.slint";
+import { VCenter, Spinner, AccentButton, SoftButton, Badge } from "controls.slint";
+
+// Reusable Discord sign-in / signing-in / signed-in badge + sign-out control strip.
+export component DiscordAuthStrip inherits HorizontalLayout {
+    in property <string> auth-user;
+    in property <string> auth-status;
+    in property <bool> signing-in;
+    in property <bool> busy;
+    in property <bool> compact: true;
+    in property <bool> show-sign-out: true;
+    in property <string> sign-in-label: "Sign in";
+    in property <string> signed-in-prefix: "@";
+    callback sign-in();
+    callback cancel-sign-in();
+    callback sign-out();
+
+    spacing: root.compact ? 6px : 8px;
+    alignment: start;
+
+    if root.auth-user == "" && !root.signing-in: VCenter {
+        AccentButton {
+            text: root.sign-in-label;
+            size: root.compact ? "xs" : "sm";
+            height: root.compact ? 22px : 26px;
+            pad-x: root.compact ? 9px : 10px;
+            enabled: !root.busy;
+            clicked => { root.sign-in(); }
+        }
+    }
+    if root.auth-user == "" && root.signing-in: VCenter {
+        HorizontalLayout {
+            spacing: 5px;
+            VCenter { Spinner { indeterminate: true; width: 12px; height: 12px; } }
+            SoftButton {
+                text: "Cancel";
+                size: root.compact ? "xs" : "sm";
+                height: root.compact ? 22px : 26px;
+                pad-x: 8px;
+                clicked => { root.cancel-sign-in(); }
+            }
+        }
+    }
+    if root.auth-user != "": VCenter {
+        Badge {
+            max-width: root.compact ? 160px : 200px;
+            text: root.auth-status == "unavailable"
+                ? root.signed-in-prefix + root.auth-user + " · retrying"
+                : root.auth-status == "forbidden"
+                    ? root.signed-in-prefix + root.auth-user + " · no role"
+                    : root.signed-in-prefix + root.auth-user;
+            tint: root.auth-status == "unavailable" ? Colors.attention
+                : root.auth-status == "forbidden" ? Colors.error
+                : Colors.ok;
+        }
+    }
+    if root.auth-user != "" && root.show-sign-out: VCenter {
+        SoftButton {
+            text: "Sign out";
+            size: root.compact ? "xs" : "sm";
+            height: root.compact ? 22px : 26px;
+            pad-x: 8px;
+            enabled: !root.busy;
+            clicked => { root.sign-out(); }
+        }
+    }
+}
+
+// Reusable file drag-and-drop highlight box.
+export component DropZone inherits Rectangle {
+    in property <bool> dragging: false;
+    in property <bool> clickable: true;
+    in property <string> title;
+    in property <string> dragging-title: "Release to use this file";
+    in property <string> subtitle;
+    callback clicked();
+
+    height: 76px;
+    border-radius: 8px;
+    border-width: root.dragging ? 2px : 1px;
+    border-color: root.dragging ? Theme.accent : (drop-ta.has-hover ? Theme.accent.with-alpha(0.6) : Colors.border);
+    background: root.dragging ? Theme.accent.with-alpha(0.14) : Colors.inset;
+    animate border-color { duration: 100ms; }
+    animate background { duration: 100ms; }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 3px;
+        padding: 10px;
+        Text {
+            text: root.dragging ? root.dragging-title : root.title;
+            color: root.dragging ? Theme.accent : Colors.text;
+            font-size: 13px;
+            font-weight: 600;
+            horizontal-alignment: center;
+        }
+        Text {
+            text: root.subtitle;
+            color: Colors.muted;
+            font-size: 11px;
+            horizontal-alignment: center;
+        }
+    }
+    drop-ta := TouchArea {
+        enabled: root.clickable;
+        mouse-cursor: root.clickable ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// Reusable callout for package warnings (amber) or calm advisory notes (neutral inset).
+export component PackageWarningsBox inherits Rectangle {
+    in property <string> heading: "Package warnings";
+    in property <string> subtitle: "";
+    in property <[string]> warning-lines;
+    in property <string> fallback-text: "";
+    in property <bool> advisory: false;
+
+    background: root.advisory ? Colors.inset : Colors.attention.with-alpha(0.11);
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: root.advisory ? Colors.border : Colors.attention.with-alpha(0.4);
+    VerticalLayout {
+        padding: 8px;
+        spacing: 3px;
+        Text {
+            text: root.heading;
+            color: root.advisory ? Colors.text-soft : Colors.attention;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        if root.subtitle != "": Text {
+            text: root.subtitle;
+            color: Colors.muted;
+            font-size: 11px;
+            wrap: word-wrap;
+        }
+        for w in root.warning-lines: HorizontalLayout {
+            spacing: 5px;
+            Text { text: "•"; color: root.advisory ? Colors.muted : Colors.attention; font-size: 12px; }
+            Text {
+                horizontal-stretch: 1;
+                text: w;
+                color: Colors.text-soft;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        if root.warning-lines.length == 0 && root.fallback-text != "": Text {
+            text: root.fallback-text;
+            color: Colors.text-soft;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+}

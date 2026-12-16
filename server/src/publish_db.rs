@@ -76,13 +76,22 @@ impl PublishDb {
         }))
     }
 
+    /// Checkpoints and truncates the SQLite WAL, returning `(busy, log, checkpointed)`,
+    /// and releases unused SQLite page cache memory.
+    pub(crate) fn checkpoint_truncate(&self) -> anyhow::Result<(i64, i64, i64)> {
+        let conn = self.conn.lock().unwrap();
+        let res = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+            })
+            .context("running PRAGMA wal_checkpoint(TRUNCATE)")?;
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        Ok(res)
+    }
+
     /// Truncates the WAL and releases unused SQLite page cache memory.
     pub(crate) fn trim_memory(&self) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute_batch(
-            "PRAGMA wal_checkpoint(TRUNCATE);
-             PRAGMA shrink_memory;",
-        );
+        let _ = self.checkpoint_truncate();
     }
 
     /// Runs SQLite's `PRAGMA integrity_check` and fails if any corruption is reported.

@@ -485,3 +485,53 @@ fn window_size_and_tray_notifications_round_trip() {
         assert!(Settings::parse(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn bundled_and_profile_canonicalize_urls_and_plan_all_changes() {
+    let pub_key = addon_shared::format_public_key(&ed25519_dalek::SigningKey::from_bytes(&[11; 32]).verifying_key());
+    let bundled = BundledConfig::parse(&format!(
+        r#"
+            source "Guild A" url="HTTPS://Guild.Example:443/pack/" key="{pub_key}"
+            source "Guild A Dup" url="https://guild.example/pack" key="{pub_key}" require-discord=#true
+            list order="descending" installed-first=#false
+        "#
+    ))
+    .unwrap();
+    assert_eq!(bundled.sources.len(), 2);
+    assert_eq!(bundled.sources[0].url, "https://guild.example/pack");
+    assert_eq!(bundled.sources[1].url, "https://guild.example/pack");
+    assert_eq!(bundled.require_discord_urls, vec!["https://guild.example/pack"]);
+
+    let s = Settings::first_run();
+    let (planned_servers, planned_prefs) = bundled.planned_changes(&s, true);
+    assert_eq!(planned_servers.len(), 1);
+    assert_eq!(planned_servers[0].0.url, "https://guild.example/pack");
+    assert!(planned_servers[0].1);
+    assert!(
+        planned_prefs.iter().any(|p| p.contains("descending")),
+        "{planned_prefs:?}"
+    );
+    assert!(
+        planned_prefs.iter().any(|p| p.contains("installed first: off")),
+        "{planned_prefs:?}"
+    );
+
+    // When list order and installed-first match defaults, planned_changes omits them.
+    let same_defaults = BundledConfig::parse("list order=\"ascending\" installed-first=#true\n").unwrap();
+    let (_, default_prefs) = same_defaults.planned_changes(&s, true);
+    assert!(default_prefs.is_empty(), "{default_prefs:?}");
+
+    let profile = AddonProfile::parse(&format!(
+        r#"
+            profile version=1
+            source "Guild" url="HTTPS://Guild.Example:443/" key="{pub_key}"
+            source "Guild Dup" url="https://guild.example" key="{pub_key}"
+            addon "cool" source="HTTPS://Guild.Example:443/" disabled=#false
+        "#
+    ))
+    .unwrap();
+    assert_eq!(profile.sources.len(), 1);
+    assert_eq!(profile.sources[0].url, "https://guild.example");
+    assert_eq!(profile.addons.len(), 1);
+    assert_eq!(profile.addons[0].source_url, "https://guild.example");
+}

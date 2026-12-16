@@ -9,6 +9,7 @@ import {
 export global SettingsState {
     in-out property <int> settings-tab: 0;
     in property <string> settings-path;
+    in property <string> diagnostic-log-path;
     in-out property <string> install-dir;
     in property <string> saved-install-dir;
     in-out property <bool> auto-detect-install-dir;
@@ -115,6 +116,7 @@ export global SettingsState {
     callback set-aac-api-spec-path(string);
     callback browse-aac-api-spec();
     callback set-renderer(bool);
+    callback open-diagnostic-log();
     callback load-changelog(bool);
 }
 

@@ -125,12 +125,16 @@ pub(crate) fn router_with_freshness(
         .route(AUTH_INFO_PATH, get(auth_info))
         .route(
             AUTH_DISCORD_START_PATH,
-            post(auth_discord_start).layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES)),
+            post(auth_discord_start)
+                .layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES))
+                .layer(middleware::from_fn(json_post_timeout)),
         )
         .route(AUTH_DISCORD_CALLBACK_PATH, get(auth_discord_callback))
         .route(
             AUTH_DISCORD_POLL_PATH,
-            post(auth_discord_poll).layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES)),
+            post(auth_discord_poll)
+                .layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES))
+                .layer(middleware::from_fn(json_post_timeout)),
         )
         .route("/api/addons", get(list_addons))
         .route("/api/addons/{id}", get(get_addon))
@@ -149,11 +153,15 @@ pub(crate) fn router_with_freshness(
             .route(PUBLISH_STATUS_PATH, get(publish_status))
             .route(
                 PUBLISH_KEY_CHALLENGE_PATH,
-                post(publish_key_challenge).layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES)),
+                post(publish_key_challenge)
+                    .layer(DefaultBodyLimit::max(MAX_AUTH_POST_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route(
                 PUBLISH_KEY_REGISTER_PATH,
-                post(publish_key_register).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_key_register)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route(
                 PUBLISH_SUBMIT_PATH,
@@ -163,15 +171,21 @@ pub(crate) fn router_with_freshness(
             )
             .route(
                 PUBLISH_COLLAB_REQUEST_PATH,
-                post(publish_collab_request).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_collab_request)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route(
                 PUBLISH_COLLAB_REMOVE_PATH,
-                post(publish_collab_remove).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_collab_remove)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route(
                 PUBLISH_REVIEW_SUBMISSION_PATH,
-                post(publish_review_submission).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_review_submission)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route("/api/publish/review/submission/{id}/files", get(publish_review_files))
             .route(
@@ -180,24 +194,34 @@ pub(crate) fn router_with_freshness(
             )
             .route(
                 PUBLISH_REVIEW_COLLAB_PATH,
-                post(publish_review_collab).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_review_collab)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route(
                 PUBLISH_UNPUBLISH_PATH,
-                post(publish_addon_unpublish).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_addon_unpublish)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route(
                 PUBLISH_TRANSFER_PATH,
-                post(publish_addon_transfer).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_addon_transfer)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route("/api/publish/addon/{id}/history", get(publish_addon_history))
             .route(
                 PUBLISH_ROLLBACK_PATH,
-                post(publish_addon_rollback).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_addon_rollback)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route(
                 PUBLISH_POLICY_PATH,
-                post(publish_addon_policy).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_addon_policy)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             )
             .route(
                 PUBLISH_SYNC_UPSERT_PATH,
@@ -207,7 +231,9 @@ pub(crate) fn router_with_freshness(
             )
             .route(
                 PUBLISH_SYNC_REMOVE_PATH,
-                post(publish_sync_file_remove).layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES)),
+                post(publish_sync_file_remove)
+                    .layer(DefaultBodyLimit::max(MAX_PUBLISH_JSON_BYTES))
+                    .layer(middleware::from_fn(json_post_timeout)),
             );
     }
 
@@ -494,7 +520,19 @@ async fn publish_key_register(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<RegisterKeyRequest>,
 ) -> Result<Json<addon_shared::publish::RegisterKeyResponse>, ApiError> {
-    Ok(Json(publish.register_key(&member, req).await?))
+    run_uncancellable(
+        Arc::clone(&publish),
+        async move { publish.register_key(&member, req).await },
+    )
+    .await
+}
+
+async fn json_post_timeout(req: Request, next: Next) -> Response {
+    const JSON_POST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+    match tokio::time::timeout(JSON_POST_REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(res) => res,
+        Err(_) => (StatusCode::REQUEST_TIMEOUT, "request timed out").into_response(),
+    }
 }
 
 async fn upload_timeout(req: Request, next: Next) -> Response {
@@ -526,18 +564,23 @@ impl<const SYNC_UPSERT: bool> FromRequestParts<AppState> for PublishUploadGuard<
     }
 }
 
-/// Runs a publish mutation in a detached task so HTTP disconnects or timeouts cannot abort an
-/// in-flight live catalog write / sign / SQLite commit mid-way.
-async fn run_uncancellable<F, T>(fut: F) -> Result<Json<T>, ApiError>
+/// Runs a publish mutation in a detached task tracked by `PublishService` so HTTP disconnects
+/// or timeouts cannot abort an in-flight live catalog write / sign / SQLite commit mid-way,
+/// and graceful shutdown waits for all in-flight mutations before checkpointing SQLite.
+async fn run_uncancellable<F, T>(publish: Arc<PublishService>, fut: F) -> Result<Json<T>, ApiError>
 where
     F: std::future::Future<Output = Result<T, crate::publish::PublishError>> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::spawn(fut)
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::Error::from(e).context("publish task panicked")))?
-        .map(Json)
-        .map_err(ApiError::from)
+    let guard = publish.begin_mutation()?;
+    tokio::spawn(async move {
+        let _guard = guard;
+        fut.await
+    })
+    .await
+    .map_err(|e| ApiError::Internal(anyhow::Error::from(e).context("publish task panicked")))?
+    .map(Json)
+    .map_err(ApiError::from)
 }
 
 async fn publish_submit(
@@ -545,7 +588,10 @@ async fn publish_submit(
     PublishUploadGuard(publish, member, permit): PublishSubmitGuard,
     Json(req): Json<PublishSubmitRequest>,
 ) -> Result<Json<addon_shared::publish::PublishSubmitResponse>, ApiError> {
-    run_uncancellable(async move { publish.submit_with_permit(&state, &member, req, permit).await }).await
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.submit_with_permit(&state, &member, req, permit).await
+    })
+    .await
 }
 
 async fn publish_collab_request(
@@ -553,18 +599,20 @@ async fn publish_collab_request(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<CollaboratorActionRequest>,
 ) -> Result<Json<addon_shared::publish::CollaboratorActionResponse>, ApiError> {
-    Ok(Json(
-        publish
-            .request_collaborator(state.auth.as_deref(), &member, req)
-            .await?,
-    ))
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.request_collaborator(state.auth.as_deref(), &member, req).await
+    })
+    .await
 }
 
 async fn publish_collab_remove(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<CollaboratorActionRequest>,
 ) -> Result<Json<addon_shared::publish::CollaboratorActionResponse>, ApiError> {
-    Ok(Json(publish.remove_collaborator(&member, req).await?))
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.remove_collaborator(&member, req).await
+    })
+    .await
 }
 
 async fn publish_review_submission(
@@ -572,7 +620,10 @@ async fn publish_review_submission(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<ReviewDecisionRequest>,
 ) -> Result<Json<addon_shared::publish::ReviewDecisionResponse>, ApiError> {
-    run_uncancellable(async move { publish.review_submission(&state, &member, req).await }).await
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.review_submission(&state, &member, req).await
+    })
+    .await
 }
 
 async fn publish_review_files(
@@ -608,7 +659,10 @@ async fn publish_review_collab(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<ReviewDecisionRequest>,
 ) -> Result<Json<addon_shared::publish::ReviewDecisionResponse>, ApiError> {
-    Ok(Json(publish.review_collaborator(&member, req).await?))
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.review_collaborator(&member, req).await
+    })
+    .await
 }
 
 async fn publish_addon_unpublish(
@@ -616,7 +670,10 @@ async fn publish_addon_unpublish(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<UnpublishAddonRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    run_uncancellable(async move { publish.unpublish_addon(&state, &member, req).await }).await
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.unpublish_addon(&state, &member, req).await
+    })
+    .await
 }
 
 async fn publish_addon_transfer(
@@ -624,7 +681,10 @@ async fn publish_addon_transfer(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<TransferOwnerRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    run_uncancellable(async move { publish.transfer_owner(&state, &member, req).await }).await
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.transfer_owner(&state, &member, req).await
+    })
+    .await
 }
 
 async fn publish_addon_policy(
@@ -632,7 +692,10 @@ async fn publish_addon_policy(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<UpdateAddonPolicyRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    run_uncancellable(async move { publish.update_addon_policy(&state, &member, req).await }).await
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.update_addon_policy(&state, &member, req).await
+    })
+    .await
 }
 
 async fn publish_addon_history(
@@ -647,7 +710,10 @@ async fn publish_addon_rollback(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<RollbackAddonRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    run_uncancellable(async move { publish.rollback_addon(&state, &member, req).await }).await
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.rollback_addon(&state, &member, req).await
+    })
+    .await
 }
 
 async fn publish_sync_file_upsert(
@@ -655,7 +721,10 @@ async fn publish_sync_file_upsert(
     PublishUploadGuard(publish, member, permit): PublishSyncUpsertGuard,
     Json(req): Json<PublishSyncFileUpsertRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    run_uncancellable(async move { publish.upsert_sync_file_with_permit(&state, &member, req, permit).await }).await
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.upsert_sync_file_with_permit(&state, &member, req, permit).await
+    })
+    .await
 }
 
 async fn publish_sync_file_remove(
@@ -663,7 +732,10 @@ async fn publish_sync_file_remove(
     PublishFreshMember(publish, member): PublishFreshMember,
     Json(req): Json<PublishSyncFileRemoveRequest>,
 ) -> Result<Json<addon_shared::publish::AddonManageResponse>, ApiError> {
-    run_uncancellable(async move { publish.remove_sync_file(&state, &member, req).await }).await
+    run_uncancellable(Arc::clone(&publish), async move {
+        publish.remove_sync_file(&state, &member, req).await
+    })
+    .await
 }
 
 fn discord_oauth_context<'a>(

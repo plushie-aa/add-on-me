@@ -144,27 +144,43 @@ pub async fn serve_with_options(
         .filter(|s| !s.is_empty())
         .map(|s| Arc::new(s.to_string()));
     // Periodically sweep expired pending submissions and trim idle auth/publish caches & SQLite WAL.
-    let _ttl_sweeper = (publish.is_some() || auth.is_some()).then(|| {
+    let ttl_sweeper = (publish.is_some() || auth.is_some()).then(|| {
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
         let pub_svc = publish.as_ref().map(Arc::clone);
         let auth_svc = auth.as_ref().map(Arc::clone);
-        AbortOnDrop(tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = stop_rx.changed() => break,
+                    _ = ticker.tick() => {}
+                }
+                if *stop_rx.borrow() {
+                    break;
+                }
                 if let Some(ref svc) = pub_svc {
                     let expired = svc.sweep_expired_submissions().await;
                     if expired > 0 {
                         println!("publish TTL sweeper: expired {expired} abandoned pending submission(s)");
                     }
+                    if *stop_rx.borrow() {
+                        break;
+                    }
                     svc.sweep_idle_memory().await;
+                }
+                if *stop_rx.borrow() {
+                    break;
                 }
                 if let Some(ref a) = auth_svc {
                     a.sweep_idle_memory().await;
                 }
             }
-        }))
+        });
+        (stop_tx, handle)
     });
+    let publish_for_shutdown = publish.clone();
     let mut app_router = router_with_freshness(
         dir,
         auth,
@@ -191,7 +207,7 @@ pub async fn serve_with_options(
         write_timeout: limits.write_timeout,
         metrics,
     };
-    match transport {
+    let res = match transport {
         Transport::Https(config) => {
             let acceptor = RustlsAcceptor::new(config)
                 .handshake_timeout(limits.tls_handshake_timeout)
@@ -199,7 +215,38 @@ pub async fn serve_with_options(
             server.acceptor(acceptor).serve(app).await
         }
         Transport::DevHttp => server.acceptor(limit).serve(app).await,
+    };
+    if let Some((stop_tx, sweeper)) = ttl_sweeper {
+        let _ = stop_tx.send(true);
+        match tokio::time::timeout(Duration::from_secs(10), sweeper).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "publish TTL sweeper task failed during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!("publish TTL sweeper did not exit within 10s during shutdown");
+            }
+        }
     }
+    if let Some(svc) = publish_for_shutdown {
+        match svc.shutdown().await {
+            Ok((0, log, checkpointed)) => {
+                tracing::info!(log, checkpointed, "publish database WAL checkpointed cleanly");
+            }
+            Ok((busy, log, checkpointed)) => {
+                tracing::warn!(
+                    busy,
+                    log,
+                    checkpointed,
+                    "publish database WAL checkpoint incomplete (busy)"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "publish database WAL checkpoint failed");
+            }
+        }
+    }
+    res
 }
 
 /// Loads a PEM certificate chain and private key for [`Transport::Https`] (ALPN `h2`, `http/1.1`).
@@ -243,14 +290,6 @@ async fn hsts_header(req: axum::extract::Request, next: axum::middleware::Next) 
         axum::http::HeaderValue::from_static("max-age=31536000; includeSubDomains"),
     );
     res
-}
-
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 const PER_IP_SHARDS: usize = 16;

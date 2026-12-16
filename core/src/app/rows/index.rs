@@ -29,6 +29,7 @@ pub(super) struct SectionBuildState<'a> {
     pub(super) query_tokens: &'a [String],
     pub(super) filtering: bool,
     pub(super) force_expanded: bool,
+    pub(super) dedup_rows: bool,
     pub(super) counts: &'a mut FilterCounts,
     pub(super) seen_for_counts: &'a mut HashSet<(u64, u64)>,
     pub(super) seen_installed_ids: &'a mut HashSet<String>,

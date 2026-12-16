@@ -551,6 +551,10 @@ pub fn apply(ui: &AppWindow, s: app::Snapshot, grid_columns: usize, signing_in: 
     );
     sync_prop!(ui, get_busy, set_busy, s.busy);
     sync_prop!(ss, str get_settings_path, set_settings_path, &s.settings_path);
+    let diag_log = crate::diagnostics::log_path_for(std::path::Path::new(&s.settings_path))
+        .display()
+        .to_string();
+    sync_prop!(ss, str get_diagnostic_log_path, set_diagnostic_log_path, &diag_log);
     sync_prop!(
         ss,
         get_auto_detect_install_dir,

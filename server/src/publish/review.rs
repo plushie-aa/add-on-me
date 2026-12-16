@@ -1,5 +1,7 @@
 use super::*;
 
+type VerifiedStagedArtifacts = (Arc<Vec<u8>>, Option<(String, Vec<u8>)>, Vec<(String, bool, Vec<u8>)>);
+
 impl PublishService {
     pub(crate) async fn review_submission(
         &self,
@@ -14,7 +16,7 @@ impl PublishService {
         }
 
         let _guard = self.write_lock.lock().await;
-        let mut st = self.snapshot_state().await;
+        let st = self.snapshot_state().await;
         let idx = st
             .submissions
             .iter()
@@ -27,29 +29,48 @@ impl PublishService {
         self.collect_staged_cleanup_paths(&sub, &mut cleanup_paths);
 
         if !req.approve {
-            st.submissions[idx].mark_terminal("rejected");
-            st.submissions[idx].review_note = note.clone();
-            let sub_for_db = st.submissions[idx].clone();
-            self.commit_tx(st, move |tx| tx.upsert_submission(&sub_for_db))
-                .await
-                .map_err(PublishError::internal)?;
-            remove_files_best_effort(cleanup_paths).await;
-            self.audit(
-                "review_submission_rejected",
-                member,
-                Some(&sub.addon_id),
-                Some(&sub.submission_id),
-                "rejected",
-                note,
-            )
-            .await;
-            return Ok(ReviewDecisionResponse {
-                status: "rejected".into(),
-                release: None,
-                message: format!("Rejected submission {} ({}).", sub.name, sub.addon_id),
-            });
+            return self.reject_submission(member, st, idx, sub, note, cleanup_paths).await;
         }
+        self.approve_submission(app_state, member, st, idx, sub, note, cleanup_paths)
+            .await
+    }
 
+    async fn reject_submission(
+        &self,
+        member: &VerifiedMember,
+        mut st: PersistedState,
+        idx: usize,
+        sub: StoredSubmission,
+        note: String,
+        cleanup_paths: Vec<PathBuf>,
+    ) -> Result<ReviewDecisionResponse, PublishError> {
+        st.submissions[idx].mark_terminal("rejected");
+        st.submissions[idx].review_note = note.clone();
+        let sub_for_db = st.submissions[idx].clone();
+        self.commit_tx(st, move |tx| tx.upsert_submission(&sub_for_db))
+            .await
+            .map_err(PublishError::internal)?;
+        remove_files_best_effort(cleanup_paths).await;
+        self.audit(
+            "review_submission_rejected",
+            member,
+            Some(&sub.addon_id),
+            Some(&sub.submission_id),
+            "rejected",
+            note,
+        )
+        .await;
+        Ok(ReviewDecisionResponse {
+            status: "rejected".into(),
+            release: None,
+            message: format!("Rejected submission {} ({}).", sub.name, sub.addon_id),
+        })
+    }
+
+    async fn load_verified_staged_submission_artifacts(
+        &self,
+        sub: &StoredSubmission,
+    ) -> Result<VerifiedStagedArtifacts, PublishError> {
         let zip_path = self.staged_zip_path(&sub.submission_id);
         let expected_sha = sub.zip_sha256.clone();
         let icon_req = sub
@@ -59,7 +80,7 @@ impl PublishService {
         let sync_dir = self.staged_sync_dir(&sub.submission_id);
         let sync_reqs = sub.sync_files.clone();
         let sub_id_for_err = sub.submission_id.clone();
-        let (zip_bytes, icon_data, staged_sync_files) = run_blocking_io(move || {
+        run_blocking_io(move || {
             let zip_bytes = read_no_symlink(&zip_path)?
                 .ok_or_else(|| anyhow::anyhow!("staged zip {} missing", zip_path.display()))?;
             let actual_sha256 = hex::encode(Sha256::digest(&zip_bytes));
@@ -90,11 +111,18 @@ impl PublishService {
             }
             Ok((Arc::new(zip_bytes), icon_data, staged_sync))
         })
-        .await?;
+        .await
+    }
 
-        let existing = st.addons.get(&sub.addon_id).cloned();
+    async fn validate_submission_approval(
+        &self,
+        app_state: &AppState,
+        st: &PersistedState,
+        sub: &StoredSubmission,
+        existing: Option<&PublishedAddonRecord>,
+    ) -> Result<(), PublishError> {
         if sub.is_update {
-            let Some(ref addon) = existing else {
+            let Some(addon) = existing else {
                 return Err(PublishError::conflict(format!(
                     "Addon {:?} no longer exists to update.",
                     sub.addon_id
@@ -108,46 +136,67 @@ impl PublishService {
                     sub.submitter_name, sub.addon_id
                 )));
             }
-        } else {
-            if is_reserved_addon_id(&sub.addon_id) {
-                return Err(PublishError::bad_request("Addon ID is reserved."));
-            }
-            if self.quotas.max_total_addons > 0 && st.addons.len() >= self.quotas.max_total_addons {
+            return Ok(());
+        }
+
+        if is_reserved_addon_id(&sub.addon_id) {
+            return Err(PublishError::bad_request("Addon ID is reserved."));
+        }
+        if self.quotas.max_total_addons > 0 && st.addons.len() >= self.quotas.max_total_addons {
+            return Err(PublishError::too_many_requests(format!(
+                "Server addon quota reached ({} published addons).",
+                self.quotas.max_total_addons
+            )));
+        }
+        if self.quotas.max_addons_per_user > 0 {
+            let owned_count = st.addons.values().filter(|a| a.owner_id == sub.submitter_id).count();
+            if owned_count >= self.quotas.max_addons_per_user {
                 return Err(PublishError::too_many_requests(format!(
-                    "Server addon quota reached ({} published addons).",
-                    self.quotas.max_total_addons
+                    "Submitter has reached the per-account limit of {} published addons.",
+                    self.quotas.max_addons_per_user
                 )));
-            }
-            if self.quotas.max_addons_per_user > 0 {
-                let owned_count = st.addons.values().filter(|a| a.owner_id == sub.submitter_id).count();
-                if owned_count >= self.quotas.max_addons_per_user {
-                    return Err(PublishError::too_many_requests(format!(
-                        "Submitter has reached the per-account limit of {} published addons.",
-                        self.quotas.max_addons_per_user
-                    )));
-                }
-            }
-            if existing.is_some() || st.addons.keys().any(|k| k.eq_ignore_ascii_case(&sub.addon_id)) {
-                return Err(PublishError::conflict(format!(
-                    "Addon ID {:?} already exists in the catalog.",
-                    sub.addon_id
-                )));
-            }
-            if st.addons.values().any(|a| a.path.eq_ignore_ascii_case(&sub.path)) {
-                return Err(PublishError::conflict(format!(
-                    "In-game folder {:?} is already used by another published addon.",
-                    sub.path
-                )));
-            }
-            let dir_check = (*app_state.dir).clone();
-            let id_check = sub.addon_id.clone();
-            let path_check = sub.path.clone();
-            if let Some(reason) =
-                run_blocking_io(move || catalog_has_id_or_path_collision(&dir_check, &id_check, &path_check)).await?
-            {
-                return Err(PublishError::conflict(reason));
             }
         }
+        if existing.is_some() || st.addons.keys().any(|k| k.eq_ignore_ascii_case(&sub.addon_id)) {
+            return Err(PublishError::conflict(format!(
+                "Addon ID {:?} already exists in the catalog.",
+                sub.addon_id
+            )));
+        }
+        if st.addons.values().any(|a| a.path.eq_ignore_ascii_case(&sub.path)) {
+            return Err(PublishError::conflict(format!(
+                "In-game folder {:?} is already used by another published addon.",
+                sub.path
+            )));
+        }
+        let dir_check = (*app_state.dir).clone();
+        let id_check = sub.addon_id.clone();
+        let path_check = sub.path.clone();
+        if let Some(reason) =
+            run_blocking_io(move || catalog_has_id_or_path_collision(&dir_check, &id_check, &path_check)).await?
+        {
+            return Err(PublishError::conflict(reason));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn approve_submission(
+        &self,
+        app_state: &AppState,
+        member: &VerifiedMember,
+        mut st: PersistedState,
+        idx: usize,
+        sub: StoredSubmission,
+        note: String,
+        cleanup_paths: Vec<PathBuf>,
+    ) -> Result<ReviewDecisionResponse, PublishError> {
+        let (zip_bytes, icon_data, staged_sync_files) = self.load_verified_staged_submission_artifacts(&sub).await?;
+
+        let existing = st.addons.get(&sub.addon_id).cloned();
+        self.validate_submission_approval(app_state, &st, &sub, existing.as_ref())
+            .await?;
+
         let base_release = existing.as_ref().map_or(0, |a| a.release);
         let (owner_id, owner_name, collaborators, effective_path) = match existing {
             Some(a) => (a.owner_id, a.owner_name, a.collaborators, a.path),

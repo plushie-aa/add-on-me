@@ -10,7 +10,7 @@ impl PublishService {
     ) -> Result<AddonManageResponse, PublishError> {
         self.check_user_rate_limit("manage", &member.user.id, 20, Duration::from_secs(600))?;
         let addon_id = req.addon_id.trim().to_string();
-        if !is_valid_id(&addon_id) {
+        if !is_valid_id(&addon_id) || is_reserved_addon_id(&addon_id) {
             return Err(PublishError::bad_request("Invalid addon ID."));
         }
         let reason = sanitize_multiline(&req.reason, 500);
@@ -41,21 +41,33 @@ impl PublishService {
                     )));
                 }
                 require_exact_disk_addon_async((*app_state.dir).clone(), &addon_id).await?;
-                let (name, rel) = match read_catalog_kdl(&app_state.dir, &addon_id).ok().flatten() {
-                    Some((_, cfg)) => (cfg.name.unwrap_or_else(|| addon_id.clone()), cfg.release.unwrap_or(0)),
-                    None => (addon_id.clone(), 0),
-                };
+                let dir_kdl = (*app_state.dir).clone();
+                let id_kdl = addon_id.clone();
+                let (name, rel) = run_blocking_io(move || {
+                    Ok(match read_catalog_kdl(&dir_kdl, &id_kdl).ok().flatten() {
+                        Some((_, cfg)) => (cfg.name.unwrap_or(id_kdl), cfg.release.unwrap_or(0)),
+                        None => (id_kdl, 0),
+                    })
+                })
+                .await?;
                 (name, rel, None)
             }
         };
 
         let _listing_guard = app_state.listing_build.lock().await;
+        let invalidated = vec![
+            app_state.dir.join(format!("{addon_id}.zip")),
+            app_state.dir.join(format!("{addon_id}.kdl")),
+            app_state.dir.join(format!("{addon_id}.sig")),
+            app_state.dir.join(format!("{addon_id}.data.sig")),
+        ];
+        let sync_prefix = app_state.dir.join(&addon_id);
         let dir = (*app_state.dir).clone();
         let history_dir = self.history_addon_dir(&addon_id);
         let unpublished_root = self.unpublished_quarantine_dir();
         let id_io = addon_id.clone();
         let ts_quarantine = now_unix_secs();
-        run_blocking_io(move || {
+        let disk_res = run_blocking_io(move || {
             let _ = archive_live_release(&dir, &history_dir, &id_io, fallback_rel);
             // Move archived history out of `history/<id>` so a future owner of the same ID
             // cannot inherit or roll back into the previous owner's releases.
@@ -68,10 +80,17 @@ impl PublishService {
                     }
                 }
             }
-            for suffix in ["zip", "kdl", "sig", "data.sig", "md"] {
+            for suffix in ["zip", "kdl", "sig", "data.sig"] {
                 let p = dir.join(format!("{id_io}.{suffix}"));
-                let _ = remove_no_symlink(&p);
+                if let Err(e) = remove_no_symlink(&p) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(
+                            anyhow::Error::from(e).context(format!("removing live catalog file {}", p.display()))
+                        );
+                    }
+                }
             }
+            let _ = remove_no_symlink(&dir.join(format!("{id_io}.md")));
             for ext in ICON_EXTENSIONS {
                 let p = dir.join(format!("{id_io}.{ext}"));
                 let _ = remove_no_symlink(&p);
@@ -85,7 +104,11 @@ impl PublishService {
             }
             Ok(())
         })
-        .await?;
+        .await;
+        if let Err(err) = disk_res {
+            app_state.invalidate_catalog_cache_with_prefix(&invalidated, Some(&sync_prefix));
+            return Err(err);
+        }
 
         st.addons.remove(&addon_id);
         let mut cleanup_paths = Vec::new();
@@ -111,25 +134,25 @@ impl PublishService {
             Self::record_processed_sig(&mut st, k);
         }
         let addon_id_db = addon_id.clone();
-        self.commit_tx(st, move |tx| {
-            tx.delete_addon(&addon_id_db)?;
-            for s in &updated_subs {
-                tx.upsert_submission(s)?;
-            }
-            for r in &updated_reqs {
-                tx.upsert_collab_request(r)?;
-            }
-            if let Some(ref sk) = sig_for_db {
-                record_replay_sig(tx, sk, now_ts)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(PublishError::internal)?;
-        let invalidated = vec![app_state.dir.join(format!("{addon_id}.zip"))];
-        let sync_prefix = app_state.dir.join(&addon_id);
+        let commit_res = self
+            .commit_tx(st, move |tx| {
+                tx.delete_addon(&addon_id_db)?;
+                for s in &updated_subs {
+                    tx.upsert_submission(s)?;
+                }
+                for r in &updated_reqs {
+                    tx.upsert_collab_request(r)?;
+                }
+                if let Some(ref sk) = sig_for_db {
+                    record_replay_sig(tx, sk, now_ts)?;
+                }
+                Ok(())
+            })
+            .await;
+        // Always invalidate the catalog cache after disk mutations, even if the SQLite commit fails.
         app_state.invalidate_catalog_cache_with_prefix(&invalidated, Some(&sync_prefix));
         drop(_listing_guard);
+        commit_res.map_err(PublishError::internal)?;
         remove_files_best_effort(cleanup_paths).await;
         self.audit(
             "addon_unpublished",
@@ -286,6 +309,11 @@ impl PublishService {
                         "Cannot adopt disk-only addon {addon_id:?}: its {addon_id}.kdl has no release number. Sign it with a release first."
                     ))
                 })?;
+                if st.addons.values().any(|a| a.path.eq_ignore_ascii_case(&detected_root)) {
+                    return Err(PublishError::conflict(format!(
+                        "Cannot adopt disk-only addon {addon_id:?}: in-game folder {detected_root:?} is already used by another published addon."
+                    )));
+                }
                 let record = PublishedAddonRecord {
                     id: addon_id.clone(),
                     name: cfg.name.take().unwrap_or_else(|| addon_id.clone()),
@@ -310,6 +338,22 @@ impl PublishService {
                 updated_reqs.push(r.clone());
             }
         }
+        let mut cleanup_paths = Vec::new();
+        let mut updated_subs = Vec::new();
+        if !adopted && !prev_owner.is_empty() {
+            for s in &mut st.submissions {
+                if s.addon_id.eq_ignore_ascii_case(&addon_id)
+                    && s.is_update
+                    && s.submitter_id == prev_owner
+                    && s.status == "pending"
+                {
+                    s.mark_terminal("cancelled");
+                    s.review_note = "Cancelled: addon ownership was transferred.".into();
+                    updated_subs.push(s.clone());
+                    self.collect_staged_cleanup_paths(s, &mut cleanup_paths);
+                }
+            }
+        }
         let now_ts = now_unix_secs();
         let sig_for_db = sig_key.clone();
         if let Some(k) = sig_key {
@@ -321,6 +365,9 @@ impl PublishService {
             for r in &updated_reqs {
                 tx.upsert_collab_request(r)?;
             }
+            for s in &updated_subs {
+                tx.upsert_submission(s)?;
+            }
             if let Some(ref sk) = sig_for_db {
                 record_replay_sig(tx, sk, now_ts)?;
             }
@@ -328,6 +375,7 @@ impl PublishService {
         })
         .await
         .map_err(PublishError::internal)?;
+        remove_files_best_effort(cleanup_paths).await;
         self.audit(
             if adopted { "addon_adopted" } else { "addon_transferred" },
             member,
@@ -541,7 +589,7 @@ impl PublishService {
             self.check_can_submit(member)?;
         }
         let addon_id = req.addon_id.trim().to_string();
-        if !is_valid_id(&addon_id) {
+        if !is_valid_id(&addon_id) || is_reserved_addon_id(&addon_id) {
             return Err(PublishError::bad_request("Invalid addon ID."));
         }
         if req.target_release == 0 {

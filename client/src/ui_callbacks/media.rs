@@ -86,11 +86,21 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
             let ctx = ctx.clone();
             ctx.runtime.clone().spawn(async move {
                 let image_jobs = if let Some((raw_base, r, b)) = readme_job {
+                    if *gen_rx.borrow() != my_gen || ctx.ui.lock_or_recover().is_none() {
+                        app::cancel_readme_fetch(&ctx.shared, &r, &b);
+                        if let Some(ic) = icon_job {
+                            app::cancel_image_fetches(&ctx.shared, &[ic]);
+                        }
+                        return;
+                    }
                     let done = tokio::select! {
                         _ = gen_rx.changed() => false,
                         _ = app::finish_readme_fetch(&ctx.shared, &ctx.api, &raw_base, &r, &b) => true,
                     };
                     if !done || *gen_rx.borrow() != my_gen || ctx.ui.lock_or_recover().is_none() {
+                        if !done {
+                            app::cancel_readme_fetch(&ctx.shared, &r, &b);
+                        }
                         if let Some(ic) = icon_job {
                             app::cancel_image_fetches(&ctx.shared, &[ic]);
                         }

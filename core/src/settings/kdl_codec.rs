@@ -58,20 +58,7 @@ impl Settings {
         }
         for node in doc.nodes() {
             match node.name().value() {
-                "default-install-dir" => {
-                    let dir = arg(node, 0).context("default-install-dir needs a folder")?;
-                    if !dir.is_empty() {
-                        let dir = PathBuf::from(dir);
-                        if !dir.is_absolute() {
-                            bail!(
-                                "default-install-dir must be a full path, not {:?}",
-                                dir.display().to_string()
-                            );
-                        }
-                        s.default_install_dir = Some(dir);
-                    }
-                    assign_opt!(s.auto_detect_install_dir, parse_bool_prop(node, "auto-detect"));
-                }
+                "default-install-dir" => parse_default_install_dir(node, &mut s)?,
                 "auto-detect-install-dir" => {
                     s.auto_detect_install_dir = parse_bool_arg(node, "auto-detect-install-dir")?;
                 }
@@ -81,82 +68,15 @@ impl Settings {
                     assign_opt!(s.update_interval_minutes, parse_interval_minutes(node));
                     assign_opt!(s.tray_notifications, parse_bool_prop(node, "notifications"));
                 }
-                "window" => {
-                    let dim = |key: &str, min: u32, max: u32| -> Result<Option<u32>> {
-                        node.get(key)
-                            .map(|v| {
-                                v.as_integer()
-                                    .and_then(|n| u32::try_from(n).ok())
-                                    .with_context(|| format!("window {key} needs a positive whole number"))
-                                    .map(|n| n.clamp(min, max))
-                            })
-                            .transpose()
-                    };
-                    if let (Some(w), Some(h)) = (
-                        dim("width", MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)?,
-                        dim("height", MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)?,
-                    ) {
-                        s.window_width = Some(w);
-                        s.window_height = Some(h);
-                    }
-                }
-                "appearance" => {
-                    assign_opt!(s.accent, parse_accent(node));
-                    assign_opt!(
-                        s.theme,
-                        parse_str_prop(node, "theme", "a word like \"dark\"", |t| {
-                            ThemePreset::from_key(t).with_context(|| {
-                                format!("theme {t:?} must be dark, midnight, light, high-contrast or custom")
-                            })
-                        })
-                    );
-                    assign_opt!(s.renderer, parse_renderer(node));
-                }
-                "theme-colors" => {
-                    for (slot, dst) in [
-                        ("window", &mut s.custom_theme.window),
-                        ("bar", &mut s.custom_theme.bar),
-                        ("card", &mut s.custom_theme.card),
-                        ("text", &mut s.custom_theme.text),
-                    ] {
-                        *dst = node
-                            .get(slot)
-                            .map(|v| {
-                                let text = v
-                                    .as_string()
-                                    .with_context(|| format!("theme-colors {slot} needs a colour like \"#17171a\""))?;
-                                normalize_color(text).with_context(|| {
-                                    format!("theme-colors {slot} {text:?} is not a colour like #17171a")
-                                })
-                            })
-                            .transpose()?;
-                    }
-                }
-                "list" => {
-                    assign_opt!(s.sort, parse_sort(node));
-                    assign_opt!(s.descending, parse_order(node));
-                    assign_opt!(s.installed_first, parse_bool_prop(node, "installed-first"));
-                    assign_opt!(s.view_mode, parse_view(node));
-                    assign_opt!(s.sidebar_open, parse_bool_prop(node, "sidebar"));
-                    if let Some(sel) =
-                        parse_str_prop(node, "selected-source", "a quoted string", |t| Ok(t.to_string()))?
-                    {
-                        s.selected_source = Some(sel);
-                    }
-                }
+                "window" => parse_window_size(node, &mut s)?,
+                "appearance" => parse_appearance(node, &mut s)?,
+                "theme-colors" => parse_theme_colors(node, &mut s.custom_theme)?,
+                "list" => parse_list_settings(node, &mut s)?,
                 "development" => {
                     s.allow_http = parse_bool_prop(node, "allow-http")?.unwrap_or(false);
                     s.allow_unsigned = parse_bool_prop(node, "allow-unsigned")?.unwrap_or(false);
                 }
-                "aac-api" => {
-                    if let Some(v) = node.get(0) {
-                        s.check_aac_api = v.as_bool().context("aac-api needs #true or #false")?;
-                    }
-                    if let Some(v) = node.get("path") {
-                        let trimmed = v.as_string().context("aac-api path needs a quoted file path")?.trim();
-                        s.aac_api_spec_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
-                    }
-                }
+                "aac-api" => parse_aac_api(node, &mut s)?,
                 "trusted-certificate" => {
                     s.trusted_certificate =
                         Some(PathBuf::from(arg(node, 0).context("trusted-certificate needs a file")?));
@@ -203,107 +123,10 @@ impl Settings {
             "// add on me settings. The app rewrites this file whenever something changes;\n\
              // edit it by hand only while the app is closed.\n",
         );
-        if let Some(dir) = &self.default_install_dir {
-            let _ = writeln!(
-                out,
-                "default-install-dir {} auto-detect={}",
-                kdl_string(&path_to_string(dir)),
-                kdl_bool(self.auto_detect_install_dir),
-            );
-        } else if !self.auto_detect_install_dir {
-            out += "auto-detect-install-dir #false\n";
-        }
-        if self.autostart_prompted {
-            out += "autostart-prompted #true\n";
-        }
-        let _ = writeln!(
-            out,
-            "auto-update {} interval-minutes={} notifications={}",
-            kdl_bool(self.auto_update),
-            self.update_interval_minutes,
-            kdl_bool(self.tray_notifications),
-        );
-        let su = &self.self_update;
-        if !su.enabled || su.url.is_some() || su.key.is_some() || su.min_release > 0 {
-            let _ = write!(out, "self-update enabled={}", kdl_bool(su.enabled));
-            if let Some(url) = &su.url {
-                let _ = write!(out, " url={}", kdl_string(url));
-            }
-            if let Some(key) = &su.key {
-                let _ = write!(out, " key={}", kdl_string(key));
-            }
-            if su.min_release > 0 {
-                let _ = write!(out, " min-release={}", su.min_release);
-            }
-            out.push('\n');
-        }
-        let _ = writeln!(
-            out,
-            "appearance accent={} theme={} renderer={}",
-            kdl_string(&self.accent),
-            kdl_string(self.theme.key()),
-            kdl_string(self.renderer.key()),
-        );
-        if !self.custom_theme.is_empty() {
-            out += "theme-colors";
-            for (k, v) in [
-                ("window", &self.custom_theme.window),
-                ("bar", &self.custom_theme.bar),
-                ("card", &self.custom_theme.card),
-                ("text", &self.custom_theme.text),
-            ] {
-                if let Some(c) = v {
-                    let _ = write!(out, " {k}={}", kdl_string(c));
-                }
-            }
-            out.push('\n');
-        }
-        if let (Some(w), Some(h)) = (self.window_width, self.window_height) {
-            let _ = writeln!(
-                out,
-                "window width={} height={}",
-                w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
-                h.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
-            );
-        }
-        let _ = write!(
-            out,
-            "list sort={} order={} installed-first={} view={} sidebar={}",
-            kdl_string(self.sort.key()),
-            kdl_string(if self.descending { "descending" } else { "ascending" }),
-            kdl_bool(self.installed_first),
-            kdl_string(self.view_mode.key()),
-            kdl_bool(self.sidebar_open),
-        );
-        if let Some(sel) = &self.selected_source {
-            let _ = write!(out, " selected-source={}", kdl_string(sel));
-        }
-        out.push('\n');
-        let _ = writeln!(
-            out,
-            "development allow-http={} allow-unsigned={}",
-            kdl_bool(self.allow_http),
-            kdl_bool(self.allow_unsigned),
-        );
-        if self.check_aac_api || self.aac_api_spec_path.is_some() {
-            let _ = write!(out, "aac-api {}", kdl_bool(self.check_aac_api));
-            if let Some(p) = &self.aac_api_spec_path {
-                let _ = write!(out, " path={}", kdl_string(&path_to_string(p)));
-            }
-            out.push('\n');
-        }
-        if let Some(ca) = &self.trusted_certificate {
-            let _ = writeln!(out, "trusted-certificate {}", kdl_string(&path_to_string(ca)));
-        }
-        for source in &self.sources {
-            let _ = writeln!(out, "{}", source_line(source));
-        }
-        for url in &self.seeded_sources {
-            let _ = writeln!(out, "seeded-source {}", kdl_string(url));
-        }
-        for sha in &self.reviewed_bundled_configs {
-            let _ = writeln!(out, "reviewed-bundled-config {}", kdl_string(sha));
-        }
+        write_general_settings(&mut out, self);
+        write_appearance_settings(&mut out, self);
+        write_advanced_settings(&mut out, self);
+        write_sources_section(&mut out, self);
         for addon in &self.addons {
             write_addon_kdl(&mut out, addon);
         }
@@ -339,6 +162,228 @@ impl Settings {
             );
         }
         crate::write_atomic_file(path, text.as_bytes(), false).with_context(|| format!("writing {}", path.display()))
+    }
+}
+
+fn parse_default_install_dir(node: &KdlNode, s: &mut Settings) -> Result<()> {
+    let dir = arg(node, 0).context("default-install-dir needs a folder")?;
+    if !dir.is_empty() {
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            bail!(
+                "default-install-dir must be a full path, not {:?}",
+                dir.display().to_string()
+            );
+        }
+        s.default_install_dir = Some(dir);
+    }
+    if let Some(v) = parse_bool_prop(node, "auto-detect")? {
+        s.auto_detect_install_dir = v;
+    }
+    Ok(())
+}
+
+fn parse_window_size(node: &KdlNode, s: &mut Settings) -> Result<()> {
+    let dim = |key: &str, min: u32, max: u32| -> Result<Option<u32>> {
+        node.get(key)
+            .map(|v| {
+                v.as_integer()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .with_context(|| format!("window {key} needs a positive whole number"))
+                    .map(|n| n.clamp(min, max))
+            })
+            .transpose()
+    };
+    if let (Some(w), Some(h)) = (
+        dim("width", MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)?,
+        dim("height", MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)?,
+    ) {
+        s.window_width = Some(w);
+        s.window_height = Some(h);
+    }
+    Ok(())
+}
+
+fn parse_appearance(node: &KdlNode, s: &mut Settings) -> Result<()> {
+    if let Some(v) = parse_accent(node)? {
+        s.accent = v;
+    }
+    if let Some(v) = parse_str_prop(node, "theme", "a word like \"dark\"", |t| {
+        ThemePreset::from_key(t)
+            .with_context(|| format!("theme {t:?} must be dark, midnight, light, high-contrast or custom"))
+    })? {
+        s.theme = v;
+    }
+    if let Some(v) = parse_renderer(node)? {
+        s.renderer = v;
+    }
+    Ok(())
+}
+
+fn parse_theme_colors(node: &KdlNode, custom_theme: &mut CustomThemeColors) -> Result<()> {
+    for (slot, dst) in [
+        ("window", &mut custom_theme.window),
+        ("bar", &mut custom_theme.bar),
+        ("card", &mut custom_theme.card),
+        ("text", &mut custom_theme.text),
+    ] {
+        *dst = node
+            .get(slot)
+            .map(|v| {
+                let text = v
+                    .as_string()
+                    .with_context(|| format!("theme-colors {slot} needs a colour like \"#17171a\""))?;
+                normalize_color(text)
+                    .with_context(|| format!("theme-colors {slot} {text:?} is not a colour like #17171a"))
+            })
+            .transpose()?;
+    }
+    Ok(())
+}
+
+fn parse_list_settings(node: &KdlNode, s: &mut Settings) -> Result<()> {
+    if let Some(v) = parse_sort(node)? {
+        s.sort = v;
+    }
+    if let Some(v) = parse_order(node)? {
+        s.descending = v;
+    }
+    if let Some(v) = parse_bool_prop(node, "installed-first")? {
+        s.installed_first = v;
+    }
+    if let Some(v) = parse_view(node)? {
+        s.view_mode = v;
+    }
+    if let Some(v) = parse_bool_prop(node, "sidebar")? {
+        s.sidebar_open = v;
+    }
+    if let Some(sel) = parse_str_prop(node, "selected-source", "a quoted string", |t| Ok(t.to_string()))? {
+        s.selected_source = Some(sel);
+    }
+    Ok(())
+}
+
+fn parse_aac_api(node: &KdlNode, s: &mut Settings) -> Result<()> {
+    if let Some(v) = node.get(0) {
+        s.check_aac_api = v.as_bool().context("aac-api needs #true or #false")?;
+    }
+    if let Some(v) = node.get("path") {
+        let trimmed = v.as_string().context("aac-api path needs a quoted file path")?.trim();
+        s.aac_api_spec_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    }
+    Ok(())
+}
+
+fn write_general_settings(out: &mut String, s: &Settings) {
+    if let Some(dir) = &s.default_install_dir {
+        let _ = writeln!(
+            out,
+            "default-install-dir {} auto-detect={}",
+            kdl_string(&path_to_string(dir)),
+            kdl_bool(s.auto_detect_install_dir),
+        );
+    } else if !s.auto_detect_install_dir {
+        out.push_str("auto-detect-install-dir #false\n");
+    }
+    if s.autostart_prompted {
+        out.push_str("autostart-prompted #true\n");
+    }
+    let _ = writeln!(
+        out,
+        "auto-update {} interval-minutes={} notifications={}",
+        kdl_bool(s.auto_update),
+        s.update_interval_minutes,
+        kdl_bool(s.tray_notifications),
+    );
+    let su = &s.self_update;
+    if !su.enabled || su.url.is_some() || su.key.is_some() || su.min_release > 0 {
+        let _ = write!(out, "self-update enabled={}", kdl_bool(su.enabled));
+        if let Some(url) = &su.url {
+            let _ = write!(out, " url={}", kdl_string(url));
+        }
+        if let Some(key) = &su.key {
+            let _ = write!(out, " key={}", kdl_string(key));
+        }
+        if su.min_release > 0 {
+            let _ = write!(out, " min-release={}", su.min_release);
+        }
+        out.push('\n');
+    }
+}
+
+fn write_appearance_settings(out: &mut String, s: &Settings) {
+    let _ = writeln!(
+        out,
+        "appearance accent={} theme={} renderer={}",
+        kdl_string(&s.accent),
+        kdl_string(s.theme.key()),
+        kdl_string(s.renderer.key()),
+    );
+    if !s.custom_theme.is_empty() {
+        out.push_str("theme-colors");
+        for (k, v) in [
+            ("window", &s.custom_theme.window),
+            ("bar", &s.custom_theme.bar),
+            ("card", &s.custom_theme.card),
+            ("text", &s.custom_theme.text),
+        ] {
+            if let Some(c) = v {
+                let _ = write!(out, " {k}={}", kdl_string(c));
+            }
+        }
+        out.push('\n');
+    }
+    if let (Some(w), Some(h)) = (s.window_width, s.window_height) {
+        let _ = writeln!(
+            out,
+            "window width={} height={}",
+            w.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH),
+            h.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT),
+        );
+    }
+    let _ = write!(
+        out,
+        "list sort={} order={} installed-first={} view={} sidebar={}",
+        kdl_string(s.sort.key()),
+        kdl_string(if s.descending { "descending" } else { "ascending" }),
+        kdl_bool(s.installed_first),
+        kdl_string(s.view_mode.key()),
+        kdl_bool(s.sidebar_open),
+    );
+    if let Some(sel) = &s.selected_source {
+        let _ = write!(out, " selected-source={}", kdl_string(sel));
+    }
+    out.push('\n');
+}
+
+fn write_advanced_settings(out: &mut String, s: &Settings) {
+    let _ = writeln!(
+        out,
+        "development allow-http={} allow-unsigned={}",
+        kdl_bool(s.allow_http),
+        kdl_bool(s.allow_unsigned),
+    );
+    if s.check_aac_api || s.aac_api_spec_path.is_some() {
+        let _ = write!(out, "aac-api {}", kdl_bool(s.check_aac_api));
+        if let Some(p) = &s.aac_api_spec_path {
+            let _ = write!(out, " path={}", kdl_string(&path_to_string(p)));
+        }
+        out.push('\n');
+    }
+    if let Some(ca) = &s.trusted_certificate {
+        let _ = writeln!(out, "trusted-certificate {}", kdl_string(&path_to_string(ca)));
+    }
+}
+
+fn write_sources_section(out: &mut String, s: &Settings) {
+    for source in &s.sources {
+        let _ = writeln!(out, "{}", source_line(source));
+    }
+    for url in &s.seeded_sources {
+        let _ = writeln!(out, "seeded-source {}", kdl_string(url));
+    }
+    for sha in &s.reviewed_bundled_configs {
+        let _ = writeln!(out, "reviewed-bundled-config {}", kdl_string(sha));
     }
 }
 
@@ -394,6 +439,11 @@ fn write_addon_kdl(out: &mut String, a: &ManagedAddon) {
     for chunk in a.files.chunks(32) {
         push_kdl_list(out, "files", chunk);
     }
+    write_addon_sync_blocks(out, a);
+    out.push_str("}\n");
+}
+
+fn write_addon_sync_blocks(out: &mut String, a: &ManagedAddon) {
     if !a.synced.is_empty() {
         out.push_str("    synced {\n");
         for s in &a.synced {
@@ -413,7 +463,6 @@ fn write_addon_kdl(out: &mut String, a: &ManagedAddon) {
         }
         out.push_str("    }\n");
     }
-    out.push_str("}\n");
 }
 
 pub(super) fn describe_kdl_error(e: &kdl::KdlError) -> String {

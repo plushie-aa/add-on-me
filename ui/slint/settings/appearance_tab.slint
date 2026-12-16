@@ -1,0 +1,303 @@
+// Settings -> Appearance tab: theme presets, custom palette editor, accent color swatches, and list ordering.
+
+import { Theme, Colors } from "../theme.slint";
+import { SettingsState } from "../state.slint";
+import {
+    AccentButton, SoftButton, CopyButton, LineEdit, Switch, Badge, Tag, Chevron, Checkmark, Card, VCenter, ToggleRow
+} from "../components.slint";
+import { SettingsTabScroll } from "common.slint";
+
+export component ColorSampleButton inherits Rectangle {
+    in property <color> swatch;
+    callback clicked();
+    width: 26px;
+    height: 28px;
+    border-radius: 6px;
+    background: root.swatch;
+    border-width: ta.has-hover ? 2px : 1px;
+    border-color: ta.has-hover ? Theme.accent : Colors.border;
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PaletteColorField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> slot;
+    in property <string> placeholder;
+    in property <color> swatch;
+    in-out property <string> text;
+    horizontal-stretch: 1;
+    spacing: 4px;
+    Text { text: root.label; color: Colors.text-soft; font-size: 12px; font-weight: 600; }
+    HorizontalLayout {
+        spacing: 6px;
+        ColorSampleButton { swatch: root.swatch; clicked => { SettingsState.open-color-picker(root.slot); } }
+        LineEdit {
+            horizontal-stretch: 1;
+            text <=> root.text;
+            placeholder-text: root.placeholder;
+            accepted => { SettingsState.set-custom-theme-color(root.slot, self.text); }
+        }
+        SoftButton {
+            text: "Apply";
+            size: "sm";
+            height: 28px;
+            pad-x: 8px;
+            clicked => { SettingsState.set-custom-theme-color(root.slot, root.text); }
+        }
+    }
+}
+
+export component SettingsAppearanceTab inherits SettingsTabScroll {
+    callback copy-text(string, string);
+    property <[{hex: string, color: color}]> swatches: [
+        { hex: "#ff7eb6", color: #ff7eb6 },
+        { hex: "#60cdff", color: #60cdff },
+        { hex: "#7c9cff", color: #7c9cff },
+        { hex: "#b28cff", color: #b28cff },
+        { hex: "#ff8a5c", color: #ff8a5c },
+        { hex: "#f5c451", color: #f5c451 },
+        { hex: "#5cc878", color: #5cc878 },
+        { hex: "#3ec9b6", color: #3ec9b6 },
+    ];
+    property <[[{key: string, label: string, bg: color, bar: color, card: color, fg: color}]]> preset-rows: [
+        [
+            { key: "dark", label: "Dark", bg: #17171a, bar: #1f1f23, card: #232328, fg: #f2f2f3 },
+            { key: "midnight", label: "Midnight", bg: #0f131a, bar: #151b26, card: #1c2433, fg: #eef2ff },
+            { key: "light", label: "Light", bg: #f4f5f7, bar: #ffffff, card: #ffffff, fg: #18181b },
+            { key: "high-contrast", label: "High contrast", bg: #000000, bar: #0a0a0c, card: #121216, fg: #ffffff },
+        ],
+        [
+            { key: "nord", label: "Nord", bg: #242933, bar: #2e3440, card: #3b4252, fg: #eceff4 },
+            { key: "catppuccin", label: "Catppuccin", bg: #181825, bar: #1e1e2e, card: #313244, fg: #cdd6f4 },
+            { key: "rose", label: "Rosé Pine", bg: #191724, bar: #1f1d2e, card: #26233a, fg: #e0def4 },
+        ],
+    ];
+    property <bool> accent-dirty: SettingsState.accent-text != SettingsState.saved-accent;
+    in-out property <bool> show-custom-palette: SettingsState.theme-preset == "custom";
+
+    Card {
+        title: "Theme";
+        hint: "Choose a built-in theme preset, open the custom palette editor, or copy and paste a theme code to share.";
+        for row in root.preset-rows: HorizontalLayout {
+            spacing: 12px;
+            for p in row: Rectangle {
+                horizontal-stretch: 1;
+                height: 70px;
+                border-radius: 9px;
+                border-width: SettingsState.theme-preset == p.key ? 2px : 1px;
+                border-color: SettingsState.theme-preset == p.key ? Theme.accent : Colors.border;
+                background: p.bg;
+                VerticalLayout {
+                    padding: 9px;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 5px;
+                        Rectangle { width: 14px; height: 22px; border-radius: 3px; background: p.bar; border-width: 1px; border-color: p.fg.with-alpha(0.18); }
+                        Rectangle { horizontal-stretch: 1; height: 22px; border-radius: 3px; background: p.card; border-width: 1px; border-color: p.fg.with-alpha(0.18); }
+                    }
+                    HorizontalLayout {
+                        spacing: 4px;
+                        Text {
+                            horizontal-stretch: 1;
+                            text: p.label;
+                            color: p.fg;
+                            font-size: 12px;
+                            font-weight: SettingsState.theme-preset == p.key ? 700 : 500;
+                            vertical-alignment: center;
+                        }
+                        if SettingsState.theme-preset == p.key: VCenter {
+                            Checkmark { width: 12px; height: 12px; stroke-color: Theme.accent; }
+                        }
+                    }
+                }
+                TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { SettingsState.set-theme(p.key); }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: start;
+            spacing: 8px;
+            Rectangle {
+                height: 26px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                background: cust-pal-ta.pressed ? Colors.subtle-pressed
+                    : cust-pal-ta.has-hover ? Colors.subtle-hover
+                    : Colors.subtle-fill;
+                animate background { duration: 90ms; }
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 9px;
+                    spacing: 5px;
+                    alignment: center;
+                    Text {
+                        text: root.show-custom-palette
+                            ? "Hide custom palette"
+                            : "Customize palette";
+                        color: Colors.text;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                    }
+                    VCenter {
+                        Chevron {
+                            width: 10px;
+                            height: 10px;
+                            direction: root.show-custom-palette ? "down" : "right";
+                            stroke-color: Colors.text-soft;
+                        }
+                    }
+                }
+                cust-pal-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.show-custom-palette = !root.show-custom-palette; }
+                }
+            }
+            CopyButton {
+                label: "Copy theme";
+                size: "sm";
+                value: SettingsState.theme-export-code;
+                tag: "theme-code";
+                copy-text(v, t) => { root.copy-text(v, t); }
+            }
+            if SettingsState.theme-preset == "custom": VCenter { Badge { text: "Custom palette active"; tint: Theme.accent; } }
+            if SettingsState.theme-preset == "custom": SoftButton {
+                text: "Reset to Dark";
+                size: "sm";
+                clicked => {
+                    root.show-custom-palette = false;
+                    SettingsState.set-theme("dark");
+                }
+            }
+        }
+    }
+
+    if root.show-custom-palette: Card {
+        title: "Custom theme colours";
+        hint: "Click any colour sample to open the colour wheel, type a hex code (e.g. #1a1b26), or paste a shared theme code below.";
+        HorizontalLayout {
+            spacing: 12px;
+            PaletteColorField {
+                label: "Window background";
+                slot: "window";
+                placeholder: "#17171a";
+                swatch: Colors.window;
+                text <=> SettingsState.custom-window-hex;
+            }
+            PaletteColorField {
+                label: "Header & sidebar";
+                slot: "bar";
+                placeholder: "#1f1f23";
+                swatch: Colors.bar;
+                text <=> SettingsState.custom-bar-hex;
+            }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            PaletteColorField {
+                label: "Cards & panels";
+                slot: "card";
+                placeholder: "#232328";
+                swatch: Colors.card;
+                text <=> SettingsState.custom-card-hex;
+            }
+            PaletteColorField {
+                label: "Primary text";
+                slot: "text";
+                placeholder: "#f2f2f3";
+                swatch: Colors.text;
+                text <=> SettingsState.custom-text-hex;
+            }
+        }
+        Rectangle { height: 1px; background: Colors.border; }
+        VerticalLayout {
+            spacing: 6px;
+            Text { text: "Share or import a theme"; color: Colors.text-soft; font-size: 12px; font-weight: 600; }
+            HorizontalLayout {
+                spacing: 8px;
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> SettingsState.theme-import-draft;
+                    placeholder-text: "Paste theme code (add-on-me-theme:#window,#bar,#card,#text,#accent)";
+                    accepted => {
+                        if SettingsState.theme-import-draft != "" {
+                            SettingsState.import-theme-code(SettingsState.theme-import-draft);
+                        }
+                    }
+                }
+                AccentButton {
+                    text: "Apply code";
+                    size: "sm";
+                    height: 30px;
+                    pad-x: 12px;
+                    enabled: SettingsState.theme-import-draft != "";
+                    clicked => { SettingsState.import-theme-code(SettingsState.theme-import-draft); }
+                }
+            }
+        }
+    }
+
+    Card {
+        title: "Accent colour";
+        hint: "Used for buttons, switches, tags and highlights.";
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            for sw in root.swatches: VCenter {
+                Rectangle {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 15px;
+                    border-width: 2px;
+                    border-color: Theme.accent == sw.color ? Colors.text : transparent;
+                    Rectangle {
+                        x: 4px;
+                        y: 4px;
+                        width: 22px;
+                        height: 22px;
+                        border-radius: 11px;
+                        background: sw.color;
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { SettingsState.accent-text = sw.hex; SettingsState.set-accent(sw.hex); }
+                    }
+                }
+            }
+            Rectangle { width: 6px; }
+            VCenter { ColorSampleButton { swatch: Theme.accent; clicked => { SettingsState.open-color-picker("accent"); } } }
+            LineEdit {
+                width: 110px;
+                text <=> SettingsState.accent-text;
+                placeholder-text: "#ff7eb6";
+                accepted => { SettingsState.set-accent(self.text); }
+            }
+            SoftButton { accent: root.accent-dirty; text: "Apply"; clicked => { SettingsState.set-accent(SettingsState.accent-text); } }
+        }
+        Rectangle { height: 1px; background: Colors.border; }
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: start;
+            Text { text: "Preview"; color: Colors.muted; font-size: 12px; vertical-alignment: center; }
+            AccentButton { text: "Install"; }
+            VCenter { Switch { text: "Switch"; checked: true; } }
+            VCenter { Tag { text: "tag"; } }
+            VCenter { Badge { text: "2 installed"; tint: Theme.accent; } }
+        }
+    }
+
+    Card {
+        title: "Addon list";
+        hint: "Default ordering preferences for the Addons page.";
+        ToggleRow {
+            title: "Show installed addons first";
+            checked <=> SettingsState.installed-first;
+            toggled => { SettingsState.set-installed-first(self.checked); }
+        }
+    }
+}

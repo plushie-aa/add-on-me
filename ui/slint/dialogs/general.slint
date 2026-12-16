@@ -1,0 +1,661 @@
+// General-purpose modal dialogs: local/GitHub install, README viewer, profile import, shortcuts, diff inspection, and color picker.
+
+import { Theme, Colors, MarkdownBlock } from "../theme.slint";
+import { SettingsState, PublishState } from "../state.slint";
+import {
+    ScrollView, Spinner, AccentButton, SoftButton, LineEdit, SegmentedControl,
+    ModalDialog, MarkdownView, DropZone, VCenter, SubCard, AlertBanner,
+    SubmissionInspectBar, SubmissionFileHeader, SubmissionFileList, SubmissionDiffBody
+} from "../components.slint";
+
+// Local .zip install pane with auto-focusing path input.
+component LocalZipForm inherits VerticalLayout {
+    in property <bool> busy;
+    in property <bool> can-browse;
+    in property <bool> dragging-file;
+    in property <int> focus-seq;
+    in-out property <string> local-zip;
+    callback browse();
+    callback install-local(string);
+
+    spacing: 12px;
+    focus-timer := Timer {
+        interval: 1ms;
+        running: true;
+        triggered => {
+            self.running = false;
+            zip-path.focus();
+        }
+    }
+    changed focus-seq => { focus-timer.running = true; }
+
+    Text {
+        text: "Drop an addon .zip here or choose one on this computer. It is unpacked into your addon folder and listed under This computer, where it can be updated and removed like the others.";
+        color: Colors.text-soft;
+        wrap: word-wrap;
+    }
+    DropZone {
+        height: 68px;
+        dragging: root.dragging-file;
+        clickable: root.can-browse && !root.busy;
+        title: "Drag and drop a .zip file here";
+        dragging-title: "Release to select .zip file";
+        subtitle: root.can-browse ? "or click here to browse" : "or enter the full path below";
+        clicked => { root.browse(); }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        zip-path := LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Full path, e.g. /home/you/Downloads/my-addon.zip";
+            text <=> root.local-zip;
+            accepted => { if !root.busy && root.local-zip != "" { root.install-local(root.local-zip); } }
+        }
+        if root.can-browse: SoftButton { text: "Browse…"; enabled: !root.busy; clicked => { root.browse(); } }
+    }
+    Text {
+        text: "Optional: a file with the same name ending in .kdl next to the zip (my-addon.kdl) gives it a name, tags, a folder and a description.";
+        color: Colors.muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}
+
+// GitHub repository install pane with auto-focusing URL input.
+component GithubUrlForm inherits VerticalLayout {
+    in property <bool> busy;
+    in property <int> focus-seq;
+    in-out property <string> github-url;
+    in-out property <string> github-branch;
+    in-out property <string> github-folder;
+    callback install-github(string, string, string);
+
+    spacing: 10px;
+    focus-timer := Timer {
+        interval: 1ms;
+        running: true;
+        triggered => {
+            self.running = false;
+            github-url-input.focus();
+        }
+    }
+    changed focus-seq => { focus-timer.running = true; }
+
+    Text {
+        text: "Paste a GitHub repository URL (or owner/repo). The archive is downloaded over HTTPS from GitHub, validated for main.lua, and installed into your addon folder while preserving any existing .data/.";
+        color: Colors.text-soft;
+        wrap: word-wrap;
+    }
+    github-url-input := LineEdit {
+        placeholder-text: "https://github.com/owner/repo (or owner/repo)";
+        text <=> root.github-url;
+        accepted => {
+            if !root.busy && root.github-url != "" {
+                root.install-github(root.github-url, root.github-branch, root.github-folder);
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Branch or tag (optional, defaults to repo default)";
+            text <=> root.github-branch;
+            accepted => {
+                if !root.busy && root.github-url != "" {
+                    root.install-github(root.github-url, root.github-branch, root.github-folder);
+                }
+            }
+        }
+        LineEdit {
+            horizontal-stretch: 1;
+            placeholder-text: "Folder name (optional, defaults to repo name)";
+            text <=> root.github-folder;
+            accepted => {
+                if !root.busy && root.github-url != "" {
+                    root.install-github(root.github-url, root.github-branch, root.github-folder);
+                }
+            }
+        }
+    }
+    Text {
+        text: "Also supports branch URLs (…/tree/dev) and tag URLs (…/releases/tag/v1.0). Installed addons appear under GitHub and can be reinstalled, disabled, or removed anytime.";
+        color: Colors.muted;
+        font-size: 12px;
+        wrap: word-wrap;
+    }
+}
+
+// "Install from a file / GitHub URL" modal dialog with drag-and-drop highlight.
+export component InstallLocalDialog inherits ModalDialog {
+    in property <bool> busy;
+    in property <bool> can-browse;
+    in property <bool> dragging-file;
+    // 0 = local .zip file, 1 = GitHub repository URL.
+    in-out property <int> install-mode: 0;
+    in-out property <string> local-zip;
+    in-out property <string> github-url;
+    in-out property <string> github-branch;
+    in-out property <string> github-folder;
+    in property <string> local-error;
+    property <int> focus-seq: 0;
+    callback browse();
+    callback install-local(string);
+    callback install-github(string, string, string);
+
+    title: root.install-mode == 1 ? "Install from GitHub URL" : "Install from a file";
+    max-dialog-width: 560px;
+    closable: !root.busy;
+    card-border-width: root.dragging-file && root.install-mode == 0 ? 2px : 1px;
+    card-border-color: root.dragging-file && root.install-mode == 0 ? Theme.accent : Colors.border;
+
+    VerticalLayout {
+        spacing: 12px;
+        HorizontalLayout {
+            alignment: start;
+            SegmentedControl {
+                options: ["Local .zip file", "GitHub URL"];
+                current-index: root.install-mode;
+                enabled: !root.busy;
+                selected(idx) => {
+                    root.install-mode = idx;
+                    root.focus-seq += 1;
+                }
+            }
+        }
+
+        if root.open && root.install-mode == 0: LocalZipForm {
+            busy: root.busy;
+            can-browse: root.can-browse;
+            dragging-file: root.dragging-file;
+            focus-seq: root.focus-seq;
+            local-zip <=> root.local-zip;
+            browse => { root.browse(); }
+            install-local(p) => { root.install-local(p); }
+        }
+
+        if root.open && root.install-mode == 1: GithubUrlForm {
+            busy: root.busy;
+            focus-seq: root.focus-seq;
+            github-url <=> root.github-url;
+            github-branch <=> root.github-branch;
+            github-folder <=> root.github-folder;
+            install-github(u, b, f) => { root.install-github(u, b, f); }
+        }
+
+        if root.local-error != "": AlertBanner {
+            tone: Colors.error;
+            stroke-alpha: 0.0;
+            Text { text: root.local-error; color: Colors.error; wrap: word-wrap; }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 4px;
+            if root.busy: VCenter { Spinner { indeterminate: true; width: 16px; height: 16px; } }
+            SoftButton { text: "Cancel"; enabled: !root.busy; clicked => { root.close-requested(); } }
+            AccentButton {
+                text: root.busy ? "Installing…" : "Install";
+                enabled: !root.busy && (root.install-mode == 1 ? root.github-url != "" : root.local-zip != "");
+                clicked => {
+                    if root.install-mode == 1 {
+                        root.install-github(root.github-url, root.github-branch, root.github-folder);
+                    } else {
+                        root.install-local(root.local-zip);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Full README.md reader dialog.
+export component ReadmeDialog inherits ModalDialog {
+    in property <[MarkdownBlock]> blocks;
+    max-dialog-width: 740px;
+    max-dialog-height: 560px;
+
+    VerticalLayout {
+        vertical-stretch: 1;
+        spacing: 12px;
+        Rectangle { height: 1px; background: Colors.border; }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                padding: 4px;
+                padding-right: 12px;
+                alignment: start;
+                MarkdownView {
+                    blocks: root.blocks;
+                    max-blocks: 0;
+                    max-image-height: 420px;
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            SoftButton { text: "Close"; clicked => { root.close-requested(); } }
+        }
+    }
+}
+
+// Warning banner + scrollable change list body for ProfileImportDialog.
+component ReviewChangesBody inherits VerticalLayout {
+    in property <bool> warning-tone: true;
+    in property <string> banner-heading;
+    in property <string> banner-body;
+    in property <string> list-heading;
+    in property <[string]> items;
+    in property <string> cancel-label;
+    in property <string> confirm-label;
+    in property <bool> busy: false;
+    callback cancel-clicked();
+    callback confirm-clicked();
+
+    vertical-stretch: 1;
+    spacing: 12px;
+
+    AlertBanner {
+        tone: root.warning-tone ? Colors.attention : Theme.accent;
+        Text {
+            text: root.banner-heading;
+            color: root.warning-tone ? Colors.attention : Colors.text;
+            font-size: 12px;
+            font-weight: 600;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.banner-body;
+            color: Colors.text-soft;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+    Text {
+        text: root.list-heading;
+        color: Colors.muted;
+        font-size: 12px;
+        font-weight: 600;
+    }
+    ScrollView {
+        height: min(review-list.preferred-height, 220px);
+        review-list := VerticalLayout {
+            spacing: 6px;
+            padding-right: 8px;
+            alignment: start;
+            for item in root.items: SubCard {
+                radius: 6px;
+                pad: 8px;
+                gap: 0px;
+                Text {
+                    text: item;
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        padding-top: 4px;
+        SoftButton {
+            text: root.cancel-label;
+            enabled: !root.busy;
+            clicked => { root.cancel-clicked(); }
+        }
+        AccentButton {
+            text: root.confirm-label;
+            enabled: !root.busy;
+            clicked => { root.confirm-clicked(); }
+        }
+    }
+}
+
+// Security review & confirmation modal before importing a shared .kdl addon profile.
+export component ProfileImportDialog inherits ModalDialog {
+    in property <string> profile-path;
+    in property <[string]> items;
+    in property <bool> has-unpinned-sources;
+    in property <bool> busy;
+    callback confirm();
+
+    title: root.has-unpinned-sources ? "⚠ Review addon profile before importing" : "Review addon profile";
+    subtitle: root.profile-path;
+    max-dialog-width: 540px;
+    closable: !root.busy;
+    accent-color: root.has-unpinned-sources ? Colors.attention : Theme.accent;
+
+    ReviewChangesBody {
+        warning-tone: root.has-unpinned-sources;
+        banner-heading: root.has-unpinned-sources
+            ? "Only import profiles from someone you trust."
+            : "Review the sources and addons this profile will add.";
+        banner-body: "Importing a profile can add remote addon servers and install Lua addons into your game folder. Check every source URL and addon below before continuing.";
+        list-heading: "Planned changes:";
+        items: root.items;
+        cancel-label: "Cancel";
+        confirm-label: "Import profile";
+        busy: root.busy;
+        cancel-clicked => { root.close-requested(); }
+        confirm-clicked => { root.confirm(); }
+    }
+}
+
+// Keyboard shortcuts cheat sheet modal (? or F1).
+export component ShortcutsDialog inherits ModalDialog {
+    title: "Keyboard shortcuts";
+    subtitle: "Quick navigation and actions across add on me.";
+    max-dialog-width: 480px;
+
+    property <[{keys: string, desc: string}]> shortcuts: [
+        { keys: "Ctrl + F", desc: "Focus search bar (switches back to Addons)" },
+        { keys: "Ctrl + B", desc: "Show or hide the Sources sidebar" },
+        { keys: "Ctrl + 1 … 9", desc: "Jump directly to a source in the sidebar" },
+        { keys: "F5  /  Ctrl + R", desc: "Refresh all addon sources and synced files" },
+        { keys: "?  /  F1", desc: "Open or close this keyboard shortcuts sheet" },
+        { keys: "Esc", desc: "Close active dialog/page, or clear search & filter" },
+        { keys: "↑ / ↓  or  J / K", desc: "Step through files in Review Queue diff viewer" },
+        { keys: "Tab  /  Enter / Space", desc: "Move focus and activate buttons or switches" },
+    ];
+
+    key-pressed(event) => {
+        if event.text == "?" || event.text == Key.F1 {
+            root.close-requested();
+            return accept;
+        }
+        reject
+    }
+
+    VerticalLayout {
+        spacing: 8px;
+        Rectangle { height: 1px; background: Colors.border; }
+        for row in root.shortcuts: HorizontalLayout {
+            spacing: 12px;
+            padding-top: 2px;
+            padding-bottom: 2px;
+            Rectangle {
+                width: 138px;
+                height: 24px;
+                border-radius: 5px;
+                background: Colors.inset;
+                border-width: 1px;
+                border-color: Colors.border;
+                Text {
+                    text: row.keys;
+                    color: Theme.accent;
+                    font-family: "monospace";
+                    font-size: 11px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                horizontal-stretch: 1;
+                text: row.desc;
+                color: Colors.text-soft;
+                font-size: 12px;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            padding-top: 6px;
+            SoftButton { text: "Close"; clicked => { root.close-requested(); } }
+        }
+    }
+}
+
+// Expanded full-height modal diff & file viewer for moderator Review Queue inspection.
+export component InspectDiffDialog inherits ModalDialog {
+    callback copy-text(string, string); // value, tag
+    title: "Inspect submission files";
+    subtitle: PublishState.inspect-diff-summary != "" ? PublishState.inspect-diff-summary : "Use ↑ / ↓ or J / K to step through files";
+    max-dialog-width: 960px;
+    max-dialog-height: 680px;
+
+    key-pressed(event) => {
+        if event.text == Key.DownArrow || event.text == "j" || event.text == "J" {
+            PublishState.step-inspect-file(1);
+            return accept;
+        }
+        if event.text == Key.UpArrow || event.text == "k" || event.text == "K" {
+            PublishState.step-inspect-file(-1);
+            return accept;
+        }
+        reject
+    }
+
+    VerticalLayout {
+        vertical-stretch: 1;
+        spacing: 10px;
+        SubmissionInspectBar {
+            modal: true;
+            copy-text(v, t) => { root.copy-text(v, t); }
+        }
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 10px;
+            // Left file sidebar
+            Rectangle {
+                width: 230px;
+                background: Colors.inset;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                SubmissionFileList {
+                    width: 100%;
+                    height: 100%;
+                    show-meta: false;
+                    pad: 4px;
+                }
+            }
+            // Right diff / full-file viewer
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Colors.window;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                if PublishState.inspect-selected >= 0 && PublishState.inspect-selected < PublishState.inspect-files.length: VerticalLayout {
+                    SubmissionFileHeader { modal: true; }
+                    Rectangle { height: 1px; background: Colors.border; }
+                    SubmissionDiffBody {
+                        vertical-stretch: 1;
+                        fill-height: true;
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            SoftButton { text: "Close"; clicked => { root.close-requested(); } }
+        }
+    }
+}
+
+// Interactive HSV color wheel + brightness picker for Appearance palette slots.
+export component ColorPickerDialog inherits ModalDialog {
+    callback closed();
+    title: SettingsState.color-picker-title != ""
+        ? "Pick colour — " + SettingsState.color-picker-title
+        : "Pick colour";
+    max-dialog-width: 390px;
+
+    VerticalLayout {
+        spacing: 14px;
+
+        // Circular HSV color wheel with live brightness scrim and draggable crosshair thumb.
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 204px;
+                height: 204px;
+                Image {
+                    x: 2px;
+                    y: 2px;
+                    width: 200px;
+                    height: 200px;
+                    source: SettingsState.color-picker-wheel;
+                    image-fit: contain;
+                }
+                Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 196px;
+                    height: 196px;
+                    border-radius: 98px;
+                    background: #000000.with-alpha(clamp(1.0 - SettingsState.color-picker-val, 0.0, 1.0));
+                }
+                Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 196px;
+                    height: 196px;
+                    border-radius: 98px;
+                    background: transparent;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                }
+                Rectangle {
+                    x: 4px + clamp(SettingsState.color-picker-dot-x, 0.0, 1.0) * 196px - 8px;
+                    y: 4px + clamp(SettingsState.color-picker-dot-y, 0.0, 1.0) * 196px - 8px;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 8px;
+                    background: SettingsState.color-picker-color;
+                    border-width: 2px;
+                    border-color: #ffffff;
+                    drop-shadow-blur: 4px;
+                    drop-shadow-color: #000000aa;
+                }
+                wheel-ta := TouchArea {
+                    x: 4px;
+                    y: 4px;
+                    width: 196px;
+                    height: 196px;
+                    mouse-cursor: crosshair;
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && self.width > 0px && self.height > 0px {
+                            SettingsState.picker-set-wheel(
+                                (self.mouse-x / self.width) * 2.0 - 1.0,
+                                (self.mouse-y / self.height) * 2.0 - 1.0
+                            );
+                        }
+                    }
+                    moved => {
+                        if self.pressed && self.width > 0px && self.height > 0px {
+                            SettingsState.picker-set-wheel(
+                                (self.mouse-x / self.width) * 2.0 - 1.0,
+                                (self.mouse-y / self.height) * 2.0 - 1.0
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Brightness (HSV Value) slider bar.
+        VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                Text {
+                    horizontal-stretch: 1;
+                    text: "Brightness";
+                    color: Colors.text-soft;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: round(SettingsState.color-picker-val * 100) + "%";
+                    color: Colors.muted;
+                    font-size: 12px;
+                }
+            }
+            Rectangle {
+                height: 20px;
+                Rectangle {
+                    y: 3px;
+                    width: 100%;
+                    height: 14px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: Colors.border;
+                    background: @linear-gradient(90deg, #000000 0%, SettingsState.color-picker-full-color 100%);
+                }
+                Rectangle {
+                    x: clamp(SettingsState.color-picker-val, 0.0, 1.0) * max(0px, parent.width - 18px);
+                    y: 1px;
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 9px;
+                    background: SettingsState.color-picker-color;
+                    border-width: 2px;
+                    border-color: #ffffff;
+                    drop-shadow-blur: 4px;
+                    drop-shadow-color: #000000aa;
+                }
+                val-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    pointer-event(ev) => {
+                        if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left && self.width > 0px {
+                            SettingsState.picker-set-value(clamp(self.mouse-x / self.width, 0.0, 1.0));
+                        }
+                    }
+                    moved => {
+                        if self.pressed && self.width > 0px {
+                            SettingsState.picker-set-value(clamp(self.mouse-x / self.width, 0.0, 1.0));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Before / After swatch comparison + editable #rrggbb input.
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 72px;
+                height: 32px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Colors.border;
+                clip: true;
+                HorizontalLayout {
+                    Rectangle { horizontal-stretch: 1; background: SettingsState.color-picker-original; }
+                    Rectangle { horizontal-stretch: 1; background: SettingsState.color-picker-color; }
+                }
+            }
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> SettingsState.color-picker-hex;
+                placeholder-text: "#ff7eb6";
+                edited(t) => { SettingsState.picker-set-hex(t); }
+                accepted => { SettingsState.picker-apply(); }
+            }
+        }
+
+        if SettingsState.color-picker-error != "": Text {
+            text: SettingsState.color-picker-error;
+            color: Colors.error;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: 8px;
+            SoftButton {
+                text: "Cancel";
+                clicked => { root.close-requested(); }
+            }
+            AccentButton {
+                text: "Apply colour";
+                clicked => { SettingsState.picker-apply(); }
+            }
+        }
+    }
+}

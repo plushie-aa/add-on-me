@@ -2,10 +2,14 @@
 
 mod catalog_write;
 mod collaborators;
+mod keys;
 mod manage;
+mod promote;
+mod quotas;
 mod review;
 mod submissions;
 mod sync_files;
+mod types;
 mod zip_inspect;
 
 use std::{
@@ -13,7 +17,7 @@ use std::{
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant, UNIX_EPOCH},
@@ -39,10 +43,7 @@ use addon_shared::{
     },
 };
 use anyhow::{bail, Context};
-use axum::http::StatusCode;
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use ed25519_dalek::SigningKey;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{RwLock, Semaphore};
 use zeroize::Zeroizing;
@@ -60,7 +61,14 @@ use crate::{
 
 use catalog_write::*;
 pub(crate) use catalog_write::{is_reserved_addon_id, read_no_symlink, read_no_symlink_bounded};
+use promote::{prune_unpublished_quarantine, CatalogRollbackSnapshot};
 use sync_files::*;
+pub use types::{validate_publish_webhook_url, PublishConfig, PublishError, PublishQuotas};
+use types::{webhook_embed_for, PendingChallenge, PublishWebhook, SignedAction, StorageQuotaCheck};
+pub(crate) use types::{
+    AuditEntry, PersistedState, PublishMutationGuard, PublishedAddonRecord, RegisteredAuthorKey, StagedSyncFile,
+    StoredSubmission, UploadPermit,
+};
 use zip_inspect::*;
 pub(crate) use zip_inspect::{format_executable_warning, is_disallowed_native_executable};
 
@@ -127,441 +135,6 @@ const MAX_HISTORY_PER_ADDON: usize = 5;
 const MAX_INSPECT_FILE_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_INSPECT_TOTAL_PREVIEW_BYTES: usize = 512 * 1024;
 
-/// Storage/count quotas and pending-review expiration TTL for per-server publishing.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PublishQuotas {
-    /// Maximum published addons owned by a single Discord account (0 = unlimited).
-    pub max_addons_per_user: usize,
-    /// Maximum total published addons managed on this server (0 = unlimited).
-    pub max_total_addons: usize,
-    /// Maximum combined live + staged zip bytes per Discord account (0 = unlimited).
-    pub max_user_storage_bytes: u64,
-    /// Maximum combined catalog + staged + history bytes server-wide (0 = unlimited).
-    pub max_total_storage_bytes: u64,
-    /// Pending submissions older than this duration are automatically expired and deleted.
-    pub pending_ttl: Duration,
-}
-
-impl Default for PublishQuotas {
-    fn default() -> Self {
-        PublishQuotas {
-            max_addons_per_user: 20,
-            max_total_addons: 500,
-            max_user_storage_bytes: 256 * 1024 * 1024,
-            max_total_storage_bytes: 4 * 1024 * 1024 * 1024,
-            pending_ttl: Duration::from_secs(14 * 86_400),
-        }
-    }
-}
-
-/// Configuration for per-server addon publishing.
-#[derive(Clone)]
-pub struct PublishConfig {
-    pub signing_key: SigningKey,
-    /// Optional dedicated Ed25519 key for `live=#true` synced files (defaults to `signing_key`).
-    pub data_signing_key: Option<SigningKey>,
-    pub reviewer_roles: Vec<String>,
-    /// Role IDs allowed to submit (empty = any guild member).
-    pub allowed_roles: Vec<String>,
-    /// Require moderator review for updates as well as new addons.
-    pub review_updates: bool,
-    pub state_dir: PathBuf,
-}
-
-impl std::fmt::Debug for PublishConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PublishConfig")
-            .field(
-                "public_key",
-                &addon_shared::format_public_key(&self.signing_key.verifying_key()),
-            )
-            .field(
-                "data_public_key",
-                &self
-                    .data_signing_key
-                    .as_ref()
-                    .map(|k| addon_shared::format_public_key(&k.verifying_key())),
-            )
-            .field("reviewer_roles", &self.reviewer_roles)
-            .field("allowed_roles", &self.allowed_roles)
-            .field("review_updates", &self.review_updates)
-            .field("state_dir", &self.state_dir)
-            .finish()
-    }
-}
-
-impl PublishConfig {
-    pub fn effective_data_signing_key(&self) -> &SigningKey {
-        self.data_signing_key.as_ref().unwrap_or(&self.signing_key)
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        for r in &self.reviewer_roles {
-            if !is_valid_discord_snowflake(r) {
-                bail!("publish reviewer role ID {r:?} must be a 15-22 digit Discord snowflake");
-            }
-        }
-        for r in &self.allowed_roles {
-            if !is_valid_discord_snowflake(r) {
-                bail!("publish allowed role ID {r:?} must be a 15-22 digit Discord snowflake");
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub struct PublishError {
-    pub status: StatusCode,
-    pub message: String,
-}
-
-impl PublishError {
-    pub fn bad_request(msg: impl Into<String>) -> Self {
-        PublishError {
-            status: StatusCode::BAD_REQUEST,
-            message: msg.into(),
-        }
-    }
-
-    pub fn forbidden(msg: impl Into<String>) -> Self {
-        PublishError {
-            status: StatusCode::FORBIDDEN,
-            message: msg.into(),
-        }
-    }
-
-    pub fn not_found(msg: impl Into<String>) -> Self {
-        PublishError {
-            status: StatusCode::NOT_FOUND,
-            message: msg.into(),
-        }
-    }
-
-    pub fn conflict(msg: impl Into<String>) -> Self {
-        PublishError {
-            status: StatusCode::CONFLICT,
-            message: msg.into(),
-        }
-    }
-
-    pub fn too_many_requests(msg: impl Into<String>) -> Self {
-        PublishError {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            message: msg.into(),
-        }
-    }
-
-    pub fn service_unavailable(msg: impl Into<String>) -> Self {
-        PublishError {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: msg.into(),
-        }
-    }
-
-    pub fn internal(err: anyhow::Error) -> Self {
-        tracing::error!(error = %format!("{err:#}"), "internal publish error");
-        PublishError {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: "internal publishing error".into(),
-        }
-    }
-}
-
-struct PendingChallenge {
-    user_id: String,
-    nonce: String,
-    created_at: Instant,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct RegisteredAuthorKey {
-    pub(crate) public_key: String,
-    pub(crate) username: String,
-    pub(crate) registered_at: String,
-    /// Set when a key was rotated without proving possession of the previous key; forces
-    /// moderator review on the user's next submission even when `review_updates` is false.
-    pub(crate) force_review_next: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct PublishedAddonRecord {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) version: String,
-    pub(crate) release: u64,
-    pub(crate) path: String,
-    pub(crate) meta: AddonPublishMeta,
-    pub(crate) owner_id: String,
-    pub(crate) owner_name: String,
-    pub(crate) collaborators: Vec<CollaboratorInfo>,
-}
-
-impl PublishedAddonRecord {
-    pub(super) fn to_summary(
-        &self,
-        is_owner: bool,
-        is_collaborator: bool,
-        pending_collaborators: Vec<CollaboratorRequestInfo>,
-    ) -> PublishedAddonSummary {
-        let meta = self.meta.clone();
-        PublishedAddonSummary {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            version: self.version.clone(),
-            release: self.release,
-            path: self.path.clone(),
-            author: meta.author,
-            description: meta.description,
-            repo: meta.repo,
-            branch: meta.branch,
-            tags: meta.tags,
-            keywords: meta.keywords,
-            dependencies: meta.dependencies,
-            library: meta.library,
-            kofi: meta.kofi.unwrap_or_default(),
-            owner_id: self.owner_id.clone(),
-            owner_name: self.owner_name.clone(),
-            is_owner,
-            is_collaborator,
-            collaborators: self.collaborators.clone(),
-            pending_collaborators,
-            sync_files: Vec::new(),
-            require_auth: false,
-            require_roles: Vec::new(),
-            warning: String::new(),
-        }
-    }
-}
-
-impl std::ops::Deref for PublishedAddonRecord {
-    type Target = AddonPublishMeta;
-    fn deref(&self) -> &Self::Target {
-        &self.meta
-    }
-}
-
-impl std::ops::DerefMut for PublishedAddonRecord {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.meta
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct StagedSyncFile {
-    pub(crate) target: String,
-    #[serde(default)]
-    pub(crate) live: bool,
-    pub(crate) size: u64,
-    pub(crate) sha256: String,
-    pub(crate) staged_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct StoredSubmission {
-    pub(crate) submission_id: String,
-    pub(crate) addon_id: String,
-    pub(crate) name: String,
-    pub(crate) version: String,
-    pub(crate) path: String,
-    #[serde(flatten)]
-    pub(crate) meta: AddonPublishMeta,
-    #[serde(default)]
-    pub(crate) notes: String,
-    pub(crate) submitter_id: String,
-    pub(crate) submitter_name: String,
-    #[serde(default)]
-    pub(crate) submitter_key: String,
-    pub(crate) is_update: bool,
-    pub(crate) status: String,
-    pub(crate) zip_size: u64,
-    pub(crate) zip_sha256: String,
-    #[serde(default)]
-    pub(crate) icon_ext: Option<String>,
-    #[serde(default)]
-    pub(crate) lua_warnings: Vec<String>,
-    #[serde(default)]
-    pub(crate) sync_files: Vec<StagedSyncFile>,
-    pub(crate) created_at: String,
-    #[serde(default)]
-    pub(crate) review_note: String,
-}
-
-impl StoredSubmission {
-    pub(crate) fn mark_terminal(&mut self, status: &str) {
-        self.status = status.into();
-        self.meta.long_description.clear();
-        self.meta.long_description.shrink_to_fit();
-    }
-
-    fn to_summary(&self) -> SubmissionSummary {
-        SubmissionSummary {
-            submission_id: self.submission_id.clone(),
-            addon_id: self.addon_id.clone(),
-            name: self.name.clone(),
-            version: self.version.clone(),
-            path: self.path.clone(),
-            description: self.meta.description.clone(),
-            author: self.meta.author.clone(),
-            repo: self.meta.repo.clone(),
-            tags: self.meta.tags.clone(),
-            notes: self.notes.clone(),
-            submitter_id: self.submitter_id.clone(),
-            submitter_name: self.submitter_name.clone(),
-            is_update: self.is_update,
-            status: self.status.clone(),
-            zip_size: self.zip_size,
-            zip_sha256: self.zip_sha256.clone(),
-            lua_warnings: self.lua_warnings.clone(),
-            sync_files: self
-                .sync_files
-                .iter()
-                .map(|sf| PublishedSyncFileSummary {
-                    path: sf.target.clone(),
-                    target: sf.target.clone(),
-                    live: sf.live,
-                    size: sf.size,
-                })
-                .collect(),
-            created_at: self.created_at.clone(),
-            review_note: self.review_note.clone(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PersistedState {
-    pub(crate) keys: BTreeMap<String, RegisteredAuthorKey>,
-    pub(crate) addons: BTreeMap<String, PublishedAddonRecord>,
-    pub(crate) submissions: Vec<StoredSubmission>,
-    pub(crate) collaborator_requests: Vec<CollaboratorRequestInfo>,
-    /// Replay cache persisted across restarts (`user_id:sig_hex -> unix_secs`).
-    pub(crate) recent_sigs: BTreeMap<String, i64>,
-}
-
-#[derive(Debug)]
-pub(crate) struct AuditEntry {
-    pub(crate) timestamp: String,
-    pub(crate) action: &'static str,
-    pub(crate) actor_id: String,
-    pub(crate) actor_name: String,
-    pub(crate) addon_id: Option<String>,
-    pub(crate) target_id: Option<String>,
-    pub(crate) outcome: &'static str,
-    pub(crate) detail: String,
-}
-
-struct PublishWebhook {
-    url: Zeroizing<String>,
-    http: reqwest::Client,
-}
-
-/// Validates a Discord webhook URL (`https://discord.com/api/webhooks/<id>/<token>`).
-/// When `allow_loopback_http` is true (`--dev-http` / tests), loopback `http://` URLs are also permitted.
-pub fn validate_publish_webhook_url(raw: &str, allow_loopback_http: bool) -> anyhow::Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        bail!("publish webhook URL must be a non-empty URL without control characters");
-    }
-    let url = reqwest::Url::parse(trimmed).context("publish webhook URL is not a valid URL")?;
-    if !url.username().is_empty() || url.password().is_some() {
-        bail!("publish webhook URL must not contain embedded credentials");
-    }
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-    match url.scheme() {
-        "https" => {
-            let allowed_host = matches!(
-                host.as_str(),
-                "discord.com" | "discordapp.com" | "canary.discord.com" | "ptb.discord.com"
-            );
-            if !allowed_host {
-                bail!("publish webhook URL must point to discord.com/api/webhooks/...");
-            }
-            let rest = url
-                .path()
-                .strip_prefix("/api/webhooks/")
-                .ok_or_else(|| anyhow::anyhow!("publish webhook URL path must start with /api/webhooks/"))?;
-            let mut parts = rest.split('/').filter(|s| !s.is_empty());
-            let (Some(id), Some(tok)) = (parts.next(), parts.next()) else {
-                bail!("publish webhook URL must include both webhook ID and token");
-            };
-            if !is_valid_discord_snowflake(id) || tok.len() < 16 {
-                bail!("publish webhook URL has an invalid webhook ID or token");
-            }
-        }
-        "http" if allow_loopback_http && addon_shared::is_loopback_host(&host) => {}
-        _ => bail!("publish webhook URL must use https://discord.com/api/webhooks/..."),
-    }
-    Ok(url.into())
-}
-
-fn webhook_embed_for(entry: &AuditEntry) -> Option<serde_json::Value> {
-    let (title, color) = match entry.action {
-        "submit_queued" => ("New addon submission pending review", 0xF59E0Bu32),
-        "submit_published" => ("Addon update published", 0x22C55Eu32),
-        "collab_requested" => ("Collaborator request pending review", 0xF59E0Bu32),
-        "review_submission_approved" => ("Addon submission approved", 0x22C55Eu32),
-        "review_submission_rejected" => ("Addon submission rejected", 0xEF4444u32),
-        "review_collab_approved" => ("Collaborator request approved", 0x22C55Eu32),
-        "review_collab_rejected" => ("Collaborator request rejected", 0xEF4444u32),
-        "addon_unpublished" => ("Addon unpublished", 0xEF4444u32),
-        "addon_transferred" => ("Addon ownership transferred", 0x3B82F6u32),
-        "addon_rolled_back" => ("Addon rolled back", 0xF59E0Bu32),
-        _ => return None,
-    };
-    let mut fields = vec![serde_json::json!({
-        "name": "Actor",
-        "value": format!("{} (`{}`)", entry.actor_name, entry.actor_id),
-        "inline": true,
-    })];
-    if let Some(ref addon_id) = entry.addon_id {
-        fields.push(serde_json::json!({
-            "name": "Addon",
-            "value": format!("`{addon_id}`"),
-            "inline": true,
-        }));
-    }
-    if let Some(ref target_id) = entry.target_id {
-        fields.push(serde_json::json!({
-            "name": "Target",
-            "value": format!("`{target_id}`"),
-            "inline": true,
-        }));
-    }
-    let detail = if entry.detail.is_empty() {
-        entry.outcome.to_string()
-    } else {
-        entry.detail.chars().take(1000).collect()
-    };
-    Some(serde_json::json!({
-        "allowed_mentions": { "parse": [] },
-        "embeds": [{
-            "title": title,
-            "description": detail,
-            "color": color,
-            "fields": fields,
-            "timestamp": entry.timestamp,
-        }]
-    }))
-}
-
-/// Owned upload concurrency guard combining a global semaphore permit and a per-user active-upload slot.
-pub(crate) struct UploadPermit {
-    _permit: tokio::sync::OwnedSemaphorePermit,
-    active_uploaders: Arc<Mutex<std::collections::HashSet<String>>>,
-    user_id: String,
-}
-
-impl Drop for UploadPermit {
-    fn drop(&mut self) {
-        let mut active = self.active_uploaders.lock().unwrap();
-        active.remove(&self.user_id);
-        if active.capacity() > 64 && active.len() * 4 < active.capacity() {
-            active.shrink_to(64);
-        }
-    }
-}
-
 pub struct PublishService {
     config: PublishConfig,
     quotas: PublishQuotas,
@@ -571,7 +144,7 @@ pub struct PublishService {
     /// Serializes state mutations, file writes, and counter-signing.
     write_lock: tokio::sync::Mutex<()>,
     /// In-memory mirror of SQLite state so read endpoints never block on disk I/O or writes.
-    state: RwLock<PersistedState>,
+    state: Arc<RwLock<PersistedState>>,
     /// Caps concurrent CPU/memory-heavy base64 + zip + Lua validation work.
     submit_semaphore: Arc<Semaphore>,
     /// Caps each Discord user to at most 1 in-flight upload so one user cannot starve `submit_semaphore`.
@@ -582,6 +155,10 @@ pub struct PublishService {
     /// Maps `action:user_id` to expiration instants (`now + window`) so heterogeneous windows prune cleanly.
     rate_limits: Mutex<HashMap<String, Vec<Instant>>>,
     expired_submissions_total: AtomicU64,
+    /// Set once graceful shutdown starts; rejects new publish mutations with 503 Service Unavailable.
+    shutting_down: AtomicBool,
+    /// Read-locked by active detached publish mutations and write-locked during shutdown to drain them.
+    mutation_gate: Arc<RwLock<()>>,
 }
 
 impl PublishService {
@@ -606,13 +183,15 @@ impl PublishService {
             webhook: None,
             db,
             write_lock: tokio::sync::Mutex::new(()),
-            state: RwLock::new(initial),
+            state: Arc::new(RwLock::new(initial)),
             submit_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SUBMITS)),
             active_uploaders: Arc::default(),
             inspect_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_INSPECTS)),
             challenges: Mutex::default(),
             rate_limits: Mutex::default(),
             expired_submissions_total: AtomicU64::new(0),
+            shutting_down: AtomicBool::new(false),
+            mutation_gate: Arc::new(RwLock::new(())),
         })
     }
 
@@ -785,9 +364,37 @@ impl PublishService {
         }
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Registers an in-flight publish mutation, rejecting new mutations once graceful shutdown begins.
+    pub(crate) fn begin_mutation(&self) -> Result<PublishMutationGuard, PublishError> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(PublishError::service_unavailable(
+                "Server is shutting down; please retry shortly.",
+            ));
+        }
+        let permit = Arc::clone(&self.mutation_gate)
+            .try_read_owned()
+            .map_err(|_| PublishError::service_unavailable("Server is shutting down; please retry shortly."))?;
+        if self.shutting_down.load(Ordering::SeqCst) {
+            drop(permit);
+            return Err(PublishError::service_unavailable(
+                "Server is shutting down; please retry shortly.",
+            ));
+        }
+        Ok(PublishMutationGuard { _permit: permit })
+    }
+
     /// Pre-body guard for `POST /api/publish/submit`: checks publish role, per-user rate limit,
     /// linked author key, and acquires an owned validation semaphore permit BEFORE buffering 48 MiB.
     pub(crate) async fn acquire_submit_precheck(&self, member: &VerifiedMember) -> Result<UploadPermit, PublishError> {
+        if self.is_shutting_down() {
+            return Err(PublishError::service_unavailable(
+                "Server is shutting down; please retry shortly.",
+            ));
+        }
         self.check_can_submit(member)?;
         self.check_user_rate_limit("submit", &member.user.id, 20, Duration::from_secs(600))?;
         {
@@ -808,6 +415,11 @@ impl PublishService {
         &self,
         member: &VerifiedMember,
     ) -> Result<UploadPermit, PublishError> {
+        if self.is_shutting_down() {
+            return Err(PublishError::service_unavailable(
+                "Server is shutting down; please retry shortly.",
+            ));
+        }
         self.check_user_rate_limit("sync_file", &member.user.id, 30, Duration::from_secs(60))?;
         self.check_can_submit(member)?;
         let is_reviewer = self.is_reviewer(member);
@@ -831,21 +443,27 @@ impl PublishService {
         self.acquire_upload_permit(&member.user.id)
     }
 
-    async fn snapshot_state(&self) -> PersistedState {
+    pub(crate) async fn snapshot_state(&self) -> PersistedState {
         self.state.read().await.clone()
     }
 
-    /// Commits a targeted ACID SQLite WAL transaction on a blocking thread and updates the in-memory mirror.
-    async fn commit_tx<F>(&self, state: PersistedState, tx_fn: F) -> anyhow::Result<()>
+    /// Commits a targeted ACID SQLite WAL transaction on a blocking thread and updates the in-memory mirror
+    /// inside an uncancellable task so dropping the caller future cannot diverge SQLite from `self.state`.
+    pub(crate) async fn commit_tx<F>(&self, state: PersistedState, tx_fn: F) -> anyhow::Result<()>
     where
         F: FnOnce(&mut DbTx<'_>) -> anyhow::Result<()> + Send + 'static,
     {
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || db.write_tx(tx_fn))
-            .await
-            .context("SQLite publish transaction task failed")??;
-        *self.state.write().await = state;
-        Ok(())
+        let mut state_guard = Arc::clone(&self.state).write_owned().await;
+        tokio::spawn(async move {
+            tokio::task::spawn_blocking(move || db.write_tx(tx_fn))
+                .await
+                .context("SQLite publish transaction task failed")??;
+            *state_guard = state;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("publish commit task panicked")?
     }
 
     pub(super) async fn audit(
@@ -893,7 +511,8 @@ impl PublishService {
                         );
                     }
                     Err(e) => {
-                        tracing::warn!(action, error = %e, "Discord publish webhook delivery failed");
+                        let err = e.without_url();
+                        tracing::warn!(action, error = %err, "Discord publish webhook delivery failed");
                     }
                     Ok(_) => {}
                 }
@@ -911,6 +530,9 @@ impl PublishService {
     /// Expires abandoned pending submissions older than `quotas.pending_ttl` and deletes their staged files.
     /// Also prunes old quarantined directories under `state_dir/unpublished/`.
     pub async fn sweep_expired_submissions(&self) -> usize {
+        if self.is_shutting_down() {
+            return 0;
+        }
         let unpublished_dir = self.unpublished_quarantine_dir();
         let _ = tokio::task::spawn_blocking(move || prune_unpublished_quarantine(&unpublished_dir)).await;
 
@@ -951,6 +573,38 @@ impl PublishService {
             .await;
         }
         count
+    }
+
+    /// Marks the service as shutting down, waits for any in-flight publish mutations and commits,
+    /// and truncates the SQLite WAL cleanly before shutdown.
+    /// Returns `(busy, log, checkpointed)` from `PRAGMA wal_checkpoint(TRUNCATE)`.
+    pub async fn shutdown(&self) -> anyhow::Result<(i64, i64, i64)> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        let _mutation_gate = match tokio::time::timeout(Duration::from_secs(10), self.mutation_gate.write()).await {
+            Ok(g) => Some(g),
+            Err(_) => {
+                tracing::warn!("timed out waiting for in-flight publish mutations during shutdown");
+                None
+            }
+        };
+        let _write_guard = match tokio::time::timeout(Duration::from_secs(10), self.write_lock.lock()).await {
+            Ok(g) => Some(g),
+            Err(_) => {
+                tracing::warn!("timed out acquiring publish write lock during shutdown");
+                None
+            }
+        };
+        let _state_guard = match tokio::time::timeout(Duration::from_secs(10), self.state.write()).await {
+            Ok(g) => Some(g),
+            Err(_) => {
+                tracing::warn!("timed out acquiring publish state write lock during shutdown");
+                None
+            }
+        };
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || db.checkpoint_truncate())
+            .await
+            .context("SQLite publish WAL checkpoint task failed")?
     }
 
     fn expire_stale_pending_in_state(&self, st: &mut PersistedState) -> (Vec<StoredSubmission>, Vec<PathBuf>) {
@@ -1030,45 +684,6 @@ impl PublishService {
             history_bytes,
             expired_submissions_total: self.expired_submissions_total.load(Ordering::Relaxed),
         }
-    }
-
-    fn check_timestamp_and_not_replayed(
-        st: &PersistedState,
-        user_id: &str,
-        timestamp: i64,
-        sig: &str,
-    ) -> Result<String, PublishError> {
-        let now = now_unix_secs();
-        if now.abs_diff(timestamp) > PUBLISH_TIMESTAMP_WINDOW_SECS as u64 {
-            return Err(PublishError::bad_request(
-                "Signed request timestamp is too far from server clock (check your system clock and retry).",
-            ));
-        }
-        let key = canonical_sig_key(user_id, sig)?;
-        let cutoff = now.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2);
-        if let Some(&seen_at) = st.recent_sigs.get(&key) {
-            if seen_at >= cutoff {
-                return Err(PublishError::conflict("This signed request was already processed."));
-            }
-        }
-        Ok(key)
-    }
-
-    fn record_processed_sig(st: &mut PersistedState, sig_key: String) {
-        let now = now_unix_secs();
-        let cutoff = now.saturating_sub(PUBLISH_TIMESTAMP_WINDOW_SECS * 2);
-        st.recent_sigs.retain(|_, seen_at| *seen_at >= cutoff);
-        if st.recent_sigs.len() >= MAX_REPLAY_ENTRIES {
-            if let Some(oldest_key) = st
-                .recent_sigs
-                .iter()
-                .min_by_key(|(_, seen_at)| *seen_at)
-                .map(|(k, _)| k.clone())
-            {
-                st.recent_sigs.remove(&oldest_key);
-            }
-        }
-        st.recent_sigs.insert(sig_key, now);
     }
 
     pub async fn status(&self, member: &VerifiedMember) -> Result<PublishStatus, PublishError> {
@@ -1202,636 +817,6 @@ impl PublishService {
             pending_collaborator_reviews,
             guild_roles,
         })
-    }
-
-    pub fn issue_key_challenge(&self, member: &VerifiedMember) -> Result<KeyChallengeResponse, PublishError> {
-        self.check_can_submit(member)?;
-        self.check_user_rate_limit("challenge", &member.user.id, 10, Duration::from_secs(300))?;
-        let challenge_id = random_hex(16).map_err(PublishError::internal)?;
-        let nonce = random_hex(24).map_err(PublishError::internal)?;
-        let mut map = self.challenges.lock().unwrap();
-        map.retain(|_, c| c.created_at.elapsed() < CHALLENGE_TTL);
-        let user_pending = map.values().filter(|c| c.user_id == member.user.id).count();
-        if user_pending >= MAX_CHALLENGES_PER_USER {
-            return Err(PublishError::too_many_requests(
-                "Too many pending key challenges for your account; please retry in a moment.",
-            ));
-        }
-        if map.len() >= MAX_CHALLENGES {
-            return Err(PublishError::too_many_requests(
-                "Too many pending key challenges; please retry in a moment.",
-            ));
-        }
-        map.insert(
-            challenge_id.clone(),
-            PendingChallenge {
-                user_id: member.user.id.clone(),
-                nonce: nonce.clone(),
-                created_at: Instant::now(),
-            },
-        );
-        Ok(KeyChallengeResponse {
-            challenge_id,
-            nonce,
-            expires_in_secs: CHALLENGE_TTL.as_secs(),
-        })
-    }
-
-    pub async fn register_key(
-        &self,
-        member: &VerifiedMember,
-        req: RegisterKeyRequest,
-    ) -> Result<RegisterKeyResponse, PublishError> {
-        self.check_can_submit(member)?;
-        self.check_user_rate_limit("register", &member.user.id, 20, Duration::from_secs(300))?;
-        let challenge = {
-            let mut map = self.challenges.lock().unwrap();
-            map.retain(|_, c| c.created_at.elapsed() < CHALLENGE_TTL);
-            let Some(found) = map.get(&req.challenge_id) else {
-                return Err(PublishError::bad_request(
-                    "Key registration challenge expired or invalid.",
-                ));
-            };
-            // Verify ownership BEFORE consuming the challenge so another user cannot invalidate it.
-            if found.user_id != member.user.id {
-                return Err(PublishError::forbidden(
-                    "Key registration challenge belongs to a different Discord account.",
-                ));
-            }
-            map.remove(&req.challenge_id).expect("checked above")
-        };
-
-        let vk = parse_public_key(&req.public_key)
-            .ok_or_else(|| PublishError::bad_request("Invalid Ed25519 public key (expected ed25519:<base64>)."))?;
-        let canonical_pub = addon_shared::format_public_key(&vk);
-        verify_key_registration(&member.user.id, &challenge.nonce, &canonical_pub, &req.signature, &vk)
-            .map_err(|p| PublishError::bad_request(format!("Key challenge signature failed: {p}.")))?;
-
-        let _guard = self.write_lock.lock().await;
-        let mut st = self.snapshot_state().await;
-        let mut force_review_next =
-            !self.is_reviewer(member) && st.keys.get(&member.user.id).is_some_and(|k| k.force_review_next);
-        let mut audit_action: &'static str = "key_register";
-        let mut audit_detail = String::new();
-        if let Some(existing) = st.keys.get(&member.user.id) {
-            if existing.public_key != canonical_pub {
-                if !req.replace {
-                    return Err(PublishError::conflict(
-                        "Your Discord account already has a different signing key linked. Use Replace Key to rotate it.",
-                    ));
-                }
-                if let Some(old_sig) = req
-                    .old_key_signature
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let old_vk = parse_public_key(&existing.public_key)
-                        .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))?;
-                    verify_key_registration(&member.user.id, &challenge.nonce, &canonical_pub, old_sig, &old_vk)
-                        .map_err(|p| {
-                            PublishError::forbidden(format!("Previous key continuity signature failed: {p}."))
-                        })?;
-                    audit_action = "key_rotate";
-                    audit_detail = "verified_continuity".into();
-                } else {
-                    // Key recovery without proving possession of the old key: force moderator review
-                    // on the next submission (even when review_updates is false) unless caller is a reviewer.
-                    force_review_next = !self.is_reviewer(member);
-                    audit_action = "key_recover";
-                    audit_detail = if force_review_next {
-                        "unverified_recovery_review_required".into()
-                    } else {
-                        "reviewer_recovery".into()
-                    };
-                }
-            }
-        }
-        let key_record = RegisteredAuthorKey {
-            public_key: canonical_pub.clone(),
-            username: member.user.username.clone(),
-            registered_at: format_utc_timestamp_secs(now_unix_secs()),
-            force_review_next,
-        };
-        st.keys.insert(member.user.id.clone(), key_record.clone());
-        let uid_db = member.user.id.clone();
-        self.commit_tx(st, move |tx| tx.upsert_key(&uid_db, &key_record))
-            .await
-            .map_err(PublishError::internal)?;
-        self.audit(audit_action, member, None, None, "ok", audit_detail).await;
-        let message = if force_review_next {
-            format!(
-                "Replaced author signing key for {} (recovery mode: your next update will require moderator review).",
-                member.user.username
-            )
-        } else {
-            format!("Linked author signing key to Discord account {}.", member.user.username)
-        };
-        Ok(RegisterKeyResponse {
-            public_key: canonical_pub,
-            message,
-        })
-    }
-}
-
-struct SignedAction<'a> {
-    action: &'a str,
-    addon_id: &'a str,
-    target: &'a str,
-    timestamp: i64,
-    signature: &'a str,
-}
-
-pub(super) struct StorageQuotaCheck<'a> {
-    pub(super) catalog_dir: &'a Path,
-    pub(super) owner_id: &'a str,
-    /// When `Some`, excludes this addon's live zip and pending submissions (replacing an existing release).
-    pub(super) replacing_addon_id: Option<&'a str>,
-    /// Sync targets inside `replacing_addon_id` being overwritten during a full submit.
-    pub(super) replacing_sync_targets: Vec<String>,
-    /// Single existing sync file being overwritten in place (used by sync upsert).
-    pub(super) replacing_single_file: Option<PathBuf>,
-    pub(super) is_update: bool,
-    pub(super) incoming_bytes: u64,
-    pub(super) label: &'static str,
-}
-
-impl PublishService {
-    pub(super) async fn check_storage_quotas(
-        &self,
-        st: &PersistedState,
-        req: StorageQuotaCheck<'_>,
-    ) -> Result<(), PublishError> {
-        if self.quotas.max_user_storage_bytes == 0 && self.quotas.max_total_storage_bytes == 0 {
-            return Ok(());
-        }
-        let owned_ids: Vec<String> = st
-            .addons
-            .values()
-            .filter(|a| a.owner_id == req.owner_id && req.replacing_addon_id != Some(a.id.as_str()))
-            .map(|a| a.id.clone())
-            .collect();
-        let user_pending_bytes: u64 = st
-            .submissions
-            .iter()
-            .filter(|s| {
-                if s.status != "pending" {
-                    return false;
-                }
-                if req
-                    .replacing_addon_id
-                    .is_some_and(|rid| s.addon_id.eq_ignore_ascii_case(rid))
-                {
-                    return false;
-                }
-                let sub_owner = st
-                    .addons
-                    .get(&s.addon_id)
-                    .map_or(s.submitter_id.as_str(), |a| a.owner_id.as_str());
-                sub_owner == req.owner_id
-            })
-            .map(|s| {
-                s.zip_size
-                    .saturating_add(s.sync_files.iter().map(|f| f.size).sum::<u64>())
-            })
-            .sum();
-        let catalog_dir = req.catalog_dir.to_path_buf();
-        let state_dir = self.config.state_dir.clone();
-        let staged_dir = self.config.state_dir.join("staged");
-        let history_dir = self.config.state_dir.join("history");
-        let current_id = req
-            .is_update
-            .then(|| req.replacing_addon_id.map(str::to_string))
-            .flatten();
-        let replacing_targets = req.replacing_sync_targets;
-        let replacing_single = req.replacing_single_file;
-        let (user_live_bytes, total_bytes, existing_bytes) = run_blocking(move || {
-            let mut user_live = 0u64;
-            for aid in &owned_ids {
-                if let Ok(m) = std::fs::symlink_metadata(catalog_dir.join(format!("{aid}.zip"))) {
-                    user_live = user_live.saturating_add(m.len());
-                }
-                user_live = user_live.saturating_add(dir_total_bytes(&catalog_dir.join(aid), None));
-            }
-            if let Some(ref cur_id) = current_id {
-                let sync_root = catalog_dir.join(cur_id);
-                let mut retained_sync = dir_total_bytes(&sync_root, None);
-                for target in &replacing_targets {
-                    if let Ok(m) = std::fs::symlink_metadata(sync_root.join(target)) {
-                        if !m.file_type().is_symlink() && m.is_file() {
-                            retained_sync = retained_sync.saturating_sub(m.len());
-                        }
-                    }
-                }
-                user_live = user_live.saturating_add(retained_sync);
-            }
-            let existing = replacing_single
-                .as_deref()
-                .and_then(|p| std::fs::symlink_metadata(p).ok())
-                .filter(|m| !m.file_type().is_symlink() && m.is_file())
-                .map_or(0, |m| m.len());
-            let total = dir_total_bytes(&catalog_dir, Some(&state_dir))
-                .saturating_add(dir_total_bytes(&staged_dir, None))
-                .saturating_add(dir_total_bytes(&history_dir, None));
-            Ok((user_live, total, existing))
-        })
-        .await?;
-
-        let net_increase = req.incoming_bytes.saturating_sub(existing_bytes);
-        let user_projected = user_live_bytes
-            .saturating_add(user_pending_bytes)
-            .saturating_add(net_increase);
-        if self.quotas.max_user_storage_bytes > 0 && user_projected > self.quotas.max_user_storage_bytes {
-            return Err(PublishError::too_many_requests(format!(
-                "{} would exceed your per-account storage quota of {} MiB.",
-                req.label,
-                self.quotas.max_user_storage_bytes / (1024 * 1024)
-            )));
-        }
-        let total_projected = total_bytes.saturating_add(net_increase);
-        if self.quotas.max_total_storage_bytes > 0 && total_projected > self.quotas.max_total_storage_bytes {
-            return Err(PublishError::too_many_requests(format!(
-                "{} would exceed the server's storage quota of {} MiB.",
-                req.label,
-                self.quotas.max_total_storage_bytes / (1024 * 1024)
-            )));
-        }
-        Ok(())
-    }
-
-    pub(super) fn require_author_verifying_key(
-        &self,
-        st: &PersistedState,
-        member: &VerifiedMember,
-        action_desc: &str,
-    ) -> Result<ed25519_dalek::VerifyingKey, PublishError> {
-        let reg = st
-            .keys
-            .get(&member.user.id)
-            .ok_or_else(|| PublishError::forbidden(format!("Link an author signing key before {action_desc}.")))?;
-        if !self.is_reviewer(member) && reg.force_review_next {
-            return Err(PublishError::forbidden(format!(
-                "Your author key was recently rotated and requires a moderator-approved submission before {action_desc}."
-            )));
-        }
-        parse_public_key(&reg.public_key)
-            .ok_or_else(|| PublishError::internal(anyhow::anyhow!("stored author key is corrupt")))
-    }
-
-    pub(super) async fn sign_live_and_pin_min_data_release(
-        &self,
-        dir: &Path,
-        addon_id: &str,
-        pin_in_kdl: bool,
-    ) -> Result<(), PublishError> {
-        let ids = [addon_id.to_string()];
-        sign_data_addons(dir, self.config.effective_data_signing_key(), &ids, false, true)
-            .await
-            .with_context(|| format!("signing live synced files for {addon_id}"))
-            .map_err(PublishError::internal)?;
-        if pin_in_kdl {
-            let dir_kdl = dir.to_path_buf();
-            let id_kdl = addon_id.to_string();
-            run_blocking_io(move || {
-                let signed_data_rel = read_current_data_sig_release(&dir_kdl, &id_kdl);
-                if signed_data_rel > 0 {
-                    let kdl_p = dir_kdl.join(format!("{id_kdl}.kdl"));
-                    if let Some((text, _)) = read_kdl_file(&kdl_p, &id_kdl)? {
-                        let updated = set_top_level_kdl_node(
-                            &text,
-                            "min-data-release",
-                            &format!("min-data-release {signed_data_rel}"),
-                        );
-                        addon_shared::config::parse_config(&updated, &id_kdl)?;
-                        write_atomic_file(&kdl_p, updated.as_bytes(), false)?;
-                    }
-                }
-                Ok(())
-            })
-            .await?;
-        }
-        Ok(())
-    }
-
-    fn verify_owner_collab_signature(
-        &self,
-        st: &PersistedState,
-        member: &VerifiedMember,
-        act: &SignedAction<'_>,
-    ) -> Result<String, PublishError> {
-        let vk = self.require_author_verifying_key(st, member, "managing collaborators")?;
-        verify_collaborator_action(
-            act.action,
-            &member.user.id,
-            act.addon_id,
-            act.target,
-            act.timestamp,
-            act.signature,
-            &vk,
-        )
-        .map_err(|p| PublishError::forbidden(format!("Owner signature verification failed: {p}.")))?;
-        Self::check_timestamp_and_not_replayed(st, &member.user.id, act.timestamp, act.signature)
-    }
-
-    fn verify_owner_or_reviewer_manage_action(
-        &self,
-        st: &PersistedState,
-        member: &VerifiedMember,
-        addon: &PublishedAddonRecord,
-        act: &SignedAction<'_>,
-    ) -> Result<Option<String>, PublishError> {
-        let is_owner = addon.owner_id == member.user.id;
-        let is_reviewer = self.is_reviewer(member);
-        if !is_owner && !is_reviewer {
-            return Err(PublishError::forbidden(
-                "Only the addon owner or a server reviewer can perform this action.",
-            ));
-        }
-        // Moderators with a reviewer role may act with fresh Discord auth alone when no author signature is supplied.
-        if is_reviewer && act.signature.trim().is_empty() {
-            return Ok(None);
-        }
-        let vk = self.require_author_verifying_key(st, member, "managing published addons")?;
-        verify_addon_manage_action(
-            act.action,
-            &member.user.id,
-            act.addon_id,
-            act.target,
-            act.timestamp,
-            act.signature,
-            &vk,
-        )
-        .map_err(|p| PublishError::forbidden(format!("Author signature verification failed: {p}.")))?;
-        let key = Self::check_timestamp_and_not_replayed(st, &member.user.id, act.timestamp, act.signature)?;
-        Ok(Some(key))
-    }
-
-    /// Atomically publishes an addon under `listing_build`, preserves operator KDL directives,
-    /// archives the previous live release into history, and returns the monotonic release number.
-    async fn publish_into_catalog(
-        &self,
-        app_state: &AppState,
-        record: &mut PublishedAddonRecord,
-        zip_bytes: Arc<Vec<u8>>,
-        icon_data: Option<(String, Vec<u8>)>,
-        staged_sync_files: Vec<(String, bool, Vec<u8>)>,
-    ) -> Result<u64, PublishError> {
-        let _listing_guard = app_state.listing_build.lock().await;
-        let dir = app_state.dir.clone();
-        let zip_path = dir.join(format!("{}.zip", record.id));
-        let kdl_path = dir.join(format!("{}.kdl", record.id));
-        let history_dir = self.history_addon_dir(&record.id);
-        let expected_vk = self.config.signing_key.verifying_key();
-        let expected_data_vk = self.config.effective_data_signing_key().verifying_key();
-        let our_data_pub = format_public_key(&expected_data_vk);
-        let id = record.id.clone();
-
-        // Read existing KDL (to preserve operator policies and monotonic release), verify publisher.pub,
-        // merge any incoming synced files, and verify the incoming zip does not collide with synced files.
-        let incoming_sync_meta: Vec<(String, bool)> = staged_sync_files
-            .iter()
-            .map(|(t, live, _)| (t.clone(), *live))
-            .collect();
-        let prepared = {
-            let dir_check = (*dir).clone();
-            let id_check = id.clone();
-            let zip_check = Arc::clone(&zip_bytes);
-            run_blocking(move || {
-                verify_publisher_key_matches(&dir_check, expected_vk)?;
-                prepare_catalog_sync(&dir_check, &id_check, &incoming_sync_meta, &zip_check, expected_data_vk)
-            })
-            .await?
-        };
-        let PreparedCatalogSync {
-            existing_cfg,
-            merged_sync,
-            case_rename_removals,
-            old_paths_to_prune: old_sync_paths_to_prune,
-            touched_live,
-            has_existing_data_sig,
-            disk_release,
-            min_data_release_floor,
-        } = prepared;
-
-        let prev_release = record.release.max(disk_release);
-        let next_release = prev_release.saturating_add(1).max(1);
-        record.release = next_release;
-
-        let any_live = merged_sync.iter().any(|e| e.live);
-        let has_new_sync_files = !staged_sync_files.is_empty();
-        let should_sign_data = any_live && (touched_live || (has_new_sync_files && !has_existing_data_sig));
-        let data_key_override = should_sign_data.then_some(our_data_pub.as_str());
-        let kdl_text = build_addon_kdl(
-            record,
-            &BuildKdlOptions {
-                existing: existing_cfg.as_ref(),
-                new_icon_uploaded: icon_data.is_some(),
-                min_data_release: (min_data_release_floor > 0).then_some(min_data_release_floor),
-                sync_override: has_new_sync_files.then_some(merged_sync.as_slice()),
-                data_key_override,
-            },
-        );
-        addon_shared::config::parse_config(&kdl_text, &record.id)
-            .with_context(|| format!("generated invalid KDL for {}", record.id))
-            .map_err(PublishError::internal)?;
-
-        let dir_for_io = (*dir).clone();
-        let id_for_io = id.clone();
-        let has_new_icon = icon_data.is_some();
-        let snapshot_res = run_blocking_io({
-            let dir_snap = dir_for_io.clone();
-            let id_snap = id_for_io.clone();
-            let sync_targets_snap: Vec<String> = staged_sync_files.iter().map(|(t, _, _)| t.clone()).collect();
-            let case_renames_snap = case_rename_removals.clone();
-            let prune_snap = old_sync_paths_to_prune.clone();
-            move || {
-                let mut top_paths = vec![
-                    dir_snap.join(format!("{id_snap}.zip")),
-                    dir_snap.join(format!("{id_snap}.kdl")),
-                    dir_snap.join(format!("{id_snap}.sig")),
-                    dir_snap.join(format!("{id_snap}.data.sig")),
-                ];
-                for ext in ICON_EXTENSIONS {
-                    top_paths.push(dir_snap.join(format!("{id_snap}.{ext}")));
-                }
-                let sync_root = dir_snap.join(&id_snap);
-                let mut sync_rels: Vec<String> = sync_targets_snap
-                    .into_iter()
-                    .chain(case_renames_snap)
-                    .chain(prune_snap)
-                    .collect();
-                if has_new_icon {
-                    for ext in ICON_EXTENSIONS {
-                        sync_rels.push(format!("icon.{ext}"));
-                    }
-                }
-                CatalogRollbackSnapshot::capture(&top_paths, sync_root, &sync_rels)
-            }
-        })
-        .await?;
-
-        let invalidate_paths = snapshot_res.all_paths();
-        let write_result = run_blocking_io(move || {
-            if prev_release > 0 {
-                let _ = archive_live_release(&dir_for_io, &history_dir, &id_for_io, prev_release);
-            }
-            write_atomic_file(&zip_path, &zip_bytes, false)?;
-            write_atomic_file(&kdl_path, kdl_text.as_bytes(), false)?;
-            if let Some((ext, bytes)) = icon_data {
-                let sync_root = dir_for_io.join(&id_for_io);
-                for old_ext in ICON_EXTENSIONS {
-                    if *old_ext != ext.as_str() {
-                        let _ = remove_no_symlink(&dir_for_io.join(format!("{id_for_io}.{old_ext}")));
-                    }
-                    // Remove any legacy `<id>/icon.<ext>` from adopted disk-only addons so it cannot shadow `<id>.<ext>`.
-                    let _ = remove_no_symlink(&sync_root.join(format!("icon.{old_ext}")));
-                }
-                write_atomic_file(&dir_for_io.join(format!("{id_for_io}.{ext}")), &bytes, false)?;
-            }
-            if !staged_sync_files.is_empty() {
-                let sync_root = dir_for_io.join(&id_for_io);
-                for old_rel in &case_rename_removals {
-                    remove_sync_file_and_prune_dirs(&sync_root, old_rel)?;
-                }
-                for (target, _, bytes) in &staged_sync_files {
-                    write_sync_file_no_symlink(&sync_root, target, bytes)?;
-                }
-                for old_rel in &old_sync_paths_to_prune {
-                    let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
-                }
-                if touched_live && !any_live {
-                    let _ = remove_no_symlink(&dir_for_io.join(format!("{id_for_io}.data.sig")));
-                }
-            }
-            Ok(())
-        })
-        .await;
-
-        let ids = vec![record.id.clone()];
-        let publish_result: Result<(), PublishError> = match write_result {
-            Err(e) => Err(e),
-            Ok(()) => {
-                async {
-                    if should_sign_data {
-                        self.sign_live_and_pin_min_data_release(&dir, &record.id, true).await?;
-                    }
-                    sign_addons_with_options(&dir, &self.config.signing_key, &ids, &SignOptions::default())
-                        .await
-                        .with_context(|| format!("counter-signing published addon {}", record.id))
-                        .map(|_| ())
-                        .map_err(PublishError::internal)
-                }
-                .await
-            }
-        };
-
-        if let Err(err) = publish_result {
-            let _ = tokio::task::spawn_blocking(move || snapshot_res.restore()).await;
-            app_state.invalidate_catalog_cache(&invalidate_paths);
-            return Err(err);
-        }
-
-        app_state.invalidate_catalog_cache(&invalidate_paths);
-        Ok(next_release)
-    }
-}
-
-/// Snapshots live catalog files before mutation so a failed write or signing step can roll back cleanly.
-pub(super) struct CatalogRollbackSnapshot {
-    top_level: Vec<(PathBuf, Option<Vec<u8>>)>,
-    sync_root: PathBuf,
-    sync_entries: Vec<(String, Option<Vec<u8>>)>,
-}
-
-impl CatalogRollbackSnapshot {
-    pub(super) fn capture(top_paths: &[PathBuf], sync_root: PathBuf, sync_rels: &[String]) -> anyhow::Result<Self> {
-        let mut top_level = Vec::with_capacity(top_paths.len());
-        for p in top_paths {
-            let old = read_no_symlink(p)?;
-            top_level.push((p.clone(), old));
-        }
-        let mut dedup_rels: Vec<String> = Vec::new();
-        for rel in sync_rels {
-            if !dedup_rels.iter().any(|existing| existing == rel) {
-                dedup_rels.push(rel.clone());
-            }
-        }
-        let mut sync_entries = Vec::with_capacity(dedup_rels.len());
-        for rel in dedup_rels {
-            let old = read_no_symlink(&sync_root.join(&rel))?;
-            sync_entries.push((rel, old));
-        }
-        Ok(Self {
-            top_level,
-            sync_root,
-            sync_entries,
-        })
-    }
-
-    pub(super) fn all_paths(&self) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = self.top_level.iter().map(|(p, _)| p.clone()).collect();
-        for (rel, _) in &self.sync_entries {
-            out.push(self.sync_root.join(rel));
-        }
-        out
-    }
-
-    pub(super) fn restore(self) {
-        for (path, old_bytes) in self.top_level {
-            match old_bytes {
-                Some(bytes) => {
-                    let _ = write_atomic_file(&path, &bytes, false);
-                }
-                None => {
-                    let _ = remove_no_symlink(&path);
-                }
-            }
-        }
-        for (rel, old_bytes) in self.sync_entries {
-            match old_bytes {
-                Some(bytes) => {
-                    let _ = write_sync_file_no_symlink(&self.sync_root, &rel, &bytes);
-                }
-                None => {
-                    let _ = remove_sync_file_and_prune_dirs(&self.sync_root, &rel);
-                }
-            }
-        }
-    }
-}
-
-/// Prunes quarantined unpublished history directories older than 30 days and caps total entries at 64.
-pub(super) fn prune_unpublished_quarantine(unpublished_root: &Path) {
-    const MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
-    const MAX_ENTRIES: usize = 64;
-    let Ok(rd) = std::fs::read_dir(unpublished_root) else {
-        return;
-    };
-    let now = std::time::SystemTime::now();
-    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            let _ = std::fs::remove_file(&p);
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        let expired = now.duration_since(mtime).is_ok_and(|age| age.as_secs() > MAX_AGE_SECS);
-        if expired {
-            let _ = remove_dir_no_symlink(&p);
-        } else {
-            kept.push((mtime, p));
-        }
-    }
-    if kept.len() > MAX_ENTRIES {
-        kept.sort_by_key(|(mtime, _)| *mtime);
-        let to_drop = kept.len() - MAX_ENTRIES;
-        for (_, p) in kept.into_iter().take(to_drop) {
-            let _ = remove_dir_no_symlink(&p);
-        }
     }
 }
 

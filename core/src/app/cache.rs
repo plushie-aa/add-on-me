@@ -71,6 +71,16 @@ impl MediaCache {
         }
     }
 
+    /// Removes a pending `Loading` README slot (e.g. if a README fetch is cancelled before completion).
+    pub fn cancel_loading_readme(&mut self, key: &(String, String)) {
+        if matches!(self.readmes.get(key), Some(ReadmeState::Loading)) {
+            self.readmes.remove(key);
+            if let Some((_, bytes)) = self.readme_meta.remove(key) {
+                self.readme_bytes = self.readme_bytes.saturating_sub(bytes);
+            }
+        }
+    }
+
     /// Releases all cached READMEs and decoded bitmaps when the window hides to the tray.
     pub fn clear_for_idle(&mut self) {
         self.readmes.clear();

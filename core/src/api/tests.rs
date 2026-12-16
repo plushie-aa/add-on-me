@@ -560,3 +560,94 @@ async fn github_releases_fetches_filters_drafts_and_caches_etag() {
     assert_eq!(api.github_releases(&srv, "owner/repo").await.unwrap(), first);
     assert_eq!(hits_304.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn github_redirect_cache_skips_intermediate_validators_and_evicts_on_404() {
+    use axum::{
+        http::{header, HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::get,
+        Router,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let hop0_saw_if_none_match = Arc::new(AtomicUsize::new(0));
+    let cdn_304_hits = Arc::new(AtomicUsize::new(0));
+    let cdn_saw_inm_after_404 = Arc::new(AtomicUsize::new(0));
+    let return_404 = Arc::new(AtomicBool::new(false));
+    let phase_after_404 = Arc::new(AtomicBool::new(false));
+
+    let hop0_flag = hop0_saw_if_none_match.clone();
+    let cdn_304 = cdn_304_hits.clone();
+    let cdn_after = cdn_saw_inm_after_404.clone();
+    let ret_404 = return_404.clone();
+    let after_404 = phase_after_404.clone();
+
+    let (srv, _task) = spawn_router(
+        Router::new()
+            .route(
+                "/owner/repo/releases/latest/download/client-release.json",
+                get(move |headers: HeaderMap| {
+                    let hop0_flag = hop0_flag.clone();
+                    async move {
+                        if headers.contains_key(header::IF_NONE_MATCH)
+                            || headers.contains_key(header::IF_MODIFIED_SINCE)
+                        {
+                            hop0_flag.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (StatusCode::FOUND, [(header::LOCATION, "/cdn/client-release.json")]).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/cdn/client-release.json",
+                get(move |headers: HeaderMap| {
+                    let cdn_304 = cdn_304.clone();
+                    let cdn_after = cdn_after.clone();
+                    let ret_404 = ret_404.clone();
+                    let after_404 = after_404.clone();
+                    async move {
+                        if ret_404.load(Ordering::SeqCst) {
+                            return StatusCode::NOT_FOUND.into_response();
+                        }
+                        if after_404.load(Ordering::SeqCst) && headers.contains_key(header::IF_NONE_MATCH) {
+                            cdn_after.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some("\"cdn-v1\"") {
+                            cdn_304.fetch_add(1, Ordering::SeqCst);
+                            return (StatusCode::NOT_MODIFIED, [(header::ETAG, "\"cdn-v1\"")]).into_response();
+                        }
+                        let rel = ClientRelease {
+                            version: "0.3.0".into(),
+                            release: 3,
+                            notes: String::new(),
+                            expires_at: None,
+                            targets: vec![],
+                            signature: None,
+                        };
+                        ([(header::ETAG, "\"cdn-v1\"")], axum::Json(rel)).into_response()
+                    }
+                }),
+            ),
+    )
+    .await;
+
+    let api = Api::new().unwrap();
+    // 1. Initial fetch follows redirect and caches under final CDN URL.
+    let rel = api.github_client_release(&srv, "owner/repo").await.unwrap().unwrap();
+    assert_eq!(rel.version, "0.3.0");
+    // 2. Second fetch must NOT send conditional headers to hop 0, and hits 304 on final CDN URL.
+    let rel2 = api.github_client_release(&srv, "owner/repo").await.unwrap().unwrap();
+    assert_eq!(rel2.version, "0.3.0");
+    assert_eq!(hop0_saw_if_none_match.load(Ordering::SeqCst), 0);
+    assert_eq!(cdn_304_hits.load(Ordering::SeqCst), 1);
+    // 3. Asset returns 404: returns Ok(None) and evicts the cached CDN entry.
+    return_404.store(true, Ordering::SeqCst);
+    assert!(api.github_client_release(&srv, "owner/repo").await.unwrap().is_none());
+    // 4. Subsequent fetch must not send the evicted ETag.
+    return_404.store(false, Ordering::SeqCst);
+    phase_after_404.store(true, Ordering::SeqCst);
+    let rel3 = api.github_client_release(&srv, "owner/repo").await.unwrap().unwrap();
+    assert_eq!(rel3.version, "0.3.0");
+    assert_eq!(cdn_saw_inm_after_404.load(Ordering::SeqCst), 0);
+}

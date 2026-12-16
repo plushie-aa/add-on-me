@@ -119,23 +119,22 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
             if url.is_empty() || sub_id.is_empty() {
                 return;
             }
-            if ctx
-                .file_dialog_open
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
+            let Some(guard) = FileDialogGuard::try_acquire(&ctx.file_dialog_open) else {
                 return;
-            }
-            let safe_id: String = addon_id
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '-'
-                    }
-                })
-                .collect();
+            };
+            let sanitize_ident = |raw: &str| -> String {
+                raw.chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect()
+            };
+            let safe_id = sanitize_ident(&addon_id);
+            let safe_sub_id = sanitize_ident(&sub_id);
             let safe_ver: String = version
                 .chars()
                 .map(|c| {
@@ -147,13 +146,16 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                 })
                 .collect();
             let trimmed_ver = safe_ver.trim_matches('-').trim_start_matches(['v', 'V']);
+            let trimmed_sub = safe_sub_id.trim_matches('-');
             let default_name = match (safe_id.trim_matches('-'), trimmed_ver) {
-                ("", _) => format!("submission-{sub_id}.zip"),
+                ("", _) if trimmed_sub.is_empty() => "submission.zip".to_string(),
+                ("", _) => format!("submission-{trimmed_sub}.zip"),
                 (id, "") => format!("{id}.zip"),
                 (id, ver) => format!("{id}-v{ver}.zip"),
             };
             let ctx = ctx.clone();
-            std::thread::spawn(move || {
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _guard = guard;
                 let picked = os_dialogs::choose_file(os_dialogs::FileDialogSpec {
                     title: "Save submission .zip for offline review",
                     filter_name: "Addon zips",
@@ -161,7 +163,7 @@ pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
                     default_name: &default_name,
                     save: true,
                 });
-                ctx.file_dialog_open.store(false, Ordering::SeqCst);
+                drop(_guard);
                 let Some(dest_str) = picked else { return };
                 let dest_path = std::path::PathBuf::from(dest_str);
                 run(&ctx, "Downloading submission zip…".into(), move |c| async move {

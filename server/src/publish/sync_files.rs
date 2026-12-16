@@ -157,6 +157,37 @@ impl PublishService {
         Ok(())
     }
 
+    /// Pre-authorizes and checks replay/key-recovery before decoding base64 or parsing Lua.
+    async fn precheck_sync_upsert_auth(
+        &self,
+        member: &VerifiedMember,
+        raw_addon_id: &str,
+        timestamp: i64,
+        signature: &str,
+    ) -> Result<bool, PublishError> {
+        let is_reviewer = self.is_reviewer(member);
+        if !is_reviewer && self.config.review_updates {
+            return Err(PublishError::forbidden(
+                "This server requires moderator review for addon updates; ask a server reviewer to manage synced files.",
+            ));
+        }
+        let st_read = self.state.read().await;
+        let tracked = find_tracked_addon_ci(&st_read, raw_addon_id);
+        self.check_sync_manage_authorized(member, tracked.as_ref().map(|(_, a)| a))?;
+        if let Some((canon, _)) = tracked.as_ref() {
+            if canon != raw_addon_id {
+                return Err(PublishError::bad_request(format!(
+                    "Addon ID casing ({raw_addon_id:?}) must match canonical ID ({canon:?})."
+                )));
+            }
+        }
+        if !(is_reviewer && signature.trim().is_empty()) {
+            self.require_author_verifying_key(&st_read, member, "managing synced files")?;
+            Self::check_timestamp_and_not_replayed(&st_read, &member.user.id, timestamp, signature)?;
+        }
+        Ok(is_reviewer)
+    }
+
     /// Adds or updates a server-synced file for an existing catalog addon, updates `<id>.kdl`,
     /// and counter-signs `<id>.sig` / `<id>.data.sig`.
     pub(crate) async fn upsert_sync_file_with_permit(
@@ -166,85 +197,14 @@ impl PublishService {
         req: PublishSyncFileUpsertRequest,
         _permit: UploadPermit,
     ) -> Result<AddonManageResponse, PublishError> {
-        let raw_addon_id = req.addon_id.trim().to_string();
-        if !is_valid_id(&raw_addon_id) || is_reserved_addon_id(&raw_addon_id) {
-            return Err(PublishError::bad_request("Invalid addon ID."));
-        }
-        let target = clean_rel_path(req.target.trim())
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| PublishError::bad_request("Synced file target must be a safe relative path."))?;
-        for seg in target.split('/') {
-            if let Some(why) = path_segment_problem(seg) {
-                return Err(PublishError::bad_request(format!(
-                    "Synced file path {target:?} contains a disallowed segment: {why}"
-                )));
-            }
-            if seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case("__macosx") {
-                return Err(PublishError::bad_request(format!(
-                    "Synced file path {target:?} cannot use reserved directory {seg:?}."
-                )));
-            }
-        }
-        if is_disallowed_native_executable(&target) {
-            return Err(PublishError::bad_request(format!(
-                "Synced file {target:?} uses a disallowed executable/script extension."
-            )));
-        }
-        if req.live && !is_safe_live_data_path(&target) {
-            return Err(PublishError::bad_request(format!(
-                "Live synced file {target:?} must use an allowed data extension (.json, .txt, .csv, .xml, .toml, .yaml, .ini, .cfg, .dat, .md, .png/.jpg/.webp, or a pure-data .lua table other than main.lua); disable Live for code files."
-            )));
-        }
-        let max_b64_len = (MAX_PUBLISH_SYNC_FILE_BYTES / 3 + 2) * 4 + 64;
-        if req.content_base64.trim().len() > max_b64_len {
-            return Err(PublishError::bad_request(format!(
-                "Synced file exceeds the {} MiB limit.",
-                MAX_PUBLISH_SYNC_FILE_BYTES / (1024 * 1024)
-            )));
-        }
+        let (raw_addon_id, target) = validate_sync_upsert_request(&req)?;
+        let is_reviewer = self
+            .precheck_sync_upsert_auth(member, &raw_addon_id, req.timestamp, &req.signature)
+            .await?;
 
-        let is_reviewer = self.is_reviewer(member);
-        if !is_reviewer && self.config.review_updates {
-            return Err(PublishError::forbidden(
-                "This server requires moderator review for addon updates; ask a server reviewer to manage synced files.",
-            ));
-        }
-
-        // Pre-authorize & check replay/key-recovery BEFORE decoding base64 or parsing Lua (prevents pre-auth DoS).
         let canonical_dir = (*app_state.dir).clone();
-        {
-            let st_read = self.state.read().await;
-            let tracked = find_tracked_addon_ci(&st_read, &raw_addon_id);
-            self.check_sync_manage_authorized(member, tracked.as_ref().map(|(_, a)| a))?;
-            if let Some((canon, _)) = tracked.as_ref() {
-                if canon != &raw_addon_id {
-                    return Err(PublishError::bad_request(format!(
-                        "Addon ID casing ({raw_addon_id:?}) must match canonical ID ({canon:?})."
-                    )));
-                }
-            }
-            if !(is_reviewer && req.signature.trim().is_empty()) {
-                self.require_author_verifying_key(&st_read, member, "managing synced files")?;
-                Self::check_timestamp_and_not_replayed(&st_read, &member.user.id, req.timestamp, &req.signature)?;
-            }
-        }
-
-        let b64_raw = req.content_base64;
         let is_live = req.live;
-        let (content_bytes, content_sha256) = run_blocking(move || {
-            let bytes = B64
-                .decode(b64_raw.trim())
-                .map_err(|_| PublishError::bad_request("content_base64 is not valid base64."))?;
-            if bytes.len() > MAX_PUBLISH_SYNC_FILE_BYTES {
-                return Err(PublishError::bad_request(format!(
-                    "Synced file exceeds the {} MiB limit.",
-                    MAX_PUBLISH_SYNC_FILE_BYTES / (1024 * 1024)
-                )));
-            }
-            let sha = hex::encode(Sha256::digest(&bytes));
-            Ok((bytes, sha))
-        })
-        .await?;
+        let (content_bytes, content_sha256) = decode_sync_content_base64(req.content_base64).await?;
 
         let _guard = self.write_lock.lock().await;
         let st = self.snapshot_state().await;
@@ -273,22 +233,7 @@ impl PublishService {
         })?;
 
         // Run heavier Lua / live-data parsing only after ownership and Ed25519 signature verification succeed.
-        let target_for_validate = target.clone();
-        let content_bytes = run_blocking(move || {
-            if is_live {
-                addon_shared::validate_live_data_bytes(&target_for_validate, &content_bytes).map_err(|why| {
-                    PublishError::bad_request(format!(
-                        "Live synced file {target_for_validate:?} failed data validation: {why}"
-                    ))
-                })?;
-            } else if main_lua::is_lua_rel_path(&target_for_validate) {
-                main_lua::lint_lua_script(&content_bytes).map_err(|why| {
-                    PublishError::bad_request(format!("Invalid Lua in synced file {target_for_validate:?}: {why}"))
-                })?;
-            }
-            Ok(content_bytes)
-        })
-        .await?;
+        let content_bytes = validate_sync_content_bytes(target.clone(), is_live, content_bytes).await?;
 
         // Enforce per-user and server-wide storage quotas.
         if !is_reviewer {
@@ -312,159 +257,19 @@ impl PublishService {
         }
 
         let _listing_guard = app_state.listing_build.lock().await;
-        let dir = (*app_state.dir).clone();
-        let expected_vk = self.config.signing_key.verifying_key();
         let expected_data_vk = self.config.effective_data_signing_key().verifying_key();
-        let our_data_pub = format_public_key(&expected_data_vk);
-        let tracked_release = tracked.as_ref().map_or(0, |a| a.release);
-
-        let dir_io = dir.clone();
-        let addon_id_io = addon_id.clone();
-        let target_io = target.clone();
-        let our_data_pub_io = our_data_pub.clone();
-        let outcome = run_blocking(move || {
-            let (zip_path, kdl_path, existing_kdl, cfg) =
-                load_addon_for_sync_mutation(&dir_io, &addon_id_io, expected_vk, None)?;
-
-            if !target_io.starts_with(&format!("{}/", cfg.path)) {
-                return Err(PublishError::bad_request(format!(
-                    "Synced file target {target_io:?} must be inside the addon folder {:?}/.",
-                    cfg.path
-                )));
-            }
-            if let Some(conflict) =
-                zip_file_conflicts_with_path(&zip_path, &target_io).map_err(PublishError::internal)?
-            {
-                return Err(PublishError::bad_request(format!(
-                    "Synced file {target_io:?} conflicts with entry {conflict:?} inside {addon_id_io}.zip."
-                )));
-            }
-
-            let had_live_before = cfg.sync.iter().any(|e| e.live);
-            let prev_entry = cfg.sync.iter().find(|e| e.target.eq_ignore_ascii_case(&target_io));
-            let existed = prev_entry.is_some();
-            let existed_identical_entry =
-                prev_entry.is_some_and(|e| e.path == target_io && e.target == target_io && e.live == is_live);
-
-            let plan = plan_sync_merge(&cfg.sync, &[(target_io.clone(), is_live)])?;
-            let sync_entries = plan.merged_sync;
-            let any_live = sync_entries.iter().any(|e| e.live);
-            // Check compatibility whenever live files existed BEFORE or exist AFTER this edit,
-            // so an external `data-key` / `data.pub` cannot be bypassed by flipping `live: true -> false`.
-            if had_live_before || any_live {
-                verify_live_data_key_compatible(&dir_io, &cfg, expected_data_vk)?;
-            }
-
-            let current_data_rel = read_current_data_sig_release(&dir_io, &addon_id_io);
-            let min_data_rel_floor = cfg.min_data_release.unwrap_or(0).max(current_data_rel);
-
-            let sync_root = dir_io.join(&addon_id_io);
-            let mut snap_sync_rels = vec![target_io.clone()];
-            snap_sync_rels.extend(plan.case_rename_removals.iter().cloned());
-            snap_sync_rels.extend(plan.old_paths_to_prune.iter().cloned());
-            let snapshot = CatalogRollbackSnapshot::capture(
-                &[
-                    kdl_path.clone(),
-                    dir_io.join(format!("{addon_id_io}.sig")),
-                    dir_io.join(format!("{addon_id_io}.data.sig")),
-                ],
-                sync_root.clone(),
-                &snap_sync_rels,
-            )
-            .map_err(PublishError::internal)?;
-
-            let mut mutated_paths = snapshot.all_paths();
-            let write_res = (|| -> Result<Option<u64>, PublishError> {
-                // Handle case-only rename safely on case-insensitive filesystems (NTFS/APFS) before writing:
-                // never prune `old_rel` after writing when `old_rel` matches `target_io` case-insensitively!
-                for old_rel in &plan.case_rename_removals {
-                    let old_full = sync_root.join(old_rel);
-                    let new_full = sync_root.join(&target_io);
-                    if old_full != new_full {
-                        let _ = std::fs::rename(&old_full, &new_full);
-                    }
-                    mutated_paths.push(old_full);
-                }
-                write_sync_file_no_symlink(&sync_root, &target_io, &content_bytes).map_err(PublishError::internal)?;
-                mutated_paths.push(sync_root.join(&target_io));
-
-                for old_rel in &plan.old_paths_to_prune {
-                    let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
-                    mutated_paths.push(sync_root.join(old_rel));
-                }
-                // On case-sensitive filesystems (Linux), a case-only directory rename leaves `old_rel`
-                // at a distinct inode after `write_sync_file_no_symlink` creates the new path.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    for old_rel in &plan.case_rename_removals {
-                        let old_full = sync_root.join(old_rel);
-                        let new_full = sync_root.join(&target_io);
-                        if old_full != new_full {
-                            if let (Ok(om), Ok(nm)) = (
-                                std::fs::symlink_metadata(&old_full),
-                                std::fs::symlink_metadata(&new_full),
-                            ) {
-                                if (om.dev(), om.ino()) != (nm.dev(), nm.ino()) {
-                                    let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
-                                    mutated_paths.push(old_full);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let needs_data_key_node = any_live && cfg.data_key.as_deref() != Some(our_data_pub_io.as_str());
-                let needs_main_resign = !existed_identical_entry || !is_live || needs_data_key_node;
-                let new_release = if needs_main_resign {
-                    let disk_rel = cfg.release.unwrap_or(0);
-                    let next_rel = disk_rel.max(tracked_release).saturating_add(1).max(1);
-                    let mut updated = set_top_level_kdl_sync_block(&existing_kdl, &sync_entries);
-                    updated = set_top_level_kdl_node(&updated, "release", &format!("release {next_rel}"));
-                    if needs_data_key_node {
-                        updated = set_top_level_kdl_node(
-                            &updated,
-                            "data-key",
-                            &format!("data-key {}", kdl_quote(&our_data_pub_io)),
-                        );
-                    }
-                    if min_data_rel_floor > 0 {
-                        updated = set_top_level_kdl_node(
-                            &updated,
-                            "min-data-release",
-                            &format!("min-data-release {min_data_rel_floor}"),
-                        );
-                    }
-                    addon_shared::config::parse_config(&updated, &addon_id_io)
-                        .map_err(|e| PublishError::internal(e.context("validating updated KDL")))?;
-                    write_atomic_file(&kdl_path, updated.as_bytes(), false).map_err(PublishError::internal)?;
-                    Some(next_rel)
-                } else {
-                    None
-                };
-
-                if !any_live {
-                    let _ = remove_no_symlink(&dir_io.join(format!("{addon_id_io}.data.sig")));
-                }
-                Ok(new_release)
-            })();
-            let new_release = match write_res {
-                Ok(r) => r,
-                Err(e) => {
-                    snapshot.restore();
-                    return Err(e);
-                }
-            };
-
-            Ok(SyncUpsertDiskOutcome {
-                new_release,
-                any_live,
-                existed,
-                mutated_paths,
-                snapshot,
-            })
-        })
-        .await?;
+        let disk_args = SyncUpsertDiskArgs {
+            dir: (*app_state.dir).clone(),
+            addon_id: addon_id.clone(),
+            target: target.clone(),
+            is_live,
+            content_bytes,
+            expected_vk: self.config.signing_key.verifying_key(),
+            expected_data_vk,
+            our_data_pub: format_public_key(&expected_data_vk),
+            tracked_release: tracked.as_ref().map_or(0, |a| a.release),
+        };
+        let outcome = run_blocking(move || apply_sync_upsert_to_disk(disk_args)).await?;
 
         self.finish_sync_mutation(SyncMutationFinish {
             app_state,
@@ -722,12 +527,253 @@ pub(super) fn prepare_catalog_sync(
     })
 }
 
+struct SyncUpsertDiskArgs {
+    dir: PathBuf,
+    addon_id: String,
+    target: String,
+    is_live: bool,
+    content_bytes: Vec<u8>,
+    expected_vk: ed25519_dalek::VerifyingKey,
+    expected_data_vk: ed25519_dalek::VerifyingKey,
+    our_data_pub: String,
+    tracked_release: u64,
+}
+
 struct SyncUpsertDiskOutcome {
     new_release: Option<u64>,
     any_live: bool,
     existed: bool,
     mutated_paths: Vec<PathBuf>,
     snapshot: CatalogRollbackSnapshot,
+}
+
+fn validate_sync_upsert_request(req: &PublishSyncFileUpsertRequest) -> Result<(String, String), PublishError> {
+    let raw_addon_id = req.addon_id.trim().to_string();
+    if !is_valid_id(&raw_addon_id) || is_reserved_addon_id(&raw_addon_id) {
+        return Err(PublishError::bad_request("Invalid addon ID."));
+    }
+    let target = clean_rel_path(req.target.trim())
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| PublishError::bad_request("Synced file target must be a safe relative path."))?;
+    for seg in target.split('/') {
+        if let Some(why) = path_segment_problem(seg) {
+            return Err(PublishError::bad_request(format!(
+                "Synced file path {target:?} contains a disallowed segment: {why}"
+            )));
+        }
+        if seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case("__macosx") {
+            return Err(PublishError::bad_request(format!(
+                "Synced file path {target:?} cannot use reserved directory {seg:?}."
+            )));
+        }
+    }
+    if is_disallowed_native_executable(&target) {
+        return Err(PublishError::bad_request(format!(
+            "Synced file {target:?} uses a disallowed executable/script extension."
+        )));
+    }
+    if req.live && !is_safe_live_data_path(&target) {
+        return Err(PublishError::bad_request(format!(
+            "Live synced file {target:?} must use an allowed data extension (.json, .txt, .csv, .xml, .toml, .yaml, .ini, .cfg, .dat, .md, .png/.jpg/.webp, or a pure-data .lua table other than main.lua); disable Live for code files."
+        )));
+    }
+    let max_b64_len = (MAX_PUBLISH_SYNC_FILE_BYTES / 3 + 2) * 4 + 64;
+    if req.content_base64.trim().len() > max_b64_len {
+        return Err(PublishError::bad_request(format!(
+            "Synced file exceeds the {} MiB limit.",
+            MAX_PUBLISH_SYNC_FILE_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok((raw_addon_id, target))
+}
+
+async fn decode_sync_content_base64(b64_raw: String) -> Result<(Vec<u8>, String), PublishError> {
+    run_blocking(move || {
+        let bytes = B64
+            .decode(b64_raw.trim())
+            .map_err(|_| PublishError::bad_request("content_base64 is not valid base64."))?;
+        if bytes.len() > MAX_PUBLISH_SYNC_FILE_BYTES {
+            return Err(PublishError::bad_request(format!(
+                "Synced file exceeds the {} MiB limit.",
+                MAX_PUBLISH_SYNC_FILE_BYTES / (1024 * 1024)
+            )));
+        }
+        let sha = hex::encode(Sha256::digest(&bytes));
+        Ok((bytes, sha))
+    })
+    .await
+}
+
+async fn validate_sync_content_bytes(
+    target: String,
+    is_live: bool,
+    content_bytes: Vec<u8>,
+) -> Result<Vec<u8>, PublishError> {
+    run_blocking(move || {
+        if is_live {
+            addon_shared::validate_live_data_bytes(&target, &content_bytes).map_err(|why| {
+                PublishError::bad_request(format!("Live synced file {target:?} failed data validation: {why}"))
+            })?;
+        } else if main_lua::is_lua_rel_path(&target) {
+            main_lua::lint_lua_script(&content_bytes)
+                .map_err(|why| PublishError::bad_request(format!("Invalid Lua in synced file {target:?}: {why}")))?;
+        }
+        Ok(content_bytes)
+    })
+    .await
+}
+
+fn apply_sync_upsert_to_disk(args: SyncUpsertDiskArgs) -> Result<SyncUpsertDiskOutcome, PublishError> {
+    let SyncUpsertDiskArgs {
+        dir: dir_io,
+        addon_id: addon_id_io,
+        target: target_io,
+        is_live,
+        content_bytes,
+        expected_vk,
+        expected_data_vk,
+        our_data_pub: our_data_pub_io,
+        tracked_release,
+    } = args;
+
+    let (zip_path, kdl_path, existing_kdl, cfg) =
+        load_addon_for_sync_mutation(&dir_io, &addon_id_io, expected_vk, None)?;
+
+    if !target_io.starts_with(&format!("{}/", cfg.path)) {
+        return Err(PublishError::bad_request(format!(
+            "Synced file target {target_io:?} must be inside the addon folder {:?}/.",
+            cfg.path
+        )));
+    }
+    if let Some(conflict) = zip_file_conflicts_with_path(&zip_path, &target_io).map_err(PublishError::internal)? {
+        return Err(PublishError::bad_request(format!(
+            "Synced file {target_io:?} conflicts with entry {conflict:?} inside {addon_id_io}.zip."
+        )));
+    }
+
+    let had_live_before = cfg.sync.iter().any(|e| e.live);
+    let prev_entry = cfg.sync.iter().find(|e| e.target.eq_ignore_ascii_case(&target_io));
+    let existed = prev_entry.is_some();
+    let existed_identical_entry =
+        prev_entry.is_some_and(|e| e.path == target_io && e.target == target_io && e.live == is_live);
+
+    let plan = plan_sync_merge(&cfg.sync, &[(target_io.clone(), is_live)])?;
+    let sync_entries = plan.merged_sync;
+    let any_live = sync_entries.iter().any(|e| e.live);
+    // Check compatibility whenever live files existed BEFORE or exist AFTER this edit,
+    // so an external `data-key` / `data.pub` cannot be bypassed by flipping `live: true -> false`.
+    if had_live_before || any_live {
+        verify_live_data_key_compatible(&dir_io, &cfg, expected_data_vk)?;
+    }
+
+    let current_data_rel = read_current_data_sig_release(&dir_io, &addon_id_io);
+    let min_data_rel_floor = cfg.min_data_release.unwrap_or(0).max(current_data_rel);
+
+    let sync_root = dir_io.join(&addon_id_io);
+    let mut snap_sync_rels = vec![target_io.clone()];
+    snap_sync_rels.extend(plan.case_rename_removals.iter().cloned());
+    snap_sync_rels.extend(plan.old_paths_to_prune.iter().cloned());
+    let snapshot = CatalogRollbackSnapshot::capture(
+        &[
+            kdl_path.clone(),
+            dir_io.join(format!("{addon_id_io}.sig")),
+            dir_io.join(format!("{addon_id_io}.data.sig")),
+        ],
+        sync_root.clone(),
+        &snap_sync_rels,
+    )
+    .map_err(PublishError::internal)?;
+
+    let mut mutated_paths = snapshot.all_paths();
+    let write_res = (|| -> Result<Option<u64>, PublishError> {
+        // Handle case-only rename safely on case-insensitive filesystems (NTFS/APFS) before writing:
+        // never prune `old_rel` after writing when `old_rel` matches `target_io` case-insensitively!
+        for old_rel in &plan.case_rename_removals {
+            let old_full = sync_root.join(old_rel);
+            let new_full = sync_root.join(&target_io);
+            if old_full != new_full {
+                let _ = std::fs::rename(&old_full, &new_full);
+            }
+            mutated_paths.push(old_full);
+        }
+        write_sync_file_no_symlink(&sync_root, &target_io, &content_bytes).map_err(PublishError::internal)?;
+        mutated_paths.push(sync_root.join(&target_io));
+
+        for old_rel in &plan.old_paths_to_prune {
+            let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
+            mutated_paths.push(sync_root.join(old_rel));
+        }
+        // On case-sensitive filesystems (Linux), a case-only directory rename leaves `old_rel`
+        // at a distinct inode after `write_sync_file_no_symlink` creates the new path.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for old_rel in &plan.case_rename_removals {
+                let old_full = sync_root.join(old_rel);
+                let new_full = sync_root.join(&target_io);
+                if old_full != new_full {
+                    if let (Ok(om), Ok(nm)) = (
+                        std::fs::symlink_metadata(&old_full),
+                        std::fs::symlink_metadata(&new_full),
+                    ) {
+                        if (om.dev(), om.ino()) != (nm.dev(), nm.ino()) {
+                            let _ = remove_sync_file_and_prune_dirs(&sync_root, old_rel);
+                            mutated_paths.push(old_full);
+                        }
+                    }
+                }
+            }
+        }
+
+        let needs_data_key_node = any_live && cfg.data_key.as_deref() != Some(our_data_pub_io.as_str());
+        let needs_main_resign = !existed_identical_entry || !is_live || needs_data_key_node;
+        let new_release = if needs_main_resign {
+            let disk_rel = cfg.release.unwrap_or(0);
+            let next_rel = disk_rel.max(tracked_release).saturating_add(1).max(1);
+            let mut updated = set_top_level_kdl_sync_block(&existing_kdl, &sync_entries);
+            updated = set_top_level_kdl_node(&updated, "release", &format!("release {next_rel}"));
+            if needs_data_key_node {
+                updated = set_top_level_kdl_node(
+                    &updated,
+                    "data-key",
+                    &format!("data-key {}", kdl_quote(&our_data_pub_io)),
+                );
+            }
+            if min_data_rel_floor > 0 {
+                updated = set_top_level_kdl_node(
+                    &updated,
+                    "min-data-release",
+                    &format!("min-data-release {min_data_rel_floor}"),
+                );
+            }
+            addon_shared::config::parse_config(&updated, &addon_id_io)
+                .map_err(|e| PublishError::internal(e.context("validating updated KDL")))?;
+            write_atomic_file(&kdl_path, updated.as_bytes(), false).map_err(PublishError::internal)?;
+            Some(next_rel)
+        } else {
+            None
+        };
+
+        if !any_live {
+            let _ = remove_no_symlink(&dir_io.join(format!("{addon_id_io}.data.sig")));
+        }
+        Ok(new_release)
+    })();
+    let new_release = match write_res {
+        Ok(r) => r,
+        Err(e) => {
+            snapshot.restore();
+            return Err(e);
+        }
+    };
+
+    Ok(SyncUpsertDiskOutcome {
+        new_release,
+        any_live,
+        existed,
+        mutated_paths,
+        snapshot,
+    })
 }
 
 pub(super) fn read_current_data_sig_release(catalog_dir: &Path, addon_id: &str) -> u64 {

@@ -51,8 +51,7 @@ impl Api {
             segs.extend(path_segments.iter().copied());
         }
 
-        let cache_key = (opts.use_cache && !opts.report_progress && opts.expected_sha256.is_none())
-            .then(|| conditional_cache_key(&url, None));
+        let can_cache = opts.use_cache && !opts.report_progress && opts.expected_sha256.is_none();
         let end = Instant::now() + opts.deadline;
         let policy = RedirectPolicy::GitHubDownload {
             base: &base,
@@ -63,12 +62,13 @@ impl Api {
             if remaining.is_zero() {
                 bail!("downloading {} from GitHub timed out", opts.what);
             }
+            let hop_cache_key = can_cache.then(|| conditional_cache_key(&url, None));
             let mut req = self
                 .http
                 .get(url.clone())
                 .header("Accept", opts.accept)
                 .timeout(remaining);
-            let cached_body = if let Some(ref key) = cache_key {
+            let cached_body = if let Some(ref key) = hop_cache_key {
                 let (r, body) = self.apply_conditional_headers(req, key);
                 req = r;
                 body
@@ -79,13 +79,16 @@ impl Api {
                 .send()
                 .await
                 .with_context(|| format!("could not reach {github_base}/{repo}"))?;
-            if cache_key.is_some() && response.status() == reqwest::StatusCode::NOT_MODIFIED {
+            if hop_cache_key.is_some() && response.status() == reqwest::StatusCode::NOT_MODIFIED {
                 if let Some(body) = cached_body {
                     return Ok(GithubFetchOutcome::Cached(body));
                 }
                 bail!("GitHub returned 304 Not Modified without a cached {}", opts.what);
             }
             if response.status().is_redirection() {
+                if let Some(ref key) = hop_cache_key {
+                    self.evict_cached_response(key);
+                }
                 url = resolve_redirect(&url, response.headers(), opts.what, &policy)?;
                 continue;
             }
@@ -96,10 +99,18 @@ impl Api {
                     format_backoff(delay)
                 );
             }
-            if opts.allow_not_found && response.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(GithubFetchOutcome::NotFound);
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                if let Some(ref key) = hop_cache_key {
+                    self.evict_cached_response(key);
+                }
+                if opts.allow_not_found {
+                    return Ok(GithubFetchOutcome::NotFound);
+                }
             }
-            return Ok(GithubFetchOutcome::Response { response, cache_key });
+            return Ok(GithubFetchOutcome::Response {
+                response,
+                cache_key: hop_cache_key,
+            });
         }
         bail!("too many redirects while downloading {} from GitHub", opts.what)
     }

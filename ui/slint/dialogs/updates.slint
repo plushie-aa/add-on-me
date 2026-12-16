@@ -1,0 +1,174 @@
+// Update Preview modal dialog with per-addon checkboxes and live total download size.
+
+import { Theme, Colors, UpdatePreviewItem } from "../theme.slint";
+import {
+    ScrollView, AccentButton, SoftButton, CheckBox, Badge, ModalDialog, MarkdownView, VCenter, SubCard, AlertBanner
+} from "../components.slint";
+
+export component UpdatePreviewDialog inherits ModalDialog {
+    in property <bool> busy;
+    in property <[UpdatePreviewItem]> items;
+    in property <string> note;
+    in property <int> selected-count;
+    in property <string> total-size;
+    callback toggle-item(int);
+    callback select-all(bool);
+    callback confirm();
+
+    title: root.items.length == 1
+        ? "1 addon update available"
+        : root.items.length + " addon updates available";
+    subtitle: "Choose which updates to install.";
+    max-dialog-width: 620px;
+    max-dialog-height: 480px;
+    closable: !root.busy;
+
+    VerticalLayout {
+        vertical-stretch: 1;
+        spacing: 10px;
+        if root.note != "": AlertBanner {
+            radius: 6px;
+            pad: 8px;
+            stroke-alpha: 0.4;
+            Text {
+                text: root.note;
+                color: Colors.attention;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        if root.items.length > 1: HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            SoftButton {
+                text: "Select all";
+                height: 24px;
+                enabled: !root.busy && root.selected-count < root.items.length;
+                clicked => { root.select-all(true); }
+            }
+            SoftButton {
+                text: "Select none";
+                height: 24px;
+                enabled: !root.busy && root.selected-count > 0;
+                clicked => { root.select-all(false); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.selected-count + " of " + root.items.length + " selected"
+                    + (root.total-size != "" ? " · " + root.total-size : "");
+                color: Colors.muted;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle { height: 1px; background: Colors.border; }
+        ScrollView {
+            vertical-stretch: 1;
+            VerticalLayout {
+                spacing: 8px;
+                padding-right: 8px;
+                alignment: start;
+                for u[i] in root.items: Rectangle {
+                    background: u.selected ? Colors.inset : Colors.window;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: u.selected ? Theme.accent.with-alpha(0.35) : Colors.border;
+                    row-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        enabled: !root.busy;
+                        clicked => { root.toggle-item(i); }
+                    }
+                    HorizontalLayout {
+                        padding: 10px;
+                        spacing: 10px;
+                        VCenter {
+                            CheckBox {
+                                checked: u.selected;
+                                enabled: !root.busy;
+                                toggled => { root.toggle-item(i); }
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text {
+                                    text: u.name;
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: u.selected ? Colors.text : Colors.muted;
+                                    vertical-alignment: center;
+                                }
+                                Badge {
+                                    text: u.old-version != "" && u.old-version != u.new-version
+                                        ? u.old-version + " → " + u.new-version
+                                        : u.new-version;
+                                    tint: Colors.attention;
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                                if u.size != "": Text {
+                                    text: u.size;
+                                    color: Colors.muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                if u.source-name != "": Text {
+                                    text: u.source-name;
+                                    color: Colors.muted;
+                                    font-size: 11px;
+                                }
+                                if u.summary != "" && u.release-notes-blocks.length == 0: Text {
+                                    text: u.summary;
+                                    color: Colors.text-soft;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            if u.release-notes-blocks.length > 0: SubCard {
+                                fill: Colors.window;
+                                radius: 6px;
+                                pad: 8px;
+                                gap: 4px;
+                                Text {
+                                    text: "Release notes";
+                                    color: Theme.accent;
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                }
+                                MarkdownView {
+                                    blocks: u.release-notes-blocks;
+                                    compact: true;
+                                    max-blocks: 12;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            padding-top: 4px;
+            SoftButton {
+                text: "Cancel";
+                enabled: !root.busy;
+                clicked => { root.close-requested(); }
+            }
+            AccentButton {
+                text: root.selected-count == 0
+                    ? "Select updates"
+                    : root.selected-count == 1
+                        ? "Update 1 addon" + (root.total-size != "" ? " (" + root.total-size + ")" : "")
+                        : "Update " + root.selected-count + " addons" + (root.total-size != "" ? " (" + root.total-size + ")" : "");
+                enabled: !root.busy && root.selected-count > 0;
+                clicked => { root.confirm(); }
+            }
+        }
+    }
+}

@@ -514,6 +514,16 @@ fn settings_state_callbacks_update_accent_dev_mode_and_sources() {
         h.pump_and_render();
         assert!(h.ctx.shared.read_or_recover().settings.sources.is_empty());
         assert_eq!(h.ui.get_sources().row_count(), 0);
+
+        // Settings -> Advanced exposes the diagnostic log path next to settings.kdl.
+        h.ui.set_show_settings(true);
+        ss.set_settings_tab(3);
+        h.pump_and_render();
+        assert!(
+            ss.get_diagnostic_log_path().as_str().ends_with("last.log"),
+            "unexpected diagnostic log path: {}",
+            ss.get_diagnostic_log_path()
+        );
     });
 }
 
@@ -2025,4 +2035,51 @@ fn bundled_discord_onboarding_modal_renders_and_transitions() {
         h.pump_and_render();
         assert_eq!(h.ui.get_bundled_install_count(), 0);
     });
+}
+
+#[test]
+fn onboarding_modals_dismiss_shortcuts_and_file_dialog_guard_unwinds_cleanly() {
+    run_on_ui_thread(|| {
+        let h = HeadlessHarness::new(|app| {
+            app.settings.autostart_prompted = true;
+        });
+
+        // Opening each onboarding modal closes an open ShortcutsDialog.
+        h.ui.set_show_shortcuts(true);
+        h.pump_and_render();
+        assert!(h.ui.get_show_shortcuts());
+
+        h.ui.set_show_bundled_prompt(true);
+        h.pump_and_render();
+        assert!(!h.ui.get_show_shortcuts());
+        h.ui.set_show_bundled_prompt(false);
+        h.pump_and_render();
+
+        h.ui.set_show_shortcuts(true);
+        h.pump_and_render();
+        h.ui.set_show_bundled_discord_prompt(true);
+        h.pump_and_render();
+        assert!(!h.ui.get_show_shortcuts());
+        h.ui.set_show_bundled_discord_prompt(false);
+        h.pump_and_render();
+
+        h.ui.set_show_shortcuts(true);
+        h.pump_and_render();
+        h.ui.set_show_autostart_prompt(true);
+        h.pump_and_render();
+        assert!(!h.ui.get_show_shortcuts());
+        h.ui.set_show_autostart_prompt(false);
+        h.pump_and_render();
+    });
+
+    // FileDialogGuard blocks concurrent opens and resets the latch on panic unwind.
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let _guard = crate::FileDialogGuard::try_acquire(&flag).expect("first acquire succeeds");
+        assert!(crate::FileDialogGuard::try_acquire(&flag).is_none());
+        panic!("simulated dialog panic");
+    }));
+    assert!(res.is_err());
+    assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(crate::FileDialogGuard::try_acquire(&flag).is_some());
 }

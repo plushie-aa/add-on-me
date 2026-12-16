@@ -100,6 +100,7 @@ impl AddonProfile {
                     if !parsed.username().is_empty() || parsed.password().is_some() {
                         bail!("source {:?} url may not include credentials", src.name);
                     }
+                    src.url = parsed.as_str().trim_end_matches('/').to_string();
                     if !profile.sources.iter().any(|s| s.url == src.url) {
                         profile.sources.push(src);
                     }
@@ -129,6 +130,7 @@ impl AddonProfile {
                     if !parsed.username().is_empty() || parsed.password().is_some() {
                         bail!("addon {id:?} source url may not include credentials");
                     }
+                    let source_url = parsed.as_str().trim_end_matches('/').to_string();
                     let disabled = match node.get("disabled") {
                         None => false,
                         Some(v) => v

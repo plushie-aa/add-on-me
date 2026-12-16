@@ -83,6 +83,7 @@ impl BundledConfig {
                             src.name
                         );
                     }
+                    src.url = parsed_url.as_str().trim_end_matches('/').to_string();
                     if parse_bool_prop(node, "require-discord")?.unwrap_or(false)
                         && !cfg
                             .require_discord_urls
@@ -189,8 +190,12 @@ impl BundledConfig {
     /// Splits the bundled config's planned changes into `(new_servers, preference_lines)`.
     pub fn planned_changes(&self, settings: &Settings, is_first_run: bool) -> (Vec<(&Source, bool)>, Vec<String>) {
         let mut servers = Vec::new();
+        let mut seen_urls = std::collections::HashSet::new();
         for src in &self.sources {
             let norm = src.url.trim().trim_end_matches('/');
+            if !seen_urls.insert(norm.to_ascii_lowercase()) {
+                continue;
+            }
             let already_present = settings
                 .sources
                 .iter()
@@ -229,6 +234,18 @@ impl BundledConfig {
             }
             if let Some(sort) = self.sort {
                 prefs.push(format!("Default sort: {}", sort.label()));
+            }
+            if let Some(desc) = self.descending {
+                if desc != settings.descending {
+                    let order = if desc { "descending" } else { "ascending" };
+                    prefs.push(format!("Default sort order: {order}"));
+                }
+            }
+            if let Some(first) = self.installed_first {
+                if first != settings.installed_first {
+                    let state = if first { "on" } else { "off" };
+                    prefs.push(format!("Default installed first: {state}"));
+                }
             }
         }
         (servers, prefs)

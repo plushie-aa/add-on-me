@@ -142,283 +142,297 @@ define_draft_field_ops! {
 
 pub(super) fn wire(ui: &AppWindow, ctx: &Ctx) {
     let ps = ui.global::<PublishState>();
-    ps.on_browse_zip({
-        let ctx = ctx.clone();
-        move || {
-            spawn_file_dialog(&ctx, ZIP_DIALOG, |ctx, picked| {
-                inspect_publish_source_async(&ctx, picked, true, true);
-            });
-        }
-    });
-
-    ps.on_browse_folder({
-        let ctx = ctx.clone();
-        move || {
-            spawn_folder_dialog(&ctx, "Choose an addon folder", |ctx, picked| {
-                inspect_publish_source_async(&ctx, picked, true, true);
-            });
-        }
-    });
-
+    let weak = ui.as_weak();
     let source_debounce = Rc::new(slint::Timer::default());
-    ps.on_source_path_changed({
-        let ctx = ctx.clone();
-        let source_debounce = source_debounce.clone();
-        move |raw, explicit| {
-            let raw_str = raw.to_string();
-            if explicit || raw_str.trim().is_empty() {
-                source_debounce.stop();
-                inspect_publish_source_async(&ctx, raw_str, false, explicit);
-            } else {
-                let c = ctx.clone();
-                start_debounce(&source_debounce, move || {
-                    inspect_publish_source_async(&c, raw_str.clone(), false, false);
-                });
-            }
-        }
-    });
-
-    ps.on_browse_icon({
-        let ctx = ctx.clone();
-        move || {
-            let gen = PUBLISH_ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-            let expected_server = resolve_publish_server(&ctx);
-            spawn_file_dialog(&ctx, ICON_DIALOG, move |ctx, picked| {
-                let preview_bytes = app::publish::read_icon_preview_bytes(&picked, "");
-                ctx.with_ui(move |ui| {
-                    let ps = ui.global::<PublishState>();
-                    if PUBLISH_ICON_GEN.load(Ordering::SeqCst) != gen
-                        || ps.get_selected_server_url() != expected_server.as_str()
-                    {
-                        return;
-                    }
-                    ps.set_draft_icon(picked.into());
-                    set_publish_icon_preview(&ui, preview_bytes.as_deref());
-                });
-            });
-        }
-    });
-
     let icon_debounce = Rc::new(slint::Timer::default());
+
+    ps.on_browse_zip({
+        let c = ctx.clone();
+        move || on_browse_zip(&c)
+    });
+    ps.on_browse_folder({
+        let c = ctx.clone();
+        move || on_browse_folder(&c)
+    });
+    ps.on_source_path_changed({
+        let (c, t) = (ctx.clone(), source_debounce);
+        move |raw, explicit| on_source_path_changed(&c, &t, &raw, explicit)
+    });
+    ps.on_browse_icon({
+        let c = ctx.clone();
+        move || on_browse_icon(&c)
+    });
     ps.on_icon_path_changed({
-        let ctx = ctx.clone();
-        let weak = ui.as_weak();
-        let icon_debounce = icon_debounce.clone();
-        move |raw| {
-            let gen = PUBLISH_ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-            let cleaned = app::publish::clean_user_path(raw.as_str());
-            if cleaned.is_empty() {
-                icon_debounce.stop();
-                ctx.with_ui(|ui| set_publish_icon_preview(&ui, None));
-                return;
-            }
-            let zip_path = weak
-                .upgrade()
-                .map(|ui| ui.global::<PublishState>().get_draft_zip().to_string())
-                .unwrap_or_default();
-            let ctx = ctx.clone();
-            start_debounce(&icon_debounce, move || {
-                let c = ctx.clone();
-                let cleaned = cleaned.clone();
-                let zip_path = zip_path.clone();
-                c.runtime.clone().spawn_blocking(move || {
-                    let preview_bytes = app::publish::read_icon_preview_bytes(&cleaned, &zip_path);
-                    c.with_ui(move |ui| {
-                        let ps = ui.global::<PublishState>();
-                        if PUBLISH_ICON_GEN.load(Ordering::SeqCst) == gen
-                            && app::publish::clean_user_path(ps.get_draft_icon().as_str()) == cleaned
-                            && ps.get_draft_zip().as_str() == zip_path
-                        {
-                            set_publish_icon_preview(&ui, preview_bytes.as_deref());
-                        }
-                    });
-                });
-            });
-        }
+        let (c, w, t) = (ctx.clone(), weak.clone(), icon_debounce);
+        move |raw| on_icon_path_changed(&c, &w, &t, &raw)
     });
-
     ps.on_toggle_tag({
-        let weak = ui.as_weak();
-        move |tag| {
-            if let Some(ui) = weak.upgrade() {
-                toggle_publish_tag(&ui, tag.as_str());
-            }
-        }
+        let w = weak.clone();
+        move |tag| on_toggle_tag(&w, &tag)
     });
-
     ps.on_tags_text_changed({
-        let weak = ui.as_weak();
-        move |csv| {
-            if let Some(ui) = weak.upgrade() {
-                sync_publish_tag_flags(&ui, csv.as_str());
-            }
-        }
+        let w = weak.clone();
+        move |csv| on_tags_text_changed(&w, &csv)
     });
-
     ps.on_toggle_draft_sync_included({
-        let weak = ui.as_weak();
-        move |idx| {
-            let Some(ui) = weak.upgrade() else { return };
-            let ps = ui.global::<PublishState>();
-            let Some(cur) = draft_sync_row(&ps, idx) else { return };
-            if !cur.included && cur.file_path.is_empty() {
-                if ui.get_can_browse() {
-                    ps.invoke_browse_draft_sync_file(idx);
-                } else {
-                    set_status(
-                        &ui,
-                        "Choose a local file for this synced entry before including it.",
-                        true,
-                    );
-                }
-                return;
-            }
-            update_draft_sync_item(&ui, idx, |item| item.included = !item.included);
-        }
+        let w = weak.clone();
+        move |idx| on_toggle_draft_sync_included(&w, idx)
     });
-
     ps.on_toggle_draft_sync_live({
-        let weak = ui.as_weak();
-        move |idx| {
-            if let Some(ui) = weak.upgrade() {
-                update_draft_sync_item(&ui, idx, |item| item.live = !item.live);
-            }
-        }
+        let w = weak.clone();
+        move |idx| on_toggle_draft_sync_live(&w, idx)
     });
-
     ps.on_browse_draft_sync_file({
-        let ctx = ctx.clone();
-        let weak = ui.as_weak();
-        move |idx| {
-            let Some(ui) = weak.upgrade() else { return };
-            let Some(cur) = draft_sync_row(&ui.global::<PublishState>(), idx) else {
-                return;
-            };
-            let expected_target = cur.target.to_string();
-            let gen = DRAFT_SYNC_GEN.load(Ordering::SeqCst);
-            spawn_file_dialog(&ctx, SYNC_FILE_DIALOG, move |ctx, picked| {
-                let size_str = std::fs::symlink_metadata(&picked)
-                    .ok()
-                    .filter(|m| m.is_file())
-                    .map(|m| app::human_size(m.len()))
-                    .unwrap_or_default();
-                let label = file_name_label(&picked);
-                ctx.with_ui(move |ui| {
-                    if DRAFT_SYNC_GEN.load(Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    mutate_draft_sync_files(&ui.global::<PublishState>(), |items| {
-                        let Some(item) = items.iter_mut().find(|it| it.target.as_str() == expected_target) else {
-                            return false;
-                        };
-                        item.file_path = picked.clone().into();
-                        item.file_label = label.clone().into();
-                        item.size = size_str.clone().into();
-                        item.included = true;
-                        true
-                    });
-                });
-            });
-        }
+        let (c, w) = (ctx.clone(), weak.clone());
+        move |idx| on_browse_draft_sync_file(&c, &w, idx)
     });
-
     ps.on_remove_draft_sync_file({
-        let weak = ui.as_weak();
-        move |idx| {
-            let Some(ui) = weak.upgrade() else { return };
-            let Ok(idx) = usize::try_from(idx) else { return };
-            mutate_draft_sync_files(&ui.global::<PublishState>(), |items| {
-                if idx < items.len() {
-                    items.remove(idx);
-                    items.shrink_to_fit();
-                    true
-                } else {
-                    false
+        let w = weak.clone();
+        move |idx| on_remove_draft_sync_file(&w, idx)
+    });
+    ps.on_add_draft_sync_file({
+        let w = weak.clone();
+        move || on_add_draft_sync_file(&w)
+    });
+    ps.on_reset_draft({
+        let (c, w) = (ctx.clone(), weak.clone());
+        move || on_reset_draft(&c, &w)
+    });
+    ps.on_draft_field_edited({
+        let w = weak.clone();
+        move || on_draft_field_edited(&w)
+    });
+    ps.on_pick_updatable_addon({
+        let w = weak.clone();
+        move |idx| on_pick_updatable_addon(&w, idx)
+    });
+    ps.on_start_update_draft({
+        let w = weak.clone();
+        move |id| on_start_update_draft(&w, &id)
+    });
+    ps.on_submit_addon({
+        let (c, w) = (ctx.clone(), weak);
+        move || on_submit_addon(&c, &w)
+    });
+}
+
+fn on_browse_zip(ctx: &Ctx) {
+    spawn_file_dialog(ctx, ZIP_DIALOG, |ctx, picked| {
+        inspect_publish_source_async(&ctx, picked, true, true);
+    });
+}
+
+fn on_browse_folder(ctx: &Ctx) {
+    spawn_folder_dialog(ctx, "Choose an addon folder", |ctx, picked| {
+        inspect_publish_source_async(&ctx, picked, true, true);
+    });
+}
+
+fn on_source_path_changed(ctx: &Ctx, source_debounce: &slint::Timer, raw: &str, explicit: bool) {
+    let raw_str = raw.to_string();
+    if explicit || raw_str.trim().is_empty() {
+        source_debounce.stop();
+        inspect_publish_source_async(ctx, raw_str, false, explicit);
+    } else {
+        let c = ctx.clone();
+        start_debounce(source_debounce, move || {
+            inspect_publish_source_async(&c, raw_str.clone(), false, false);
+        });
+    }
+}
+
+fn on_browse_icon(ctx: &Ctx) {
+    let gen = PUBLISH_ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let expected_server = resolve_publish_server(ctx);
+    spawn_file_dialog(ctx, ICON_DIALOG, move |ctx, picked| {
+        let preview_bytes = app::publish::read_icon_preview_bytes(&picked, "");
+        ctx.with_ui(move |ui| {
+            let ps = ui.global::<PublishState>();
+            if PUBLISH_ICON_GEN.load(Ordering::SeqCst) != gen
+                || ps.get_selected_server_url() != expected_server.as_str()
+            {
+                return;
+            }
+            ps.set_draft_icon(picked.into());
+            set_publish_icon_preview(&ui, preview_bytes.as_deref());
+        });
+    });
+}
+
+fn on_icon_path_changed(ctx: &Ctx, weak: &slint::Weak<AppWindow>, icon_debounce: &slint::Timer, raw: &str) {
+    let gen = PUBLISH_ICON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let cleaned = app::publish::clean_user_path(raw);
+    if cleaned.is_empty() {
+        icon_debounce.stop();
+        ctx.with_ui(|ui| set_publish_icon_preview(&ui, None));
+        return;
+    }
+    let zip_path = weak
+        .upgrade()
+        .map(|ui| ui.global::<PublishState>().get_draft_zip().to_string())
+        .unwrap_or_default();
+    let ctx = ctx.clone();
+    start_debounce(icon_debounce, move || {
+        let c = ctx.clone();
+        let cleaned = cleaned.clone();
+        let zip_path = zip_path.clone();
+        c.runtime.clone().spawn_blocking(move || {
+            let preview_bytes = app::publish::read_icon_preview_bytes(&cleaned, &zip_path);
+            c.with_ui(move |ui| {
+                let ps = ui.global::<PublishState>();
+                if PUBLISH_ICON_GEN.load(Ordering::SeqCst) == gen
+                    && app::publish::clean_user_path(ps.get_draft_icon().as_str()) == cleaned
+                    && ps.get_draft_zip().as_str() == zip_path
+                {
+                    set_publish_icon_preview(&ui, preview_bytes.as_deref());
                 }
             });
-        }
+        });
     });
+}
 
-    ps.on_add_draft_sync_file({
-        let weak = ui.as_weak();
-        move || {
-            if let Some(ui) = weak.upgrade() {
-                add_draft_sync_file(&ui);
-            }
+fn on_toggle_tag(weak: &slint::Weak<AppWindow>, tag: &str) {
+    if let Some(ui) = weak.upgrade() {
+        toggle_publish_tag(&ui, tag);
+    }
+}
+
+fn on_tags_text_changed(weak: &slint::Weak<AppWindow>, csv: &str) {
+    if let Some(ui) = weak.upgrade() {
+        sync_publish_tag_flags(&ui, csv);
+    }
+}
+
+fn on_toggle_draft_sync_included(weak: &slint::Weak<AppWindow>, idx: i32) {
+    let Some(ui) = weak.upgrade() else { return };
+    let ps = ui.global::<PublishState>();
+    let Some(cur) = draft_sync_row(&ps, idx) else { return };
+    if !cur.included && cur.file_path.is_empty() {
+        if ui.get_can_browse() {
+            ps.invoke_browse_draft_sync_file(idx);
+        } else {
+            set_status(
+                &ui,
+                "Choose a local file for this synced entry before including it.",
+                true,
+            );
         }
-    });
+        return;
+    }
+    update_draft_sync_item(&ui, idx, |item| item.included = !item.included);
+}
 
-    ps.on_reset_draft({
-        let ctx = ctx.clone();
-        let weak = ui.as_weak();
-        move || {
-            ctx.publish_inspect_seq.fetch_add(1, Ordering::SeqCst);
-            if let Some(ui) = weak.upgrade() {
-                clear_publish_draft(&ui);
-            }
-        }
-    });
+fn on_toggle_draft_sync_live(weak: &slint::Weak<AppWindow>, idx: i32) {
+    if let Some(ui) = weak.upgrade() {
+        update_draft_sync_item(&ui, idx, |item| item.live = !item.live);
+    }
+}
 
-    ps.on_draft_field_edited({
-        let weak = ui.as_weak();
-        move || {
-            if let Some(ui) = weak.upgrade() {
-                update_publish_draft_validation(&ui);
-            }
-        }
-    });
-
-    ps.on_pick_updatable_addon({
-        let weak = ui.as_weak();
-        move |idx| {
-            let Some(ui) = weak.upgrade() else { return };
-            if let Some((updatable_idx, a)) = updatable_addons(&ui.global::<PublishState>()).find(|(i, _)| *i == idx) {
-                populate_edit_draft(&ui, a, updatable_idx);
-            }
-        }
-    });
-
-    ps.on_start_update_draft({
-        let weak = ui.as_weak();
-        move |addon_id| {
-            let Some(ui) = weak.upgrade() else { return };
-            let ps = ui.global::<PublishState>();
-            let Some((idx, a)) = updatable_addons(&ps).find(|(_, a)| a.id == addon_id) else {
-                return;
-            };
-            clear_publish_draft(&ui);
-            populate_edit_draft(&ui, a, idx);
-            ps.set_publish_tab(0);
-        }
-    });
-
-    ps.on_submit_addon({
-        let ctx = ctx.clone();
-        let weak = ui.as_weak();
-        move || {
-            let Some(ui) = weak.upgrade() else { return };
-            let url = resolve_publish_server(&ctx);
-            if url.is_empty() {
-                set_status(&ui, "Choose a publishing-enabled server first.", true);
+fn on_browse_draft_sync_file(ctx: &Ctx, weak: &slint::Weak<AppWindow>, idx: i32) {
+    let Some(ui) = weak.upgrade() else { return };
+    let Some(cur) = draft_sync_row(&ui.global::<PublishState>(), idx) else {
+        return;
+    };
+    let expected_target = cur.target.to_string();
+    let gen = DRAFT_SYNC_GEN.load(Ordering::SeqCst);
+    spawn_file_dialog(ctx, SYNC_FILE_DIALOG, move |ctx, picked| {
+        let size_str = std::fs::symlink_metadata(&picked)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| app::human_size(m.len()))
+            .unwrap_or_default();
+        let label = file_name_label(&picked);
+        ctx.with_ui(move |ui| {
+            if DRAFT_SYNC_GEN.load(Ordering::SeqCst) != gen {
                 return;
             }
-            let ps = ui.global::<PublishState>();
-            let draft = read_draft_from_ui(&ps);
-            let label = if ps.get_draft_is_update() {
-                "Signing and pushing addon update…".into()
-            } else {
-                "Signing and submitting addon for review…".into()
-            };
-            run(&ctx, label, move |c| async move {
-                let resp = app::publish::submit_addon(&c.shared, &c.api, &url, draft).await?;
-                c.with_ui(|ui| {
-                    ui.global::<PublishState>().set_draft_is_update(false);
-                    clear_publish_draft(&ui);
-                });
-                sync_publish_view(&c);
-                Ok(resp.message)
+            mutate_draft_sync_files(&ui.global::<PublishState>(), |items| {
+                let Some(item) = items.iter_mut().find(|it| it.target.as_str() == expected_target) else {
+                    return false;
+                };
+                item.file_path = picked.clone().into();
+                item.file_label = label.clone().into();
+                item.size = size_str.clone().into();
+                item.included = true;
+                true
             });
+        });
+    });
+}
+
+fn on_remove_draft_sync_file(weak: &slint::Weak<AppWindow>, idx: i32) {
+    let Some(ui) = weak.upgrade() else { return };
+    let Ok(idx) = usize::try_from(idx) else { return };
+    mutate_draft_sync_files(&ui.global::<PublishState>(), |items| {
+        if idx < items.len() {
+            items.remove(idx);
+            items.shrink_to_fit();
+            true
+        } else {
+            false
         }
+    });
+}
+
+fn on_add_draft_sync_file(weak: &slint::Weak<AppWindow>) {
+    if let Some(ui) = weak.upgrade() {
+        add_draft_sync_file(&ui);
+    }
+}
+
+fn on_reset_draft(ctx: &Ctx, weak: &slint::Weak<AppWindow>) {
+    ctx.publish_inspect_seq.fetch_add(1, Ordering::SeqCst);
+    if let Some(ui) = weak.upgrade() {
+        clear_publish_draft(&ui);
+    }
+}
+
+fn on_draft_field_edited(weak: &slint::Weak<AppWindow>) {
+    if let Some(ui) = weak.upgrade() {
+        update_publish_draft_validation(&ui);
+    }
+}
+
+fn on_pick_updatable_addon(weak: &slint::Weak<AppWindow>, idx: i32) {
+    let Some(ui) = weak.upgrade() else { return };
+    if let Some((updatable_idx, a)) = updatable_addons(&ui.global::<PublishState>()).find(|(i, _)| *i == idx) {
+        populate_edit_draft(&ui, a, updatable_idx);
+    }
+}
+
+fn on_start_update_draft(weak: &slint::Weak<AppWindow>, addon_id: &str) {
+    let Some(ui) = weak.upgrade() else { return };
+    let ps = ui.global::<PublishState>();
+    let Some((idx, a)) = updatable_addons(&ps).find(|(_, a)| a.id == addon_id) else {
+        return;
+    };
+    clear_publish_draft(&ui);
+    populate_edit_draft(&ui, a, idx);
+    ps.set_publish_tab(0);
+}
+
+fn on_submit_addon(ctx: &Ctx, weak: &slint::Weak<AppWindow>) {
+    let Some(ui) = weak.upgrade() else { return };
+    let url = resolve_publish_server(ctx);
+    if url.is_empty() {
+        set_status(&ui, "Choose a publishing-enabled server first.", true);
+        return;
+    }
+    let ps = ui.global::<PublishState>();
+    let draft = read_draft_from_ui(&ps);
+    let label = if ps.get_draft_is_update() {
+        "Signing and pushing addon update…".into()
+    } else {
+        "Signing and submitting addon for review…".into()
+    };
+    run(ctx, label, move |c| async move {
+        let resp = app::publish::submit_addon(&c.shared, &c.api, &url, draft).await?;
+        c.with_ui(|ui| {
+            ui.global::<PublishState>().set_draft_is_update(false);
+            clear_publish_draft(&ui);
+        });
+        sync_publish_view(&c);
+        Ok(resp.message)
     });
 }
 

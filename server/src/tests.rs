@@ -2909,4 +2909,283 @@ async fn rollback_revoked_role_submission_rejection_and_storage_quotas() {
         .await
         .expect_err("per-user byte quota must reject oversized submission");
     assert_eq!(quota_err.status, StatusCode::TOO_MANY_REQUESTS);
+
+    // 7. Graceful shutdown checkpoints and truncates the SQLite WAL cleanly and rejects new mutations.
+    let (busy, _, _) = h.svc.shutdown().await.unwrap();
+    assert_eq!(busy, 0, "WAL checkpoint should not be busy after shutdown");
+    assert_eq!(
+        h.svc.begin_mutation().err().map(|e| e.status),
+        Some(StatusCode::SERVICE_UNAVAILABLE),
+        "new mutations must be rejected once shutdown has started"
+    );
+    let wal_path = h.publish_dir.join("publish.db-wal");
+    assert!(
+        std::fs::metadata(&wal_path).map_or(true, |m| m.len() == 0),
+        "WAL file should be truncated after shutdown"
+    );
+}
+
+#[tokio::test]
+async fn reserved_ids_rejected_in_unpublish_and_rollback() {
+    use addon_shared::publish::{RollbackAddonRequest, UnpublishAddonRequest};
+
+    let reviewer_role = "999999999999999999";
+    let h = TestPublishHarness::build(95, &[reviewer_role], &[], |s| s);
+    let mod_member = member("222222222222222222", "mod", &[reviewer_role]);
+
+    for reserved in ["client", "publisher", "data", "icon", "foo.data"] {
+        let unpub_err = h
+            .svc
+            .unpublish_addon(
+                &h.app_state,
+                &mod_member,
+                UnpublishAddonRequest {
+                    addon_id: reserved.into(),
+                    reason: "test".into(),
+                    timestamp: 0,
+                    signature: String::new(),
+                },
+            )
+            .await
+            .expect_err("reserved ID must be rejected by unpublish_addon");
+        assert_eq!(unpub_err.status, StatusCode::BAD_REQUEST, "unpublish {reserved}");
+
+        let rb_err = h
+            .svc
+            .rollback_addon(
+                &h.app_state,
+                &mod_member,
+                RollbackAddonRequest {
+                    addon_id: reserved.into(),
+                    target_release: 1,
+                    reason: "test".into(),
+                    timestamp: 0,
+                    signature: String::new(),
+                },
+            )
+            .await
+            .expect_err("reserved ID must be rejected by rollback_addon");
+        assert_eq!(rb_err.status, StatusCode::BAD_REQUEST, "rollback {reserved}");
+    }
+}
+
+#[tokio::test]
+async fn sign_addons_rejects_zero_release_without_bump() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_bytes(&[96u8; 32]);
+    write_file(&dir.path().join("zero.zip"), b"zip-bytes");
+    write_file(
+        &dir.path().join("zero.kdl"),
+        "name \"Zero\"\nrelease 0\npath \"Zero\"\n",
+    );
+
+    let err = sign_addons_with_options(dir.path(), &key, &[], &SignOptions::default())
+        .await
+        .expect_err("release 0 must be rejected when --bump is not set");
+    assert!(
+        format!("{err:#}").contains("no release number"),
+        "unexpected error: {err:#}"
+    );
+    assert!(!dir.path().join("zero.sig").exists());
+
+    let bumped = sign_addons_with_options(
+        dir.path(),
+        &key,
+        &[],
+        &SignOptions {
+            bump: true,
+            ..SignOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bumped.signed.len(), 1);
+    assert_eq!(bumped.signed[0].release, Some(1));
+    assert_eq!(verify(&bumped.signed[0], &key.verifying_key()), Ok(()));
+}
+
+#[tokio::test]
+async fn transfer_owner_checks_path_collision_and_cancels_pending_updates() {
+    use addon_shared::publish::{ReviewDecisionRequest, TransferOwnerRequest};
+
+    let author_key = SigningKey::from_bytes(&[97u8; 32]);
+    let reviewer_role = "999999999999999999";
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog_dir = tmp.path().join("catalog");
+    let publish_dir = catalog_dir.join(".publish");
+    std::fs::create_dir_all(&catalog_dir).unwrap();
+    let mut cfg = test_publish_config(publish_dir.clone(), 98, &[reviewer_role], &[]);
+    cfg.review_updates = true;
+    let svc = PublishService::new(cfg).unwrap();
+    let h = TestPublishHarness::from_parts(tmp, catalog_dir, publish_dir, svc);
+
+    let alice = member("111111111111111111", "alice", &[]);
+    let mod_member = member("222222222222222222", "mod", &[reviewer_role]);
+    let bob_id = "333333333333333333";
+    h.register_key(&alice, &author_key, false).await;
+
+    let now = addon_shared::now_unix_secs();
+    let z1 = make_zip(&[(
+        "MyMod/main.lua",
+        b"return { name = \"My Mod\", OnLoad = function() end }\n",
+    )]);
+    let mut r1 = submit_req("my-mod", "My Mod", "1.0.0", "MyMod", "alice");
+    r1.description = "Desc".into();
+    let sub1_id = h
+        .submit_signed(&alice, &author_key, r1, &z1, now)
+        .await
+        .unwrap()
+        .submission_id
+        .unwrap();
+    h.svc
+        .review_submission(
+            &h.app_state,
+            &mod_member,
+            ReviewDecisionRequest {
+                id: sub1_id,
+                approve: true,
+                note: "ok".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Adopting a disk-only addon whose folder collides case-insensitively with `MyMod` must fail with 409.
+    let disk_zip = make_zip(&[(
+        "mymod/main.lua",
+        b"return { name = \"Disk\", OnLoad = function() end }\n",
+    )]);
+    write_file(&h.catalog_dir.join("disk-only.zip"), &disk_zip);
+    write_file(
+        &h.catalog_dir.join("disk-only.kdl"),
+        "name \"Disk Only\"\nversion \"1.0.0\"\nrelease 1\npath \"mymod\"\n",
+    );
+    let adopt_err = h
+        .svc
+        .transfer_owner(
+            &h.app_state,
+            &mod_member,
+            TransferOwnerRequest {
+                addon_id: "disk-only".into(),
+                new_owner_id: bob_id.into(),
+                timestamp: 0,
+                signature: String::new(),
+            },
+        )
+        .await
+        .expect_err("disk-only adoption with colliding path must fail");
+    assert_eq!(adopt_err.status, StatusCode::CONFLICT);
+
+    // 2. Queue a pending update from Alice, then transfer ownership to Bob:
+    //    Alice's pending update must be cancelled and its staged zip deleted.
+    let z2 = make_zip(&[(
+        "MyMod/main.lua",
+        b"return { name = \"My Mod\", version = \"2.0.0\", OnLoad = function() end }\n",
+    )]);
+    let mut r2 = submit_req("my-mod", "My Mod", "2.0.0", "MyMod", "alice");
+    r2.description = "Desc".into();
+    let pending_sub_id = h
+        .submit_signed(&alice, &author_key, r2, &z2, now + 1)
+        .await
+        .unwrap()
+        .submission_id
+        .expect("update should be queued when review_updates=true");
+    let staged_zip = h.publish_dir.join("staged").join(format!("{pending_sub_id}.zip"));
+    assert!(staged_zip.is_file());
+
+    let transfer_res = h
+        .svc
+        .transfer_owner(
+            &h.app_state,
+            &mod_member,
+            TransferOwnerRequest {
+                addon_id: "my-mod".into(),
+                new_owner_id: bob_id.into(),
+                timestamp: 0,
+                signature: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(transfer_res.status, "transferred");
+    assert!(
+        !staged_zip.exists(),
+        "staged zip of previous owner's pending update should be removed"
+    );
+
+    let st = h.svc.status(&alice).await.unwrap();
+    let cancelled = st
+        .my_submissions
+        .iter()
+        .find(|s| s.submission_id == pending_sub_id)
+        .expect("previous owner submission present");
+    assert_eq!(cancelled.status, "cancelled");
+    assert!(cancelled.review_note.contains("transferred"));
+}
+
+#[tokio::test]
+async fn publish_db_checkpoint_truncate_and_commit_tx_cancel_safety() {
+    let h = TestPublishHarness::build(99, &[], &[], |s| s);
+    let alice = member("111111111111111111", "alice", &[]);
+    let key = SigningKey::from_bytes(&[100u8; 32]);
+    let pub_key = format_public_key(&key.verifying_key());
+
+    // 1. Dropping a `commit_tx` future mid-transaction must not diverge SQLite from in-memory state.
+    let mut st = h.svc.snapshot_state().await;
+    let rec = crate::publish::RegisteredAuthorKey {
+        public_key: pub_key.clone(),
+        username: alice.user.username.clone(),
+        registered_at: addon_shared::format_utc_timestamp_secs(addon_shared::now_unix_secs()),
+        force_review_next: false,
+    };
+    st.keys.insert(alice.user.id.clone(), rec.clone());
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let uid = alice.user.id.clone();
+    {
+        let mut commit_fut = Box::pin(h.svc.commit_tx(st, move |tx| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            tx.upsert_key(&uid, &rec)
+        }));
+        tokio::select! {
+            res = &mut commit_fut => panic!("commit_tx finished before release: {res:?}"),
+            _ = started_rx => {}
+        }
+        // `commit_fut` is dropped here while SQLite `write_tx` is still executing.
+    }
+    release_tx.send(()).unwrap();
+
+    // `status` waits on the write guard held by the detached commit task and must see the key.
+    let status = h.svc.status(&alice).await.unwrap();
+    assert_eq!(status.registered_key.as_deref(), Some(pub_key.as_str()));
+
+    // SQLite must also contain the exact same committed key.
+    let db = crate::publish_db::PublishDb::open_readonly(&h.publish_dir)
+        .unwrap()
+        .expect("publish.db exists");
+    let persisted = db.load_all().unwrap();
+    assert_eq!(
+        persisted.keys.get(&alice.user.id).map(|k| k.public_key.as_str()),
+        Some(pub_key.as_str())
+    );
+    drop(db);
+
+    // 2. `PublishDb::checkpoint_truncate` checkpoints and truncates the WAL cleanly.
+    let db_dir = tempfile::tempdir().unwrap();
+    let rw_db = crate::publish_db::PublishDb::open(db_dir.path()).unwrap();
+    let key_for_db = crate::publish::RegisteredAuthorKey {
+        public_key: pub_key,
+        username: "alice".into(),
+        registered_at: "2026-01-01T00:00:00Z".into(),
+        force_review_next: false,
+    };
+    rw_db
+        .write_tx(|tx| tx.upsert_key("111111111111111111", &key_for_db))
+        .unwrap();
+    let (busy, _, _) = rw_db.checkpoint_truncate().unwrap();
+    assert_eq!(busy, 0);
+    let wal_path = db_dir.path().join("publish.db-wal");
+    assert!(std::fs::metadata(&wal_path).map_or(true, |m| m.len() == 0));
 }

@@ -350,7 +350,7 @@ pub async fn sign_addons_with_options(
                 let new_release = if opts.bump {
                     let next = info.release.map_or(1, |n| n.saturating_add(1));
                     Some(next)
-                } else if info.release.is_none() {
+                } else if !info.release.is_some_and(|r| r > 0) {
                     problems.push(format!(
                         "{name}: it has no release number; add `release 1` to {}.kdl or pass --bump",
                         info.id

@@ -130,15 +130,32 @@ pub async fn link_author_key(shared: &Shared, api: &Api, source_url: &str, repla
     finish_publish_action(shared, api, source_url, false, resp.message).await
 }
 
-/// Validates, signs, and submits a new addon or update to `source_url`.
-pub async fn submit_addon(
-    shared: &Shared,
-    api: &Api,
-    source_url: &str,
-    mut draft: PublishDraft,
-) -> Result<PublishSubmitResponse> {
-    let zip_path_str = clean_user_path(&draft.zip_path);
-    if zip_path_str.is_empty() {
+struct ValidatedSubmitDraft {
+    zip_path: String,
+    id: String,
+    name: String,
+    version: String,
+    folder: String,
+    draft: PublishDraft,
+}
+
+struct PreparedSyncFile {
+    target: String,
+    live: bool,
+    sha256: String,
+    content_base64: String,
+}
+
+struct PackagedSubmission {
+    zip_bytes: Vec<u8>,
+    icon_pair: Option<(String, String)>,
+    prepared_sync: Vec<PreparedSyncFile>,
+}
+
+/// Auto-populates missing draft fields from the source zip/folder and validates required metadata.
+async fn populate_and_validate_draft(mut draft: PublishDraft) -> Result<ValidatedSubmitDraft> {
+    let zip_path = clean_user_path(&draft.zip_path);
+    if zip_path.is_empty() {
         bail!("Choose an addon .zip file or folder first.");
     }
     // If required fields are still blank (e.g. submitted immediately after pasting a path),
@@ -148,7 +165,7 @@ pub async fn submit_addon(
         || draft.version.trim().is_empty()
         || draft.path.trim().is_empty()
     {
-        let inspect_path = PathBuf::from(&zip_path_str);
+        let inspect_path = PathBuf::from(&zip_path);
         if let Ok(meta) = tokio::task::spawn_blocking(move || inspect_draft_source(&inspect_path))
             .await
             .context("inspecting addon source failed")?
@@ -199,158 +216,218 @@ pub async fn submit_addon(
     let folder = addon_shared::clean_rel_path(draft.path.trim())
         .filter(|p| !p.is_empty() && !p.contains('/'))
         .ok_or_else(|| anyhow!("Enter a single valid in-game folder name (no slashes or '..')."))?;
+    Ok(ValidatedSubmitDraft {
+        zip_path,
+        id,
+        name,
+        version,
+        folder,
+        draft,
+    })
+}
 
-    // Ensure author key exists locally and is linked to Discord on this server.
-    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
-
-    // Read (or auto-zip folder) & validate archive, optional icon, and included synced files on a blocking thread.
-    let icon_path_str = clean_user_path(&draft.icon_path);
-    let expected_folder = folder.clone();
-    let draft_sync_files = draft.sync_files;
-    let (zip_bytes, icon_pair, prepared_sync) = tokio::task::spawn_blocking(move || -> Result<_> {
-        // Validate and read included synced files FIRST so folder packing can cleanly omit
-        // non-`.data/` synced files from the zip instead of colliding with them on the server.
-        let mut prepared_sync: Vec<(String, bool, String, String)> = Vec::new();
-        let required_prefix = format!("{expected_folder}/");
-        for sf in draft_sync_files {
-            if !sf.included {
-                continue;
-            }
-            let fp = clean_user_path(&sf.file_path);
-            if fp.is_empty() {
-                bail!("Synced file {:?} is checked for upload but has no local file chosen.", sf.target);
-            }
-            let normalized_raw = sf.target.trim().replace('\\', "/");
-            let trimmed_raw = normalized_raw.trim_start_matches('/');
-            let mut target = clean_rel_path(trimmed_raw)
-                .filter(|p| !p.is_empty())
-                .ok_or_else(|| anyhow!("Synced file target {:?} is not a safe relative path.", sf.target))?;
-            if let Some(tail) = strip_prefix_ci(&target, &required_prefix) {
-                target = format!("{expected_folder}/{tail}");
-            } else {
-                bail!("Synced file target {target:?} must be inside {expected_folder}/.");
-            }
-            if prepared_sync
-                .iter()
-                .any(|(existing, _, _, _)| sync_paths_overlap_ci(existing, &target))
-            {
-                bail!("Synced file target {target:?} duplicates or overlaps another synced file.");
-            }
-            if sf.live && !is_safe_live_data_path(&target) {
-                bail!("Live synced file {target:?} must use an allowed data extension.");
-            }
-            let fp_path = Path::new(&fp);
-            let zp_base = Path::new(&zip_path_str);
-            if fp_path.starts_with(zp_base) && !check_no_symlinks_under(zp_base, fp_path) {
-                bail!("refusing to follow symlinked directory or file for synced file ({})", fp_path.display());
-            }
-            let bytes = read_bounded_no_symlink(fp_path, MAX_PUBLISH_SYNC_FILE_BYTES as u64, "synced file")?;
-            if sf.live {
-                addon_shared::validate_live_data_bytes(&target, &bytes)
-                    .map_err(|why| anyhow!("Live synced file {target:?} rejected: {why}"))?;
-            }
-            let sha256 = hex::encode(Sha256::digest(&bytes));
-            prepared_sync.push((target, sf.live, sha256, B64.encode(bytes)));
+/// Validates and reads included synced files so folder packing can omit them cleanly without collisions.
+fn prepare_draft_sync_files(
+    draft_sync_files: Vec<DraftSyncFile>,
+    zip_path_str: &str,
+    expected_folder: &str,
+) -> Result<Vec<PreparedSyncFile>> {
+    let mut prepared_sync: Vec<PreparedSyncFile> = Vec::new();
+    let required_prefix = format!("{expected_folder}/");
+    let zp_base = Path::new(zip_path_str);
+    for sf in draft_sync_files {
+        if !sf.included {
+            continue;
         }
-        let excluded_sync_targets: Vec<String> = prepared_sync.iter().map(|(t, _, _, _)| t.clone()).collect();
-
-        let zp = PathBuf::from(&zip_path_str);
-        let src_meta = std::fs::symlink_metadata(&zp)
-            .with_context(|| format!("could not inspect addon source {}", zp.display()))?;
-        if src_meta.file_type().is_symlink() {
-            bail!("refusing to follow symlink for addon source ({})", zp.display());
-        }
-        let zip_bytes = if src_meta.is_dir() {
-            pack_folder_to_zip_bytes_excluding(&zp, &expected_folder, &excluded_sync_targets)
-                .with_context(|| format!("zipping addon folder {}", zp.display()))?
-        } else if src_meta.is_file() {
-            read_bounded_no_symlink(&zp, MAX_PUBLISH_ZIP_BYTES as u64, "addon zip")?
-        } else {
-            bail!("{} is not a regular .zip file or folder", zp.display());
-        };
-        let scanned = installer::inspect_zip(&zip_bytes).with_context(|| format!("validating {}", zp.display()))?;
-        if scanned.root_name() != expected_folder {
+        let fp = clean_user_path(&sf.file_path);
+        if fp.is_empty() {
             bail!(
-                "Zip top-level folder ({:?}) does not match the in-game folder name ({:?}).",
-                scanned.root_name(),
-                expected_folder
+                "Synced file {:?} is checked for upload but has no local file chosen.",
+                sf.target
             );
         }
-        if !excluded_sync_targets.is_empty() {
-            let mut archive = ZipArchive::new(Cursor::new(zip_bytes.as_slice()))
-                .context("checking addon zip against synced files")?;
-            for i in 0..archive.len() {
-                let entry = archive.by_index(i).context("reading zip entry")?;
-                if entry.is_dir() {
-                    continue;
-                }
-                let Some(rel) = entry
-                    .enclosed_name()
-                    .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
-                else {
-                    continue;
-                };
-                if let Some(target) = excluded_sync_targets
-                    .iter()
-                    .find(|t| sync_paths_overlap_ci(&rel, t))
-                {
-                    bail!(
-                        "Archive entry {rel:?} conflicts with synced file {target:?}; remove it from the .zip or uncheck the synced file."
-                    );
-                }
+        let normalized_raw = sf.target.trim().replace('\\', "/");
+        let trimmed_raw = normalized_raw.trim_start_matches('/');
+        let mut target = clean_rel_path(trimmed_raw)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| anyhow!("Synced file target {:?} is not a safe relative path.", sf.target))?;
+        if let Some(tail) = strip_prefix_ci(&target, &required_prefix) {
+            target = format!("{expected_folder}/{tail}");
+        } else {
+            bail!("Synced file target {target:?} must be inside {expected_folder}/.");
+        }
+        if prepared_sync
+            .iter()
+            .any(|existing| sync_paths_overlap_ci(&existing.target, &target))
+        {
+            bail!("Synced file target {target:?} duplicates or overlaps another synced file.");
+        }
+        if sf.live && !is_safe_live_data_path(&target) {
+            bail!("Live synced file {target:?} must use an allowed data extension.");
+        }
+        let fp_path = Path::new(&fp);
+        if fp_path.starts_with(zp_base) && !check_no_symlinks_under(zp_base, fp_path) {
+            bail!(
+                "refusing to follow symlinked directory or file for synced file ({})",
+                fp_path.display()
+            );
+        }
+        let bytes = read_bounded_no_symlink(fp_path, MAX_PUBLISH_SYNC_FILE_BYTES as u64, "synced file")?;
+        if sf.live {
+            addon_shared::validate_live_data_bytes(&target, &bytes)
+                .map_err(|why| anyhow!("Live synced file {target:?} rejected: {why}"))?;
+        }
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        prepared_sync.push(PreparedSyncFile {
+            target,
+            live: sf.live,
+            sha256,
+            content_base64: B64.encode(bytes),
+        });
+    }
+    Ok(prepared_sync)
+}
+
+/// Packs a folder or reads a `.zip`, verifies structure/root folder, and checks for synced-file conflicts.
+fn load_and_validate_zip(
+    zip_path_str: &str,
+    expected_folder: &str,
+    excluded_sync_targets: &[String],
+) -> Result<(Vec<u8>, String)> {
+    let zp = PathBuf::from(zip_path_str);
+    let src_meta =
+        std::fs::symlink_metadata(&zp).with_context(|| format!("could not inspect addon source {}", zp.display()))?;
+    if src_meta.file_type().is_symlink() {
+        bail!("refusing to follow symlink for addon source ({})", zp.display());
+    }
+    let zip_bytes = if src_meta.is_dir() {
+        pack_folder_to_zip_bytes_excluding(&zp, expected_folder, excluded_sync_targets)
+            .with_context(|| format!("zipping addon folder {}", zp.display()))?
+    } else if src_meta.is_file() {
+        read_bounded_no_symlink(&zp, MAX_PUBLISH_ZIP_BYTES as u64, "addon zip")?
+    } else {
+        bail!("{} is not a regular .zip file or folder", zp.display());
+    };
+    let scanned = installer::inspect_zip(&zip_bytes).with_context(|| format!("validating {}", zp.display()))?;
+    let root_name = scanned.root_name().to_string();
+    if root_name != expected_folder {
+        bail!(
+            "Zip top-level folder ({:?}) does not match the in-game folder name ({:?}).",
+            root_name,
+            expected_folder
+        );
+    }
+    if !excluded_sync_targets.is_empty() {
+        let mut archive =
+            ZipArchive::new(Cursor::new(zip_bytes.as_slice())).context("checking addon zip against synced files")?;
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i).context("reading zip entry")?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(rel) = entry
+                .enclosed_name()
+                .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
+            else {
+                continue;
+            };
+            if let Some(target) = excluded_sync_targets.iter().find(|t| sync_paths_overlap_ci(&rel, t)) {
+                bail!(
+                    "Archive entry {rel:?} conflicts with synced file {target:?}; remove it from the .zip or uncheck the synced file."
+                );
             }
         }
-        let icon_pair = if let Some(embedded_rel) = icon_path_str.strip_prefix(ZIP_ICON_PREFIX) {
-            let clean_icon_rel = clean_rel_path(embedded_rel.trim())
-                .filter(|p| !p.is_empty())
-                .ok_or_else(|| anyhow!("Invalid embedded icon path {icon_path_str:?}."))?;
-            let ext = valid_icon_extension(Path::new(&clean_icon_rel))
-                .ok_or_else(|| anyhow!("Icon must be a .png, .webp, .jpg, or .jpeg file."))?;
-            let mut archive = ZipArchive::new(Cursor::new(zip_bytes.as_slice()))
-                .context("reading embedded icon from addon zip")?;
-            let (_, bytes) = read_zip_subfile_ci(
-                &mut archive,
-                scanned.root_name(),
-                &clean_icon_rel,
-                MAX_PUBLISH_ICON_BYTES,
-            )
+    }
+    Ok((zip_bytes, root_name))
+}
+
+/// Reads and validates an optional icon from either an embedded `zip:` path or a standalone file on disk.
+fn load_submission_icon(icon_path_str: &str, zip_bytes: &[u8], root_name: &str) -> Result<Option<(String, String)>> {
+    if let Some(embedded_rel) = icon_path_str.strip_prefix(ZIP_ICON_PREFIX) {
+        let clean_icon_rel = clean_rel_path(embedded_rel.trim())
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| anyhow!("Invalid embedded icon path {icon_path_str:?}."))?;
+        let ext = valid_icon_extension(Path::new(&clean_icon_rel))
+            .ok_or_else(|| anyhow!("Icon must be a .png, .webp, .jpg, or .jpeg file."))?;
+        let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).context("reading embedded icon from addon zip")?;
+        let (_, bytes) = read_zip_subfile_ci(&mut archive, root_name, &clean_icon_rel, MAX_PUBLISH_ICON_BYTES)
             .ok_or_else(|| {
                 anyhow!("Embedded icon {clean_icon_rel:?} was not found in the addon archive or exceeds the icon size limit.")
             })?;
-            if !has_valid_image_magic(&ext, &bytes) {
-                bail!("Embedded icon {clean_icon_rel:?} does not match a valid .{ext} image header.");
-            }
-            Some((ext, B64.encode(bytes)))
-        } else if !icon_path_str.is_empty() {
-            let ip = PathBuf::from(&icon_path_str);
-            let ext = valid_icon_extension(&ip)
-                .ok_or_else(|| anyhow!("Icon must be a .png, .webp, .jpg, or .jpeg file."))?;
-            let bytes = read_bounded_no_symlink(&ip, MAX_PUBLISH_ICON_BYTES as u64, "addon icon")?;
-            if !has_valid_image_magic(&ext, &bytes) {
-                bail!("Icon file {} does not match a valid .{ext} image header.", ip.display());
-            }
-            Some((ext, B64.encode(bytes)))
-        } else {
-            None
-        };
-        Ok((zip_bytes, icon_pair, prepared_sync))
+        if !has_valid_image_magic(&ext, &bytes) {
+            bail!("Embedded icon {clean_icon_rel:?} does not match a valid .{ext} image header.");
+        }
+        Ok(Some((ext, B64.encode(bytes))))
+    } else if !icon_path_str.is_empty() {
+        let ip = PathBuf::from(icon_path_str);
+        let ext =
+            valid_icon_extension(&ip).ok_or_else(|| anyhow!("Icon must be a .png, .webp, .jpg, or .jpeg file."))?;
+        let bytes = read_bounded_no_symlink(&ip, MAX_PUBLISH_ICON_BYTES as u64, "addon icon")?;
+        if !has_valid_image_magic(&ext, &bytes) {
+            bail!("Icon file {} does not match a valid .{ext} image header.", ip.display());
+        }
+        Ok(Some((ext, B64.encode(bytes))))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Packages and validates the addon archive, optional icon, and included synced files on a blocking thread.
+async fn package_submission_payload(
+    zip_path_str: String,
+    expected_folder: String,
+    icon_path_str: String,
+    draft_sync_files: Vec<DraftSyncFile>,
+) -> Result<PackagedSubmission> {
+    tokio::task::spawn_blocking(move || -> Result<PackagedSubmission> {
+        let prepared_sync = prepare_draft_sync_files(draft_sync_files, &zip_path_str, &expected_folder)?;
+        let excluded_sync_targets: Vec<String> = prepared_sync.iter().map(|s| s.target.clone()).collect();
+        let (zip_bytes, root_name) = load_and_validate_zip(&zip_path_str, &expected_folder, &excluded_sync_targets)?;
+        let icon_pair = load_submission_icon(&icon_path_str, &zip_bytes, &root_name)?;
+        Ok(PackagedSubmission {
+            zip_bytes,
+            icon_pair,
+            prepared_sync,
+        })
     })
     .await
-    .context("preparing addon archive failed")??;
+    .context("preparing addon archive failed")?
+}
+
+/// Signs the archive and synced-file digests and builds the upload request payload.
+fn build_signed_submit_request(
+    validated: ValidatedSubmitDraft,
+    packaged: PackagedSubmission,
+    discord_id: &str,
+    signing_key: &ed25519_dalek::SigningKey,
+) -> PublishSubmitRequest {
+    let ValidatedSubmitDraft {
+        id,
+        name,
+        version,
+        folder,
+        draft,
+        ..
+    } = validated;
+    let PackagedSubmission {
+        zip_bytes,
+        icon_pair,
+        prepared_sync,
+    } = packaged;
 
     let zip_sha256 = hex::encode(Sha256::digest(&zip_bytes));
     let timestamp = now_unix_secs();
     let sync_digest_refs: Vec<SubmitSyncDigestEntry<'_>> = prepared_sync
         .iter()
-        .map(|(target, live, sha256, _)| SubmitSyncDigestEntry {
-            target: target.as_str(),
-            live: *live,
-            sha256: sha256.as_str(),
+        .map(|s| SubmitSyncDigestEntry {
+            target: s.target.as_str(),
+            live: s.live,
+            sha256: s.sha256.as_str(),
         })
         .collect();
     let signature = sign_submit_with_sync(
         &SubmitVerifyInput {
-            discord_user_id: &discord_id,
+            discord_user_id: discord_id,
             addon_id: &id,
             version: &version,
             path: &folder,
@@ -358,14 +435,14 @@ pub async fn submit_addon(
             timestamp,
         },
         &sync_digest_refs,
-        &signing_key,
+        signing_key,
     );
     let sync_files: Vec<PublishSubmitSyncFile> = prepared_sync
         .into_iter()
-        .map(|(target, live, _, content_base64)| PublishSubmitSyncFile {
-            target,
-            live,
-            content_base64,
+        .map(|s| PublishSubmitSyncFile {
+            target: s.target,
+            live: s.live,
+            content_base64: s.content_base64,
         })
         .collect();
 
@@ -385,7 +462,7 @@ pub async fn submit_addon(
         let trimmed = draft.kofi.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     };
-    let req = PublishSubmitRequest {
+    PublishSubmitRequest {
         id,
         name,
         version,
@@ -407,8 +484,32 @@ pub async fn submit_addon(
         sync_files,
         timestamp,
         signature,
-    };
+    }
+}
 
+/// Validates, signs, and submits a new addon or update to `source_url`.
+pub async fn submit_addon(
+    shared: &Shared,
+    api: &Api,
+    source_url: &str,
+    draft: PublishDraft,
+) -> Result<PublishSubmitResponse> {
+    let mut validated = populate_and_validate_draft(draft).await?;
+
+    // Ensure author key exists locally and is linked to Discord on this server.
+    let (token, allow_http, discord_id, signing_key) = ensure_ready_signing_key(shared, api, source_url).await?;
+
+    let icon_path_str = clean_user_path(&validated.draft.icon_path);
+    let draft_sync_files = std::mem::take(&mut validated.draft.sync_files);
+    let packaged = package_submission_payload(
+        validated.zip_path.clone(),
+        validated.folder.clone(),
+        icon_path_str,
+        draft_sync_files,
+    )
+    .await?;
+
+    let req = build_signed_submit_request(validated, packaged, &discord_id, &signing_key);
     let resp = api.publish_submit(source_url, &token, allow_http, &req).await?;
     let _ = finish_publish_action(shared, api, source_url, resp.status == "published", String::new()).await;
     Ok(resp)

@@ -63,9 +63,16 @@ fn tally_tags_slice(counts: &mut HashMap<String, usize>, tags: &[String]) {
     match tags {
         [t] => bump(counts, t),
         [t1, t2] => {
-            bump(counts, t1);
-            if !t1.trim().eq_ignore_ascii_case(t2.trim()) {
-                bump(counts, t2);
+            let a = t1.trim();
+            let b = t2.trim();
+            bump(counts, a);
+            let same = if a.is_ascii() && b.is_ascii() {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a.to_lowercase() == b.to_lowercase()
+            };
+            if !same {
+                bump(counts, b);
             }
         }
         many => {
@@ -95,13 +102,17 @@ fn tally_row_tags(rows: &[Row]) -> HashMap<String, usize> {
     counts
 }
 
-fn tally_remote_tags(counts: &mut HashMap<String, usize>, list: &[crate::api::RemoteAddon]) {
+fn compute_remote_tag_counts(list: &[crate::api::RemoteAddon]) -> Vec<(String, usize)> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
     let mut seen_ids: HashSet<&str> = HashSet::with_capacity(list.len());
     for remote in list {
         if seen_ids.insert(remote.info.id.as_str()) {
-            tally_tags_slice(counts, &remote.info.tags);
+            tally_tags_slice(&mut counts, &remote.info.tags);
         }
     }
+    let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
+    pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs
 }
 
 fn finalize_top_tags(counts: HashMap<String, usize>, has_active_tag_query: bool) -> Vec<(String, usize)> {
@@ -119,34 +130,34 @@ fn build_discovery_items(rows: &[Row]) -> Vec<DiscoveryItem> {
     fn ts_of(r: &Row) -> &str {
         r.published_at.as_deref().or(r.added_at.as_deref()).unwrap_or("")
     }
-    let eligible: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| !r.installed && r.tone != Tone::Error && r.action == "Install")
-        .map(|(i, _)| i)
-        .collect();
-    if eligible.len() < 2 {
-        return Vec::new();
+    fn insert_top_k(
+        top: &mut Vec<usize>,
+        candidate: usize,
+        k: usize,
+        cmp: impl Fn(usize, usize) -> std::cmp::Ordering,
+    ) {
+        if top.len() == k && cmp(candidate, *top.last().unwrap()) != std::cmp::Ordering::Less {
+            return;
+        }
+        let pos = top
+            .iter()
+            .position(|&existing| cmp(candidate, existing) == std::cmp::Ordering::Less)
+            .unwrap_or(top.len());
+        if top.len() < k {
+            top.insert(pos, candidate);
+        } else if pos < k {
+            top.pop();
+            top.insert(pos, candidate);
+        }
     }
 
-    let mut recent: Vec<usize> = eligible
-        .iter()
-        .copied()
-        .filter(|&i| !ts_of(&rows[i]).is_empty())
-        .collect();
-    recent.sort_unstable_by(|&a, &b| {
+    let cmp_recent = |a: usize, b: usize| {
         ts_of(&rows[b])
             .cmp(ts_of(&rows[a]))
             .then_with(|| rows[b].downloads.cmp(&rows[a].downloads))
             .then_with(|| rows[a].name.cmp(&rows[b].name))
-    });
-
-    let mut popular: Vec<usize> = eligible
-        .iter()
-        .copied()
-        .filter(|&i| rows[i].downloads > 0 || rows[i].like_percentage.is_some())
-        .collect();
-    popular.sort_unstable_by(|&a, &b| {
+    };
+    let cmp_popular = |a: usize, b: usize| {
         rows[b]
             .downloads
             .cmp(&rows[a].downloads)
@@ -158,7 +169,26 @@ fn build_discovery_items(rows: &[Row]) -> Vec<DiscoveryItem> {
             })
             .then_with(|| rows[b].votes.cmp(&rows[a].votes))
             .then_with(|| rows[a].name.cmp(&rows[b].name))
-    });
+    };
+
+    let mut eligible_count = 0usize;
+    let mut recent: Vec<usize> = Vec::with_capacity(MAX_DISCOVERY_ITEMS);
+    let mut popular: Vec<usize> = Vec::with_capacity(MAX_DISCOVERY_ITEMS);
+    for (i, r) in rows.iter().enumerate() {
+        if r.installed || r.tone == Tone::Error || r.action != "Install" {
+            continue;
+        }
+        eligible_count += 1;
+        if !ts_of(r).is_empty() {
+            insert_top_k(&mut recent, i, MAX_DISCOVERY_ITEMS, cmp_recent);
+        }
+        if r.downloads > 0 || r.like_percentage.is_some() {
+            insert_top_k(&mut popular, i, MAX_DISCOVERY_ITEMS, cmp_popular);
+        }
+    }
+    if eligible_count < 2 {
+        return Vec::new();
+    }
 
     let mut chosen: Vec<(usize, bool)> = Vec::with_capacity(MAX_DISCOVERY_ITEMS);
     let mut used = HashSet::with_capacity(MAX_DISCOVERY_ITEMS);
@@ -267,6 +297,7 @@ impl App {
             total_count: usize,
             skipped_count: usize,
             skipped_warnings: usize,
+            pre_filtered_uninstalled: bool,
             sidebar_kind: &'static str,
             status_tone: &'static str,
         }
@@ -328,40 +359,48 @@ impl App {
                 !expand_all && !filtering && !is_narrow_selection && !self.expanded_sections.contains(&source.url);
             let installed_only =
                 (is_narrow_selection && selected_hint != Some(source.url.as_str())) || collapsed_summary;
-            let (rows, total_count, skipped_count, skipped_warnings) = match self.remote.get(&source.url) {
-                Some(Ok(list)) => {
-                    if heading.note.is_empty() && matches!(auth_status.as_str(), "forbidden" | "unavailable") {
-                        heading.note = if !auth_message.is_empty() {
-                            format!("Discord: {auth_message}")
-                        } else if auth_status == "unavailable" {
-                            "Discord is temporarily unreachable; retrying on next refresh.".into()
+            let (rows, total_count, skipped_count, skipped_warnings, pre_filtered_uninstalled) =
+                match self.remote.get(&source.url) {
+                    Some(Ok(list)) => {
+                        if heading.note.is_empty() && matches!(auth_status.as_str(), "forbidden" | "unavailable") {
+                            heading.note = if !auth_message.is_empty() {
+                                format!("Discord: {auth_message}")
+                            } else if auth_status == "unavailable" {
+                                "Discord is temporarily unreachable; retrying on next refresh.".into()
+                            } else {
+                                "Your Discord account is missing a required role on this server.".into()
+                            };
+                        }
+                        let res = self.source_rows(source, list, &idx, installed_only, &query_tokens);
+                        heading.key_mismatch_count = res.key_mismatch_count;
+                        (
+                            res.rows,
+                            res.total_count,
+                            res.skipped_count,
+                            res.skipped_warnings,
+                            !query_tokens.is_empty(),
+                        )
+                    }
+                    Some(Err(why)) => {
+                        if auth_enabled && auth_required && auth_user.is_empty() && why.contains("Sign in with Discord")
+                        {
+                            heading.note = "Sign in with Discord to browse addons on this server.".into();
+                            heading.error = false;
                         } else {
-                            "Your Discord account is missing a required role on this server.".into()
-                        };
+                            heading.note = why.clone();
+                            heading.error = true;
+                        }
+                        let rows = self.record_rows(|m| m.source.url == source.url, "Installed", &idx);
+                        let len = rows.len();
+                        (rows, len, 0, 0, false)
                     }
-                    let res = self.source_rows(source, list, &idx, installed_only, &query_tokens);
-                    heading.key_mismatch_count = res.key_mismatch_count;
-                    (res.rows, res.total_count, res.skipped_count, res.skipped_warnings)
-                }
-                Some(Err(why)) => {
-                    if auth_enabled && auth_required && auth_user.is_empty() && why.contains("Sign in with Discord") {
-                        heading.note = "Sign in with Discord to browse addons on this server.".into();
-                        heading.error = false;
-                    } else {
-                        heading.note = why.clone();
-                        heading.error = true;
+                    None => {
+                        heading.note = "Not checked yet".into();
+                        let rows = self.record_rows(|m| m.source.url == source.url, "Installed", &idx);
+                        let len = rows.len();
+                        (rows, len, 0, 0, false)
                     }
-                    let rows = self.record_rows(|m| m.source.url == source.url, "Installed", &idx);
-                    let len = rows.len();
-                    (rows, len, 0, 0)
-                }
-                None => {
-                    heading.note = "Not checked yet".into();
-                    let rows = self.record_rows(|m| m.source.url == source.url, "Installed", &idx);
-                    let len = rows.len();
-                    (rows, len, 0, 0)
-                }
-            };
+                };
             let status_tone = if heading.error || heading.auth_status == "forbidden" || heading.key_mismatch_count > 0 {
                 "error"
             } else if heading.auth_enabled && heading.auth_required && heading.auth_user.is_empty() {
@@ -378,6 +417,7 @@ impl App {
                 total_count,
                 skipped_count,
                 skipped_warnings,
+                pre_filtered_uninstalled,
                 rows,
                 sidebar_kind: "server",
                 status_tone,
@@ -409,6 +449,7 @@ impl App {
                         total_count,
                         skipped_count: 0,
                         skipped_warnings: 0,
+                        pre_filtered_uninstalled: false,
                         sidebar_kind,
                         status_tone: "",
                     });
@@ -473,6 +514,7 @@ impl App {
                             s.total_count = res.total_count;
                             s.skipped_count = res.skipped_count;
                             s.skipped_warnings = res.skipped_warnings;
+                            s.pre_filtered_uninstalled = !query_tokens.is_empty();
                             s.heading.key_mismatch_count = res.key_mismatch_count;
                         }
                     }
@@ -584,6 +626,8 @@ impl App {
             .map_or(all_sources_count, |s| s.count);
         let single_source = effective_selected != ALL_SOURCES_KEY;
 
+        let dedup_rows = !single_source && sections.len() > 1;
+        let single_section_only = single_source || sections.len() == 1;
         let top_tags;
         let mut discovery_items = Vec::new();
         let mut state = SectionBuildState {
@@ -591,6 +635,7 @@ impl App {
             query_tokens: &query_tokens,
             filtering,
             force_expanded: single_source || expand_all,
+            dedup_rows,
             counts: &mut counts,
             seen_for_counts: &mut seen_for_counts,
             seen_installed_ids: &mut seen_installed_ids,
@@ -639,9 +684,11 @@ impl App {
                     note: "Installed addons across all configured servers and your addon folder.".into(),
                     ..SourceHeading::new(DASHBOARD_KEY, "Dashboard")
                 };
-                self.push_section(heading, dashboard_candidates, 0, 0, &mut state);
+                self.push_section(heading, dashboard_candidates, 0, 0, false, &mut state);
             }
         } else {
+            let has_active_tag_query = self.query.contains('#');
+            let mut direct_top_tags: Option<Vec<(String, usize)>> = None;
             let mut tag_counts: HashMap<String, usize> = HashMap::new();
             for s in sections {
                 if single_source && s.heading.key != effective_selected {
@@ -649,7 +696,34 @@ impl App {
                 }
                 if s.sidebar_kind == "server" {
                     if let Some(Ok(list)) = self.remote.get(&s.heading.key) {
-                        tally_remote_tags(&mut tag_counts, list);
+                        let cached = self.cached_remote_tags(&s.heading.key, list, compute_remote_tag_counts);
+                        let has_orphaned_tags = s
+                            .rows
+                            .iter()
+                            .any(|r| r.status == "No longer offered" && !r.tags.is_empty());
+                        if single_section_only && !has_orphaned_tags {
+                            let min_tags = if has_active_tag_query { 1 } else { 2 };
+                            direct_top_tags = Some(if cached.len() >= min_tags {
+                                cached.iter().take(MAX_TOP_TAGS).cloned().collect()
+                            } else {
+                                Vec::new()
+                            });
+                        } else {
+                            for (tag, count) in cached.iter() {
+                                if let Some(c) = tag_counts.get_mut(tag.as_str()) {
+                                    *c += *count;
+                                } else {
+                                    tag_counts.insert(tag.clone(), *count);
+                                }
+                            }
+                            if has_orphaned_tags {
+                                for r in &s.rows {
+                                    if r.status == "No longer offered" {
+                                        tally_tags_slice(&mut tag_counts, &r.tags);
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         tally_row_tags_into(&mut tag_counts, &s.rows);
                     }
@@ -659,9 +733,16 @@ impl App {
                 if single_source && !filtering && s.sidebar_kind == "server" && s.total_count >= 4 {
                     discovery_items = build_discovery_items(&s.rows);
                 }
-                self.push_section(s.heading, s.rows, s.skipped_count, s.skipped_warnings, &mut state);
+                self.push_section(
+                    s.heading,
+                    s.rows,
+                    s.skipped_count,
+                    s.skipped_warnings,
+                    s.pre_filtered_uninstalled,
+                    &mut state,
+                );
             }
-            top_tags = finalize_top_tags(tag_counts, self.query.contains('#'));
+            top_tags = direct_top_tags.unwrap_or_else(|| finalize_top_tags(tag_counts, has_active_tag_query));
         }
 
         ItemsSummary {
@@ -696,19 +777,22 @@ impl App {
         rows: Vec<Row>,
         skipped_count: usize,
         skipped_warnings: usize,
+        pre_filtered_uninstalled: bool,
         state: &mut SectionBuildState<'_>,
     ) {
         let query_matched: Vec<Row> = if state.query_tokens.is_empty() {
             rows
         } else {
             rows.into_iter()
-                .filter(|r| matches_query_tokens(r, state.query_tokens))
+                .filter(|r| (pre_filtered_uninstalled && !r.installed) || matches_query_tokens(r, state.query_tokens))
                 .collect()
         };
-        state.seen_for_counts.reserve(query_matched.len());
+        if state.dedup_rows {
+            state.seen_for_counts.reserve(query_matched.len());
+        }
         let mut unique_shown_in_section = 0usize;
         for r in &query_matched {
-            if state.seen_for_counts.insert(row_key_hash(&r.source_url, &r.id)) {
+            if !state.dedup_rows || state.seen_for_counts.insert(row_key_hash(&r.source_url, &r.id)) {
                 state.counts.all += 1;
                 if FilterBy::Installed.matches(r) && state.seen_installed_ids.insert(r.id.to_ascii_lowercase()) {
                     state.counts.installed += 1;

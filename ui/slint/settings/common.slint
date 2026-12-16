@@ -1,0 +1,46 @@
+// Shared layout helpers for Settings tab views.
+
+import { Colors } from "../theme.slint";
+import { ScrollView, CopyButton, VCenter } from "../components.slint";
+
+export component SettingsTabScroll inherits ScrollView {
+    in property <length> pad: 24px;
+    in property <length> gap: 18px;
+    width: 100%;
+    height: 100%;
+    VerticalLayout {
+        padding: root.pad;
+        spacing: root.gap;
+        alignment: start;
+        @children
+    }
+}
+
+export component CopyableValueRow inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> value;
+    in property <string> tag;
+    in property <color> text-color: Colors.muted;
+    in property <length> font-size: 11px;
+    in property <bool> char-wrap: false;
+    callback copy-text(string, string);
+    spacing: 8px;
+    alignment: start;
+    Text {
+        horizontal-stretch: 1;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        wrap: root.char-wrap ? TextWrap.char-wrap : TextWrap.word-wrap;
+        vertical-alignment: center;
+    }
+    if root.value != "": VCenter {
+        CopyButton {
+            size: "xs";
+            height: 22px;
+            value: root.value;
+            tag: root.tag;
+            copy-text(v, t) => { root.copy-text(v, t); }
+        }
+    }
+}

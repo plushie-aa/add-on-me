@@ -30,6 +30,13 @@ pub fn begin_readme_fetch(shared: &Shared, repo: &str, branch: &str) -> Option<(
     Some((raw_url, key.0, key.1))
 }
 
+/// Releases a reserved `Loading` README slot when a fetch is cancelled before completion.
+pub fn cancel_readme_fetch(shared: &Shared, repo: &str, branch: &str) {
+    let key = readme_cache_key(repo, branch);
+    let media = Arc::clone(&shared.read_or_recover().media);
+    media.write_or_recover().cancel_loading_readme(&key);
+}
+
 pub async fn finish_readme_fetch(shared: &Shared, api: &Api, raw_base: &str, repo: &str, branch: &str) {
     let key = readme_cache_key(repo, branch);
     let media = Arc::clone(&shared.read_or_recover().media);

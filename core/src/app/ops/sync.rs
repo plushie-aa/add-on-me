@@ -501,6 +501,9 @@ pub async fn set_file_sync(
     let target = target.as_str();
     let sync_job = {
         let mut app = shared.write_or_recover();
+        if let Some(msg) = &app.save_blocked {
+            bail!("{msg}");
+        }
         let Some(mut m) = app.settings.addon(id).cloned() else {
             let entry = app.pre_sync_disabled.entry(id.to_string()).or_default();
             if enabled {
