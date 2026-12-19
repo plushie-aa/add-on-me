@@ -360,6 +360,12 @@ fn install_scanned_archive<R: Read + Seek>(
     };
     if let Some(src_dir) = data_source {
         carry_over_addon_data(&src_dir, &stage_root)?;
+    } else {
+        // create .data dir for all addons
+        // this is because addons cannot create directories, so it's necessary to have them pre-seeded
+        // there are other ways to do this (like checking if an addon uses .data on upload)
+        // but. fuck it we ball this is easier
+        fs::create_dir_all(stage_root.join(".data")).with_context(|| format!("failed creating .data"))?;
     }
 
     carry_over_synced_files(dest, addon_path, keep_synced, &stage_root)?;
