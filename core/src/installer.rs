@@ -365,7 +365,7 @@ fn install_scanned_archive<R: Read + Seek>(
         // this is because addons cannot create directories, so it's necessary to have them pre-seeded
         // there are other ways to do this (like checking if an addon uses .data on upload)
         // but. fuck it we ball this is easier
-        fs::create_dir_all(stage_root.join(".data")).with_context(|| format!("failed creating .data"))?;
+        fs::create_dir_all(stage_root.join(".data")).with_context(|| "failed creating .data".to_string())?;
     }
 
     carry_over_synced_files(dest, addon_path, keep_synced, &stage_root)?;
